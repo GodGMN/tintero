@@ -13325,6 +13325,7 @@ struct GpuModel::Impl {
     GpuBuf d_shexp_g, d_shexp_u, d_shexp_logit, d_shexp_out;
 
     GpuBuf d_logits;
+    bool last_logits_valid = false;
     GpuBuf d_dequant_ws;
     GpuBuf d_dense_stage;
     GpuBuf d_win_res, d_win_df_taps;
@@ -23860,6 +23861,7 @@ struct GpuModel::Impl {
     }
 
     Vec read_logits(int rows, CandidateRows* compact, int first_row = 0) {
+        last_logits_valid = true;
         const float* logits = d_logits.as<float>() + size_t(first_row) * vocab;
         if (!compact) {
             Vec full(size_t(rows) * vocab);
@@ -23950,6 +23952,7 @@ struct GpuModel::Impl {
     }
 
     void read_bitplane_greedy(int rows, CandidateRows* compact) {
+        last_logits_valid = false;
         check_cuda(cudaMemcpyAsync(h_bp_tokens, d_bp_tokens.ptr, size_t(rows) * sizeof(int),
                                    cudaMemcpyDeviceToHost, stream), "copy bitplane tokens");
         check_cuda(cudaMemcpyAsync(h_bp_scores, d_bp_scores.ptr, size_t(rows) * sizeof(float),
@@ -23969,6 +23972,7 @@ struct GpuModel::Impl {
 
     // Opt-in 2-bit/1-bit shortlist + exact rescore for single-row target decode top-20.
     void run_head_proxy_top20(const HeadProxy& proxy, const TensorView& tv, const float* d_x, CandidateRows* compact) {
+        last_logits_valid = false;
         proxy.shortlist_candidates(d_x, stream);
         dispatch_quant(tv.type, [&](auto tag) {
             head_exact_candidates_kernel<decltype(tag)::value><<<(proxy.k_cand + 3) / 4, dim3(32, 4), 0, stream>>>(
@@ -24604,10 +24608,12 @@ struct GpuModel::Impl {
                 adapt_vram_cache_after_round(1);
                 ++pos;
                 if (use_bp) {
+                    last_logits_valid = false;
                     unpack_bitplane_greedy(1, compact);
                     return {};
                 }
                 if (inline_top20) {
+                    last_logits_valid = true;
                     compact->assign(1, {});
                     if (h_ranked_pinned[0].id >= 0) {
                         for (int j = 0; j < std::min(vocab, shortlist); ++j) {
@@ -25424,6 +25430,21 @@ struct GpuModel::Impl {
         return ds.empty() ? -1 : ds[0];
     }
 
+    Vec download_last_logits_row(int row) {
+        if (row < 0 || row >= kMaxVerifyTokens)
+            throw std::out_of_range("Qwen4 GPU: logits row out of range");
+        if (!last_logits_valid) {
+            dense_linear(output_w, d_hidden.as<float>() + size_t(row) * width,
+                         d_logits.as<float>() + size_t(row) * vocab, 1);
+        }
+        Vec out(static_cast<size_t>(vocab));
+        check_cuda(cudaMemcpyAsync(out.data(), d_logits.as<float>() + size_t(row) * vocab,
+                                   out.size() * sizeof(float), cudaMemcpyDeviceToHost, stream),
+                   "lazy copy logits row");
+        check_cuda(cudaStreamSynchronize(stream), "lazy sync logits row");
+        return out;
+    }
+
     // Read `count` tokens (1..kMaxVerifyTokens) and return the logits after each. keep() must follow.
     Vec verify(const int* tokens, int count, CandidateRows* compact = nullptr, bool greedy = false) {
         using Clock = std::chrono::steady_clock;
@@ -25499,10 +25520,12 @@ struct GpuModel::Impl {
                 d_pos_dirty = true;
                 verifying = false;
                 if (use_bp) {
+                    last_logits_valid = false;
                     unpack_bitplane_greedy(count, compact);
                     return {};
                 }
                 if (inline_top20) {
+                    last_logits_valid = true;
                     compact->assign(count, {});
                     for (int row = 0; row < count; ++row) {
                         if (h_ranked_pinned[size_t(row) * shortlist].id < 0) continue;
@@ -26222,6 +26245,7 @@ Vec GpuModel::verify(const int* tokens, int count, CandidateRows* compact, bool 
     return impl_->verify(tokens, count, compact, greedy);
 }
 void GpuModel::keep(int kept) { impl_->keep(kept); }
+Vec GpuModel::download_last_logits_row(int row) { return impl_->download_last_logits_row(row); }
 GpuModel::ExpertResidency GpuModel::expert_residency() const { return impl_->expert_residency(); }
 GpuModel::ExpertCounters GpuModel::expert_counters() const { return impl_->expert_counters(); }
 int GpuModel::max_context() const { return impl_->max_ctx; }

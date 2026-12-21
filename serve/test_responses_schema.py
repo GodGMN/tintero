@@ -214,6 +214,119 @@ class StructuredResponses(ResponseCase):
             out = client.responses.parse(model="m", input="count", reasoning={"effort": "none"}, text_format=Result)
         self.assertEqual(out.output_parsed.value.count, 3)
 
+    def test_validate_grammar_schema_subset_without_jsonschema(self):
+        from serve.response_schema import validate_grammar_schema
+
+        complex_schema = {
+            "type": "object",
+            "required": ["code", "items", "union"],
+            "additionalProperties": False,
+            "properties": {
+                "code": {"$ref": "#/$defs/Code~1Type"},
+                "items": {"type": "array", "minItems": 1, "maxItems": 4,
+                          "items": {"type": ["integer", "null"], "minimum": 0, "maximum": 100}},
+                "union": {"anyOf": [{"const": "auto"}, {"type": "integer", "multipleOf": 5}]},
+            },
+            "$defs": {"Code/Type": {"type": "string", "minLength": 2, "maxLength": 8, "pattern": "^[A-Z]+$"}},
+        }
+        wire = validate_grammar_schema(complex_schema, strict=True, require_object_root=True)
+        self.assertEqual(json.loads(wire), complex_schema)
+
+        bad_cases = [
+            ({**SCHEMA, "patternProperties": {"^x": {"type": "string"}}}, True, "unsupported schema keywords"),
+            ({**SCHEMA, "not": {"type": "null"}}, False, "unsupported schema keywords"),
+            ({**SCHEMA, "if": {"type": "object"}}, False, "unsupported schema keywords"),
+            ({"type": "object", "properties": {"a": {"type": "array", "uniqueItems": True}}}, False,
+             "unsupported schema keywords"),
+            ({"type": "object", "properties": {"a": {"$ref": "https://example.test/a"}}}, False, r"local \$defs"),
+            ({"type": "object", "properties": {"a": {"$ref": "#/$defs/missing"}}}, False, "cannot resolve"),
+            ({"type": "object", "properties": {"a": {"$ref": "#/$defs/loop"}},
+              "$defs": {"loop": {"items": {"$ref": "#/$defs/loop"}}}}, False, "recursive"),
+            ({"type": "object", "properties": {"a": {"type": "bogus"}}}, False, "unsupported type"),
+            ({"type": "object", "properties": {"a": {"type": "string", "minLength": 5, "maxLength": 2}}}, False,
+             "maxLength < minLength"),
+            ({"type": "object", "properties": {"a": {"type": "number", "multipleOf": 0}}}, False, "multipleOf"),
+            ({"type": "object", "properties": {"a": {"type": "string"}}, "required": ["missing"],
+              "additionalProperties": False}, False, "unsatisfiable"),
+            ({"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": False}, True,
+             "strict object schemas"),
+        ]
+        for bad_schema, strict, err in bad_cases:
+            with self.subTest(err=err, bad_schema=bad_schema):
+                with self.assertRaisesRegex(ValueError, err):
+                    validate_grammar_schema(bad_schema, strict=strict, require_object_root=True)
+
+    def test_responses_wires_json_grammar_and_protocol_keys(self):
+        from serve.server import StrataEngine
+
+        self.script('{"hello":"world"}')
+        status, out = self.post(text={"format": {"type": "json_object"}}, reasoning={"effort": "none"})
+        self.assertEqual(status, 200, out)
+        self.assertEqual(self.engine.last_sampling.get("_json_schema"), '{"type":"object"}')
+        self.assertIs(self.engine.last_sampling.get("_grammar_in_think"), False)
+        keys = StrataEngine.grammar_keys(self.engine.last_sampling)
+        self.assertIn(" json_schema=" + '{"type":"object"}'.encode("utf-8").hex(), keys)
+        self.assertNotIn("grammar_in_think=1", keys)
+
+        # With thinking enabled, _grammar_in_think is set to True when template opens <think>.
+        self.script('planning</think>\n\n{"hello":"world"}')
+        status, out = self.post(text={"format": {"type": "json_object"}}, reasoning={"effort": "low"})
+        self.assertEqual(status, 200, out)
+        self.assertEqual(self.engine.last_sampling.get("_json_schema"), '{"type":"object"}')
+        if self.svc.think_end_id is not None:
+            self.assertIs(self.engine.last_sampling.get("_grammar_in_think"), True)
+            self.assertIn(" grammar_in_think=1", StrataEngine.grammar_keys(self.engine.last_sampling))
+
+        # Plain text format sends no json_schema key.
+        self.script("plain answer")
+        status, out = self.post(reasoning={"effort": "none"})
+        self.assertEqual(status, 200, out)
+        self.assertNotIn("_json_schema", self.engine.last_sampling)
+        self.assertEqual(StrataEngine.grammar_keys(self.engine.last_sampling), "")
+
+        # When tools are active (tool_choice != "none"), JSON grammar is withheld so tool calls are not blocked.
+        self.script(CALL)
+        status, out = self.post(text={"format": {"type": "json_object"}}, tools=TOOLS, reasoning={"effort": "none"})
+        self.assertEqual(status, 200, out)
+        self.assertNotIn("_json_schema", self.engine.last_sampling)
+
+    def test_strata_engine_gates_json_schema_on_info_capability(self):
+        import io
+        import queue
+        import threading
+        from serve.server import StrataEngine
+
+        class FakeProc:
+            def __init__(self):
+                self.stdin = io.StringIO()
+
+        def run_line(info, sampling):
+            eng = object.__new__(StrataEngine)
+            eng.multi = False
+            eng.info = dict(info)
+            eng.proc = FakeProc()
+            eng.lines = queue.Queue()
+            eng.lines.put("T 1")
+            eng.lines.put("DONE 1 2 1.0 1.0 stop 0 0 0")
+            eng._asked_end = lambda: 0
+            eng._ended_itself = lambda cancel, ends0: None
+            eng._parse_done = lambda line: None
+            eng.last = {}
+            list(eng.generate([1, 2], 4, sampling, threading.Event()))
+            return eng.proc.stdin.getvalue()
+
+        smp = {"temperature": 0.0, "_json_schema": '{"type":"object"}', "_grammar_in_think": True,
+               "_grammar_think_start": 100, "_grammar_think_end": 101}
+        line_on = run_line({"json_grammar": 1}, smp)
+        self.assertIn("json_schema=" + '{"type":"object"}'.encode("utf-8").hex(), line_on)
+        self.assertIn("grammar_in_think=1", line_on)
+        self.assertIn("grammar_think_start=100", line_on)
+        self.assertIn("grammar_think_end=101", line_on)
+
+        line_off = run_line({}, smp)
+        self.assertNotIn("json_schema=", line_off)
+        self.assertNotIn("grammar_in_think=", line_off)
+
 
 if __name__ == "__main__":
     unittest.main()

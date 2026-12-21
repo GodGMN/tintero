@@ -1,5 +1,6 @@
-"""Bounded, post-generation JSON Schema validation. This is not constrained decoding."""
+"""Bounded JSON Schema validation and native grammar wire compilation."""
 import json
+import math
 import time
 from contextvars import ContextVar
 from graphlib import CycleError, TopologicalSorter
@@ -17,6 +18,12 @@ KEYWORDS = {"type", "properties", "required", "additionalProperties", "items", "
             *COMBINATORS, *DEFINITIONS}
 MAX_BYTES = 4 * 1024 * 1024
 MAX_SCHEMA_DEPTH = 24
+VALID_TYPES = frozenset({"null", "boolean", "integer", "number", "string", "array", "object"})
+KNOWN_FORMATS = frozenset({
+    "date", "time", "date-time", "uuid", "email", "idn-email", "hostname", "idn-hostname",
+    "ipv4", "ipv6", "uri", "uri-reference", "iri", "iri-reference", "uri-template",
+    "json-pointer", "relative-json-pointer", "regex", "duration",
+})
 VALIDATION_CONTEXT = ContextVar("responses_validation_context", default=None)
 _VALIDATOR_TYPE = None
 
@@ -156,6 +163,178 @@ def _bounded_pattern(validator, pattern, instance, schema):
         yield ValidationError(f"{instance!r} does not match {pattern!r}")
 
 
+def _resolve_local_pointer(root, ref):
+    if not isinstance(ref, str) or not ref.startswith(("#/$defs/", "#/definitions/")):
+        raise ValueError("$ref must point to a local $defs or definitions schema")
+    cur = root
+    for seg in ref[2:].split("/"):
+        key = seg.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, dict) and key in cur:
+            cur = cur[key]
+        elif isinstance(cur, list):
+            try:
+                idx = int(key)
+            except ValueError:
+                raise ValueError(f"$ref cannot resolve {ref!r}") from None
+            if idx < 0 or idx >= len(cur):
+                raise ValueError(f"$ref cannot resolve {ref!r}")
+            cur = cur[idx]
+        else:
+            raise ValueError(f"$ref cannot resolve {ref!r}")
+    return cur
+
+
+def _check_node_constraints(node):
+    if "type" in node:
+        ty = node["type"]
+        if isinstance(ty, str):
+            if ty not in VALID_TYPES:
+                raise ValueError(f"invalid JSON Schema: unsupported type {ty!r}")
+        elif isinstance(ty, list) and ty and all(isinstance(t, str) and t in VALID_TYPES for t in ty):
+            pass
+        else:
+            raise ValueError("invalid JSON Schema: type must be a valid JSON type or array of types")
+    if "required" in node:
+        req = node["required"]
+        if not isinstance(req, list) or any(not isinstance(k, str) for k in req):
+            raise ValueError("invalid JSON Schema: required must be an array of strings")
+    if "enum" in node:
+        if not isinstance(node["enum"], list) or not node["enum"]:
+            raise ValueError("invalid JSON Schema: enum must be a non-empty array")
+    for kw in ("minLength", "maxLength", "minItems", "maxItems"):
+        if kw in node:
+            v = node[kw]
+            if type(v) is not int or v < 0:
+                raise ValueError(f"invalid JSON Schema: {kw} must be a non-negative integer")
+    if "minLength" in node and "maxLength" in node and node["maxLength"] < node["minLength"]:
+        raise ValueError("invalid JSON Schema: maxLength < minLength")
+    if "minItems" in node and "maxItems" in node and node["maxItems"] < node["minItems"]:
+        raise ValueError("invalid JSON Schema: maxItems < minItems")
+    for kw in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"):
+        if kw in node:
+            v = node[kw]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                raise ValueError(f"invalid JSON Schema: {kw} must be a finite number")
+    if "minimum" in node and "maximum" in node and node["minimum"] > node["maximum"]:
+        raise ValueError("invalid JSON Schema: minimum > maximum")
+    if ("exclusiveMinimum" in node and "exclusiveMaximum" in node
+            and node["exclusiveMinimum"] >= node["exclusiveMaximum"]):
+        raise ValueError("invalid JSON Schema: exclusiveMinimum >= exclusiveMaximum")
+    if "multipleOf" in node and node["multipleOf"] <= 0:
+        raise ValueError("invalid JSON Schema: multipleOf must be > 0")
+    if "pattern" in node and not isinstance(node["pattern"], str):
+        raise ValueError("invalid JSON Schema: pattern must be a string")
+    if "format" in node:
+        fmt = node["format"]
+        if not isinstance(fmt, str) or fmt not in KNOWN_FORMATS:
+            raise ValueError(f"unsupported schema format: {fmt!r}")
+    if node.get("additionalProperties") is False and (node.get("type") == "object" or "properties" in node):
+        props = node.get("properties", {})
+        for key in node.get("required", []):
+            if key not in props:
+                raise ValueError(f"unsatisfiable schema: required property {key!r} is not declared")
+
+
+def validate_grammar_schema(schema, *, strict=False, require_object_root=False):
+    """Validate a JSON Schema against the native grammar subset without requiring optional jsonschema.
+
+    Returns the canonical compact UTF-8 JSON representation ready for wire transmission to the engine,
+    or raises ValueError (HTTP 400) for unsupported keywords, malformed bounds, or invalid/cyclic $refs.
+    """
+    if not isinstance(schema, dict):
+        raise ValueError("schema root must be an object")
+    if require_object_root and schema.get("type") != "object":
+        raise ValueError("schema root must be an object")
+    encoded = json.dumps(schema, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    if len(encoded.encode("utf-8")) > 65536:
+        raise ValueError("schema exceeds 64 KiB")
+    stack, nodes, dependencies = [(schema, 0)], {}, {}
+    count = 0
+    while stack:
+        node, depth = stack.pop()
+        count += 1
+        if count > 512 or depth > MAX_SCHEMA_DEPTH or not isinstance(node, dict):
+            raise ValueError("schema exceeds supported node/depth limits or contains a non-object schema")
+        nodes[id(node)] = node
+        unsupported = set(node) - KEYWORDS
+        if unsupported:
+            raise ValueError("unsupported schema keywords: " + ", ".join(sorted(unsupported)))
+        _check_node_constraints(node)
+        props = node.get("properties", {})
+        if not isinstance(props, dict):
+            raise ValueError("schema properties must be an object")
+        if strict and (node.get("type") == "object" or "properties" in node):
+            required = node.get("required", [])
+            if (node.get("additionalProperties") is not False or not isinstance(required, list)
+                    or any(not isinstance(key, str) for key in required) or set(required) != set(props)):
+                raise ValueError("strict object schemas require additionalProperties=false and every property required")
+        children = list(props.values())
+        if "items" in node:
+            children.append(node["items"])
+        if "additionalProperties" in node:
+            ap = node["additionalProperties"]
+            if isinstance(ap, dict):
+                children.append(ap)
+            elif not isinstance(ap, bool):
+                raise ValueError("additionalProperties must be a boolean or schema object")
+        for keyword in COMBINATORS:
+            if keyword in node:
+                branches = node[keyword]
+                if not isinstance(branches, list) or not branches:
+                    raise ValueError(f"{keyword} must be a non-empty array")
+                children.extend(branches)
+        stack.extend((child, depth + 1) for child in children)
+        dependencies[id(node)] = [id(child) for child in children]
+        for keyword in DEFINITIONS:
+            definitions = node.get(keyword, {})
+            if not isinstance(definitions, dict):
+                raise ValueError(f"{keyword} must be an object")
+            stack.extend((child, depth + 1) for child in definitions.values())
+    for node_id, node in nodes.items():
+        if "$ref" not in node:
+            continue
+        target = _resolve_local_pointer(schema, node["$ref"])
+        if id(target) not in nodes:
+            raise ValueError(f"$ref must point to a schema: {node['$ref']!r}")
+        dependencies[node_id].append(id(target))
+    depths = {}
+    try:
+        for node_id in TopologicalSorter(dependencies).static_order():
+            depth = max((depths[child] + 1 for child in dependencies[node_id]), default=0)
+            if depth > MAX_SCHEMA_DEPTH:
+                raise ValueError("schema exceeds supported depth after resolving references")
+            depths[node_id] = depth
+    except CycleError:
+        raise ValueError("recursive schema references are unsupported") from None
+    return encoded
+
+
+def extract_chat_json_schema(req):
+    """Validate OpenAI Chat Completions `response_format` and return the canonical JSON Schema wire string, or None."""
+    rf = req.get("response_format")
+    if rf is None:
+        return None
+    if not isinstance(rf, dict):
+        raise ValueError("response_format must be an object")
+    kind = rf.get("type")
+    if kind == "text":
+        return None
+    if kind == "json_object":
+        schema = rf.get("schema")
+        if schema is not None:
+            return validate_grammar_schema(schema, strict=False, require_object_root=False)
+        return '{"type":"object"}'
+    if kind == "json_schema":
+        spec = rf.get("json_schema")
+        if not isinstance(spec, dict) or not isinstance(spec.get("schema"), dict):
+            raise ValueError("response_format.json_schema requires a schema object")
+        strict = spec.get("strict", False)
+        if not isinstance(strict, bool):
+            raise ValueError("response_format.json_schema.strict must be a boolean")
+        return validate_grammar_schema(spec["schema"], strict=strict, require_object_root=False)
+    raise ValueError(f"unsupported response_format.type: {kind!r}")
+
+
 def compile_schema(schema, strict=False):
     global _VALIDATOR_TYPE
     nodes, dependencies = _schema_graph(schema, strict)
@@ -229,6 +408,14 @@ class ResponseValidation:
         if self.format["type"] == "text":
             return None
         return json_instruction(None if self.validator is None else self.format["schema"])
+
+    def grammar_schema(self):
+        kind = self.format["type"]
+        if kind == "text":
+            return None
+        if kind == "json_object":
+            return '{"type":"object"}'
+        return json.dumps(self.format["schema"], separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
     def events(self, run, cancel=None):
         if not self.buffered:

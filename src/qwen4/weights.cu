@@ -816,6 +816,24 @@ void Weights::check_draft_tokenizer() const {
         throw std::invalid_argument("draft vocabulary token ID mapping does not match the model");
 }
 
+Weights::TokenizerMetadata Weights::tokenizer_metadata() const {
+    TokenizerMetadata out;
+    if (const auto* m = impl_->files[0]->get("tokenizer.ggml.model")) {
+        out.model = m->s;
+    }
+    strata::MetaValue entries;
+    if (impl_->files[0]->get_full("tokenizer.ggml.tokens", entries)) {
+        out.tokens.reserve(entries.items.size());
+        for (const auto& item : entries.items) out.tokens.push_back(item.s);
+    }
+    strata::MetaValue types;
+    if (impl_->files[0]->get_full("tokenizer.ggml.token_type", types)) {
+        out.token_types.reserve(types.items.size());
+        for (const auto& item : types.items) out.token_types.push_back(static_cast<int32_t>(item.u));
+    }
+    return out;
+}
+
 bool Weights::has_dflash() const {
     return impl_->dflash_file != nullptr;
 }
