@@ -2,7 +2,7 @@
 
 This experimental engine runs greedy text chat on one GPU with CUDA or HIP. It uses [Meta's INT4 GGUF and optional DFlash-2 companion](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). The two downloads total 17.57 GB. The model stays in VRAM and needs additional space for the KV cache and working buffers.
 
-The source build has its own target. The guided installer does not install Glimmer. Only the Meta Q4_K layout is supported. Mixed Q4_K_M weights, tools, images, video, sampling and concurrent decode are outside this first implementation.
+The source build has its own target. The guided installer does not install Glimmer. Only the Meta Q4_K layout is supported. Mixed Q4_K_M weights, images, video, sampling and concurrent decode are not supported.
 
 ## Build and run
 
@@ -31,6 +31,22 @@ curl -sS http://127.0.0.1:8085/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"glimmer","messages":[{"role":"user","content":"Name the capital of France."}],"temperature":0,"max_tokens":512,"stream":true}'
 ```
+
+## Function tools
+
+`/v1/chat/completions` supports ordinary function tools with `tool_choice: "auto"` (default) or `"none"`.
+The server returns at most one call per turn, with `finish_reason: "tool_calls"`, in both JSON and SSE.
+It delivers the whole call at once, never partial arguments. The client runs the function and sends the original
+assistant message followed by a `role: "tool"` message with the matching `tool_call_id`.
+
+Use a GGUF with Meta's ATEM chat template (including the model pinned above). This is greedy, best-effort tool
+selection, with no constrained decoding or full JSON Schema validation. Validate arguments in the client before
+running the tool. Forced calls, strict schemas, namespaces, server-side MCP, and tool use in `/v1/responses` or
+`/v1/messages` are not supported. Keep `temperature` at zero. Set `parallel_tool_calls: false` to express the
+server's actual one-call limit. A malformed, unknown or truncated call is not returned as a callable event.
+
+Run the CPU tests with `python3 -m unittest serve.test_glimmer`. To also use the pinned model's actual tokenizer
+and template with the scripted engine, set `TINTERO_GLIMMER_GGUF_HEADER` to the GGUF or its first 32 MiB.
 
 ## Resident prompt reuse
 
