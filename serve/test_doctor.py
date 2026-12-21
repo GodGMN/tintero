@@ -490,6 +490,78 @@ class DoctorContextAndPromptTests(unittest.TestCase):
             self.assertGreater(actual, 300)
 
 
+class DoctorSafeRuntimeEnvTests(unittest.TestCase):
+    def test_ik2_performance_knobs_are_reported_and_secrets_are_not(self):
+        # Every key below is a real engine knob (docs/SETTINGS.md, presets); doctor
+        # reports must carry them or two runs with different kernels look identical.
+        env = {
+            "IK2_BLACKWELL_NVFP4": "1",
+            "IK2_GROUP_MMA": "3",
+            "IK2_DRAFT_WIDTH": "8",
+            "IK2_DRAFT_ADAPT": "0",
+            "IK2_DFLASH2_QUANT": "q8",
+            "IK2_DFLASH2_SAMPLE": "prob",
+            "IK2_BATCH_GROUP_MOE": "2",
+            "IK2_ATTN_MMA": "3",
+            "IK2_BLOCK": "1",
+            "IK2_FAST_LOAD": "1",
+            # Not allowlisted: must never reach a shared report.
+            "IK2_MODEL_PATH": "/home/someone/models/secret.gguf",
+            "OPENAI_API_KEY": "sk-not-a-real-key",
+            "IK2_KV": "",  # empty values are dropped, not reported as set
+        }
+        out = D.safe_runtime_env(env)
+        self.assertEqual(out, {k: v for k, v in env.items()
+                               if k.startswith("IK2_") and k != "IK2_MODEL_PATH" and v})
+        self.assertTrue(set(out) <= D.SAFE_RUNTIME_ENV_KEYS)
+        self.assertEqual(D.safe_runtime_env(None), {})
+        self.assertEqual(D.safe_runtime_env("not-a-dict"), {})
+
+    def test_qwen4_graph_and_preset_knobs_are_reported(self):
+        # Graph toggles move decode by several percent and three shipped-preset
+        # keys were silently dropped, so stock-vs-coding and DGX reports hid
+        # real differences.
+        env = {
+            "TINTERO_QWEN4_NO_GRAPH": "1",
+            "TINTERO_QWEN4_CACHE_GRAPH": "0",
+            "TINTERO_QWEN4_CACHE_GRAPH_AFTER": "4",
+            "TINTERO_QWEN4_MTP_GRAPH": "0",
+            "TINTERO_QWEN4_VERIFY_GRAPH": "0",
+            "TINTERO_QWEN4_MTP_COND_GRAPH": "0",
+            "TINTERO_QWEN4_DOORBELL": "0",
+            "TINTERO_QWEN4_ZERO_COPY": "1",
+            "TINTERO_QWEN4_PREFIX_BRANCH": "1",
+            "TINTERO_QWEN4_HEAD_PROXY": "1",
+            "TINTERO_QWEN4_HEAD_PROXY_BITS": "4",
+            "TINTERO_QWEN4_HEAD_PROXY_K": "64",
+            "TINTERO_QWEN4_DRAFT_N_SAMPLED": "4",
+            "TINTERO_QWEN4_EXPERT_CACHE_MIB": "8192",
+            "TINTERO_QWEN4_HOST_CACHE_MIB": "16384",
+        }
+        self.assertEqual(D.safe_runtime_env(env), env)
+
+    def test_shipped_preset_env_keys_are_allowlisted(self):
+        # Guard: a preset knob doctor drops makes two different runs look
+        # identical in a shared report (PREFIX_BRANCH/HEAD_PROXY regressed so).
+        redacted_or_excluded = {"TINTERO_QWEN4_DRAFT_VOCAB_FILE"}
+        missing = {}
+        for preset in sorted((ROOT / "docs").glob("*/*.json")):
+            data = json.loads(preset.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("env"), dict):
+                continue
+            env = data["env"]
+            dropped = sorted(set(env) - D.SAFE_RUNTIME_ENV_KEYS - redacted_or_excluded)
+            if dropped:
+                missing[preset.name] = dropped
+        self.assertEqual(
+            missing,
+            {},
+            "Preset env keys missing from doctor: add scalar flags/numbers to "
+            "SAFE_RUNTIME_ENV_KEYS, or redact path/secret keys (like "
+            "TINTERO_QWEN4_DRAFT_VOCAB_FILE) instead of allowlisting raw values.",
+        )
+
+
 class DoctorBuildVersionTests(unittest.TestCase):
     def test_version_from_metrics_prefers_the_new_key_and_reads_the_old(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(D, "MAYA_VERSION", None):
@@ -867,6 +939,94 @@ class DoctorEndToEndAndPrivacyTests(unittest.TestCase):
         self.assertEqual(gpu["pcie_width_max"], 16)
         self.assertTrue(any("x8 (card max x16)" in w for w in hw["pcie_warnings"]))
 
+    def test_nvidia_smi_probe_reports_compute_cap_as_arch(self):
+        # SM 8.9 (L4) vs 8.6 (RTX 3090) is not derivable from the GPU name or
+        # VRAM alone; a malformed cap must stay N/A, never be guessed.
+        out = ("0, NVIDIA L4, 580.82.07, 23034, 100, 22934, 0, 40, 30, 72, "
+               "4, 4, 16, 16, 8.9\n"
+               "1, NVIDIA GeForce RTX 3090, 580.82.07, 24576, 100, 24476, 0, 40, "
+               "30, 350, 4, 4, 16, 16, [N/A]\n")
+        fake = subprocess.CompletedProcess([], 0, stdout=out, stderr="")
+        with mock.patch.object(D.subprocess, "run", return_value=fake) as run_mock:
+            driver, gpus = D._nvidia_smi_probe()
+        self.assertIn("compute_cap", run_mock.call_args[0][0][1])
+        self.assertEqual(driver, "580.82.07")
+        self.assertEqual([g["arch"] for g in gpus], ["8.9", None])
+
+    def test_nvidia_smi_probe_retries_without_an_unsupported_compute_cap(self):
+        rejected = subprocess.CompletedProcess([], 2, stdout="", stderr="Field 'compute_cap' is not a valid field to query.")
+        legacy = subprocess.CompletedProcess([], 0, stdout=(
+            "0, NVIDIA L4, 580.82.07, 23034, 100, 22934, 0, 40, 30, 72, 4, 4, 16, 16\n"), stderr="")
+        with mock.patch.object(D.subprocess, "run", side_effect=[rejected, legacy]) as run_mock:
+            driver, gpus = D._nvidia_smi_probe()
+        self.assertEqual(run_mock.call_count, 2)
+        first, second = [call.args[0][1] for call in run_mock.call_args_list]
+        self.assertEqual(first, second + ",compute_cap")
+        self.assertEqual(driver, "580.82.07")
+        self.assertEqual([(g["name"], g["arch"], g["vram_total_mib"]) for g in gpus],
+                         [("NVIDIA L4", None, 23034)])
+
+    def test_nvidia_smi_probe_keeps_normal_failure_when_both_queries_fail(self):
+        fail = subprocess.CompletedProcess([], 1, stdout="", stderr="Driver unavailable")
+        with mock.patch.object(D.subprocess, "run", return_value=fail) as run_mock:
+            self.assertEqual(D._nvidia_smi_probe(), (None, []))
+        self.assertEqual(run_mock.call_count, 2)
+
+    def test_nvidia_smi_probe_handles_quoted_gpu_name_with_comma(self):
+        out = ('0, "NVIDIA A100, PCIe", 580.82.07, 40960, 100, 40860, 0, 40, '
+               '30, 250, 4, 4, 16, 16, 8.0\n')
+        fake = subprocess.CompletedProcess([], 0, stdout=out, stderr="")
+        with mock.patch.object(D.subprocess, "run", return_value=fake):
+            driver, gpus = D._nvidia_smi_probe()
+        self.assertEqual(driver, "580.82.07")
+        self.assertEqual([(g["name"], g["arch"], g["vram_total_mib"]) for g in gpus],
+                         [("NVIDIA A100, PCIe", "8.0", 40960)])
+
+    def test_probe_hardware_uses_nvml_arch_and_falls_back_to_nvidia_smi_by_index(self):
+        class FakeNvmlReader:
+            quiet = True
+            off = False
+            skip = set()
+
+            def __init__(self, arch):
+                self._arch = arch
+
+            def call(self, req):
+                if req.get("op") == "probe":
+                    return {
+                        "ok": True,
+                        "driver_version": "580.82.07",
+                        "cuda_driver_version": "13.0",
+                        "gpus": [{
+                            "index": 0,
+                            "ok": True,
+                            "name": "NVIDIA L4",
+                            "pci": "0000:00:04",
+                            "arch": self._arch,
+                            "values": {"util": 0, "mem_used": 100 << 20, "mem_total": 23034 << 20},
+                        }],
+                    }
+                return None
+
+            def _stop(self):
+                return None
+
+        with mock.patch.object(D, "_nvidia_smi_probe") as smi_mock:
+            hw = D.probe_hardware(nvml_reader=FakeNvmlReader("8.9"), allow_nvidia_smi=True)
+        smi_mock.assert_not_called()
+        self.assertEqual(hw["gpus"][0]["arch"], "8.9")
+
+        smi_gpus = [{"index": 0, "arch": "8.9"}]
+        with mock.patch.object(D, "_nvidia_smi_probe", return_value=("580.82.07", smi_gpus)) as smi_mock:
+            hw_fallback = D.probe_hardware(nvml_reader=FakeNvmlReader(None), allow_nvidia_smi=True)
+        smi_mock.assert_called_once()
+        self.assertEqual(hw_fallback["gpus"][0]["arch"], "8.9")
+        report = D.run_doctor(no_bench=True, nvml_reader=FakeNvmlReader("8.9"), allow_nvidia_smi=False)
+        D.validate_report_schema(report)
+        md = D.render_markdown(report)
+        self.assertIn("| GPU | Vendor | Arch |", md)
+        self.assertIn("| #0 NVIDIA L4 | nvidia | 8.9 |", md)
+
     def test_schema_validator_rejects_extra_keys(self):
         report = D.run_doctor(no_bench=True, nvml_reader=_AbsentNvmlReader(), allow_nvidia_smi=False)
         D.validate_report_schema(report)
@@ -1088,6 +1248,7 @@ class DoctorCliAndPackagingTests(unittest.TestCase):
             "    def nvmlDeviceGetCount_v2(self, n): n._obj.value = 1; return 0\n"
             "    def nvmlDeviceGetHandleByIndex_v2(self, i, h): h._obj.value = 100; return 0\n"
             "    def nvmlDeviceGetName(self, d, buf, n): buf.value = b'Fake RTX 5060 Ti'; return 0\n"
+            "    def nvmlDeviceGetCudaComputeCapability(self, d, maj, mn): maj._obj.value = 12; mn._obj.value = 0; return 0\n"
             "    def nvmlDeviceGetCurrPcieLinkGeneration(self, d, v): v._obj.value = 4; return 0\n"
             "    def nvmlDeviceGetMaxPcieLinkGeneration(self, d, v): v._obj.value = 5; return 0\n"
             "    def nvmlDeviceGetCurrPcieLinkWidth(self, d, v): v._obj.value = 8; return 0\n"
@@ -1102,6 +1263,7 @@ class DoctorCliAndPackagingTests(unittest.TestCase):
         self.assertEqual(rep["cuda_driver_version"], "12.8")
         self.assertEqual(rep["gpus"][0]["values"]["pcie_width_max"], 8)
         self.assertEqual(rep["gpus"][0]["values"]["pcie_gen_max"], 5)
+        self.assertEqual(rep["gpus"][0]["arch"], "12.0")
 
 
 if __name__ == "__main__":

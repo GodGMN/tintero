@@ -72,7 +72,7 @@ From a release container or tarball entrypoint:
 
 ## What `tintero doctor` measures
 
-1. **Hardware, drivers, PCIe, RAM/VRAM**: OS, CPU cores/threads, RAM and swap/Windows pagefile commit, GPU name, NVIDIA driver and CUDA driver version (via crash-isolated NVML, with `nvidia-smi` fallback; amdgpu sysfs on Linux AMD; DXGI/PDH on Windows AMD), PCIe link generation and width (idle and under load), PCIe RX/TX throughput, temperature, power, and baseline/peak VRAM.
+1. **Hardware, drivers, PCIe, RAM/VRAM**: OS, CPU cores/threads, RAM and swap/Windows pagefile commit, GPU name, GPU architecture / compute capability (NVIDIA, via crash-isolated NVML with `nvidia-smi` fallback), NVIDIA driver and CUDA driver version (via crash-isolated NVML, with `nvidia-smi` fallback; amdgpu sysfs on Linux AMD; DXGI/PDH on Windows AMD), PCIe link generation and width (idle and under load), PCIe RX/TX throughput, temperature, power, and baseline/peak VRAM.
 2. **Build and GGUF**: Tintero `VERSION`, git commit (in source checkouts) or release-archive status, engine binary basename and SHA-256 prefix, bundled CUDA runtime DLL names, and GGUF header metadata (architecture, shard sizes, trained context, routed-expert quant mix, MTP/PLE presence, header SHA-256 prefix).
 3. **Effective engine configuration**: `max_context`, active/cache slots, KV format, elastic VMM status, prefix caching, reasoning default, speculation modes, and allowlisted performance environment variables.
 4. **Reproducible multi-depth benchmark (`tintero-doctor-synthetic-v1`)**:
