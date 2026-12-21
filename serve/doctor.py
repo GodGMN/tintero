@@ -53,7 +53,8 @@ SAFE_RUNTIME_ENV_KEYS = frozenset({
     "TINTERO_QWEN4_PREFIX", "TINTERO_QWEN4_PREFIX_TRIM", "TINTERO_QWEN4_PREFIX_FORK",
     "TINTERO_QWEN4_PREFIX_TURN",
     "TINTERO_QWEN4_APPEND_END",
-    "TINTERO_QWEN4_PREFIX_WINDOWS", "TINTERO_QWEN4_PREFIX_SPREAD", "TINTERO_QWEN4_SYSTEM_PREFIX_MIB",
+    "TINTERO_QWEN4_PREFIX_WINDOWS", "TINTERO_QWEN4_PREFIX_SPREAD", "TINTERO_QWEN4_PREFIX_BRANCH",
+    "TINTERO_QWEN4_SYSTEM_PREFIX_MIB",
     "TINTERO_QWEN4_PREFILL_CHUNK", "TINTERO_QWEN4_PREFILL_WINDOW",
     "TINTERO_QWEN4_WIN_MOE_BM", "TINTERO_QWEN4_WIN_MOE_SLICE",
     "TINTERO_QWEN4_LAZY_AFTER_PREFILL", "TINTERO_QWEN4_PLE_READ_AHEAD", "TINTERO_QWEN4_PLE_NEXT_WINDOW",
@@ -61,11 +62,17 @@ SAFE_RUNTIME_ENV_KEYS = frozenset({
     "TINTERO_QWEN4_SUFFIX_DRAFT", "TINTERO_QWEN4_SUFFIX_FIRST", "TINTERO_QWEN4_SUFFIX_STATE_ONLY",
     "TINTERO_QWEN4_SUFFIX_MAX_EXTRA", "TINTERO_QWEN4_SUFFIX_EDIT",
     "TINTERO_QWEN4_SAMPLE_VICTIMS", "TINTERO_QWEN4_RECENT_VICTIMS", "TINTERO_QWEN4_COMPACT_MTP",
+    "TINTERO_QWEN4_NO_GRAPH", "TINTERO_QWEN4_CACHE_GRAPH", "TINTERO_QWEN4_CACHE_GRAPH_AFTER",
+    "TINTERO_QWEN4_MTP_GRAPH", "TINTERO_QWEN4_VERIFY_GRAPH", "TINTERO_QWEN4_MTP_COND_GRAPH",
+    "TINTERO_QWEN4_DOORBELL", "TINTERO_QWEN4_ZERO_COPY",
+    "TINTERO_QWEN4_HEAD_PROXY", "TINTERO_QWEN4_HEAD_PROXY_BITS", "TINTERO_QWEN4_HEAD_PROXY_K",
+    "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_HOST_CACHE_MIB",
     "TINTERO_QWEN4_DOORBELL_SPIN", "TINTERO_QWEN4_DOORBELL_DOWN_Q8",
     "TINTERO_QWEN4_DOORBELL_CPU", "TINTERO_QWEN4_DOORBELL_PCIE_FRAC", "TINTERO_QWEN4_DOORBELL_CPU_ADMIT",
     "TINTERO_QWEN4_RETAIN_SHORT", "TINTERO_QWEN4_REQUEST_VICTIMS", "TINTERO_QWEN4_FAST_CACHE_DECAY",
     "TINTERO_QWEN4_CACHE_DECAY_INTERVAL",
     "TINTERO_QWEN4_DRAFT_VOCAB", "TINTERO_QWEN4_DRAFT_FIFO", "TINTERO_QWEN4_DRAFT_N",
+    "TINTERO_QWEN4_DRAFT_N_SAMPLED",
     "TINTERO_QWEN4_DFLASH_COUPLED", "TINTERO_QWEN4_DFLASH_MIN_P", "TINTERO_QWEN4_DFLASH_PREFILL_WINDOW",
     "TINTERO_QWEN4_BATCH", "TINTERO_QWEN4_CACHE_SLOTS", "TINTERO_QWEN4_SLOT_PARK_MIB",
     "TINTERO_QWEN4_VERIFY_DECODE_MATH", "TINTERO_QWEN4_SERIAL_VERIFY", "TINTERO_QWEN4_EXPERT_PROFILE",
@@ -73,6 +80,18 @@ SAFE_RUNTIME_ENV_KEYS = frozenset({
     "TINTERO_SPEC_METRICS",
     "IK2_KV", "IK2_GPU_SERVED", "IK2_BATCH", "IK2_SPARSE_DECODE", "IK2_ABLATE_MODE",
     "IK2_LIVE_LORA", "IK2_LORA_CACHE_MIB",
+    "IK2_BLACKWELL_NVFP4", "IK2_GROUP_MMA", "IK2_ATTN_MMA", "IK2_BATCH_GROUP_MOE",
+    "IK2_DRAFT_WIDTH", "IK2_DRAFT_ADAPT", "IK2_BLOCK",
+    "IK2_DFLASH2_QUANT", "IK2_DFLASH2_SAMPLE", "IK2_FAST_LOAD",
+    # Every other scalar knob a shipped preset sets (guard test pins this).
+    "IK2_ATTN_STAGED", "IK2_BATCH_PREFILL", "IK2_DECODE_PROJ", "IK2_DECODE_SUBWAVE",
+    "IK2_DENSE_WMMA", "IK2_DRAFT_CTX", "IK2_DRAFT_DETERMINISTIC", "IK2_DRAFT_PROBE",
+    "IK2_EXPERT_LIMB", "IK2_EXPERT_TILE_LDS", "IK2_F16_MV", "IK2_FLASH",
+    "IK2_FLASH_WAVES", "IK2_GATE_BF16", "IK2_GATE_TILE", "IK2_GRAPH_PAIR",
+    "IK2_HOST", "IK2_IQ4_MV", "IK2_PAGED_KV", "IK2_PREFILL_DENSE",
+    "IK2_PREFILL_SWIGLU", "IK2_PREFILL_TILE", "IK2_PREFILL_WMMA", "IK2_Q8_MV",
+    "IK2_Q8_TILE", "IK2_Q8_UNROLL", "IK2_RESIDENT_ONLY", "IK2_SHARED_COMBINE",
+    "IK2_TRANSCODE_CODA", "ROCBLAS_USE_HIPBLASLT",
 })
 
 
@@ -138,7 +157,7 @@ ALLOWED_DRIVER_KEYS = frozenset({
 })
 
 ALLOWED_GPU_KEYS = frozenset({
-    "index", "name", "vendor",
+    "index", "name", "vendor", "arch",
     "vram_total_mib", "vram_used_mib", "vram_free_mib",
     "util_pct", "temp_c", "power_w", "power_limit_w",
     "pcie_gen_current", "pcie_gen_max", "pcie_own_gen",
@@ -695,7 +714,8 @@ def _nvidia_smi_probe() -> tuple[str | None, list[dict[str, Any]]]:
     fields = (
         "index,name,driver_version,memory.total,memory.used,memory.free,"
         "utilization.gpu,temperature.gpu,power.draw,power.limit,"
-        "pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max"
+        "pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max,"
+        "compute_cap"
     )
     try:
         kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
@@ -726,10 +746,12 @@ def _nvidia_smi_probe() -> tuple[str | None, list[dict[str, Any]]]:
         if driver is None and cols[2] and cols[2].lower() not in ("n/a", "[n/a]"):
             driver = cols[2]
         idx = clean_int(num(cols[0]))
+        cap = cols[14] if len(cols) > 14 else ""
         gpus.append(_allow_dict({
             "index": idx if idx is not None else len(gpus),
             "name": cols[1] or None,
             "vendor": "nvidia",
+            "arch": cap if re.fullmatch(r"\d+\.\d+", cap) else None,
             "vram_total_mib": clean_float(num(cols[3]), 1),
             "vram_used_mib": clean_float(num(cols[4]), 1),
             "vram_free_mib": clean_float(num(cols[5]), 1),
@@ -848,10 +870,16 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
                 "pcie_rx_mb_s": clean_float(v.get("pcie_rx_mb"), 2),
                 "pcie_tx_mb_s": clean_float(v.get("pcie_tx_mb"), 2),
             }, ALLOWED_GPU_KEYS))
-        if allow_nvidia_smi and nvidia_driver is None:
-            smi_drv, _ = _nvidia_smi_probe()
-            if smi_drv:
+        if allow_nvidia_smi and (nvidia_driver is None or any(g.get("arch") is None for g in gpus)):
+            # NVML does not surface compute capability; nvidia-smi does (SM 8.9 vs
+            # 8.6 is not derivable from the GPU name alone in a shared report).
+            smi_drv, smi_gpus = _nvidia_smi_probe()
+            if nvidia_driver is None and smi_drv:
                 nvidia_driver = smi_drv
+            arch_by_index = {g.get("index"): g.get("arch") for g in smi_gpus}
+            for g in gpus:
+                if g.get("arch") is None:
+                    g["arch"] = arch_by_index.get(g.get("index"))
     else:
         smi_drv, smi_gpus = _nvidia_smi_probe() if allow_nvidia_smi else (None, [])
         if smi_gpus:
@@ -2498,8 +2526,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     if hw["gpus"]:
         lines += [
             "",
-            "| GPU | Vendor | VRAM used / total (MiB) | Util % | PCIe link (cur / max) | PCIe RX / TX (MB/s) | Temp / Power |",
-            "|---|---|---:|---:|---|---:|---|",
+            "| GPU | Vendor | Arch | VRAM used / total (MiB) | Util % | PCIe link (cur / max) | PCIe RX / TX (MB/s) | Temp / Power |",
+            "|---|---|---|---:|---:|---|---:|---|",
         ]
         for g in hw["gpus"]:
             vram = f"{_fmt(g.get('vram_used_mib'), '', 0)} / {_fmt(g.get('vram_total_mib'), '', 0)}"
@@ -2508,7 +2536,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             xfer = f"{_fmt(g.get('pcie_rx_mb_s'), '', 1)} / {_fmt(g.get('pcie_tx_mb_s'), '', 1)}"
             tp = f"{_fmt(g.get('temp_c'), ' C', 0)} / {_fmt(g.get('power_w'), ' W', 0)}"
             lines.append(
-                f"| #{g.get('index')} {_fmt(g.get('name'))} | {_fmt(g.get('vendor'))} | {vram} | "
+                f"| #{g.get('index')} {_fmt(g.get('name'))} | {_fmt(g.get('vendor'))} | {_fmt(g.get('arch'))} | {vram} | "
                 f"{_fmt(g.get('util_pct'), '%', 1)} | {cur_l} / {max_l} | {xfer} | {tp} |"
             )
     else:
