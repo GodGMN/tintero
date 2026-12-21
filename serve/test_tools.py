@@ -386,6 +386,61 @@ class JsonMode(unittest.TestCase):
             prompt, _, _ = self.prompt_for(body)
             self.assertNotIn("Return only", prompt)
 
+    def test_chat_response_format_rejects_unsupported_keywords_with_400(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, '{"city":"Paris"}', max_context=8192)
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        bad_formats = [
+            {"type": "bogus"},
+            {"type": "json_schema", "json_schema": {"name": "bad", "schema": {**self.SCHEMA, "patternProperties": {}}}},
+            {"type": "json_schema", "json_schema": {"name": "bad", "schema": {**self.SCHEMA, "not": {"type": "null"}}}},
+            {"type": "json_schema", "json_schema": {"name": "bad", "schema": {"type": "object", "properties": {"a": {"$ref": "https://example.test/x"}}}}},
+            {"type": "json_schema", "json_schema": {"name": "bad", "schema": {"type": "object", "properties": {"a": {"$ref": "#/$defs/loop"}}, "$defs": {"loop": {"items": {"$ref": "#/$defs/loop"}}}}}},
+            {"type": "json_schema", "json_schema": {"name": "bad", "strict": True, "schema": {"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": False}}},
+            {"type": "json_object", "schema": {"type": "object", "if": {"type": "object"}}},
+        ]
+        for rf in bad_formats:
+            with self.subTest(rf=rf):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    HttpToolCalls.post(self, "/v1/chat/completions", {
+                        "model": "m", "messages": self.MESSAGES, "response_format": rf})
+                self.assertEqual(ctx.exception.code, 400)
+                ctx.exception.close()
+        self.assertEqual(engine.last_prompt, [])
+
+    def test_chat_response_format_wires_native_grammar_and_tools_guard(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, '</think>\n\n{"city":"Paris"}', max_context=8192)
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        rf = {"type": "json_schema", "json_schema": {"name": "city", "strict": True, "schema": self.SCHEMA}}
+        code, out = HttpToolCalls.post(self, "/v1/chat/completions", {
+            "model": "m", "messages": self.MESSAGES, "response_format": rf})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(json.loads(engine.last_sampling["_json_schema"]), self.SCHEMA)
+
+        # Active tools suspend native JSON grammar so tool calls are not blocked.
+        tools = [{"type": "function", "function": {"name": "lookup", "description": "d",
+                  "parameters": {"type": "object", "properties": {}}}}]
+        code, out = HttpToolCalls.post(self, "/v1/chat/completions", {
+            "model": "m", "messages": self.MESSAGES, "response_format": rf, "tools": tools})
+        self.assertEqual(code, 200, out)
+        self.assertNotIn("_json_schema", engine.last_sampling)
+
+        # With tool_choice="none", tools are not offered and native JSON grammar stays active.
+        code, out = HttpToolCalls.post(self, "/v1/chat/completions", {
+            "model": "m", "messages": self.MESSAGES, "response_format": rf, "tools": tools, "tool_choice": "none"})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(json.loads(engine.last_sampling["_json_schema"]), self.SCHEMA)
+
 
 class ConditionalThinkingTools(unittest.TestCase):
     """A RED-SNOW-style template must open the block the server's parser expects by default."""

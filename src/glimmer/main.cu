@@ -484,18 +484,13 @@ struct Engine {
         }
     } saved;
     bool serving = false;
-    // Verified on HIP only, so other builds ask for it with TINTERO_GLIMMER_REUSE=1.
+    // Verified on HIP and CUDA (L4, sm_89); TINTERO_GLIMMER_NO_REUSE=1 opts out.
     static bool reuse_enabled() {
         const auto set = [](const char* key) {
             const char* value = std::getenv(key);
             return value && std::string(value) == "1";
         };
-        if (set("TINTERO_GLIMMER_NO_REUSE")) return false;
-#ifdef STRATA_USE_HIP
-        return true;
-#else
-        return set("TINTERO_GLIMMER_REUSE");
-#endif
+        return !set("TINTERO_GLIMMER_NO_REUSE");
     }
     bool stopped() const {
 #ifndef _WIN32

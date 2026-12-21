@@ -51,7 +51,7 @@ struct DraftBatch {
 
 class GpuModel {
 public:
-    explicit GpuModel(Weights& weights, int max_context = 0, bool enable_mtp = true);
+    explicit GpuModel(Weights& weights, int max_context = 0, bool enable_mtp = true, int gpus = 1);
     ~GpuModel();
     GpuModel(const GpuModel&) = delete;
     GpuModel& operator=(const GpuModel&) = delete;
@@ -148,6 +148,10 @@ public:
     DraftBatch draft_block(int token, int max_draft, double temperature = 0.0, const double* uniforms = nullptr);
     Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr, bool greedy = false);
     void keep(int kept);
+    // Cold-path lazy D2H sync for a single row of logits from the most recent
+    // step()/verify()/prefill_chunk() call. Re-projects from d_hidden if a fast
+    // head path (bitplane or head proxy) bypassed full d_logits.
+    Vec download_last_logits_row(int row = 0);
 
     // Where the routed experts are, counted once per (layer, expert): VRAM (a resident layer or a
     // cache row), else pinned host RAM, else only in the model file. host_pool_bytes is 0 without

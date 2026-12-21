@@ -17,17 +17,41 @@ struct BatchRequest {
     SampleCfg sampling;
     PenaltyHistory penalties;
     std::mt19937_64 rng;
+    uint64_t grammar_seed = 0x54494e5445524fULL;
+    std::unique_ptr<tintero::json_grammar::GrammarSession> grammar;
     double start = 0, decode_start = 0;
     bool ready = false, seeded = false;
     int draft_windows = 0, verified_tokens = 0;
     int drafts_offered = 0, drafts_accepted = 0;
     tintero::SpecMetrics solo_metrics, shared_metrics;
 
-    int pick(const float* logits, int vocab) {
+    int pick_raw(const float* logits, int vocab) {
         if (sampling.temp <= 0 && !sampling.penalizes()) return std::max_element(logits, logits + vocab) - logits;
         auto candidates = logit_candidates(logits, vocab, sampling, penalties);
         auto dist = sample_dist(candidates, sampling);
         return sampling.temp <= 0 ? dist.front().first : sample_from(dist, rng);
+    }
+
+    int constrain_from_logits(int proposed, const float* logits, int vocab) {
+        if (!grammar) return proposed;
+        return tintero::json_grammar::lazy_check_and_redraw(
+            *grammar, proposed, grammar_seed, static_cast<uint64_t>(generated),
+            [&]() -> const float* { return logits; },
+            [&](const float* masked, int vocab_size, std::mt19937_64& redraw_rng) -> int {
+                auto all_cands = logit_candidates(masked, vocab_size, sampling, penalties);
+                std::vector<std::pair<float, int>> valid;
+                valid.reserve(all_cands.size());
+                for (const auto& entry : all_cands) {
+                    if (std::isfinite(entry.first)) valid.push_back(entry);
+                }
+                if (valid.empty()) return proposed;
+                return pick_weighted(valid, sampling, redraw_rng);
+            });
+    }
+
+    int pick(const float* logits, int vocab) {
+        const int tok = pick_raw(logits, vocab);
+        return constrain_from_logits(tok, logits, vocab);
     }
 };
 
@@ -119,10 +143,11 @@ struct BatchPrefixCache {
     }
 };
 
-template<class Command, class Select, class Known>
+template<class Command, class Select, class Known, class GetGrammarVocab>
 void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, std::vector<int> eos,
                      ik2::draft::Drafter* drafter, const uint16_t* draft_head,
-                     size_t park_mib, bool live_lora, Command command, Select select, Known known) {
+                     size_t park_mib, bool live_lora, Command command, Select select, Known known,
+                     GetGrammarVocab get_grammar_vocab) {
     BatchPrefixCache prefixes{park_mib << 20};
     const Config& c = M.c;
     Work& W = dev_work(0);
@@ -240,6 +265,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
     };
     auto emit = [&](int s, int token) -> const char* {
         BatchRequest& r = *slots[s];
+        if (r.grammar) r.grammar->accept_token(token);
         r.token = token;
         r.penalties.push(token);
         ++r.generated;
@@ -255,7 +281,9 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         r.stops = eos;
         r.rng.seed(seeds());
         in >> r.limit;
-        std::string word, ids;
+        std::string word, ids, json_schema_hex, grammar_err;
+        bool grammar_in_think = false;
+        int grammar_think_start = -1, grammar_think_end = -1;
         bool ablate_ok = true, adapter_ok = true;
         while (in >> word) {
             const size_t eq = word.find('=');
@@ -272,13 +300,42 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
                 const auto parsed = std::from_chars(value, end, r.generation);
                 adapter_ok = live_lora && parsed.ec == std::errc{} && parsed.ptr == end && known(r.generation);
             }
-            else if (key == "seed" && std::atoll(value) >= 0) { r.rng.seed(std::atoll(value)); r.seeded = true; }
+            else if (key == "seed" && std::atoll(value) >= 0) {
+                r.rng.seed(std::atoll(value));
+                r.grammar_seed = static_cast<uint64_t>(std::atoll(value));
+                r.seeded = true;
+            }
             else if (key == "stop_token") r.stops.push_back(std::atoi(value));
+            else if (key == "json_schema") json_schema_hex = value;
+            else if (key == "grammar_in_think") {
+                if (std::strcmp(value, "0") == 0) grammar_in_think = false;
+                else if (std::strcmp(value, "1") == 0) grammar_in_think = true;
+                else grammar_err = "grammar_in_think: expected 0 or 1";
+            }
+            else if (key == "grammar_think_start") grammar_think_start = std::atoi(value);
+            else if (key == "grammar_think_end") grammar_think_end = std::atoi(value);
             else if (key == "ablate") {
                 if (std::strcmp(value, "0") == 0) r.ablate = false;
                 else if (std::strcmp(value, "1") == 0) r.ablate = true;
                 else ablate_ok = false;
             } else r.sampling.read_key(key, value);
+        }
+        if (grammar_err.empty() && !json_schema_hex.empty()) {
+            try {
+                const std::string schema_json = tintero::json_grammar::hex_decode_schema(json_schema_hex);
+                const auto compiled = tintero::json_grammar::CompiledSchema::compile(schema_json, false);
+                const auto& gvocab = get_grammar_vocab();
+                tintero::json_grammar::ThinkConfig tc;
+                tc.think_start_id = grammar_think_start >= 0 ? grammar_think_start : gvocab.find_token_id("<think>");
+                tc.think_end_id = grammar_think_end >= 0 ? grammar_think_end : gvocab.find_token_id("</think>");
+                if (grammar_in_think) tc.mode = tintero::json_grammar::ThinkMode::InThink;
+                else if (grammar_think_start >= 0 || grammar_think_end >= 0)
+                    tc.mode = tintero::json_grammar::ThinkMode::Optional;
+                else tc.mode = tintero::json_grammar::ThinkMode::Disabled;
+                r.grammar = std::make_unique<tintero::json_grammar::GrammarSession>(compiled, gvocab, r.stops, tc);
+            } catch (const std::exception& e) {
+                grammar_err = e.what();
+            }
         }
         bool valid = !ids.empty();
         for (const char* p = ids.c_str(); *p && valid;) {
@@ -297,6 +354,10 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             std::printf("ERR %d IK2_ABLATE: expected ablate=0 or ablate=1\n", r.rid);
             return;
         }
+        if (!grammar_err.empty()) {
+            std::printf("ERR %d %s\n", r.rid, grammar_err.c_str());
+            return;
+        }
         if (r.ablate && g_abl_r.empty()) {
             std::printf("ERR %d IK2_ABLATE: no refusal direction loaded\n", r.rid);
             return;
@@ -312,7 +373,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
     };
 
     const int has_ablate = g_abl_r.empty() ? 0 : 1;
-    std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=1 cache_slots=%d ablate=%d ablate_per_request=%d dflash=%d mtp=%d live_lora=%d slot_park_mib=%zu%s\n",
+    std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=1 cache_slots=%d ablate=%d ablate_per_request=%d dflash=%d mtp=%d live_lora=%d json_grammar=1 slot_park_mib=%zu%s\n",
                 kv_format_name(), ctx, width, has_ablate, has_ablate, drafter && dflash ? 1 : 0, drafter && !dflash ? 1 : 0,
                 int(live_lora), park_mib, g_expert_info.c_str());
     std::printf("READY %d stop multi=%d\n", ctx, width);
@@ -536,16 +597,32 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         const double verify_end = measure_window ? now() : 0.0;
         const double ms_per_slot = measure_window ? 1e3 / active.size() : 0.0;
         auto target_token = [&](BatchRequest& r, int t) {
+            auto constrain_row = [&](int proposed) -> int {
+                if (!r.grammar) return proposed;
+                if (r.grammar->is_token_allowed(proposed)) return proposed;
+                const float* row_logits = nullptr;
+                std::vector<float> lazy_buf;
+                if (mode == OutMode::kLogits) {
+                    row_logits = single ? W.logits_h : buf.logits_h + (size_t)t * c.n_vocab;
+                } else {
+                    download_last_logits_row(M, t, T, mode == OutMode::kArgmax, lazy_buf);
+                    row_logits = lazy_buf.data();
+                }
+                return r.constrain_from_logits(proposed, row_logits, c.n_vocab);
+            };
             if (r.sampling.temp <= 0) {
-                if (!r.sampling.penalizes()) return W.argmax_h[t];
+                if (!r.sampling.penalizes()) return constrain_row(W.argmax_h[t]);
                 return r.pick(single ? W.logits_h : buf.logits_h + (size_t)t * c.n_vocab, c.n_vocab);
             }
             auto pick = [&](std::vector<std::pair<float, int>>& candidates) {
                 auto p = sample_dist(candidates, r.sampling);
                 const int row = t % B;
-                if (sample && !r.seeded && row+1 < B)
-                    return verify_draft(p, tokens[t+1], mass[(t/B)*(B-1)+row], r.rng);
-                return sample_from(p, r.rng);
+                if (sample && !r.seeded && row+1 < B) {
+                    if (r.grammar && !r.grammar->is_token_allowed(tokens[t + 1]))
+                        return constrain_row(tokens[t + 1]);
+                    return constrain_row(verify_draft(p, tokens[t+1], mass[(t/B)*(B-1)+row], r.rng));
+                }
+                return constrain_row(sample_from(p, r.rng));
             };
             std::vector<std::pair<float, int>> candidates;
             const float* logits;
