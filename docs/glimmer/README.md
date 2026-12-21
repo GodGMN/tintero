@@ -2,7 +2,7 @@
 
 This experimental engine runs greedy text chat on one GPU with CUDA or HIP. It uses [Meta's INT4 GGUF and optional DFlash-2 companion](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). The two downloads total 17.57 GB. The model stays in VRAM and needs additional space for the KV cache and working buffers.
 
-The source build has its own target. The guided installer does not install Glimmer. Only the Meta Q4_K layout is supported. Mixed Q4_K_M weights, tools, images, video, sampling and concurrent decode are outside this first implementation.
+The source build has its own target. The guided installer does not install Glimmer. Only the Meta Q4_K layout is supported. Mixed Q4_K_M weights, tools, images, video and sampling are unsupported. Concurrent text generation is experimental on POSIX systems.
 
 ## Build and run
 
@@ -40,7 +40,7 @@ Global attention keeps its prefix in place. The engine saves the target and opti
 
 The checkpoint belongs to the engine process and is shared across its requests. Restarting clears it. Reuse is on by default in HIP builds, where it was verified. CUDA builds have not run it yet, so there it starts only with `TINTERO_GLIMMER_REUSE=1`. Set `TINTERO_GLIMMER_NO_REUSE=1` before starting the server to disable reuse, for example on a shared endpoint where matching-prefix timing could reveal information. One-shot prompts, logit dumps and the regular benchmarks keep their cold behavior.
 
-The chat API reports `usage.prompt_tokens_details.cached_tokens` and `timings.cache_n`. Start the native verification tool with the same model variables as above. It compares responses with cold controls and tests repeated prompts, extensions, edits, truncation and unrelated inputs.
+The chat API reports `usage.prompt_tokens_details.cached_tokens` and `timings.cache_n`. The `timings.cache_tier` field identifies the source of the reused prefix (`gpu`, `ram`, `disk` or `none`). Start the native verification tool with the same model variables as above. It compares responses with cold controls and tests repeated prompts, extensions, edits, truncation and unrelated inputs.
 
 ```sh
 python3 tools/glimmer_reuse.py "models/$model" --exe build-hip/tintero-glimmer --draft "models/$draft"
@@ -58,9 +58,47 @@ Each snapshot holds the local rings plus 13,312 bytes of global KV and four byte
 
 `TINTERO_GLIMMER_MAX_PREFILL` optionally caps the number of tokens the engine may actually read per request after reuse. Zero or unset leaves it unlimited within the context. A partial block that needs replay counts against this limit, as do previous answers added to the next prompt. The native server returns an error before prefill if the remaining input exceeds the limit, including on cache eviction. Context still covers the entire history and requested output.
 
+### Parallel serving and interleaved prefill
+
+On Linux, use `--serve --parallel 2` to admit two conversations. The default is one. The native setting is `TINTERO_GLIMMER_PARALLEL` (1 to 4). Each slot reserves its **own full context** and local rings on the GPU. All slots share the weights and scratch space. At 500,000 positions the global KV alone costs 6.20 GiB per slot. Reduce the slot count or context if startup runs out of memory. Requests beyond the slot count wait in the HTTP FIFO.
+
+```sh
+TINTERO_GLIMMER_FLASH=1 TINTERO_GLIMMER_LOCAL_FLASH=1 TINTERO_GLIMMER_MAX_PREFILL=120000 \
+  python3 tintero.py glimmer "models/$model" --exe build-hip/tintero-glimmer \
+    --serve --draft "models/$draft" --context 500000 --parallel 2
+```
+
+The scheduler rotates through prompts one block at a time (128 tokens on the packed path, 16 on DP4A). When output is ready it allows up to four decode rounds between blocks. Each round recomputes the active set. Draft proposals run independently, then one target pass shares projections and feed-forward work across the ready conversations. Each conversation has its own attention, positions, tree, cancellation and stopping criteria. With DFlash the 16 verification rows are split evenly across the active set, including each anchor. This can change proposal counts and numerical rounding. Multi-slot execution bypasses HIP graph replay and does not support logit dumps.
+
+The native protocol reports `READY ... stop multi=N`. Use a positive `rid=N` on each GEN and `STOP N` to cancel only that request. The HTTP server handles these IDs. `timings.shared_rounds` counts target passes that also generated for another request. Per-request prompt and decode times include competing work. Use elapsed wall time to measure aggregate throughput. Equal-length prompts can both wait longer for their first token than the first request in a serial run.
+
+### Persistent Glimmer prefixes
+
+Resident GPU reuse is the first level. Host RAM and disk persistence are independently optional. The engine first checks idle GPU slots, then RAM, then looks for a longer checkpoint on disk using the incremental archive from [#246](https://github.com/GodGMN/tintero/pull/246). A tie favors the faster tier. The file format identifies the Glimmer layout, model and optional draft, executable, device name, attention settings and context. Use a separate private local directory and budget for each running server. These files contain token IDs and model state in plaintext. They persist after shutdown.
+
+```sh
+mkdir -m 700 glimmer-prefixes
+export TINTERO_PREFIX_PERSIST_DIR="$PWD/glimmer-prefixes"
+export TINTERO_PREFIX_PERSIST_MIB=16384 TINTERO_PREFIX_PERSIST_STEP=16384
+export TINTERO_GLIMMER_ARCHIVE_MIB=4096
+```
+
+Set these variables before starting the server. Unset `TINTERO_PREFIX_PERSIST_DIR` to disable disk persistence. At a turn's final full-block boundary **before the last prompt block**, the engine saves global K and V rows and a snapshot of the local rings. Restoring replays the final block to predict the first output. Appends require the same retained checkpoint and at least the configured step in new tokens. A changed or evicted prefix can require a fresh file. The disk budget is separate from the RAM archive. Disk reads temporarily assemble a full checkpoint in host memory. Transfers and most disk I/O can delay other slots. See [Persistent text prefixes](../SETTINGS.md#persistent-text-prefixes) for file lifecycle and failure handling.
+
+On the R9700 with DFlash, `test_fall_back_through_all_three_tiers` used two 8,192-position slots, 350 MiB of RAM archive and 1,536 MiB of disk budget. The same 3,073-token prompt produced identical 32-token replies after eviction from each faster tier.
+
+| Source | Reused tokens | Time to first token (ms) |
+| --- | ---: | ---: |
+| Cold | 0 | 2,465.07 |
+| GPU | 3,073 | 0.87 |
+| RAM | 3,073 | 39.02 |
+| Disk archive | 3,072 | 141.61 |
+
+These are single observations including engine pipe overhead and any outgoing snapshot work. The OS page cache could still hold file data. A separate restart test extended one file from 3,072 to 4,096 cached positions and restored it with a one-token prefill cap.
+
 ### Agent workload benchmark
 
-`tools/glimmer_agents.py` drives one resident process with the server's FIFO and one to four independent client threads in concurrent mode. Sequential mode finishes all turns of one agent before starting the next. Both use the same synthetic traces. Each agent repeats a different tokenized coding prompt, appends the actual generated IDs, then adds more input for the next turn. This measures contention and prefix reuse. Glimmer still decodes one request at a time. The benchmark excludes HTTP and tokenization and does not evaluate answer quality or execute tools.
+`tools/glimmer_agents.py` drives one resident process with the server's FIFO and one to four independent client threads in concurrent mode. Sequential mode finishes all turns of one agent before starting the next. Both use the same synthetic traces. Each agent repeats a different tokenized coding prompt, appends the actual generated IDs, then adds more input for the next turn. This measures contention and prefix reuse. The benchmark excludes HTTP and tokenization and does not evaluate answer quality or execute tools. Use `--parallel 2` with `--mode concurrent` for two GPU slots. The default `--parallel 1` reproduces the serial FIFO control.
 
 ```sh
 export TINTERO_GLIMMER_FLASH=1 TINTERO_GLIMMER_LOCAL_FLASH=1
@@ -82,7 +120,7 @@ To check exact restoration, eviction and prefill rejection on a GPU, run the fol
 
 ```sh
 GLIMMER_TEST_MODEL="models/$model" GLIMMER_TEST_DRAFT="models/$draft" \
-  GLIMMER_TEST_EXE=build-hip/tintero-glimmer python3 -m unittest tools.test_glimmer_agents
+  GLIMMER_TEST_EXE=build-hip/tintero-glimmer python3 -m unittest tools.test_glimmer_agents tools.test_glimmer_parallel
 ```
 
 #### R9700 agent measurements
@@ -98,7 +136,51 @@ One warmed run per configuration on the 32 GB R9700, ROCm 10.0, gfx1201 Release,
 
 The digests for all 242 generated IDs matched across the four runs. Alternating agents finished 62% sooner with the archive. Sequential work already reused its prefixes and took 0.62 s longer with the archive in this sample. The longest queue wait still included a cold first turn. Four concurrent agents with the same settings and 1 GiB of archive took 33.91 s for 12 turns, with 34,701 tokens processed, 66,048 reused, 648 generated and a maximum queue wait of 22.03 s.
 
-With 120,000 initial tokens per agent, two turns and a 4 GiB archive, the same two traces took 266.95 s sequentially and 267.94 s concurrently. All 299 generated IDs matched. Each continuation reused 119,936 of 120,224 tokens and read 288, including 64 replayed tokens. The engine took 0.40 s per continuation in sequence and 0.74 s after switching. The two cold prefills dominated both runs. Concurrent submissions waited up to 133.03 s in the FIFO and up to 265.13 s for the first token. The 500,000-token window was allocated but never filled. To reproduce the sequential control, change the long command above to `--mode sequential`.
+With 120,000 initial tokens per agent, two turns and a 4 GiB archive, the same two traces took 266.95 s sequentially and 267.94 s concurrently. All 299 generated IDs matched. Each continuation reused 119,936 of 120,224 tokens and read 288, including 64 replayed tokens. The engine took 0.40 s per continuation in sequence and 0.74 s after switching. The two cold prefills dominated both runs. Concurrent submissions waited up to 133.03 s in the FIFO and up to 265.13 s for the first token. Those four requests used only the first 120,320 positions of the 500,000-token window. To reproduce the sequential control, change the long command above to `--mode sequential`.
+
+#### Multi-slot measurements
+
+On the same R9700, two GPU slots with DFlash and 500,000 positions each used 30.09 GiB of VRAM during the accumulated-context run. The table below uses the same three-turn 8,192-token traces as above. These two runs use the new engine with both RAM and disk archives disabled. Use `--mode concurrent --parallel 1` or `--mode concurrent --parallel 2` in the first command above.
+
+| GPU slots | Wall (s) | Prefill tokens | Reused tokens | Max queue (ms) | Max first token (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 42.96 | 50,253 | 0 | 7,505 | 14.39 |
+| 2 | 15.60 | 17,229 | 33,024 | <0.01 | 13.48 |
+
+All 242 generated IDs matched the baseline. Keeping both histories resident avoided 33,024 prefill tokens. Only two requests overlapped in decode, for 14 shared passes. The one-slot RAM archive already took 16.18 s on these traces. The reduction in queue time measures admission only. The two cold prompts still compete for compute.
+
+With two initial 120,000-token prompts and two turns each, `--parallel 2 --mode concurrent` with the host archive off took **266.85 s**, essentially tied with the 266.95 s sequential control. All 299 generated IDs matched. Each continuation reused 119,936 positions on the GPU and read 288. With the two cold prefills interleaved, the first tokens arrived after 264.25 and 264.54 s. In the one-slot concurrent control with RAM, they arrived after 131.91 and 265.13 s. The two-slot continuations needed 0.73 and 1.21 s to first token, while one continuation in the one-slot control waited 133.79 s. Prefer a single slot if completing the first of two equally long cold prompts early matters most.
+
+Four slots at a smaller context (`--context 32768 --parallel 4 --agents 4 --mode concurrent --length 2048 --turns 2`) completed in 10.32 s. All eight requests participated in shared target passes.
+
+To separate batching from prefix reuse, run `tools/glimmer_agents.py` with `--mode concurrent --agents 2 --context 8192 --length 512 --tokens 192 --turns 1` and vary `--parallel` and `--draft`. All four runs read exactly 1,024 tokens with zero reuse and generated the same 384 IDs.
+
+| Model | Wall with 1 slot (s) | Wall with 2 slots (s) | Shared target passes | Max first token, 1 → 2 slots (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Target only | 11.15 | 6.46 | 187 | 5.98 → 0.92 |
+| DFlash width 15 | 3.54 | 2.80 | 38 | 2.18 → 0.96 |
+
+### Accumulated context and retrieval
+
+```sh
+TINTERO_GLIMMER_FLASH=1 TINTERO_GLIMMER_LOCAL_FLASH=1 \
+  python3 tools/glimmer_accumulate.py "models/$model" --exe build-hip/tintero-glimmer \
+    --draft "models/$draft" --distinct --probe
+```
+
+The harness appends actual generated IDs and synthetic report text to a single history over five turns. The final question reserves 256 positions for output. If the answer ends early, a separate one-token request exercises position 500,000. The native engine enforces 120,000 processed input tokens per request. With `--distinct`, five different project codes appear near the beginning, and each is requested only once. Without it, earlier replies can give away the answer. With `--probe`, a second client submits a short arithmetic prompt one second into each long request. This measures coexistence and latency. It does not evaluate general long-document quality.
+
+On the R9700 with DFlash, two 500,000-position slots and no RAM or disk archive, all five distinct answers exactly matched the requested codes. Each short request finished its 32-token allowance while its long neighbor was still reading. The first short prompt read 154 tokens. The next four reused 128 and read 26 each.
+
+| Prompt tokens | Reused | Read | Prompt (s) | Read (tokens/s) | Decode (tokens/s) | Short request first token (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100,000 | 0 | 100,000 | 105.55 | 947 | 154 | 372 |
+| 200,000 | 99,968 | 100,032 | 146.46 | 683 | 100 | 365 |
+| 300,000 | 199,936 | 100,064 | 181.59 | 551 | 103 | 314 |
+| 400,000 | 299,904 | 100,096 | 216.48 | 462 | 102 | 335 |
+| 499,744 | 400,000 | 99,744 | 250.49 | 398 | 99 | 560 |
+
+The boundary check reused 499,712 tokens, read 287 and generated one token at the last position. Only one history grew to the limit. The rates above include contention, and decode speed also depends on the number of accepted draft tokens. A separate single-slot run on `5bc5d7e7` with the same code requested every turn took 104.54 s for the first prompt and 250.15 s for the last. Earlier answers exposed that code, so only the distinct run tests retrieval of a new fact at each length.
 
 ## AMD RDNA (HIP)
 

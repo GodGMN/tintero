@@ -323,13 +323,19 @@ older files as soon as the engine opens the cache.
   most 4096 tokens (about 50 MB for Qwen4 35B): host memory holds one segment at a time, and the reply waits
   for all but the last write. Loading needs host memory for the whole prefix.
 
+**[Muse Glimmer](glimmer/README.md#persistent-glimmer-prefixes)** uses the same incremental archive
+and checkpoint interval as Qwen4. It saves global KV rows and the target and optional DFlash local
+rings. Resident reuse must be enabled (default on HIP, opt in with `TINTERO_GLIMMER_REUSE=1` on CUDA).
+The host archive (`TINTERO_GLIMMER_ARCHIVE_MIB`) is optional. Disk restores require enough temporary
+host memory for the entire checkpoint. The API reports the selected tier in `timings.cache_tier`.
+
 **Inkling** (Linux) saves each completed text prompt, including its KV, recurrent state and final logits,
 before generating the reply. An exact match can use the saved logits; for an extended prompt it resumes
 at the saved length. It requires a single GPU, `IK2_BATCH=1`, contiguous or VMM-backed KV and no drafter
 (select `IK2_KV_SLABS=0` for the contiguous layout on HIP if needed). Allow RAM for one additional packed
 snapshot and disk bandwidth for each new prompt.
 
-For both:
+All three engines share these rules.
 
 - The persistent budget is independent of temporary slot parking. A single slot works.
 - Files contain **unencrypted token IDs and model state**. Use a separate directory per trusted user and
@@ -337,7 +343,7 @@ For both:
   clear the cache, stop the engine and remove the dedicated directory. Unsetting the variables stops
   future use and leaves existing files on disk.
 - At most 64 files share the budget. The engine evicts the least recently used and removes files unused
-  for seven days. After an interruption Qwen4 discards unfinished appends back to the last complete
+  for seven days. After an interruption Qwen4 and Glimmer discard unfinished appends back to the last complete
   checkpoint. Inkling can lose the newest prompt.
 - Matching requires the same executable and GGUF files (file identity, size and timestamps), context size,
   compatible engine settings and matching token IDs. Changing builds or moving weights invalidates the
