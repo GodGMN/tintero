@@ -3777,7 +3777,7 @@ class Service:
     def chat_prompt(self, req: dict):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
         level included), for measuring its prompt without running it."""
-        messages, tools, kw = openai_to_messages(req)
+        messages, tools, kw = openai_to_messages(req, tool_links=getattr(self.template, "tool_links", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if mcp_requested(req) and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -4398,7 +4398,7 @@ class Service:
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         def new_parser(in_thinking=None):
             if hasattr(self.template, "output_parser"):
-                return self.template.output_parser()
+                return self.template.output_parser(tools=tools)
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's)
             if getattr(self.template, "nemochonk", False):
@@ -4623,7 +4623,8 @@ class Service:
                                       f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
                                       ": closed, answering", flush=True)
                         text, stopped = detok.push(t), False
-                        if t in self.stop_ids and parser.state == "reasoning" and not answered and not called \
+                        native_stop = t in self.stop_ids and getattr(parser, "consume_stop_token", False)
+                        if t in self.stop_ids and not native_stop and parser.state == "reasoning" and not answered and not called \
                                 and not pending:
                             # a marker inside the thinking is the model's own text - it quotes the server's own markers
                             # while it works on them - not the turn's end: skip its token and go on.  At the engine's own
@@ -4648,7 +4649,7 @@ class Service:
                         # not the turn's end (the stream's own parser has the same rule for calls)
                         quoted = t in self.stop_ids and t not in self.eos_ids and (
                             parser.call_opened or CALL_START in held + text or parser.in_code_after(held + text))
-                        if t in self.stop_ids and not quoted:
+                        if t in self.stop_ids and not quoted and not native_stop:
                             finish = "stop"
                             key = blocked_call() if blocked else None
                             if key is None and keep is not None and not called and kept < loop_guard.KEEP_MAX and \
@@ -4698,7 +4699,9 @@ class Service:
                             if e is not None:
                                 lp_wait.append(e)
                         stops = (self.stop_texts + client_stops) if parser.state != "reasoning" else []
-                        if quoted:
+                        if native_stop:
+                            text, held, stopped = held + text, "", True
+                        elif quoted:
                             held = ""           # (its own token is a marker's whole text: not a marker's start)
                         elif stops:
                             held += text
@@ -4748,7 +4751,7 @@ class Service:
                             else:
                                 answered = answered or ev.kind != "reasoning"
                                 yield "event", ev
-                            if single_tool and ev.kind == "tool_call" and ev.complete:
+                            if (single_tool or parser.finished) and ev.kind == "tool_call" and ev.complete:
                                 stopped = True
                                 break
                         if stopped:
@@ -6112,7 +6115,7 @@ def make_handler(svc: Service):
                 req["_live_lora"] = self._resolve_lora(req)
             req["_api"] = "openai"
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
-            messages, tools, kw = openai_to_messages(req)
+            messages, tools, kw = openai_to_messages(req, tool_links=getattr(svc.template, "tool_links", False))
             max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = mcp_requested(req) and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
