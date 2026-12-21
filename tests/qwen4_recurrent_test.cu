@@ -102,6 +102,51 @@ static void test_verify_conv(const std::vector<float>& input, const std::vector<
     }
 }
 
+// Compare all four private rollback buffers as well as the packed outputs.
+// Each slot has a different ring position and guard space after its last write.
+static void test_batch_conv(const std::vector<float>& input, float* weights) {
+    constexpr int heads = 3, counts[] = {2, 3, 4, 3};
+    constexpr int ring = 4 * channels, gates = 2 * heads;
+    constexpr int slot_size = ring + 4 * (ring + channels + gates);
+    auto* positions = upload(std::vector<int>{7, 16, 5, 10});
+    std::vector<float> initial(12 * stride + 4 * slot_size, -123.0f);
+    std::memcpy(initial.data(), input.data(), 12 * stride * sizeof(float));
+    for (int r = 0; r < 4; ++r)
+        std::memcpy(initial.data() + 12 * stride + r * slot_size,
+                    input.data() + (12 + 4 * r) * stride, ring * sizeof(float));
+    auto* data = upload(initial);
+    auto* ba = upload(input);
+    qwen4::VerifyRecurrentBatch batch{};
+    int offset = 0;
+    for (int r = 0; r < 4; ++r) {
+        float* state = data + 12 * stride + r * slot_size;
+        auto& s = batch.slots[r];
+        s = {offset, counts[r], state, state + ring, state + 5 * ring,
+             state + 5 * ring + 4 * channels, nullptr, nullptr};
+        const auto* beta = ba + offset * gates;
+        auto reference = [&](auto rows) {
+            qwen4::recurrent_verify_conv4_kernel<decltype(rows)::value><<<channels / 128, 32>>>(
+                data + offset * stride, stride, state, weights, channels, positions + r, qk, eps,
+                s.snapshots, s.saved_qkv, beta, beta + heads, gates, heads, s.saved_ba);
+        };
+        if (s.count == 2) reference(std::integral_constant<int, 2>{});
+        else if (s.count == 3) reference(std::integral_constant<int, 3>{});
+        else reference(std::integral_constant<int, 4>{});
+        check(hipGetLastError());
+        offset += s.count;
+    }
+    auto expected = initial;
+    check(hipMemcpy(expected.data(), data, expected.size() * sizeof(float), hipMemcpyDeviceToHost));
+    check(hipMemcpy(data, initial.data(), initial.size() * sizeof(float), hipMemcpyHostToDevice));
+    qwen4::verify_batch_conv4_kernel<<<dim3(channels / 128, 4), 32>>>(
+        batch, data, stride, weights, channels, positions, qk, eps, ba, heads);
+    check(hipGetLastError());
+    compare("batch convolution and rollback", data, expected);
+    check(hipFree(data));
+    check(hipFree(ba));
+    check(hipFree(positions));
+}
+
 static void test_conv(std::mt19937& rng) {
     std::uniform_real_distribution<float> sample(-2, 2);
     std::vector<float> x(35 * stride), state(4 * channels), weights(4 * channels);
@@ -109,6 +154,7 @@ static void test_conv(std::mt19937& rng) {
         for (auto& v : *data) v = sample(rng);
     for (int i = 0; i < 128 * 4; ++i) weights[i] = 0.0f;
     float *in = upload(x), *ring = upload(state), *w = upload(weights);
+    test_batch_conv(x, w);
     for (int pos = 0; pos < 4; ++pos) {
         const int tokens = 32 + pos;
         std::vector<float> expected((tokens + 1) * channels, -123.0f);

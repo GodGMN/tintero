@@ -147,7 +147,7 @@ constexpr int kMaxVerifyTokens = 16;
 constexpr int kMaxMtpDrafts = kMaxVerifyTokens - 1;
 
 struct BatchYield {
-    enum class Kind { Prefill, Decode, Verify };
+    enum class Kind { Prefill, Decode, Draft, Verify };
     Kind kind = Kind::Prefill;
     int slot = -1;
     uint64_t lora_generation = 0;
@@ -156,6 +156,8 @@ struct BatchYield {
     Vec* logits = nullptr;
     CandidateRows* candidates = nullptr;
     bool greedy = false;
+
+    GpuModel::DraftRow draft{};
 
     static BatchYield prefill(int slot, uint64_t lora_gen) {
         return {Kind::Prefill, slot, lora_gen, {}, 0, nullptr, nullptr, false};
@@ -217,6 +219,7 @@ struct Session {
     Model* cpu_model;
     int context;
     std::vector<int> eos;
+    int prefill_limit = env_int("TINTERO_QWEN4_MAX_PREFILL", 0, 2147483647);
     std::mt19937_64 rng{std::random_device{}()};
     std::mt19937_64 draft_rng{std::random_device{}()};
 
@@ -355,6 +358,7 @@ struct Session {
                     cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, int(live_lora), context,
                     systems.budget ? gpu_model->prefill_chunk_size() : 0,
                     is_mtp ? (multi ? 7 : gpu_model->suffix_limit()) : 0);
+        if (prefill_limit) std::printf(" max_prefill=%d", prefill_limit);
         if (disk_mib) std::printf(" slot_disk_mib=%d", disk_mib);
         if (gpu_model) {
             // Where the routed experts are at startup (GpuModel::expert_residency).
@@ -576,6 +580,10 @@ struct Session {
             if (cache && rid.empty() && !live_lora && env_flag("TINTERO_QWEN4_PREFIX_TRIM"))
                 gpu_model->replace_prefix(static_cast<int>(total), keep_device_boundary);
         }
+        // Only a restored checkpoint guarantees reuse. A shared token prefix
+        // alone can still require replaying an entire incomplete chunk.
+        if (prefill_limit && total - reused > size_t(prefill_limit))
+            throw std::invalid_argument("Qwen4 uncached prompt exceeds TINTERO_QWEN4_MAX_PREFILL");
         const bool has_images = !images.empty();
         if (!plan.images.empty()) gpu_model->set_image_prompt(std::move(plan));
         if (req.seed >= 0) {
@@ -1067,9 +1075,23 @@ struct Session {
             // Keep the MTP backlog current even when the prompt supplies the entire draft.
             const int direct = !suffix_only && suffix_first && want_total > 1
                 ? suffix.propose_direct(batch + 1, want_total, suffix_min_direct) : 0;
-            const auto proposed = suffix_only ? std::vector<int>{}
-                : gpu_model->draft_multi(id, direct ? 1 : std::max(1, want_mtp),
-                                         limit_vocab, direct && fast_verify && rid.empty(), &out);
+            std::vector<int> proposed;
+            if (!suffix_only) {
+                const int count = direct ? 1 : std::max(1, want_mtp);
+                if (!rid.empty() && !fifo && !limit_vocab && !req.lora_generation && !live_lora &&
+                    gpu_model->can_group_drafts()) {
+                    // Both vectors live in this suspended coroutine until the scheduler
+                    // has filled proposals and resumed the slot for verification.
+                    BatchYield y;
+                    y.kind = BatchYield::Kind::Draft;
+                    y.slot = slot;
+                    y.draft = {slot, id, count, &out, &proposed};
+                    co_yield y;
+                    if (stop) break;
+                } else {
+                    proposed = gpu_model->draft_multi(id, count, limit_vocab, direct && fast_verify && rid.empty(), &out);
+                }
+            }
             const auto t_d1 = Clock::now();
             if (!suffix_only) usable_drafts = direct;
             if (direct) ++suffix_direct_wins;
@@ -1436,6 +1458,8 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
     };
     std::vector<GpuModel::DecodeRow> decode_rows;
     std::vector<GpuModel::VerifyRow> verify_rows;
+    std::vector<GpuModel::DraftRow> draft_rows;
+    draft_rows.reserve(active);
     decode_rows.reserve(active);
     verify_rows.reserve(active);
     prototype.ready(active, cached, park_mib, true, disk_mib);
@@ -1541,12 +1565,12 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
         decode_rows.clear();
         verify_rows.clear();
         bool prefilled = false;
-        for (int offset = 0; offset < active; ++offset) {
-            const int slot = (prefill_cursor + offset) % active;
+        draft_rows.clear();
+        auto advance = [&](int slot) {
             auto& job = running[slot];
-            if (!job) continue;
+            if (!job) return;
             const auto before = job->generation.task.promise().step;
-            if (before.kind == BatchYield::Kind::Prefill && prefilled && !*job->command.stop) continue;
+            if (before.kind == BatchYield::Kind::Prefill && prefilled && !*job->command.stop) return;
             try {
                 gpu.select_slot(slot);
                 if (prototype.live_lora) gpu.select_lora(job->lora_generation);
@@ -1561,6 +1585,8 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                     if (step.kind == BatchYield::Kind::Decode) {
                         decode_rows.push_back(GpuModel::DecodeRow{
                             step.slot, step.tokens[0], step.logits, step.candidates, step.lora_generation, step.greedy});
+                    } else if (step.kind == BatchYield::Kind::Draft) {
+                        draft_rows.push_back(step.draft);
                     } else if (step.kind == BatchYield::Kind::Verify) {
                         verify_rows.push_back(GpuModel::VerifyRow{
                             step.slot, step.tokens, step.count, step.logits, step.candidates, step.lora_generation, step.greedy});
@@ -1573,6 +1599,25 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                 forget(slot);
                 --jobs;
             }
+        };
+        for (int offset = 0; offset < active; ++offset) advance((prefill_cursor + offset) % active);
+        // Keep verification in this same scheduler turn. A draft can only
+        // yield verification or finish before another draft is requested.
+        if (!draft_rows.empty()) {
+            try {
+                gpu.draft_batch(draft_rows);
+            } catch (const std::exception& e) {
+                for (const auto& row : draft_rows) {
+                    auto& job = running[row.slot];
+                    write_line("ERR", job->command.rid, "%s", e.what());
+                    release(job->command.rid);
+                    job.reset();
+                    forget(row.slot);
+                    --jobs;
+                }
+                draft_rows.clear();
+            }
+            for (const auto& row : draft_rows) advance(row.slot);
         }
         prefill_cursor = (prefill_cursor + 1) % active;
         decode_rows.erase(std::remove_if(decode_rows.begin(), decode_rows.end(), [&](const auto& row) {

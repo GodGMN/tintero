@@ -64,6 +64,13 @@ public:
         uint64_t lora_generation = 0;
         bool greedy = false;
     };
+    struct DraftRow {
+        int slot, token, count;
+        const std::vector<int>* output;
+        std::vector<int>* proposals;
+    };
+    bool can_group_drafts() const;
+    void draft_batch(const std::vector<DraftRow>& rows);
     struct VerifyRow {
         int slot;
         const int* tokens;

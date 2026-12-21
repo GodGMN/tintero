@@ -1,4 +1,5 @@
-#include "../src/qwen4/splitkv.cuh"
+#include "../src/qwen4/flash_rdna4.cuh"
+#include <type_traits>
 
 #include <cmath>
 #include <cstdio>
@@ -176,9 +177,103 @@ static void test_recent() {
     for (auto p : {sel, vis, use, pos}) check(hipFree(p));
 }
 
+// Materialize an independent FP16 cache per query. Compare the mixed
+// kernels with the same arithmetic on contiguous, already decoded data.
+// The last row of the previous chunk is 6143, so writes wrap immediately.
+static void test_mixed_attention() {
+    constexpr int first = 6144, rows = 3, width = 512, stride = 517;
+    constexpr int cols = 16 * 256, splits = 24, slots = 16 * splits;
+    const int n = (first + rows) * width;
+    std::vector<__half> ring(qwen4::kRecentKvBytes / sizeof(__half)), ks(n / 32), vs(n / 32), kh(n), vh(n);
+    std::vector<int8_t> k(n), v(n);
+    std::vector<float> q(rows * 2 * cols);
+    std::vector<__half> qh(q.size());
+    std::mt19937 rng(2497);
+    for (int i = 0; i < n / 32; ++i) {
+        ks[i] = __float2half((1 + rng() % 9) * 0.001f);
+        vs[i] = __float2half((1 + rng() % 7) * 0.003f);
+    }
+    for (int i = 0; i < n; ++i) {
+        k[i] = int(rng() % 255) - 127;
+        v[i] = int(rng() % 255) - 127;
+        const int base = (i / width % 6144) * width * 2 + i % width;
+        ring[base] = __float2half((int(rng() % 201) - 100) * .009f);
+        ring[base + width] = __float2half((int(rng() % 201) - 100) * .012f);
+    }
+    for (int i = 0; i < int(q.size()); ++i) {
+        q[i] = (int(rng() % 201) - 100) * .01f;
+        qh[i] = __float2half(q[i]);
+    }
+    std::vector<int> selected(rows * stride);
+    for (int r = 0; r < rows; ++r) {
+        auto s = selected.data() + r * stride;
+        for (int j = 0; j < stride; ++j) s[j] = (j * 179) % first;
+        s[0] = 6143;
+        s[1] = first + r;
+        s[2] = 2049; // recent only for query 0
+        s[3] = 2050;
+    }
+    auto pos = upload<int>({first}), sel = upload(selected);
+    auto dq = upload(q);
+    auto dh = upload(qh);
+    auto dk = upload(k), dv = upload(v);
+    auto dr = upload(ring), dks = upload(ks), dvs = upload(vs);
+    auto fk = upload(kh), fv = upload(vh);
+    qwen4::RecentKV recent{dr, dk, dv, dks, dvs, pos};
+    auto ref = upload(std::vector<float>(slots * 258));
+    auto out = upload(std::vector<float>(rows * cols));
+    auto partial = upload(std::vector<float>(rows * slots * 258));
+    auto run = [&](auto dense) {
+        constexpr bool Dense = decltype(dense)::value;
+        auto vis = upload<int>(Dense ? std::vector<int>{first + 1, first + 2, first + 3}
+                                     : std::vector<int>{stride, stride - 1, first + 3});
+        auto use = upload<int>(Dense ? std::vector<int>{0, 0, 0} : std::vector<int>{1, 1, 0});
+        qwen4::attn_flash_rdna4_kernel<Dense, true><<<dim3(rows, 2), 128>>>(
+            dh, dq, nullptr, nullptr, sel, vis, use, out, 16, 2, stride, recent);
+        check(hipGetLastError());
+        constexpr int total = rows * slots;
+        qwen4::attn_splitkv_decode_fp16_kernel<Dense, true><<<dim3(2, rows, splits), 256>>>(
+            dq, nullptr, nullptr, sel, vis, use, partial, partial + total, partial + 2 * total,
+            stride, splits, recent);
+        check(hipGetLastError());
+        for (int r = 0; r < rows; ++r) {
+            for (int i = 0; i < n; ++i) {
+                const int base = (i / width % 6144) * width * 2 + i % width;
+                const bool cold = first + r - i / width >= 4096;
+                kh[i] = cold ? __float2half(k[i] * __half2float(ks[i / 32])) : ring[base];
+                vh[i] = cold ? __float2half(v[i] * __half2float(vs[i / 32])) : ring[base + width];
+            }
+            check(hipMemcpy(fk, kh.data(), n * sizeof(__half), hipMemcpyHostToDevice));
+            check(hipMemcpy(fv, vh.data(), n * sizeof(__half), hipMemcpyHostToDevice));
+            qwen4::attn_flash_rdna4_kernel<Dense, false><<<dim3(1, 2), 128>>>(
+                dh + r * 2 * cols, dq + r * 2 * cols, fk, fv, sel + r * stride, vis + r, use + r,
+                ref, 16, 2, stride, {});
+            check(hipGetLastError());
+            compare(ref, out + r * cols, cols);
+            qwen4::attn_splitkv_decode_fp16_kernel<Dense, false><<<dim3(2, 1, splits), 256>>>(
+                dq + r * 2 * cols, fk, fv, sel + r * stride, vis + r, use + r,
+                ref, ref + slots, ref + 2 * slots, stride, splits, {});
+            check(hipGetLastError());
+            compare(ref, partial + r * slots, slots);
+            compare(ref + slots, partial + total + r * slots, slots);
+            compare(ref + 2 * slots, partial + 2 * total + r * slots * 256, slots * 256);
+        }
+        check(hipFree(vis));
+        check(hipFree(use));
+    };
+    run(std::true_type{});
+    run(std::false_type{});
+    check(hipFree(partial));
+    for (auto p : {ref, out, dq}) check(hipFree(p));
+    for (auto p : {dk, dv}) check(hipFree(p));
+    for (auto p : {dr, dks, dvs, dh, fk, fv}) check(hipFree(p));
+    for (auto p : {sel, pos}) check(hipFree(p));
+}
+
 int main() {
     hipDeviceProp_t prop{};
     if (hipGetDeviceProperties(&prop, 0) != hipSuccess || std::strncmp(prop.gcnArchName, "gfx1201", 7)) return 77;
+    test_mixed_attention();
     test_recent<false>();
     test_recent<true>();
     for (int splits : {24, 48}) {
@@ -190,5 +285,5 @@ int main() {
             test<24>(rows, pack);
             test<48>(rows, pack);
         }
-    std::puts("Split-KV FP32 and Q8_1 results match");
+    std::puts("Mixed Flash, Split-KV FP32 and Q8_1 results match");
 }
