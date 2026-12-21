@@ -223,6 +223,7 @@ struct Session {
     Model* cpu_model;
     int context;
     std::vector<int> eos;
+    int gpu_count = 1;
     std::mt19937_64 rng{std::random_device{}()};
     std::mt19937_64 draft_rng{std::random_device{}()};
 
@@ -369,8 +370,8 @@ struct Session {
         const int is_dflash = (gpu_model && gpu_model->has_dflash()) ? 1 : 0;
         const int is_mtp = (gpu_model && gpu_model->has_draft() && !is_dflash) ? 1 : 0;
         const int has_ablate = gpu_model && gpu_model->supports_ablate();
-        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=%d active_slots=%d slot_park_mib=%d image_input=%s dflash=%d mtp=%d ablate=%d ablate_per_request=%d live_lora=%d json_grammar=1 ctx=%d system_prefix=%d suffix_limit=%d",
-                    cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, int(live_lora), context,
+        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=%d cache_slots=%d active_slots=%d slot_park_mib=%d image_input=%s dflash=%d mtp=%d ablate=%d ablate_per_request=%d live_lora=%d json_grammar=1 ctx=%d system_prefix=%d suffix_limit=%d",
+                    gpu_count, cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, int(live_lora), context,
                     systems.budget ? gpu_model->prefill_chunk_size() : 0,
                     is_mtp ? (multi ? 7 : gpu_model->suffix_limit()) : 0);
         if (disk_mib) std::printf(" slot_disk_mib=%d", disk_mib);
@@ -1712,7 +1713,7 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
 } // namespace
 
 int run(const std::string& path, const std::string& draft_path, const std::string& tokens, int generate,
-        int context, bool serve, const std::vector<int>& eos, const std::vector<std::string>& lora_args) {
+        int context, bool serve, const std::vector<int>& eos, const std::vector<std::string>& lora_args, int gpus) {
     try {
         const bool live_lora = serve && env_flag("TINTERO_QWEN4_LIVE_LORA");
         if (live_lora && !lora_args.empty())
@@ -1734,18 +1735,21 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         const int slots = env_int("TINTERO_QWEN4_CACHE_SLOTS", requested, std::max(64, GpuModel::kMaxActiveSlots));
         const bool multi_requested = serve && (requested > 1 || ((park_mib || disk_mib) && slots > 1));
         const bool batch_enabled = multi_requested;
-        const bool enable_mtp = !draft_path.empty() || env_flag_default_on("TINTERO_QWEN4_MTP");
+        const bool enable_mtp = gpus == 1 && (!draft_path.empty() || env_flag_default_on("TINTERO_QWEN4_MTP"));
         const bool use_cpu_ref = env_flag("TINTERO_QWEN4_CPU_REF");
+        if (gpus == 2 && (!draft_path.empty() || !lora_args.empty() || live_lora || use_cpu_ref ||
+                          requested != 1 || slots != 1 || park_mib || disk_mib))
+            throw std::invalid_argument("Qwen4 --gpus 2 requires one GPU-backed text sequence without drafts or LoRA");
         std::unique_ptr<GpuModel> gpu_model;
         std::unique_ptr<Model> cpu_model;
         if (use_cpu_ref) {
             cpu_model = std::make_unique<Model>(weights);
         } else {
-            gpu_model = std::make_unique<GpuModel>(weights, context, enable_mtp);
+            gpu_model = std::make_unique<GpuModel>(weights, context, enable_mtp, gpus);
         }
         tintero::PrefixArchive persistent;
-        Session session{weights, gpu_model.get(), cpu_model.get(), context, eos};
-        if (serve && gpu_model) {
+        Session session{weights, gpu_model.get(), cpu_model.get(), context, eos, gpus};
+        if (serve && gpu_model && gpus == 1) {
             std::string layout = "qwen4/" + std::to_string(gpu_model->prefill_chunk_size()) + "/" +
                                  std::to_string(gpu_model->has_draft());
             // Older split snapshots may contain states continued from decode.
