@@ -2,7 +2,10 @@
 #include "cache.hpp"
 #include "kernels.cuh"
 
+#include <charconv>
 #include <cstdio>
+#include <cstdlib>
+#include <memory>
 
 namespace nemo {
 namespace {
@@ -120,12 +123,13 @@ struct Engine::Impl {
     Model model;
     int context, batch, pos = 0, saved = -1;
     Device dense, workspace, rec, checkpoint, kv, slots, scratch, repack_stage;
+    std::unique_ptr<void, decltype(&cudaFreeHost)> host_dense{nullptr, cudaFreeHost};
     Workspace w;
     std::array<State, layers> states;
     std::vector<uint8_t> embeddings;
     Transfers copy;
     size_t slot_bytes = 0;
-    int host_rows = experts;
+    int host_rows = experts, scratch_rows = 0;
     std::vector<int> rows;
     std::vector<const uint8_t*> pointers;
     Traffic stats;
@@ -143,16 +147,49 @@ struct Engine::Impl {
             if (b.down_col_stride) max_down_raw = std::max(max_down_raw, b.down_exps.stride);
         const size_t kv_bytes = size_t(ctx)*8*640*sizeof(half);
         const size_t work_bytes = w.layout(nullptr, batch, ctx);
-        const size_t required = model.fixed_bytes + 2*recurrent_bytes + kv_bytes + work_bytes + max_down_raw;
+        // The output projection is read once per sampled token, never for intermediate prompt rows.
+        const char* mapped = std::getenv("TINTERO_NANO_HOST_OUTPUT");
+        size_t requested = mapped && std::string(mapped) == "1" ? model.output.bytes() : 0;
+        if (const char* value = std::getenv("TINTERO_NANO_HOST_MIB"); value && *value) {
+            size_t mib = 0;
+            const auto* end = value + std::strlen(value);
+            auto parsed = std::from_chars(value, end, mib);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || mib > model.fixed_bytes/MiB)
+                throw std::invalid_argument("invalid TINTERO_NANO_HOST_MIB");
+            requested = mib*MiB;
+        }
+        // visit_dense starts with output. Stop at a weight boundary so no matrix spans devices.
+        Arena layout{nullptr};
+        model.visit_dense([&](Weight& weight) {
+            if (layout.off < requested) layout.take<uint8_t>(weight.bytes());
+        });
+        const size_t host_bytes = layout.off, dense_bytes = model.fixed_bytes - host_bytes;
+        const size_t required = dense_bytes + 2*recurrent_bytes + kv_bytes + work_bytes + max_down_raw;
         if (required > limits.vram) throw std::runtime_error("NemoChonk fixed weights and state exceed --vram-gb");
         host_rows = int(std::min<size_t>(experts, limits.ram / model.host_expert_set_bytes));
-        dense.allocate(model.fixed_bytes);
+        dense.allocate(dense_bytes);
         Arena a{dense.as<uint8_t>()};
+        Arena cpu{nullptr}, mapped_gpu{nullptr};
+        if (host_bytes) {
+            void* host;
+            check(cudaHostAlloc(&host, host_bytes, cudaHostAllocMapped));
+            host_dense.reset(host);
+            void* device;
+            check(cudaHostGetDevicePointer(&device, host, 0));
+            cpu.base = static_cast<uint8_t*>(host);
+            mapped_gpu.base = static_cast<uint8_t*>(device);
+        }
         model.visit_dense([&](Weight& weight) {
-            uint8_t* dst = a.take<uint8_t>(weight.bytes());
-            check(cudaMemcpy(dst, weight.data, weight.bytes(), cudaMemcpyHostToDevice));
-            file.release_pages(weight.file_offset, weight.bytes());
-            weight.data = dst;
+            const size_t bytes = weight.bytes();
+            if (cpu.off < host_bytes) {
+                std::memcpy(cpu.take<uint8_t>(bytes), weight.data, bytes);
+                weight.data = mapped_gpu.take<uint8_t>(bytes);
+            } else {
+                uint8_t* dst = a.take<uint8_t>(bytes);
+                check(cudaMemcpy(dst, weight.data, bytes, cudaMemcpyHostToDevice));
+                weight.data = dst;
+            }
+            file.release_pages(weight.file_offset, bytes);
         });
         rec.allocate(recurrent_bytes);
         checkpoint.allocate(recurrent_bytes);
@@ -168,12 +205,16 @@ struct Engine::Impl {
         constexpr size_t reserve = 384 * MiB;
         free = std::min(free, limits.vram-required);
         int capacity = int(std::min<size_t>(experts, limits.cache / model.expert_set_bytes));
-        while (capacity >= selected && size_t(capacity)*model.expert_set_bytes +
+        while (capacity > selected && size_t(capacity)*model.expert_set_bytes +
                size_t(std::max(0, max_unique-capacity))*max_pair + reserve > free) --capacity;
-        if (capacity < selected) throw std::runtime_error("insufficient VRAM for NemoChonk expert cache");
+        std::fprintf(stderr, "NemoChonk: dense %.1f MiB, host dense %.1f MiB, KV %.1f MiB, available cache+scratch %.1f MiB\n",
+                     double(dense_bytes)/MiB, double(host_bytes)/MiB, double(kv_bytes)/MiB, double(free)/MiB);
+        if (capacity < selected || size_t(capacity)*model.expert_set_bytes + reserve > free)
+            throw std::runtime_error("insufficient VRAM for NemoChonk expert cache");
         slot_bytes = capacity*model.expert_set_bytes;
         slots.allocate(slot_bytes);
-        scratch.allocate(std::max(0, max_unique-capacity)*max_pair);
+        scratch_rows = int(std::min<size_t>(std::max(0, max_unique-capacity), (free-reserve-slot_bytes)/max_pair));
+        scratch.allocate(scratch_rows*max_pair);
         auto* current = slots.as<uint8_t>();
         auto* r = rec.as<float>();
         auto* keys = kv.as<half>();
@@ -195,8 +236,8 @@ struct Engine::Impl {
                 current += capacity*b.pair_size();
             }
         }
-        std::fprintf(stderr, "NemoChonk Nano: ctx=%d batch=%d experts/layer=%d cache=%.1f MiB sparse_w2=%s\n",
-                     ctx, batch, capacity, double(slot_bytes)/MiB, model.sparse_w2 ? "on" : "off");
+        std::fprintf(stderr, "NemoChonk Nano: ctx=%d batch=%d experts/layer=%d cache=%.1f MiB scratch_rows=%d sparse_w2=%s\n",
+                     ctx, batch, capacity, double(slot_bytes)/MiB, scratch_rows, model.sparse_w2 ? "on" : "off");
         reset();
     }
 
@@ -238,17 +279,16 @@ struct Engine::Impl {
         check(cudaEventRecord(copy.routed));
     }
 
-    void stage(const Layer& b, State& s, int n) {
-        const int count = n*selected, cap = s.cache.capacity();
+    void stage(const Layer& b, State& s, std::span<const int> ids) {
+        const int count = int(ids.size()), cap = s.cache.capacity();
         const size_t up = b.up_exps.stride, down_raw = b.down_exps.stride;
         const size_t down_slot = b.down_col_stride ? b.down_col_stride : down_raw;
         auto address = [&](int row) {
             return row < cap ? s.slots + row*(up+down_slot) : scratch.as<uint8_t>() + (row-cap)*(up+down_slot);
         };
-        check(cudaEventSynchronize(copy.routed));
         std::array<int, experts> misses;
         int nmiss = 0;
-        s.cache.prepare({copy.ids, size_t(count)}, {rows.data(), size_t(count)}, std::max(0, experts-cap),
+        s.cache.prepare(ids, {rows.data(), ids.size()}, scratch_rows,
                         [&](int id, int row) {
             auto* p = address(row);
             check(cudaMemcpyAsync(p, b.up_exps.data + up*id, up, cudaMemcpyHostToDevice, copy.stream));
@@ -291,14 +331,23 @@ struct Engine::Impl {
 
     void moe(const Layer& b, State& s, int n) {
         w.mv(b.compress, w.routed, w.x, n);
-        stage(b, s, n);
-        int count = n*selected;
-        w.mv(b.up_exps, w.x, w.up, count, w.pointers, selected);
-        relu_squared<<<count*hidden/256,256>>>(w.up);
-        if (b.down_col_stride)
-            sparse_w2_project(b.down_exps, w.up, w.down, count, w.pointers+count);
-        else
-            w.mv(b.down_exps, w.up, w.down, count, w.pointers+count);
+        check(cudaEventSynchronize(copy.routed));
+        std::span<const int> ids(copy.ids, size_t(n)*selected);
+        for (int first = 0; first < n;) {
+            const int group = fitting_tokens(ids, s.cache.capacity()+scratch_rows);
+            const int count = group*selected;
+            // The copy stream may overwrite expert rows only after the previous group has consumed them.
+            if (first) check(cudaStreamSynchronize(nullptr));
+            stage(b, s, ids.first(count));
+            w.mv(b.up_exps, w.x + first*latent, w.up, count, w.pointers, selected);
+            relu_squared<<<count*hidden/256,256>>>(w.up);
+            if (b.down_col_stride)
+                sparse_w2_project(b.down_exps, w.up, w.down + first*selected*latent, count, w.pointers+count);
+            else
+                w.mv(b.down_exps, w.up, w.down + first*selected*latent, count, w.pointers+count);
+            first += group;
+            ids = ids.subspan(count);
+        }
         combine<<<n,256>>>(w.down, w.weights, b.routed_norm.f32(), w.x);
         w.mv(b.expand, w.x, w.extra, n);
     }

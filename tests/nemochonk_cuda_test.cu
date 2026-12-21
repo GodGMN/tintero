@@ -54,11 +54,11 @@ void projection(int type, int block, int scale, std::array<double, 6> expected) 
 }
 
 void index_test() {
-    constexpr int stride = 4100;
+    constexpr int stride = 131072;
     Buffer<float> scores(stride);
     Buffer<int> ids(nemo::index_limit);
     std::mt19937 rng(13);
-    for (int n : {2049, 2055, 3329, 4096, stride}) {
+    for (int n : {2049, 2055, 3329, 4096, 4100, 65537, stride}) {
         for (int bins : {1, 21, 1000000}) {
             for (int j = 0; j < n; ++j) scores.data[j] = int(rng()%bins) - bins/2;
             nemo::index_keys<<<1,256>>>(scores.data, ids.data, n-1, stride);

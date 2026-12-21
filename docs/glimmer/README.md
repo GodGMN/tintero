@@ -2,7 +2,7 @@
 
 This experimental engine runs greedy text chat on one GPU with CUDA or HIP. It uses [Meta's INT4 GGUF and optional DFlash-2 companion](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). The two downloads total 17.57 GB. The model stays in VRAM and needs additional space for the KV cache and working buffers.
 
-The source build has its own target. The guided installer does not install Glimmer. Only the Meta Q4_K layout is supported. Mixed Q4_K_M weights, tools, images, video, sampling and concurrent decode are outside this first implementation.
+The source build has its own target. The guided installer does not install Glimmer. Only the Meta Q4_K layout is supported. Mixed Q4_K_M weights, images, video, sampling and concurrent decode are not supported.
 
 ## Build and run
 
@@ -32,23 +32,41 @@ curl -sS http://127.0.0.1:8085/v1/chat/completions \
   -d '{"model":"glimmer","messages":[{"role":"user","content":"Name the capital of France."}],"temperature":0,"max_tokens":512,"stream":true}'
 ```
 
+## Function tools
+
+`/v1/chat/completions` supports ordinary function tools with `tool_choice: "auto"` (default) or `"none"`.
+The server returns at most one call per turn, with `finish_reason: "tool_calls"`, in both JSON and SSE.
+It delivers the whole call at once, never partial arguments. The client runs the function and sends the original
+assistant message followed by a `role: "tool"` message with the matching `tool_call_id`.
+
+Use a GGUF with Meta's ATEM chat template (including the model pinned above). This is greedy, best-effort tool
+selection, with no constrained decoding or full JSON Schema validation. Validate arguments in the client before
+running the tool. Forced calls, strict schemas, namespaces, server-side MCP, and tool use in `/v1/responses` or
+`/v1/messages` are not supported. Keep `temperature` at zero. Set `parallel_tool_calls: false` to express the
+server's actual one-call limit. A malformed, unknown or truncated call is not returned as a callable event.
+
+Run the CPU tests with `python3 -m unittest serve.test_glimmer`. To also use the pinned model's actual tokenizer
+and template with the scripted engine, set `TINTERO_GLIMMER_GGUF_HEADER` to the GGUF or its first 32 MiB.
+
 ## Resident prompt reuse
 
 The server keeps one in-memory checkpoint of the most recent prompt. It compares token IDs after chat formatting. A repeat restores the checkpoint and the first prediction, then generates the rest of the answer normally. A continuation or edit reuses complete prefill blocks from the common prefix. The engine reprocesses a partial block so its attention shape matches a cold run. Generated tokens are not part of this checkpoint.
 
 Global attention keeps its prefix in place. The engine saves the target and optional draft sliding-window rings before decoding can overwrite them. This costs about 83 MiB of extra VRAM without DFlash or 125 MiB with it, independent of prompt length. If the checkpoint allocation fails or an edit needs evicted history, the server runs a cold prefill. Cancelling during prefill preserves the completed blocks for a retry.
 
-The checkpoint belongs to the engine process and is shared across its requests. Restarting clears it. Reuse is on by default in HIP builds, where it was verified. CUDA builds have not run it yet, so there it starts only with `TINTERO_GLIMMER_REUSE=1`. Set `TINTERO_GLIMMER_NO_REUSE=1` before starting the server to disable reuse, for example on a shared endpoint where matching-prefix timing could reveal information. One-shot prompts, logit dumps and the regular benchmarks keep their cold behavior.
+The checkpoint belongs to the engine process and is shared across its requests. Restarting clears it. Reuse is on by default in HIP and CUDA builds. It was verified on HIP (R9700) and on CUDA (L4, sm_89; see below). Set `TINTERO_GLIMMER_NO_REUSE=1` before starting the server to disable reuse, for example on a shared endpoint where matching-prefix timing could reveal information. One-shot prompts, logit dumps and the regular benchmarks keep their cold behavior.
 
 The chat API reports `usage.prompt_tokens_details.cached_tokens` and `timings.cache_n`. Start the native verification tool with the same model variables as above. It compares responses with cold controls and tests repeated prompts, extensions, edits, truncation and unrelated inputs.
 
 ```sh
-python3 tools/glimmer_reuse.py "models/$model" --exe build-hip/tintero-glimmer --draft "models/$draft"
+python3 tools/glimmer_reuse.py "models/$model" --exe build/tintero-glimmer --draft "models/$draft"
 ```
 
 Omit `--draft` to test target-only generation. To test cancellation, use `--cancel-after 1` with a prompt long enough to interrupt during prefill. For long prompts, `--quick` still checks the exact repeats but skips cold controls for the edited prompts. Times include token ID serialization and the engine pipe round trip up to the first token. They exclude tokenization and HTTP.
 
 On the R9700 with DFlash width 15, global and local WMMA enabled and HIP graphs off, `--length 250000 --tokens 96 --quick` measured 468.86 s to the first token cold and 63.49 / 63.38 ms on two exact repeats. Both repeats matched the cold output. Appending 47 tokens reused 249,984 IDs and took 227.92 ms. The remaining 63 inputs include 16 replayed tokens from the previous partial block.
+
+On an L4 (sm_89, 23034 MiB, driver 580.82.07, CUDA 13.0) with DFlash width 15, `--length 4231 --tokens 96` measured 11984.90 ms to the first token cold and 3.66 / 3.57 ms on two exact repeats. Both repeats, the append, edit, truncate and unrelated cases matched their cold controls token for token. Appending 47 tokens reused 4224 IDs and took 196.83 ms.
 
 ## AMD RDNA (HIP)
 
