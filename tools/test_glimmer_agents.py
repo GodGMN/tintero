@@ -66,8 +66,10 @@ class ArchiveTest(unittest.TestCase):
         if draft := os.getenv("GLIMMER_TEST_DRAFT"):
             command += [draft, "15"]
         # At 3073 tokens, two snapshots fit with or without a draft, three do not.
-        env = dict(os.environ, TINTERO_GLIMMER_ARCHIVE_MIB="350", TINTERO_GLIMMER_MAX_PREFILL="3073",
+        env = dict(os.environ, TINTERO_GLIMMER_PARALLEL="1",
+                   TINTERO_GLIMMER_ARCHIVE_MIB="350", TINTERO_GLIMMER_MAX_PREFILL="3073",
                    TINTERO_GLIMMER_REUSE="1", TINTERO_GLIMMER_NO_REUSE="0")
+        env.pop("TINTERO_PREFIX_PERSIST_DIR", None)
         exe = os.getenv("GLIMMER_TEST_EXE", "build/tintero-glimmer")
         with resident(exe, command, env) as engine:
             self.check_archive(engine)

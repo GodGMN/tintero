@@ -113,9 +113,12 @@ def main(argv=None, prog=None):
     backend = parser.add_mutually_exclusive_group()
     backend.add_argument("--server", help="llama-server binary for reference benchmarks")
     backend.add_argument("--exe", default="build/tintero-glimmer")
+    parser.add_argument("--parallel", type=int, choices=range(1, 5), help="resident conversation slots (serve only)")
     parser.add_argument("--port", type=int)
     parser.add_argument("--save", type=Path, help="benchmark JSON including input and output token IDs")
     args = parser.parse_args(argv)
+    if args.parallel is not None and not args.serve:
+        parser.error("--parallel requires --serve")
     if args.port is None:
         args.port = 8085 if args.serve else 18089
     if not 1 <= args.context <= 1048576:

@@ -202,6 +202,9 @@ else()
   target_link_libraries(ik2_draft PUBLIC CUDA::cublas)
 endif()
 
+target_sources(tintero-glimmer PRIVATE src/prefix_archive.cpp)
+target_link_libraries(tintero-glimmer PRIVATE Threads::Threads)
+
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|MSVC")
   find_package(OpenMP QUIET COMPONENTS CXX)
   if(OpenMP_CXX_FOUND)

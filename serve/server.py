@@ -1220,6 +1220,11 @@ class StrataEngine:
                      "decode_ms": float(f[4]), "finish": f[5]}
         if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
             self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
+        # Glimmer appends named fields after reused. Other engines append positional expert counters.
+        if len(f) > 9 and f[-1].startswith("tier="):
+            self.last["cache_tier"] = f.pop()[5:]
+        if len(f) == 10 and f[9].startswith("shared="):
+            self.last["shared_rounds"] = int(f[9][7:])
         if len(f) >= 11:                                  # the expert cache's decode hits and lookups
             self.last.update(hits=int(f[9]), lookups=int(f[10]))
         if len(f) >= 13:                                  # the experts' MiB uploaded to VRAM and read from disk
@@ -4826,7 +4831,7 @@ class Service:
 
 
 CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups", "upload_mib", "disk_mib",
-             "doorbell_stalls")
+             "doorbell_stalls", "shared_rounds")
 
 
 def merge_calls(calls: list[dict]) -> dict:
@@ -4839,7 +4844,7 @@ def merge_calls(calls: list[dict]) -> dict:
     if not calls:
         return {}
     first, merged = calls[0], dict(calls[-1])
-    for k in ("prompt_tokens", "reused", "prompt_ms"):
+    for k in ("prompt_tokens", "reused", "prompt_ms", "cache_tier"):
         if k in first:
             merged[k] = first[k]
         else:
@@ -4876,6 +4881,8 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1),
             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded else None,
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms > 0 else None,
+            **({"cache_tier": last["cache_tier"]} if "cache_tier" in last else {}),
+            **({"shared_rounds": last["shared_rounds"]} if "shared_rounds" in last else {}),
             # the speculative drafts, as llama.cpp names them (from @mikicvi): only when the engine reported them
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
                if last.get("drafts_offered") is not None else {})}

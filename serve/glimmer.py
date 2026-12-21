@@ -1,6 +1,7 @@
 """Text-only Muse Glimmer 1.5 support for the resident Tintero engine."""
 from __future__ import annotations
 
+import os
 import threading
 
 from serve.frontend import ChatTemplate, Event, OutputParser
@@ -77,9 +78,16 @@ def run_server(args, tokenizer, template):
     command = [args.model, str(args.context)]
     if args.draft:
         command.extend([args.draft, str(args.width)])
-    engine = StrataEngine(args.exe, command)
+    env = os.environ.copy()
+    if args.parallel is not None:
+        env["TINTERO_GLIMMER_PARALLEL"] = str(args.parallel)
+    engine = StrataEngine(args.exe, command, env=env)
     try:
+        if args.parallel is not None and (engine.multi or 1) != args.parallel:
+            raise RuntimeError("Glimmer did not enable the requested number of slots. Rebuild tintero-glimmer.")
         service = TextService(engine, tokenizer, template, "glimmer", sampling_defaults={"temperature": 0})
+        if engine.multi:
+            service.fifo.set_capacity(engine.multi)
         service.stop_ids = service.eos_ids = {tokenizer.special_ids["tokenizer.ggml." + name + "_token_id"]
                                               for name in ("eot", "eos")}
         service.loop_guard = False

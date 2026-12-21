@@ -27,7 +27,8 @@ def resident(exe, command, env):
 
 def generate(engine, fifo, prompt, limit):
     start = time.monotonic()
-    with fifo:
+    fifo.acquire(units=1)
+    try:
         acquired = time.monotonic()
         tokens = []
         for token in engine.generate(prompt, limit, {}, threading.Event()):
@@ -37,6 +38,8 @@ def generate(engine, fifo, prompt, limit):
                 tokens.append(token)
         end = time.monotonic()
         stats = engine.last.copy()
+    finally:
+        fifo.release(units=1)
     if (not tokens or stats["generated"] != len(tokens) or stats["prompt_tokens"] != len(prompt)
             or stats["finish"] not in ("length", "stop") or not 0 <= stats["reused"] <= len(prompt)):
         raise RuntimeError(f"incomplete generation: {stats}")
@@ -47,7 +50,7 @@ def generate(engine, fifo, prompt, limit):
 
 
 def run(engine, seeds, args):
-    fifo = FairLock()
+    fifo = FairLock(getattr(engine, "multi", 0) or 1)
     barrier = threading.Barrier(len(seeds)) if args.mode == "concurrent" else None
 
     def agent(index):
@@ -74,7 +77,8 @@ def run(engine, seeds, args):
         groups = [agent(i) for i in range(len(seeds))]
     elapsed = time.monotonic() - start
     rows = [r for group in groups for r in group]
-    return {"wall_s": elapsed, "generated": sum(r["generated"] for r in rows),
+    return {"shared_rounds_per_request": [r.get("shared_rounds", 0) for r in rows],
+            "wall_s": elapsed, "generated": sum(r["generated"] for r in rows),
             "reused": sum(r["reused"] for r in rows), "prefill_tokens": sum(r["prefill_tokens"] for r in rows),
             "max_queue_ms": max(r["queue_ms"] for r in rows), "max_first_ms": max(r["first_ms"] for r in rows),
             "prompt_ms": sum(r["prompt_ms"] for r in rows), "decode_ms": sum(r["decode_ms"] for r in rows)}
@@ -88,6 +92,7 @@ def parse_args(argv=None):
     parser.add_argument("--width", type=int, choices=range(1, 16), default=15)
     parser.add_argument("--mode", choices=["sequential", "concurrent"], default="sequential")
     parser.add_argument("--agents", type=int, default=2)
+    parser.add_argument("--parallel", type=int, choices=range(1, 5), default=1, help="resident GPU slots")
     parser.add_argument("--turns", type=int, default=2)
     parser.add_argument("--context", type=int, default=500000)
     parser.add_argument("--length", type=int, default=4096, help="first prompt tokens per agent")
@@ -117,7 +122,7 @@ def main():
     command = [args.model, str(args.context)]
     if args.draft:
         command.extend([args.draft, str(args.width)])
-    env = os.environ.copy()
+    env = dict(os.environ, TINTERO_GLIMMER_PARALLEL=str(args.parallel))
     # Older builds can run matched controls if even a cold prompt fits.
     if args.needs_limit:
         limit = int(env.get("TINTERO_GLIMMER_MAX_PREFILL", "0")) or 120000
@@ -125,6 +130,8 @@ def main():
     flags = {k: v for k, v in env.items() if k.startswith("TINTERO_GLIMMER_")}
     print(json.dumps({"config": vars(args), "env": flags}), flush=True)
     with resident(args.exe, command, env) as engine:
+        if (engine.multi or 1) != args.parallel:
+            raise RuntimeError("engine did not enable the requested number of slots")
         if args.needs_limit and not 0 < engine.info.get("max_prefill", 0) <= 120000:
             raise RuntimeError("long histories require an engine with a 120000-token prefill guard")
         generate(engine, FairLock(), [1] * min(128, args.length), min(args.tokens, 16))
