@@ -65,10 +65,22 @@ struct Pow2Scale {
     float inv;  // 2^-k
 };
 
+// MSVC has no __builtin_memcpy, also not through nvcc. HIP keeps the clang builtin.
+template <typename To, typename From>
+QWEN4_GDN_HD To copy_bits(const From& from) {
+    static_assert(sizeof(To) == sizeof(From), "copy_bits needs equal sizes");
+    To to;
+#if defined(__HIPCC__)
+    __builtin_memcpy(&to, &from, sizeof(to));
+#else
+    std::memcpy(&to, &from, sizeof(to));
+#endif
+    return to;
+}
+
 // Exact IEEE-754 power-of-two tile scaling for finite FP32 values across the entire normal range.
 QWEN4_GDN_HD Pow2Scale compute_pow2_scale(float amax) {
-    uint32_t bits = 0;
-    __builtin_memcpy(&bits, &amax, sizeof(bits));
+    const uint32_t bits = copy_bits<uint32_t>(amax);
     const uint32_t exp_bits = (bits >> 23) & 0xffu;
     int k = 0;
     if (exp_bits == 0u) {
@@ -84,8 +96,8 @@ QWEN4_GDN_HD Pow2Scale compute_pow2_scale(float amax) {
     const uint32_t fwd_bits = static_cast<uint32_t>(127 + k) << 23;
     const uint32_t inv_bits = static_cast<uint32_t>(127 - k) << 23;
     Pow2Scale out;
-    __builtin_memcpy(&out.fwd, &fwd_bits, sizeof(out.fwd));
-    __builtin_memcpy(&out.inv, &inv_bits, sizeof(out.inv));
+    out.fwd = copy_bits<float>(fwd_bits);
+    out.inv = copy_bits<float>(inv_bits);
     return out;
 }
 
