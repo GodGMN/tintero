@@ -133,8 +133,10 @@ Model::Model(const strata::GgufFile& file) {
         }
         if (!ff && !moe) continue;
         b.ffn = l.residual("ffn");
-        b.up = l.dense(moe ? "ffn_up_shexp" : "ffn_up", width, moe ? hidden : ff);
-        b.down = l.dense(moe ? "ffn_down_shexp" : "ffn_down", moe ? hidden : ff, width);
+        b.up = l.get(moe ? "ffn_up_shexp" : "ffn_up", width, moe ? hidden : ff);
+        b.down = l.get(moe ? "ffn_down_shexp" : "ffn_down", moe ? hidden : ff, width);
+        for (int type : {b.up.type, b.down.type})
+            if (type != 8 && type != 14 && type != 39) invalid(l.prefix + "ffn type");
         if (!moe) continue;
         ++routed;
         b.read = l.fp("hc_moe_read", 3);
@@ -147,7 +149,8 @@ Model::Model(const strata::GgufFile& file) {
         b.up_exps = l.get("ffn_up_exps", latent, hidden, experts);
         b.down_exps = l.get("ffn_down_exps", hidden, latent, experts);
         for (int type : {b.up_exps.type, b.down_exps.type})
-            if (type != 16 && type != 17 && type != 18 && type != 10) invalid(l.prefix + "expert type");
+            if (type != 16 && type != 17 && type != 18 && type != 10 && type != 39)
+                invalid(l.prefix + "expert type");
         expert_set_bytes += b.pair_size();
     }
     if (attention != 8 || routed != 28) invalid("hybrid layer layout");

@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include "model.hpp"
+#include "mxfp4.cuh"
 #include "../ik2/ik2_iq_tables.h"
 #include "../qwen4/iq_lowbit.cuh"
 
@@ -87,6 +88,13 @@ __global__ void project(const uint8_t* w, int cols, int rows, size_t stride, con
             c = iq::sign_u8x4_i8(grid3[p[3 + 2 * lane]], signs >> 4);
             da = dc = iq::ld_half_aligned2(p) * (.5f + float(aux >> 28)) * .5f;
             p += 98;
+        } else if constexpr (Type == 39) {
+            const int blk = lane >> 2, sub = lane & 3;
+            mxfp4::decode_sub4(p + blk * mxfp4::kBlockBytes, sub, a, c, da);
+            dc = da;
+            i = b + blk * 32 + sub * 4;
+            j = i + 16;
+            p += 8 * mxfp4::kBlockBytes;
         } else {
             int32_t lo, hi;
             float delta;
@@ -155,6 +163,10 @@ struct Projections {
         case 16: launch.template operator()<16, 1>(); break;
         case 17: launch.template operator()<17, 1>(); break;
         case 18: launch.template operator()<18, 1>(); break;
+        case 39:
+            if (routes || tokens == 1) launch.template operator()<39, 1>();
+            else launch.template operator()<39, 8>();
+            break;
         default: throw std::invalid_argument("unsupported Nano projection");
         }
     }
