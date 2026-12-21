@@ -119,7 +119,7 @@ struct Engine::Impl {
     strata::GgufFile file;
     Model model;
     int context, batch, pos = 0, saved = -1;
-    Device dense, workspace, rec, checkpoint, kv, slots, scratch;
+    Device dense, workspace, rec, checkpoint, kv, slots, scratch, repack_stage;
     Workspace w;
     std::array<State, layers> states;
     std::vector<uint8_t> embeddings;
@@ -138,11 +138,14 @@ struct Engine::Impl {
         rows.resize(batch*selected);
         pointers.resize(rows.size()*2);
         copy.init(batch*selected);
+        size_t max_down_raw = 0;
+        for (const auto& b : model.block)
+            if (b.down_col_stride) max_down_raw = std::max(max_down_raw, b.down_exps.stride);
         const size_t kv_bytes = size_t(ctx)*8*640*sizeof(half);
         const size_t work_bytes = w.layout(nullptr, batch, ctx);
-        const size_t required = model.fixed_bytes + 2*recurrent_bytes + kv_bytes + work_bytes;
+        const size_t required = model.fixed_bytes + 2*recurrent_bytes + kv_bytes + work_bytes + max_down_raw;
         if (required > limits.vram) throw std::runtime_error("NemoChonk fixed weights and state exceed --vram-gb");
-        host_rows = int(std::min<size_t>(experts, limits.ram / model.expert_set_bytes));
+        host_rows = int(std::min<size_t>(experts, limits.ram / model.host_expert_set_bytes));
         dense.allocate(model.fixed_bytes);
         Arena a{dense.as<uint8_t>()};
         model.visit_dense([&](Weight& weight) {
@@ -155,6 +158,7 @@ struct Engine::Impl {
         checkpoint.allocate(recurrent_bytes);
         kv.allocate(kv_bytes);
         workspace.allocate(work_bytes);
+        repack_stage.allocate(max_down_raw);
         w.layout(workspace.as<uint8_t>(), batch, ctx);
 
         size_t max_pair = 0, free = 0, total = 0;
@@ -191,8 +195,8 @@ struct Engine::Impl {
                 current += capacity*b.pair_size();
             }
         }
-        std::fprintf(stderr, "NemoChonk Nano: ctx=%d batch=%d experts/layer=%d cache=%.1f MiB\n",
-                     ctx, batch, capacity, double(slot_bytes)/MiB);
+        std::fprintf(stderr, "NemoChonk Nano: ctx=%d batch=%d experts/layer=%d cache=%.1f MiB sparse_w2=%s\n",
+                     ctx, batch, capacity, double(slot_bytes)/MiB, model.sparse_w2 ? "on" : "off");
         reset();
     }
 
@@ -236,9 +240,10 @@ struct Engine::Impl {
 
     void stage(const Layer& b, State& s, int n) {
         const int count = n*selected, cap = s.cache.capacity();
-        const size_t up = b.up_exps.stride, down = b.down_exps.stride;
+        const size_t up = b.up_exps.stride, down_raw = b.down_exps.stride;
+        const size_t down_slot = b.down_col_stride ? b.down_col_stride : down_raw;
         auto address = [&](int row) {
-            return row < cap ? s.slots + row*(up+down) : scratch.as<uint8_t>() + (row-cap)*(up+down);
+            return row < cap ? s.slots + row*(up+down_slot) : scratch.as<uint8_t>() + (row-cap)*(up+down_slot);
         };
         check(cudaEventSynchronize(copy.routed));
         std::array<int, experts> misses;
@@ -247,10 +252,18 @@ struct Engine::Impl {
                         [&](int id, int row) {
             auto* p = address(row);
             check(cudaMemcpyAsync(p, b.up_exps.data + up*id, up, cudaMemcpyHostToDevice, copy.stream));
-            check(cudaMemcpyAsync(p + up, b.down_exps.data + down*id, down, cudaMemcpyHostToDevice, copy.stream));
+            if (b.down_col_stride) {
+                check(cudaMemcpyAsync(repack_stage.ptr, b.down_exps.data + down_raw*id, down_raw,
+                                      cudaMemcpyHostToDevice, copy.stream));
+                repack_w2_col_major_gpu(b.down_exps.type, repack_stage.as<uint8_t>(), p + up,
+                                        b.down_exps.rows, b.down_exps.cols, copy.stream);
+            } else {
+                check(cudaMemcpyAsync(p + up, b.down_exps.data + down_raw*id, down_raw,
+                                      cudaMemcpyHostToDevice, copy.stream));
+            }
             misses[nmiss++] = id;
             ++stats.uploads;
-            stats.bytes += up + down;
+            stats.bytes += up + down_raw;
         });
         if (nmiss) {
             check(cudaEventRecord(copy.ready, copy.stream));
@@ -261,7 +274,7 @@ struct Engine::Impl {
                     const int id = misses[i];
                     auto discard = [&](int old) {
                         file.release_pages(b.up_exps.file_offset + old*up, up);
-                        file.release_pages(b.down_exps.file_offset + old*down, down);
+                        file.release_pages(b.down_exps.file_offset + old*down_raw, down_raw);
                     };
                     if (!host_rows) discard(id);
                     else s.host.touch(id, discard);
@@ -282,7 +295,10 @@ struct Engine::Impl {
         int count = n*selected;
         w.mv(b.up_exps, w.x, w.up, count, w.pointers, selected);
         relu_squared<<<count*hidden/256,256>>>(w.up);
-        w.mv(b.down_exps, w.up, w.down, count, w.pointers+count);
+        if (b.down_col_stride)
+            sparse_w2_project(b.down_exps, w.up, w.down, count, w.pointers+count);
+        else
+            w.mv(b.down_exps, w.up, w.down, count, w.pointers+count);
         combine<<<n,256>>>(w.down, w.weights, b.routed_norm.f32(), w.x);
         w.mv(b.expand, w.x, w.extra, n);
     }

@@ -1,5 +1,6 @@
 #include "../src/nemochonk/kernels.cuh"
 
+#include <cstring>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -134,6 +135,112 @@ void recurrent_test() {
     for (int i = 0; i < nemo::state_size; ++i)
         if (!(std::abs(state.data[i]-ref[i]) < 1e-6)) throw std::runtime_error("incorrect GDP state");
 }
+
+void sparse_w2_case(int type, int rows, int cols, int experts_batch) {
+    const int blk_bytes = nemo::sparse_w2_detail::row_block_bytes(type);
+    const int scale_off = (type == 10) ? 80 : 0;
+    const size_t raw_stride = size_t(rows) * size_t(cols / 256) * size_t(blk_bytes);
+    const size_t col_stride = nemo::sparse_w2_bytes(type, rows, cols);
+
+    Buffer<uint8_t> raw(raw_stride * size_t(experts_batch));
+    Buffer<uint8_t> col_gpu(col_stride * size_t(experts_batch));
+    Buffer<const uint8_t*> routes(static_cast<size_t>(experts_batch));
+    Buffer<float> x(size_t(experts_batch) * size_t(cols));
+    Buffer<float> y1(size_t(experts_batch) * size_t(rows));
+    Buffer<float> y2(size_t(experts_batch) * size_t(rows));
+
+    uint32_t state = uint32_t(type * 7919 + rows * 31 + cols);
+    for (size_t j = 0; j < raw_stride * size_t(experts_batch); ++j) {
+        state = 1664525u * state + 1013904223u;
+        raw.data[j] = static_cast<uint8_t>(state >> 24);
+    }
+    for (int e = 0; e < experts_batch; ++e) {
+        uint8_t* raw_e = raw.data + size_t(e) * raw_stride;
+        for (size_t j = 0; j < raw_stride; j += size_t(blk_bytes)) {
+            auto* d = reinterpret_cast<half*>(raw_e + j + scale_off);
+            d[0] = __float2half(1.f / 1024.f);
+            if (type == 10) d[1] = __float2half(1.f / 512.f);
+        }
+        std::vector<uint8_t> col_host(col_stride);
+        nemo::repack_w2_col_major(type, raw_e, col_host.data(), rows, cols);
+        nemo::repack_w2_col_major_gpu(type, raw_e, col_gpu.data + size_t(e) * col_stride, rows, cols);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(col_host.data(), col_gpu.data + size_t(e) * col_stride, col_stride) != 0)
+            throw std::runtime_error("GPU sparse W2 repacker mismatch vs host repacker");
+        routes.data[e] = col_gpu.data + size_t(e) * col_stride;
+    }
+
+    std::mt19937 rng(uint32_t(type * 131 + rows));
+    std::uniform_real_distribution<float> prob(0.0f, 1.0f);
+    std::uniform_real_distribution<float> act(0.05f, 3.0f);
+    for (int e = 0; e < experts_batch; ++e) {
+        float* xe = x.data + size_t(e) * size_t(cols);
+        for (int c = 0; c < cols; ++c) {
+            if (e == 0) {
+                // All-zero input vector
+                xe[c] = (c % 5 == 0) ? -0.0f : 0.0f;
+            } else if (e == experts_batch - 1) {
+                // 100% dense vector (prefill stress)
+                const float f = 16.0f * std::tanh(act(rng) * 0.25f / 16.0f);
+                xe[c] = f * f;
+            } else {
+                // Realistic 84%-zero ReLU^2 activation
+                const float pre = (prob(rng) < 0.84f) ? -act(rng) : act(rng);
+                const float f = 16.0f * std::tanh(std::max(pre, 0.0f) / 16.0f);
+                xe[c] = f * f;
+            }
+        }
+    }
+
+    nemo::Weight w{col_gpu.data, type, cols, rows, experts_batch, col_stride};
+    nemo::sparse_w2_project(w, x.data, y1.data, experts_batch, routes.data);
+    nemo::sparse_w2_project(w, x.data, y2.data, experts_batch, routes.data);
+    check(cudaDeviceSynchronize());
+
+    // Determinism check: repeated runs must be bit-identical.
+    if (std::memcmp(y1.data, y2.data, size_t(experts_batch) * size_t(rows) * sizeof(float)) != 0)
+        throw std::runtime_error("non-deterministic sparse W2 GPU output");
+
+    std::vector<double> ref(static_cast<size_t>(rows));
+    std::vector<float> host_got(static_cast<size_t>(rows));
+    for (int e = 0; e < experts_batch; ++e) {
+        const uint8_t* raw_e = raw.data + size_t(e) * raw_stride;
+        const uint8_t* col_e = col_gpu.data + size_t(e) * col_stride;
+        const float* xe = x.data + size_t(e) * size_t(cols);
+        const float* ye = y1.data + size_t(e) * size_t(rows);
+        nemo::dense_w2_gemv_host_fp64(type, raw_e, rows, cols, xe, ref.data());
+        nemo::sparse_w2_gemv_host(type, col_e, rows, cols, xe, host_got.data());
+        for (int r = 0; r < rows; ++r) {
+            if (e == 0 && ye[r] != 0.0f)
+                throw std::runtime_error("sparse W2 GPU all-zero input produced non-zero output");
+            if (!(std::abs(double(ye[r]) - ref[size_t(r)]) < 1e-4)) {
+                std::cerr << "sparse_w2 type=" << type << " rows=" << rows << " e=" << e << " r=" << r
+                          << " got=" << ye[r] << " ref=" << ref[size_t(r)] << '\n';
+                throw std::runtime_error("sparse W2 GPU parity vs FP64 exceeded 1e-4");
+            }
+            if (!(std::abs(ye[r] - host_got[size_t(r)]) < 1e-5f)) {
+                std::cerr << "sparse_w2 host/gpu delta type=" << type << " got=" << ye[r]
+                          << " host=" << host_got[size_t(r)] << '\n';
+                throw std::runtime_error("sparse W2 GPU vs host sparse mismatch");
+            }
+        }
+    }
+
+    // Also verify single-matrix (routes == nullptr) dispatch path.
+    nemo::sparse_w2_project(w, x.data + cols, y2.data, 1, nullptr);
+    check(cudaDeviceSynchronize());
+    nemo::dense_w2_gemv_host_fp64(type, raw.data, rows, cols, x.data + cols, ref.data());
+    for (int r = 0; r < rows; ++r)
+        if (!(std::abs(double(y2.data[r]) - ref[size_t(r)]) < 1e-4))
+            throw std::runtime_error("sparse W2 GPU single-matrix parity exceeded 1e-4");
+}
+
+void sparse_w2_test() {
+    for (int type : {10, 16, 17, 18}) {
+        sparse_w2_case(type, 7, 512, 3);
+        sparse_w2_case(type, nemo::latent, nemo::hidden, nemo::selected);
+    }
+}
 } // namespace
 
 int main() {
@@ -148,5 +255,6 @@ int main() {
     index_test();
     route_test();
     recurrent_test();
+    sparse_w2_test();
     std::cout << "NemoChonk CUDA tests passed\n";
 }

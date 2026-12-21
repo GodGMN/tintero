@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "sparse_w2.cuh"
 
 namespace nemo {
 namespace {
@@ -100,6 +101,7 @@ Model::Model(const strata::GgufFile& file) {
     output = l.dense("output", width, vocab);
     norm = l.fp("output_norm", width);
     read = l.fp("hc_head_read", 3);
+    sparse_w2 = sparse_w2_enabled();
     int routed = 0, attention = 0;
     for (int i = 0; i < layers; ++i) {
         auto& b = block[i];
@@ -148,7 +150,10 @@ Model::Model(const strata::GgufFile& file) {
         b.down_exps = l.get("ffn_down_exps", hidden, latent, experts);
         for (int type : {b.up_exps.type, b.down_exps.type})
             if (type != 16 && type != 17 && type != 18 && type != 10) invalid(l.prefix + "expert type");
+        if (sparse_w2 && sparse_w2_supports(b.down_exps.type))
+            b.down_col_stride = sparse_w2_bytes(b.down_exps.type, b.down_exps.rows, b.down_exps.cols);
         expert_set_bytes += b.pair_size();
+        host_expert_set_bytes += b.host_pair_size();
     }
     if (attention != 8 || routed != 28) invalid("hybrid layer layout");
     std::sort(l.ranges.begin(), l.ranges.end());
