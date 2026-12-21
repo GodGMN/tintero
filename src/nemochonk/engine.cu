@@ -182,7 +182,7 @@ void read(const float3* streams, Weight selector, Weight gain, float* dst, int n
 }
 
 void write(float3* streams, const Residual& r, float* x, float* add, int n) {
-    write_streams<<<n*width/256,256>>>(streams, reinterpret_cast<const half*>(r.mix.data), r.write.f32(), x, add);
+    write_streams<<<n*width/256,256>>>(streams, r.mix.data, r.mix.type, r.write.f32(), x, add);
 }
 
 } // namespace

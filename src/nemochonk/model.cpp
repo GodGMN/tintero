@@ -55,13 +55,14 @@ struct Layout {
     }
     Weight dense(std::string key, int cols, int rows) {
         Weight w = get(key, cols, rows);
-        if (w.type != 8 && w.type != 14) invalid(prefix + key + " (expected Q8_0 or Q6_K)");
+        if (w.type != 8 && w.type != 14 && w.type != 30)
+            invalid(prefix + key + " (expected Q8_0, Q6_K or BF16)");
         return w;
     }
     Residual residual(const std::string& part) {
         auto base = "hc_" + part;
         auto mix = get(base + "_mix", 3, 3);
-        if (mix.type != 1) invalid(prefix + base + "_mix");
+        if (mix.type != 1 && mix.type != 30 && mix.type != 0) invalid(prefix + base + "_mix");
         return {fp(base + "_read", 3), mix, fp(base + "_write", 3), fp(part + "_norm", width)};
     }
 };

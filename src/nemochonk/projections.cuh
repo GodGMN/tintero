@@ -138,12 +138,32 @@ __global__ void route_logits(const float* x, const float* w, float* result) {
     if (!threadIdx.x) result[t * experts + r] = f;
 }
 
+__global__ void project_bf16(const uint16_t* w, int cols, int rows, const float* x, float* y, int tokens) {
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    const int t = blockIdx.y;
+    if (row >= rows || t >= tokens) return;
+    const uint16_t* wr = w + static_cast<size_t>(row) * cols;
+    const float* xt = x + static_cast<size_t>(t) * cols;
+    float sum = 0.0f;
+    for (int k = threadIdx.x; k < cols; k += 32) {
+        const float wf = __uint_as_float(static_cast<uint32_t>(wr[k]) << 16);
+        sum = fmaf(wf, xt[k], sum);
+    }
+    sum = sum_warp(sum);
+    if (!threadIdx.x) y[static_cast<size_t>(t) * rows + row] = sum;
+}
+
 struct Projections {
     int8_t* q;
     half* scales;
 
     void operator()(Weight w, const float* x, float* y, int tokens,
                     const uint8_t* const* routes = nullptr, int fanout = 1) const {
+        if (w.type == 30 && !routes) {
+            project_bf16<<<dim3((w.rows + 3) / 4, tokens), dim3(32, 4)>>>(
+                reinterpret_cast<const uint16_t*>(w.data), w.cols, w.rows, x, y, tokens);
+            return;
+        }
         int n = tokens / fanout * w.cols;
         quantize<<<n / 256, 256>>>(x, q, scales, n);
         auto launch = [&]<int Type, int Tile>() {
