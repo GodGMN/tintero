@@ -410,14 +410,50 @@ void test_paired_attention() {
     }
 }
 
-template <bool Local> void test_attention_tiles(int splits, int pos) {
+// A branch that begins in one tile and commits across its boundary. Compare
+// every stored channel, including the untouched neighbor rows.
+void test_tiled_commit() {
+    constexpr int pos = 14, n = 4, capacity = 32, kv = 256, plane = capacity * kv;
+    Managed<half> packed(layers * 2 * plane), linear(2 * plane);
+    Managed<float> k(n * kv), v(n * kv), weight(head), features(n * taps * width);
+    Managed<Paths> paths(1);
+    *paths.p = branching_tree().paths;
+    for (int j = 0; j < n * kv; ++j) {
+        k.p[j] = float(j + 1);
+        v.p[j] = float(-j);
+    }
+    std::fill_n(weight.p, head, 1.f);
+    check(cudaMemset(features.p, 0, n * taps * width * sizeof(float)));
+    check(cudaMemset(packed.p, 0, layers * 2 * plane * sizeof(half)));
+    norm_rope<<<dim3(2, n), head / 2>>>(k.p, weight.p, pos, false, false, linear.p, capacity, v.p);
+    norm_rope<<<dim3(2, n), head / 2>>>(k.p, weight.p, pos, false, false, packed.p, capacity, v.p,
+                                        nullptr, nullptr, true);
+    CacheMap map{};
+    for (int i = 0; i < layers; ++i) {
+        map.offsets[i] = i * 2 * plane;
+        map.capacities[i] = capacity;
+    }
+    map.tiled[0] = true;
+    commit_path<<<layers + taps * width / 256, 256>>>(paths.p, 3, pos, map, packed.p, features.p);
+    check(cudaDeviceSynchronize());
+    constexpr int source[n] = {0, 2, 3, 3};
+    for (int t = 0; t < n; ++t)
+        for (int c = 0; c < kv; ++c) {
+            const int j = (pos + source[t]) * kv + c;
+            if (float(linear.p[j]) != float(packed.p[tile_index<false>(pos + t, c)]) ||
+                float(linear.p[plane + j]) != float(packed.p[plane + tile_index<true>(pos + t, c)]))
+                throw std::runtime_error("incorrect branch after packed KV compaction");
+        }
+}
+
+template <bool Local, int n = Local ? 37 : 7> void test_attention_tiles(int splits, int pos) {
     int device;
     cudaDeviceProp prop{};
     check(cudaGetDevice(&device));
     check(cudaGetDeviceProperties(&prop, device));
     if (!std::string(prop.gcnArchName).starts_with("gfx1201")) return;
-    constexpr int n = Local ? 37 : 7, kv = 256;
-    const int capacity = Local ? window + prefill : pos + n;
+    constexpr int kv = 256;
+    const int capacity = Local ? window + prefill : (pos + n + 15) / 16 * 16;
     Managed<half> cache(2 * capacity * kv);
     Managed<float> q(n * queries), gate(n * queries), expected(n * queries), actual(n * queries);
     Managed<float> partial(n * 32 * splits * partial_stride);
@@ -436,8 +472,18 @@ template <bool Local> void test_attention_tiles(int splits, int pos) {
         paths.p->depth[t] = 1;
         paths.p->slot[t][1] = t;
     }
+    Managed<half> packed(2 * capacity * kv);
+    if (!Local) {
+        // Poison padding so an unmasked read past the final position propagates a NaN.
+        std::fill_n(packed.p, 2 * capacity * kv, half(NAN));
+        for (int t = 0; t < pos + n; ++t)
+            for (int c = 0; c < kv; ++c) {
+                packed.p[tile_index<false>(t, c)] = cache.p[t * kv + c];
+                packed.p[capacity * kv + tile_index<true>(t, c)] = cache.p[(capacity + t) * kv + c];
+            }
+    }
     for (const Paths* tree : {static_cast<Paths*>(nullptr), paths.p}) {
-        if (Local && tree) continue;
+        if ((Local || n > batch) && tree) continue;
         attend<<<dim3(32, n), dim3(32, 8)>>>(q.p, cache.p, gate.p, expected.p, pos, capacity, kv, Local, false, tree);
         attention_tiles<Local><<<dim3(2, n, splits), 32>>>(q.p, cache.p, partial.p, 0, capacity, tree, position.p);
         merge_tiles<<<32 * n, head>>>(partial.p, gate.p, actual.p, splits);
@@ -445,6 +491,15 @@ template <bool Local> void test_attention_tiles(int splits, int pos) {
         for (int i = 0; i < n * queries; ++i)
             if (!(std::abs(expected.p[i] - actual.p[i]) < 0.002f))
                 throw std::runtime_error("RDNA4 attention differs from reference at " + std::to_string(i));
+        if (!Local) {
+            const int waves = n % 2 == 0 ? 2 : 1;
+            attention_tiles<false, false, true><<<dim3(2, n / waves, splits), dim3(32, waves)>>>(
+                q.p, packed.p, partial.p, 0, capacity, tree, position.p);
+            merge_tiles<<<32 * n, head>>>(partial.p, gate.p, expected.p, splits);
+            check(cudaDeviceSynchronize());
+            if (memcmp(expected.p, actual.p, n * queries * sizeof(float)))
+                throw std::runtime_error("packed global attention changed the FP32 output");
+        }
         if (tree) {
             attention_tiles<false, true><<<dim3(2, n, splits), 32>>>(q.p, cache.p, partial.p, 0, capacity, tree,
                                                                     position.p);
@@ -452,6 +507,15 @@ template <bool Local> void test_attention_tiles(int splits, int pos) {
             check(cudaDeviceSynchronize());
             if (memcmp(expected.p, actual.p, n * queries * sizeof(float)))
                 throw std::runtime_error("staging keys changed tree attention");
+        }
+        if (!Local && splits == 32) {
+            attend<1, true><<<dim3(32, n), dim3(32, 8)>>>(
+                q.p, packed.p, gate.p, actual.p, pos, capacity, kv, false, false, tree);
+            attend<<<dim3(32, n), dim3(32, 8)>>>(
+                q.p, cache.p, gate.p, expected.p, pos, capacity, kv, false, false, tree);
+            check(cudaDeviceSynchronize());
+            if (memcmp(expected.p, actual.p, n * queries * sizeof(float)))
+                throw std::runtime_error("packed short attention changed the FP32 output");
         }
     }
 }
@@ -494,16 +558,19 @@ int main(int argc, char** argv) try {
     test_swiglu_pack<32>();
     test_swiglu_pack<64>();
     test_paired_attention();
+    test_tiled_commit();
     // Cover partially filled tiles, empty splits and every merge width.
     for (int splits = 16; splits <= max_splits; splits *= 2)
         test_attention_tiles<false>(splits, 1031);
     test_attention_tiles<false>(max_splits, max_splits * 16 + 7);
+    test_attention_tiles<false, batch>(32, 1039);
+    test_attention_tiles<false, prefill>(64, 4096);
     test_attention_tiles<true>(16, 3 * (window + prefill) - 13);
 #endif
     test_feedback();
     test_tree();
     test_winners();
-    std::cout << "Glimmer projections, branch selection, KV compaction and local attention passed\n";
+    std::cout << "Glimmer projections, branch selection, KV compaction and attention passed\n";
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

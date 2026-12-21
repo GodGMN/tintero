@@ -250,6 +250,49 @@ The extended runs processed every input token with WMMA attention, DFlash-2 widt
 
 For the synthetic sweep, the final 128 input tokens at position 1,048,512 ran at 10.2 tokens/s with standard attention and 121.2 with WMMA. Decode over the 63 subsequent steps measured 3.0 and 22.5 tokens/s respectively. The 1M allocation with DFlash and WMMA used about 30.3 GiB of VRAM on this machine.
 
+### Tiled global KV on the R9700
+
+On gfx1201 with `TINTERO_GLIMMER_FLASH=1` and a configured context of at least 16,384 positions, the target writes its global keys and values directly in 16-token tiles. Each wave loads the two FP16 operands in WMMA order. Complete history tiles skip the intermediate transpose and tree indexing. The last partial tile and speculative branches still look up the visible positions. The FP32 accumulation order, split count, sliding-window layers and draft cache stay the same.
+
+The layout is chosen when the engine starts. Set `TINTERO_GLIMMER_LINEAR_KV=1` to keep global WMMA with the previous row layout. A large configured context also selects tiled storage for short prompts. For a workload made up mostly of short requests, measure both modes. GPU allocations and RAM snapshots round up by at most 15 global rows (195 KiB per conversation). Disk checkpoints already end on complete tiles. The two formats have distinct archive identities. Switching layouts can lead to a cold prefill.
+
+To isolate the effect of history length, use `--fixed-tail` to feed the same 128 IDs after a zero-filled prefix at each position. The original `--tail` continues the repeated prompt at the prefix offset. Neither option processes the skipped history.
+
+```sh
+export TINTERO_GLIMMER_FLASH=1 TINTERO_GLIMMER_LOCAL_FLASH=1
+for linear in 1 0 0 1; do
+  TINTERO_GLIMMER_LINEAR_KV=$linear python3 tools/glimmer_context.py "models/$model" \
+    --exe build-hip/tintero-glimmer --draft "models/$draft" --context 499999 \
+    --fixed-tail --tokens 96 --lengths 65536 120000 250000 400000 499898
+done
+```
+
+The table compares `662d7933` and the tiled build on the 32 GB R9700, ROCm 10.0, DFlash width 15, both WMMA attention paths enabled and HIP graphs off. Values are mean milliseconds from two passes per version in opposite order. Prefill includes the first prediction. Decode covers the following 95 tokens. The first two rows used complete prompts, with the same large allocation. All generated IDs, proposal counts and initial logits matched across versions.
+
+| Input positions | Tokens read | Linear prefill | Tiled prefill | Linear decode | Tiled decode |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,049 | 2,049 | 1,677.1 | 1,737.6 | 753.5 | 755.0 |
+| 8,192 | 8,192 | 6,674.6 | 6,711.2 | 563.6 | 562.2 |
+| 65,536 | 128 | 135.0 | 129.2 | 1,185.8 | 1,171.6 |
+| 120,000 | 128 | 161.4 | 151.4 | 1,102.1 | 1,073.7 |
+| 250,000 | 128 | 208.0 | 182.5 | 1,309.7 | 1,226.0 |
+| 400,000 | 128 | 262.5 | 222.2 | 1,497.8 | 1,349.0 |
+| 499,898 | 128 | 298.8 | 248.7 | 1,684.1 | 1,492.4 |
+
+A separate run with tiled KV and `TINTERO_GLIMMER_GRAPHS=1` matched all five fixed-tail controls on the initial logits, generated IDs and accepted and offered proposal counts.
+
+The [accumulated-context test](#accumulated-context-and-retrieval) reads the entire history over five turns with a second client active. On the same hardware, one run per layout gave the following results. Each long request processed at most 100,096 input tokens. Both runs recovered all five distinct codes. All 523 generated token IDs matched, including the five short probes and the one-token check at position 500,000.
+
+| Prompt tokens | Linear prefill (s) | Tiled prefill (s) | Time saved | Tiled prefill (tokens/s) |
+| ---: | ---: | ---: | ---: | ---: |
+| 100,000 | 105.55 | 101.80 | 3.6% | 982 |
+| 200,000 | 146.46 | 133.48 | 8.9% | 749 |
+| 300,000 | 181.59 | 160.40 | 11.7% | 624 |
+| 400,000 | 216.48 | 187.87 | 13.2% | 533 |
+| 499,744 | 250.49 | 214.91 | 14.2% | 464 |
+
+Total prefill time fell from 900.57 to 798.46 s (11.3%). In the fifth turn, throughput rose from 398 to 464 tokens/s (16.6%). The short requests took 389 to 570 ms end to end with tiled KV. These measurements include contention. The repeated filler and short answers limit how well they predict performance on other workloads.
+
 ### R9700 prefill comparison
 
 The following full-input runs compare `8577ae0c` with `43842b7f`. All used global WMMA, DFlash-2 width 15, context 1,048,576, HIP graphs off and 96 output tokens. Rates include the first prediction. Each length was measured once with the repeated code prompt. To reproduce, use the full-prompt command above with `--lengths 2048 8192 16384 32768`. For the last column, also set `TINTERO_GLIMMER_LOCAL_FLASH=1` and add 250000 to the lengths.

@@ -87,10 +87,35 @@ struct Model {
 };
 
 struct Engine {
-    Model target;
     const int capacity;
-    bool tensor_cores = false;
-    bool rdna4 = false;
+    const bool tensor_cores = packed_path_supported() && !std::getenv("TINTERO_GLIMMER_DP4A");
+#ifdef STRATA_USE_HIP
+    static bool enabled(const char* key) {
+        const auto* value = std::getenv(key);
+        return value && std::string(value) == "1";
+    }
+
+    const bool local_flash = enabled("TINTERO_GLIMMER_LOCAL_FLASH");
+    const bool global_flash = enabled("TINTERO_GLIMMER_FLASH");
+    static bool is_rdna4() {
+        int device;
+        cudaDeviceProp prop{};
+        check(cudaGetDevice(&device));
+        check(cudaGetDeviceProperties(&prop, device));
+        return std::string(prop.gcnArchName).starts_with("gfx1201");
+    }
+
+    const bool rdna4 = (tensor_cores || local_flash || global_flash) && is_rdna4();
+    const bool tiled_kv = rdna4 && global_flash && capacity >= 16384 && !enabled("TINTERO_GLIMMER_LINEAR_KV");
+#else
+    static constexpr bool rdna4 = false, tiled_kv = false;
+#endif
+
+    // Both the allocation and an exact RAM hit must include the final tile.
+    // The logical context limit and token counts stay unpadded.
+    size_t cache_rows(size_t n) const { return tiled_kv ? (n + 15) / 16 * 16 : n; }
+
+    Model target;
     std::unique_ptr<Model> draft;
     Buffer<int> ids{prefill}, winners{batch};
     Buffer<Transitions> lattice{1};
@@ -113,23 +138,16 @@ struct Engine {
     Buffer<qwen4::RankedLogit> top{batch * qwen4::shortlist};
 
     Engine(const char* path, int context, const char* assistant)
-        : target(strata::GgufFile(path), false, context), capacity(context) {
+        : capacity(context), target(strata::GgufFile(path), false, int(cache_rows(context))) {
         for (int i = 0; i < layers; ++i) {
             map.offsets[i] = target.layout.blocks[i].cache;
             map.capacities[i] = target.layout.blocks[i].capacity;
+            map.tiled[i] = tiled_kv && !target.layout.blocks[i].local;
         }
-        tensor_cores = packed_path_supported() && !std::getenv("TINTERO_GLIMMER_DP4A");
 #ifdef STRATA_USE_HIP
-        if (tensor_cores || local_flash || global_flash) {
-            int device;
-            cudaDeviceProp prop{};
-            check(cudaGetDevice(&device));
-            check(cudaGetDeviceProperties(&prop, device));
-            rdna4 = std::string(prop.gcnArchName).starts_with("gfx1201");
-            if (rdna4 && (local_flash || (context > 1024 && global_flash)))
-                partial = std::make_unique<Buffer<float>>(prefill * 32 * std::max(32, global_splits(context, prefill)) *
-                                                          partial_stride);
-        }
+        if (rdna4 && (local_flash || (context > 1024 && global_flash)))
+            partial = std::make_unique<Buffer<float>>(prefill * 32 * std::max(32, global_splits(context, prefill)) *
+                                                      partial_stride);
 #endif
         if (tensor_cores) target.pack(false);
         if (assistant) draft = std::make_unique<Model>(strata::GgufFile(assistant), true, context);
@@ -148,13 +166,6 @@ struct Engine {
     cudaStream_t stream = nullptr;
     const int* position = nullptr;
 #ifdef STRATA_USE_HIP
-    static bool enabled(const char* key) {
-        const auto* value = std::getenv(key);
-        return value && std::string(value) == "1";
-    }
-
-    const bool local_flash = enabled("TINTERO_GLIMMER_LOCAL_FLASH");
-    const bool global_flash = enabled("TINTERO_GLIMMER_FLASH");
     const bool adaptive = enabled("TINTERO_GLIMMER_ADAPTIVE");
     const bool feedback = enabled("TINTERO_GLIMMER_FEEDBACK");
 
@@ -272,7 +283,7 @@ struct Engine {
         const int offset = first * l.k.rows;
         norm_rope<<<dim3(l.k.rows / head, n), head / 2, 0, stream>>>(
             k.p + offset, model.get(l.k_norm), pos, l.local, &model != &target,
-            cache + l.cache, l.capacity, v.p + offset, tree, position);
+            cache + l.cache, l.capacity, v.p + offset, tree, position, tiled_kv && !l.local);
     }
 
     void attend_group(Model& model, const Layer& l, const Group& group) {
@@ -291,10 +302,19 @@ struct Engine {
                 attention_tiles<Local, StageKeys><<<dim3(2, n, splits), 32, 0, stream>>>(
                     q.p + offset, cache + l.cache, partial->p, pos, l.capacity, tree, position);
             };
-            if (l.local) launch.operator()<true>();
+            if (tiled_kv && !l.local) {
+                const int waves = n % 2 == 0 ? 2 : 1;
+                attention_tiles<false, false, true><<<dim3(2, n / waves, splits), dim3(32, waves), 0, stream>>>(
+                    q.p + offset, cache + l.cache, partial->p, pos, l.capacity, tree, position);
+            } else if (l.local) launch.operator()<true>();
             else if (tree) launch.operator()<false, true>();
             else launch.operator()<false>();
             merge_tiles<<<32 * n, head, 0, stream>>>(partial->p, gate.p + offset, attention.p + offset, splits);
+        } else if (tiled_kv && !l.local) {
+            // Before the first WMMA split, keep the short-context FP32 algorithm.
+            attend<1, true><<<dim3(queries / head, n), dim3(32, 8), 0, stream>>>(
+                q.p + offset, cache + l.cache, gate.p + offset, attention.p + offset, pos, l.capacity, l.k.rows,
+                false, false, tree, position);
         } else if (rdna4 && l.local && n > 1 && n <= batch) {
             attend<2><<<dim3(queries / head / 2, n), dim3(32, 8), 0, stream>>>(
                 q.p + offset, cache + l.cache, proposing ? nullptr : gate.p + offset, attention.p + offset, pos, l.capacity, l.k.rows,
@@ -537,7 +557,7 @@ struct Engine {
         for (const auto& layer : target.layout.blocks) {
             if (layer.local) continue;
             half* keys = target.cache.p + layer.cache;
-            size_t count = entry.ids.size() * layer.k.rows;
+            size_t count = cache_rows(entry.ids.size()) * layer.k.rows;
             copy(keys, count);
             copy(keys + size_t(layer.capacity) * layer.k.rows, count);
         }
@@ -549,7 +569,7 @@ struct Engine {
         if (hit != history.end()) history.splice(history.begin(), history, hit);
         size_t count = saved.ring_count;
         for (const auto& layer : target.layout.blocks)
-            if (!layer.local) count += 2 * saved.ids.size() * layer.k.rows;
+            if (!layer.local) count += 2 * cache_rows(saved.ids.size()) * layer.k.rows;
         const size_t bytes = count * sizeof(half) + saved.ids.size() * sizeof(int);
         if (bytes > archive_limit || (hit != history.end() && hit->bytes > archive_limit - bytes)) return;
         while (archive_used > archive_limit - bytes) {
@@ -579,6 +599,7 @@ struct Engine {
         layout += std::string("/") + prop.name;
 #ifdef STRATA_USE_HIP
         layout += global_flash ? "/flash" : "/plain";
+        if (tiled_kv) layout += "/tiles16";
         if (local_flash) layout += "/local";
         if (graphs) layout += "/graphs";
 #endif

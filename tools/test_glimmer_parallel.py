@@ -35,11 +35,14 @@ class Workload(unittest.TestCase):
 class GlimmerParallel(unittest.TestCase):
     def setUp(self):
         self.exe = os.getenv("GLIMMER_TEST_EXE", "build/tintero-glimmer")
-        self.cmd = [os.environ["GLIMMER_TEST_MODEL"], "8192"]
+        # Exercise the tiled global path on gfx1201, including an unaligned capacity.
+        self.cmd = [os.environ["GLIMMER_TEST_MODEL"], "16387"]
         if draft := os.getenv("GLIMMER_TEST_DRAFT"):
             self.cmd += [draft, "15"]
         self.env = dict(os.environ, TINTERO_GLIMMER_PARALLEL="2", TINTERO_GLIMMER_REUSE="1",
                         TINTERO_GLIMMER_NO_REUSE="0", TINTERO_GLIMMER_ARCHIVE_MIB="0")
+        self.env["TINTERO_GLIMMER_FLASH"] = "1"
+        self.env.pop("TINTERO_GLIMMER_LINEAR_KV", None)
         self.env.pop("TINTERO_PREFIX_PERSIST_DIR", None)
         self.env.pop("TINTERO_GLIMMER_MAX_PREFILL", None)
 

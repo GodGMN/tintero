@@ -61,8 +61,19 @@ __global__ void rms(const float* x, const float* w, float* y, float eps, const f
 #endif
 }
 
+// A complete tile occupies the same 16 x 256 halves as sixteen ordinary rows.
+// Each 16 x 16 matrix is stored as the two 16-lane WMMA fragments. K has
+// eight adjacent channels per lane, V has eight adjacent positions per lane.
+template <bool Value> __host__ __device__ inline int tile_index(int token, int channel) {
+    const int base = (token & ~15) * 256 + (channel / 16) * 256;
+    const int row = (Value ? channel : token) & 15;
+    const int col = (Value ? token : channel) & 15;
+    return base + (col / 8 * 16 + row) * 8 + col % 8;
+}
+
 __global__ void norm_rope(float* x, const float* w, int pos, bool local, bool draft, half* cache, int capacity,
-                          const float* v, const Paths* paths = nullptr, const int* position = nullptr) {
+                          const float* v, const Paths* paths = nullptr, const int* position = nullptr,
+                          bool tiled = false) {
     if (position) pos = *position;
     const int t = blockIdx.y, j = threadIdx.x;
     const int a = draft ? j : 2 * j, b = draft ? j + head / 2 : 2 * j + 1;
@@ -84,7 +95,13 @@ __global__ void norm_rope(float* x, const float* w, int pos, bool local, bool dr
         z = c * z + s * u;
         u = temp;
     }
-    if (cache) {
+    if (tiled) {
+        const int col = blockIdx.x * head;
+        cache[tile_index<false>(pos + t, col + a)] = u;
+        cache[tile_index<false>(pos + t, col + b)] = z;
+        cache[capacity * stride + tile_index<true>(pos + t, col + a)] = v[start + a];
+        cache[capacity * stride + tile_index<true>(pos + t, col + b)] = v[start + b];
+    } else if (cache) {
         const int row = ((pos + t) % capacity) * stride + blockIdx.x * head;
         cache[row + a] = u;
         cache[row + b] = z;
@@ -98,7 +115,7 @@ __global__ void norm_rope(float* x, const float* w, int pos, bool local, bool dr
 
 // Each warp accumulates one eighth of the sequence with its own online softmax.
 // Adjacent query heads within a KV group can share each key and value load.
-template <int Heads = 1>
+template <int Heads = 1, bool Tiled = false>
 __global__ void attend(const float* q, const half* cache, const float* gate, float* y, int pos, int capacity, int kv,
                        bool local, bool draft, const Paths* paths = nullptr, const int* position = nullptr) {
     if (position) pos = *position;
@@ -119,9 +136,17 @@ __global__ void attend(const float* q, const half* cache, const float* gate, flo
     };
     auto consume = [&](int slot) {
         const int offset = slot - base;
-        const half* k = cache + (offset < capacity ? offset : offset - capacity) * kv + col;
-        const auto key = *reinterpret_cast<const Vector*>(k);
-        const auto value = *reinterpret_cast<const Vector*>(k + capacity * kv);
+        Vector key, value;
+        if constexpr (Tiled) {
+            key = *reinterpret_cast<const Vector*>(cache + tile_index<false>(slot, col));
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                value.v[j] = cache[capacity * kv + tile_index<true>(slot, col + j)];
+        } else {
+            const half* k = cache + (offset < capacity ? offset : offset - capacity) * kv + col;
+            key = *reinterpret_cast<const Vector*>(k);
+            value = *reinterpret_cast<const Vector*>(k + capacity * kv);
+        }
 #pragma unroll
         for (int r = 0; r < Heads; ++r) {
             auto& [maximum, total, acc] = sums[r];
@@ -297,6 +322,7 @@ __global__ void score_transitions(const qwen4::RankedLogit* top, const float* hi
 struct CacheMap {
     size_t offsets[layers];
     int capacities[layers];
+    bool tiled[layers] = {};
 };
 
 // Parents always precede children, so moving a path to the left in order
@@ -311,6 +337,13 @@ __global__ void commit_path(const Paths* paths, int node, int pos, const __grid_
         if (i < layers) {
             constexpr int kv = 256;
             const int capacity = map.capacities[i];
+            if (map.tiled[i]) {
+                half* k = cache + map.offsets[i];
+                half* v = k + capacity * kv;
+                k[tile_index<false>(pos + t, col)] = k[tile_index<false>(pos + from, col)];
+                v[tile_index<true>(pos + t, col)] = v[tile_index<true>(pos + from, col)];
+                continue;
+            }
             half* p = cache + map.offsets[i] + col;
             const int src = ((pos + from) % capacity) * kv;
             const int dst = ((pos + t) % capacity) * kv;
