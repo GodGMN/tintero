@@ -2129,13 +2129,12 @@ def _extract_request_result(
 
     hit_rate = clean_float(mrow.get("hit_rate"), 4)
     finish_reason = mrow.get("finish") or stream_res.get("finish_reason")
-    failed = bool(
-        stream_res.get("stream_error")
-        or finish_reason == "error"
-        or (output_tokens == 0 and prompt_ms is None and decode_ms is None)
-    )
-    status = "error" if failed else "ok"
-    error_code = "engine_error" if failed else None
+    error_code = None
+    if stream_res.get("stream_error") or finish_reason == "error" or stream_res.get("finish_reason") == "error":
+        error_code = "engine_error"
+    elif output_tokens == 0 or (output_tokens is None and not stream_res.get("delta_chunks")):
+        error_code = "empty_output"
+    status = "error" if error_code else "ok"
 
     return _allow_dict({
         "phase": phase,
@@ -2280,7 +2279,7 @@ def _aggregate_depth(cold_runs: list[dict[str, Any]], reuse_runs: list[dict[str,
     })
 
     agg: dict[str, Any] = {
-        "cold_prompt_tokens_median": _med(nums(cold_runs, "prompt_tokens")),
+        "cold_prompt_tokens_median": _med(nums(ok_cold or cold_runs, "prompt_tokens")),
         "cold_reused_tokens_median": _med(nums(ok_cold, "reused_tokens")),
         "cold_prompt_ms_median": _med(nums(ok_cold, "prompt_ms")),
         "cold_prefill_tok_s_median": _med(cold_pp),
@@ -2560,7 +2559,11 @@ def run_benchmark(
                     reuse_runs.append(reuse_res)
 
         agg = _aggregate_depth(cold_runs, reuse_runs)
-        status = "ok" if any(r["status"] == "ok" for r in cold_runs) else "error"
+        status = "ok"
+        if not any(r["status"] == "ok" for r in cold_runs):
+            status = "error"
+        elif any(r["status"] != "ok" for r in cold_runs + reuse_runs):
+            status = "partial"
         depth_entries.append(_allow_dict({
             **plan,
             "status": status,
@@ -3013,6 +3016,15 @@ def render_markdown(report: dict[str, Any]) -> str:
             s = d.get("summary") or {}
             clamp_mark = "*" if d.get("clamped_for_output_reserve") else ""
             actual_str = _fmt(s.get("cold_prompt_tokens_median"), "", 0)
+            if d["status"] == "partial":
+                counts = []
+                for phase, key in (("cold", "cold_runs"), ("reuse", "reuse_runs")):
+                    runs = d[key]
+                    if runs:
+                        passed = sum(r["status"] == "ok" for r in runs)
+                        counts.append(f"{phase} {passed}/{len(runs)}")
+                errors = sorted({r["error_code"] for r in d["cold_runs"] + d["reuse_runs"] if r.get("error_code")})
+                lbl += f" **PARTIAL** ({', '.join(counts)} passed, {', '.join(errors)})"
             if d["status"] == "error":
                 err_codes = sorted({r.get("error_code") or "error" for r in (d.get("cold_runs") or []) if r.get("status") == "error"})
                 err_lbl = f"ERROR ({', '.join(err_codes) or 'error'})"
