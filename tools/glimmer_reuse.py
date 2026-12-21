@@ -49,7 +49,8 @@ def main():
     cmd = [args.exe, "--serve", args.model, str(min(1048576, args.length + args.tokens + 1024))]
     if args.draft:
         cmd.extend([args.draft, str(args.width)])
-    env = {**os.environ, "TINTERO_GLIMMER_REUSE": "1"}  # CUDA builds reuse only on request
+    # Reuse is the default; drop the opt-out so this tests the shipped path.
+    env = {k: v for k, v in os.environ.items() if k != "TINTERO_GLIMMER_NO_REUSE"}
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as engine:
         if not engine.stdout.readline().startswith("READY "):
             raise RuntimeError("startup failed")
