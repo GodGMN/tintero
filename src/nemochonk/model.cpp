@@ -55,13 +55,14 @@ struct Layout {
     }
     Weight dense(std::string key, int cols, int rows) {
         Weight w = get(key, cols, rows);
-        if (w.type != 8 && w.type != 14) invalid(prefix + key + " (expected Q8_0 or Q6_K)");
+        if (w.type != 8 && w.type != 14 && w.type != 30)
+            invalid(prefix + key + " (expected Q8_0, Q6_K or BF16)");
         return w;
     }
     Residual residual(const std::string& part) {
         auto base = "hc_" + part;
         auto mix = get(base + "_mix", 3, 3);
-        if (mix.type != 1) invalid(prefix + base + "_mix");
+        if (mix.type != 1 && mix.type != 30 && mix.type != 0) invalid(prefix + base + "_mix");
         return {fp(base + "_read", 3), mix, fp(base + "_write", 3), fp(part + "_norm", width)};
     }
 };
@@ -133,8 +134,10 @@ Model::Model(const strata::GgufFile& file) {
         }
         if (!ff && !moe) continue;
         b.ffn = l.residual("ffn");
-        b.up = l.dense(moe ? "ffn_up_shexp" : "ffn_up", width, moe ? hidden : ff);
-        b.down = l.dense(moe ? "ffn_down_shexp" : "ffn_down", moe ? hidden : ff, width);
+        b.up = l.get(moe ? "ffn_up_shexp" : "ffn_up", width, moe ? hidden : ff);
+        b.down = l.get(moe ? "ffn_down_shexp" : "ffn_down", moe ? hidden : ff, width);
+        for (int type : {b.up.type, b.down.type})
+            if (type != 8 && type != 14 && type != 39) invalid(l.prefix + "ffn type");
         if (!moe) continue;
         ++routed;
         b.read = l.fp("hc_moe_read", 3);
@@ -147,7 +150,8 @@ Model::Model(const strata::GgufFile& file) {
         b.up_exps = l.get("ffn_up_exps", latent, hidden, experts);
         b.down_exps = l.get("ffn_down_exps", hidden, latent, experts);
         for (int type : {b.up_exps.type, b.down_exps.type})
-            if (type != 16 && type != 17 && type != 18 && type != 10) invalid(l.prefix + "expert type");
+            if (type != 16 && type != 17 && type != 18 && type != 10 && type != 39)
+                invalid(l.prefix + "expert type");
         expert_set_bytes += b.pair_size();
     }
     if (attention != 8 || routed != 28) invalid("hybrid layer layout");

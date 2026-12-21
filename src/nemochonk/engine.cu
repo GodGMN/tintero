@@ -1,10 +1,13 @@
 #include "engine.hpp"
 #include "cache.hpp"
+#include "cpu_experts.hpp"
+#include "doorbell.cuh"
 #include "kernels.cuh"
 
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 
 namespace nemo {
@@ -63,10 +66,12 @@ struct Arena {
 struct Workspace {
     float3* streams;
     uint8_t* embeddings;
-    float *x, *routed, *q, *k, *v, *mixed, *out, *gate, *alpha, *beta, *ff, *extra;
-    float *scores, *up, *down, *weights, *logits;
-    int *ids, *indices;
+    float *x, *routed, *compressed, *q, *k, *v, *mixed, *out, *gate, *alpha, *beta, *ff, *extra;
+    float *scores, *up, *down, *cpu_down, *weights, *logits;
+    int *ids, *indices, *cpu_slots, *row_map;
     const uint8_t** pointers;
+    mxfp4::GroupedTile *up_tiles, *down_tiles;
+    MoeLayerPlan* plan;
     Projections mv;
 
     size_t layout(uint8_t* memory, int batch, int context) {
@@ -74,21 +79,87 @@ struct Workspace {
         auto rows = [&](size_t n) { return a.take<float>(batch*n); };
         streams = a.take<float3>(batch*width);
         embeddings = a.take<uint8_t>(batch*width/32*34);
-        x = rows(width); routed = rows(width);
+        x = rows(width); routed = rows(width); compressed = rows(latent);
         q = rows(4096); k = rows(9216); v = rows(4608);
         mixed = rows(channels); out = rows(4096); gate = rows(1536);
         alpha = rows(heads); beta = rows(heads*3);
         ff = rows(12288); extra = rows(width);
         scores = rows(std::max(context, experts));
         up = rows(hidden * selected); down = rows(latent * selected);
+        cpu_down = rows(latent * selected);
         weights = rows(selected);
         logits = a.take<float>(vocab);
         ids = a.take<int>(batch*selected);
         indices = a.take<int>(batch*index_limit);
+        cpu_slots = a.take<int>(batch*selected);
+        row_map = a.take<int>(layers*experts);
         pointers = a.take<const uint8_t*>(batch*selected*2);
+        up_tiles = a.take<mxfp4::GroupedTile>(batch*selected);
+        down_tiles = a.take<mxfp4::GroupedTile>(batch*selected);
+        plan = a.take<MoeLayerPlan>(1);
         mv.q = a.take<int8_t>(batch*hidden*selected);
         mv.scales = a.take<half>(batch*hidden*selected/32);
         return a.off;
+    }
+};
+
+enum class Toggle { Auto, Off, On };
+
+Toggle parse_toggle(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return Toggle::Auto;
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0)
+        return Toggle::Off;
+    if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "true") == 0)
+        return Toggle::On;
+    return Toggle::Auto;
+}
+
+struct HybridHost {
+    HostDoorbell* db_host = nullptr;
+    HostDoorbell* db_dev = nullptr;
+    float* prefill_compressed = nullptr;
+    float* prefill_cpu_out = nullptr;
+    int* prefill_cpu_slots = nullptr;
+    cudaEvent_t prefill_cpu_copied = nullptr;
+    bool prefill_cpu_copy_pending = false;
+    DoorbellService service;
+    PrefillSplitConfig split_cfg{};
+    uint32_t round_seq = 0;
+    bool doorbell_enabled = false;
+    bool prefill_split_enabled = false;
+    bool row_map_dirty = true;
+    int cpu_threads = 0;
+    std::vector<int> routed_layers;
+    std::vector<int> row_map_host;
+    std::vector<mxfp4::GroupedTile> up_tiles_host, down_tiles_host;
+    std::vector<cpu::ExpertJob> prefill_jobs_host;
+
+    void init_buffers(int batch, bool want_doorbell, bool want_prefill_split) {
+        row_map_host.assign(layers * experts, -1);
+        up_tiles_host.reserve(size_t(batch) * selected);
+        down_tiles_host.reserve(size_t(batch) * selected);
+        prefill_jobs_host.reserve(experts);
+        if (want_doorbell) {
+            check(cudaHostAlloc(&db_host, sizeof(HostDoorbell), cudaHostAllocMapped));
+            std::memset(db_host, 0, sizeof(HostDoorbell));
+            check(cudaHostGetDevicePointer(&db_dev, db_host, 0));
+        }
+        if (want_prefill_split) {
+            check(cudaMallocHost(&prefill_compressed, size_t(batch) * latent * sizeof(float)));
+            check(cudaMallocHost(&prefill_cpu_out, size_t(batch) * selected * latent * sizeof(float)));
+            check(cudaMallocHost(&prefill_cpu_slots, size_t(batch) * selected * sizeof(int)));
+            check(cudaEventCreateWithFlags(&prefill_cpu_copied, cudaEventDisableTiming));
+        }
+    }
+
+    ~HybridHost() {
+        service.stop();
+        if (prefill_cpu_copied) cudaEventDestroy(prefill_cpu_copied);
+        if (prefill_cpu_slots) cudaFreeHost(prefill_cpu_slots);
+        if (prefill_cpu_out) cudaFreeHost(prefill_cpu_out);
+        if (prefill_compressed) cudaFreeHost(prefill_compressed);
+        if (db_host) cudaFreeHost(db_host);
     }
 };
 
@@ -113,7 +184,7 @@ void read(const float3* streams, Weight selector, Weight gain, float* dst, int n
 }
 
 void write(float3* streams, const Residual& r, float* x, float* add, int n) {
-    write_streams<<<n*width/256,256>>>(streams, reinterpret_cast<const half*>(r.mix.data), r.write.f32(), x, add);
+    write_streams<<<n*width/256,256>>>(streams, r.mix.data, r.mix.type, r.write.f32(), x, add);
 }
 
 } // namespace
@@ -133,6 +204,7 @@ struct Engine::Impl {
     std::vector<int> rows;
     std::vector<const uint8_t*> pointers;
     Traffic stats;
+    HybridHost hybrid;
 
     Impl(const std::string& path, int ctx, Limits limits) : file(path), model(file), context(ctx), batch(limits.batch) {
         if (ctx <= 0 || ctx > model.max_context || batch < 1 || batch > 512)
@@ -214,6 +286,8 @@ struct Engine::Impl {
         auto* current = slots.as<uint8_t>();
         auto* r = rec.as<float>();
         auto* keys = kv.as<half>();
+        bool all_routed_cpu_ok = true;
+        uint32_t sample_expert_type = 0;
         for (int l = 0; l < layers; ++l) {
             const Layer& b = model.block[l];
             auto& s = states[l];
@@ -230,10 +304,37 @@ struct Engine::Impl {
                 s.host = Cache(host_rows);
                 s.slots = current;
                 current += capacity*b.pair_size();
+                hybrid.routed_layers.push_back(l);
+                if (!sample_expert_type) sample_expert_type = uint32_t(b.up_exps.type);
+                if (!cpu::supported(uint32_t(b.up_exps.type)) || !cpu::supported(uint32_t(b.down_exps.type))) {
+                    all_routed_cpu_ok = false;
+                }
             }
         }
-        std::fprintf(stderr, "NemoChonk Nano: ctx=%d batch=%d experts/layer=%d cache=%.1f MiB scratch_rows=%d\n",
-                     ctx, batch, capacity, double(slot_bytes)/MiB, scratch_rows);
+        const Toggle db_toggle = parse_toggle("TINTERO_NEMOCHONK_CPU_DOORBELL");
+        const Toggle pf_toggle = parse_toggle("TINTERO_NEMOCHONK_PREFILL_SPLIT");
+        const bool cpu_ok = cpu::available() && all_routed_cpu_ok;
+        const bool want_db = cpu_ok && (db_toggle == Toggle::On || (db_toggle == Toggle::Auto && capacity < experts));
+        const bool want_pf = cpu_ok && batch > 1 &&
+                             (pf_toggle == Toggle::On || (pf_toggle == Toggle::Auto && capacity < experts));
+        if (want_db || want_pf) {
+            hybrid.init_buffers(batch, want_db, want_pf);
+            hybrid.split_cfg.pcie_gbps = measure_pcie_bandwidth_gbps(workspace.ptr, work_bytes, copy.stream);
+            hybrid.split_cfg.cpu_gbps = cpu::benchmark_gbps(sample_expert_type, latent, hidden, hybrid.cpu_threads);
+            hybrid.doorbell_enabled = want_db;
+            hybrid.prefill_split_enabled = want_pf;
+            if (want_db) {
+                hybrid.service.start(hybrid.db_host, hybrid.routed_layers,
+                                     [this](int layer, DoorbellLayerSlot& slot) { serve_doorbell_layer(layer, slot); });
+            }
+        }
+        std::fprintf(stderr,
+                     "NemoChonk Nano: ctx=%d batch=%d experts/layer=%d cache=%.1f MiB scratch_rows=%d"
+                     " doorbell=%s prefill_split=%s pcie=%.1fGB/s cpu=%.1fGB/s\n",
+                     ctx, batch, capacity, double(slot_bytes)/MiB, scratch_rows,
+                     hybrid.doorbell_enabled ? "on" : "off",
+                     hybrid.prefill_split_enabled ? "on" : "off",
+                     hybrid.split_cfg.pcie_gbps, hybrid.split_cfg.cpu_gbps);
         reset();
     }
 
@@ -268,10 +369,64 @@ struct Engine::Impl {
         attention<<<dim3(16,n),256>>>(w.q, s.kv, w.indices, pos, w.out);
     }
 
-    void route(const Layer& b, int n) {
+    void serve_doorbell_layer(int l, DoorbellLayerSlot& slot) {
+        const Layer& b = model.block[l];
+        State& s = states[l];
+        const int nm = slot.n_misses;
+        cpu::ExpertJob jobs[selected];
+        for (int m = 0; m < nm; ++m) {
+            const int id = slot.miss_experts[m];
+            jobs[m].up = b.up_exps.data + static_cast<size_t>(id) * b.up_exps.stride;
+            jobs[m].down = b.down_exps.data + static_cast<size_t>(id) * b.down_exps.stride;
+            jobs[m].nt = 1;
+            jobs[m].token[0] = 0;
+            jobs[m].slot[0] = m;
+        }
+        const cpu::LayerDesc desc{
+            uint32_t(b.up_exps.type), uint32_t(b.down_exps.type),
+            b.up_exps.stride / hidden, b.down_exps.stride / latent,
+            latent, hidden};
+        cpu::run_layer(desc, jobs, nm, slot.compressed, 1, slot.cpu_out, hybrid.cpu_threads, 2000);
+        if (host_rows < experts) {
+            const size_t up = b.up_exps.stride, down = b.down_exps.stride;
+            for (int m = 0; m < nm; ++m) {
+                const int id = slot.miss_experts[m];
+                auto discard = [&](int old) {
+                    file.release_pages(b.up_exps.file_offset + old * up, up);
+                    file.release_pages(b.down_exps.file_offset + old * down, down);
+                };
+                if (!host_rows) discard(id);
+                else s.host.touch(id, discard);
+            }
+        }
+    }
+
+    void sync_row_map_to_device() {
+        for (int l : hybrid.routed_layers) {
+            const Cache& c = states[l].cache;
+            int* dst = hybrid.row_map_host.data() + static_cast<size_t>(l) * experts;
+            for (int e = 0; e < experts; ++e) dst[e] = c.lookup(e);
+        }
+        upload(w.row_map, hybrid.row_map_host.data(), hybrid.row_map_host.size() * sizeof(int));
+        hybrid.row_map_dirty = false;
+    }
+
+    void route(int l, const Layer& b, const State& s, int n, bool use_doorbell) {
         route_logits<<<dim3(experts/4,n),dim3(32,4)>>>(w.routed, b.router.f32(), w.scores);
         choose<<<n,experts>>>(w.scores, b.bias.f32(), model.route_scale, w.ids, w.weights);
+        w.mv(b.compress, w.routed, w.compressed, n);
+        if (use_doorbell) {
+            doorbell_plan_and_ring_kernel<<<1, 256>>>(
+                w.ids, w.row_map + static_cast<size_t>(l) * experts, s.slots,
+                b.up_exps.stride, b.down_exps.stride, w.compressed, w.plan,
+                &hybrid.db_dev->layers[l], hybrid.round_seq);
+            return;
+        }
         check(cudaMemcpyAsync(copy.ids, w.ids, n*selected*sizeof(int), cudaMemcpyDeviceToHost));
+        if (n > 1 && hybrid.prefill_split_enabled) {
+            check(cudaMemcpyAsync(hybrid.prefill_compressed, w.compressed,
+                                  size_t(n) * latent * sizeof(float), cudaMemcpyDeviceToHost));
+        }
         check(cudaEventRecord(copy.routed));
     }
 
@@ -293,6 +448,7 @@ struct Engine::Impl {
             stats.bytes += up + down;
         });
         if (nmiss) {
+            hybrid.row_map_dirty = true;
             check(cudaEventRecord(copy.ready, copy.stream));
             check(cudaStreamWaitEvent(nullptr, copy.ready));
             if (host_rows < experts) {
@@ -316,8 +472,184 @@ struct Engine::Impl {
         upload(w.pointers, pointers.data(), 2*count*sizeof(const uint8_t*));
     }
 
+    void moe_decode_doorbell(int l, const Layer& b) {
+        quantize<<<latent / 256, 256>>>(w.compressed, w.mv.q, w.mv.scales, latent);
+        launch_project_hits<false>(b.up_exps, w.plan, w.mv.q, w.mv.scales, w.up);
+        relu_squared_hits_kernel<<<dim3(hidden / 256, selected), 256>>>(w.up, w.plan);
+        quantize_hits_kernel<<<dim3(hidden / 256, selected), 256>>>(w.up, w.mv.q, w.mv.scales, w.plan);
+        launch_project_hits<true>(b.down_exps, w.plan, w.mv.q, w.mv.scales, w.down);
+        doorbell_wait_kernel<<<1, 32>>>(w.plan, &hybrid.db_dev->layers[l], hybrid.round_seq);
+        doorbell_scatter_kernel<<<dim3((latent / 4 + 255) / 256, selected), 256>>>(
+            w.plan, &hybrid.db_dev->layers[l], w.down);
+        combine<<<1, 256>>>(w.down, w.weights, b.routed_norm.f32(), w.x);
+        w.mv(b.expand, w.x, w.extra, 1);
+    }
+
+    void moe_prefill_hybrid(const Layer& b, State& s, int n) {
+        const int count = n * selected;
+        const int cap = s.cache.capacity();
+        const size_t up = b.up_exps.stride, down = b.down_exps.stride;
+        auto address = [&](int row) {
+            return row < cap ? s.slots + row * (up + down) : scratch.as<uint8_t>() + (row - cap) * (up + down);
+        };
+        check(cudaEventSynchronize(copy.routed));
+
+        // Count occurrences per expert across the prefill chunk and collect cold misses.
+        std::array<int, experts> counts{};
+        std::array<int, experts> head{};
+        head.fill(-1);
+        std::vector<int> next_slot(static_cast<size_t>(count), -1);
+        for (int slot = count; slot-- > 0;) {
+            const int id = copy.ids[slot];
+            ++counts[id];
+            next_slot[slot] = head[id];
+            head[id] = slot;
+        }
+        std::vector<ColdExpert> cold_misses;
+        cold_misses.reserve(experts);
+        for (int e = 0; e < experts; ++e) {
+            if (counts[e] > 0 && s.cache.lookup(e) < 0) {
+                cold_misses.push_back({e, counts[e]});
+            }
+        }
+        const PrefillSplitDecision decision = plan_prefill_split(cold_misses, b.pair_size(), hybrid.split_cfg);
+        std::array<uint8_t, experts> on_cpu{};
+        for (int e : decision.cpu_experts) on_cpu[e] = 1;
+
+        // Collect distinct GPU experts (VRAM hits + high-token PCIe misses).
+        std::vector<int> gpu_experts;
+        gpu_experts.reserve(experts);
+        for (int e = 0; e < experts; ++e) {
+            if (counts[e] > 0 && !on_cpu[e]) gpu_experts.push_back(e);
+        }
+
+        // Launch GPU uploads and grouped expert projections asynchronously BEFORE running CPU jobs.
+        // Respect the cap + scratch_rows residency limit by splitting into sub-groups if needed.
+        if (!gpu_experts.empty()) {
+            const int max_gpu_unique = std::max(1, cap + scratch_rows);
+            for (size_t g0 = 0; g0 < gpu_experts.size(); g0 += static_cast<size_t>(max_gpu_unique)) {
+                if (g0 > 0) check(cudaStreamSynchronize(nullptr));
+                const size_t g1 = std::min(gpu_experts.size(), g0 + static_cast<size_t>(max_gpu_unique));
+                std::vector<int> sub_ids(gpu_experts.begin() + g0, gpu_experts.begin() + g1);
+                std::vector<int> sub_rows(sub_ids.size());
+                std::array<int, experts> pcie_misses;
+                int nmiss = 0;
+                s.cache.prepare(sub_ids, sub_rows, scratch_rows, [&](int id, int row) {
+                    auto* p = address(row);
+                    check(cudaMemcpyAsync(p, b.up_exps.data + up * id, up, cudaMemcpyHostToDevice, copy.stream));
+                    check(cudaMemcpyAsync(p + up, b.down_exps.data + down * id, down, cudaMemcpyHostToDevice, copy.stream));
+                    pcie_misses[nmiss++] = id;
+                    ++stats.uploads;
+                    stats.bytes += up + down;
+                });
+                if (nmiss) {
+                    hybrid.row_map_dirty = true;
+                    check(cudaEventRecord(copy.ready, copy.stream));
+                    check(cudaStreamWaitEvent(nullptr, copy.ready));
+                    if (host_rows < experts) {
+                        check(cudaEventSynchronize(copy.ready));
+                        for (int i = 0; i < nmiss; ++i) {
+                            const int id = pcie_misses[i];
+                            auto discard = [&](int old) {
+                                file.release_pages(b.up_exps.file_offset + old * up, up);
+                                file.release_pages(b.down_exps.file_offset + old * down, down);
+                            };
+                            if (!host_rows) discard(id);
+                            else s.host.touch(id, discard);
+                        }
+                    }
+                }
+
+                // Group GPU slots by expert into tiles of up to 8 tokens sharing one weight matrix.
+                hybrid.up_tiles_host.clear();
+                hybrid.down_tiles_host.clear();
+                int compact = 0;
+                for (size_t k = 0; k < sub_ids.size(); ++k) {
+                    const int e = sub_ids[k];
+                    const uint8_t* w_base = address(sub_rows[k]);
+                    int slot = head[e];
+                    while (slot >= 0) {
+                        mxfp4::GroupedTile ut{};
+                        mxfp4::GroupedTile dt{};
+                        ut.w = w_base;
+                        dt.w = w_base + up;
+                        while (slot >= 0 && ut.count < mxfp4::kGroupedTileTokens) {
+                            const int cidx = compact++;
+                            ut.in_idx[ut.count] = slot / selected;
+                            ut.out_slot[ut.count] = cidx;
+                            dt.in_idx[dt.count] = cidx;
+                            dt.out_slot[dt.count] = slot;
+                            ++ut.count;
+                            ++dt.count;
+                            slot = next_slot[slot];
+                        }
+                        hybrid.up_tiles_host.push_back(ut);
+                        hybrid.down_tiles_host.push_back(dt);
+                    }
+                }
+                const int n_tiles = static_cast<int>(hybrid.up_tiles_host.size());
+                upload(w.up_tiles, hybrid.up_tiles_host.data(), static_cast<size_t>(n_tiles) * sizeof(mxfp4::GroupedTile));
+                upload(w.down_tiles, hybrid.down_tiles_host.data(), static_cast<size_t>(n_tiles) * sizeof(mxfp4::GroupedTile));
+                quantize<<<(n * latent) / 256, 256>>>(w.compressed, w.mv.q, w.mv.scales, n * latent);
+                launch_project_grouped(b.up_exps, w.up_tiles, n_tiles, w.mv.q, w.mv.scales, w.up);
+                relu_squared<<<(compact * hidden) / 256, 256>>>(w.up);
+                quantize<<<(compact * hidden) / 256, 256>>>(w.up, w.mv.q, w.mv.scales, compact * hidden);
+                launch_project_grouped(b.down_exps, w.down_tiles, n_tiles, w.mv.q, w.mv.scales, w.down);
+            }
+        }
+
+        // Concurrently compute low-token cold experts on the CPU worker pool.
+        if (!decision.cpu_experts.empty()) {
+            if (hybrid.prefill_cpu_copy_pending) {
+                check(cudaEventSynchronize(hybrid.prefill_cpu_copied));
+                hybrid.prefill_cpu_copy_pending = false;
+            }
+            hybrid.prefill_jobs_host.clear();
+            int n_cpu_slots = 0;
+            for (int e : decision.cpu_experts) {
+                cpu::ExpertJob job{};
+                job.up = b.up_exps.data + static_cast<size_t>(e) * up;
+                job.down = b.down_exps.data + static_cast<size_t>(e) * down;
+                for (int slot = head[e]; slot >= 0; slot = next_slot[slot]) {
+                    job.token[job.nt] = slot / selected;
+                    job.slot[job.nt] = n_cpu_slots;
+                    hybrid.prefill_cpu_slots[n_cpu_slots] = slot;
+                    ++job.nt;
+                    ++n_cpu_slots;
+                }
+                hybrid.prefill_jobs_host.push_back(job);
+            }
+            const cpu::LayerDesc desc{
+                uint32_t(b.up_exps.type), uint32_t(b.down_exps.type),
+                up / hidden, down / latent, latent, hidden};
+            cpu::run_layer(desc, hybrid.prefill_jobs_host.data(),
+                           static_cast<int>(hybrid.prefill_jobs_host.size()),
+                           hybrid.prefill_compressed, n, hybrid.prefill_cpu_out,
+                           hybrid.cpu_threads, 2000);
+            if (host_rows < experts) {
+                for (int e : decision.cpu_experts) {
+                    auto discard = [&](int old) {
+                        file.release_pages(b.up_exps.file_offset + old * up, up);
+                        file.release_pages(b.down_exps.file_offset + old * down, down);
+                    };
+                    if (!host_rows) discard(e);
+                    else s.host.touch(e, discard);
+                }
+            }
+            upload(w.cpu_down, hybrid.prefill_cpu_out, static_cast<size_t>(n_cpu_slots) * latent * sizeof(float));
+            upload(w.cpu_slots, hybrid.prefill_cpu_slots, static_cast<size_t>(n_cpu_slots) * sizeof(int));
+            check(cudaEventRecord(hybrid.prefill_cpu_copied));
+            hybrid.prefill_cpu_copy_pending = true;
+            scatter_slots_kernel<<<dim3((latent / 4 + 255) / 256, n_cpu_slots), 256>>>(
+                w.cpu_down, w.cpu_slots, n_cpu_slots, w.down);
+        }
+
+        stats.lookups += count;
+        combine<<<n, 256>>>(w.down, w.weights, b.routed_norm.f32(), w.x);
+        w.mv(b.expand, w.x, w.extra, n);
+    }
+
     void moe(const Layer& b, State& s, int n) {
-        w.mv(b.compress, w.routed, w.x, n);
         check(cudaEventSynchronize(copy.routed));
         std::span<const int> ids(copy.ids, size_t(n)*selected);
         for (int first = 0; first < n;) {
@@ -326,7 +658,7 @@ struct Engine::Impl {
             // The copy stream may overwrite expert rows only after the previous group has consumed them.
             if (first) check(cudaStreamSynchronize(nullptr));
             stage(b, s, ids.first(count));
-            w.mv(b.up_exps, w.x + first*latent, w.up, count, w.pointers, selected);
+            w.mv(b.up_exps, w.compressed + first*latent, w.up, count, w.pointers, selected);
             relu_squared<<<count*hidden/256,256>>>(w.up);
             w.mv(b.down_exps, w.up, w.down + first*selected*latent, count, w.pointers+count);
             first += group;
@@ -338,6 +670,16 @@ struct Engine::Impl {
 
     void chunk(std::span<const int> tokens) {
         const int n = int(tokens.size());
+        const bool use_doorbell = (n == 1 && hybrid.doorbell_enabled);
+        if (use_doorbell) {
+            if (hybrid.row_map_dirty) sync_row_map_to_device();
+            if (++hybrid.round_seq == 0 || hybrid.round_seq == kDoorbellError) {
+                check(cudaStreamSynchronize(nullptr));
+                std::memset(hybrid.db_host, 0, sizeof(HostDoorbell));
+                hybrid.round_seq = 1;
+            }
+            hybrid.service.begin_round(hybrid.round_seq);
+        }
         const size_t stride = model.input.stride / vocab;
         for (int t = 0; t < n; ++t)
             std::memcpy(embeddings.data() + t*stride, model.input.data + tokens[t]*stride, stride);
@@ -349,7 +691,7 @@ struct Engine::Impl {
             read(w.streams, b.attn.read, b.attn.norm, w.x, n);
             if (b.routed()) {
                 read(w.streams, b.read, b.pre_norm, w.routed, n);
-                route(b, n);
+                route(l, b, s, n, use_doorbell);
             }
             w.mv(b.q, w.x, w.q, n);
             w.mv(b.k, w.x, w.k, n);
@@ -363,8 +705,22 @@ struct Engine::Impl {
             w.mv(b.up, w.x, w.ff, n);
             relu_squared<<<b.up.rows*n/256,256>>>(w.ff);
             w.mv(b.down, w.ff, w.out, n);
-            if (b.routed()) moe(b, s, n);
+            if (b.routed()) {
+                if (use_doorbell) moe_decode_doorbell(l, b);
+                else if (n > 1 && hybrid.prefill_split_enabled) moe_prefill_hybrid(b, s, n);
+                else moe(b, s, n);
+            }
             write(w.streams, b.ffn, w.out, b.routed() ? w.extra : nullptr, n);
+        }
+        if (use_doorbell) {
+            doorbell_finish_kernel<<<1, 1>>>(&hybrid.db_dev->finish_seq, hybrid.round_seq);
+            const auto res = hybrid.service.end_round();
+            stats.lookups += hybrid.routed_layers.size() * selected;
+            if (res.error) std::rethrow_exception(res.error);
+            if (res.tripped) {
+                hybrid.doorbell_enabled = false;
+                throw std::runtime_error("NemoChonk doorbell watchdog tripped");
+            }
         }
         check(cudaGetLastError());
         pos += n;
