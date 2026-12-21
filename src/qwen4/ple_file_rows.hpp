@@ -20,36 +20,89 @@ class PleRowCache {
 public:
     void init(size_t row_bytes, size_t byte_budget = 9u << 20) {
         width_ = row_bytes;
-        const size_t sets = row_bytes ? std::min<size_t>(131072, byte_budget / row_bytes) / ways : 0;
-        keys_.assign(sets * ways, -1);
+        sets_ = row_bytes ? std::min<size_t>(131072, byte_budget / row_bytes) / ways : 0;
+        sets_mask_ = (sets_ > 0 && (sets_ & (sets_ - 1)) == 0) ? (sets_ - 1) : 0;
+        keys_.assign(sets_ * ways, -1);
         bytes_.resize(keys_.size() * width_);
-        victims_.assign(sets, 0);
+        lru_.assign(sets_, 0x76543210u);
     }
 
-    bool enabled() const { return !keys_.empty(); }
+    bool enabled() const { return sets_ > 0; }
 
+    // Non-mutating lookup for advisory probes (keeps LRU recency intact).
     const uint8_t* find(int64_t row) const {
         if (!enabled()) return nullptr;
-        const size_t start = (size_t(row) % victims_.size()) * ways;
-        for (size_t i = start; i < start + ways; ++i) {
-            if (keys_[i] == row) return bytes_.data() + i * width_;
+        const size_t start = set_of(row) * ways;
+        for (size_t i = 0; i < ways; ++i) {
+            if (keys_[start + i] == row) return bytes_.data() + (start + i) * width_;
+        }
+        return nullptr;
+    }
+
+    // Demand lookup: promotes the matched way to MRU in its 8-way packed nibble order.
+    const uint8_t* find(int64_t row) {
+        if (!enabled()) return nullptr;
+        const size_t set = set_of(row);
+        const size_t start = set * ways;
+        for (uint32_t w = 0; w < ways; ++w) {
+            if (keys_[start + w] == row) {
+                touch(set, w);
+                return bytes_.data() + (start + w) * width_;
+            }
         }
         return nullptr;
     }
 
     void insert(int64_t row, const uint8_t* data) {
-        const size_t set = size_t(row) % victims_.size();
-        const size_t slot = set * ways + victims_[set];
-        victims_[set] = (victims_[set] + 1) % ways;
+        if (!enabled()) return;
+        const size_t set = set_of(row);
+        const size_t start = set * ways;
+        for (uint32_t w = 0; w < ways; ++w) {
+            if (keys_[start + w] == row) {
+                touch(set, w);
+                return;
+            }
+        }
+        const uint32_t order = lru_[set];
+        const uint32_t way = (order >> 28) & 0xFu;
+        lru_[set] = (order << 4) | way;
+        const size_t slot = start + way;
         std::memcpy(bytes_.data() + slot * width_, data, width_);
         keys_[slot] = row;
     }
 
 private:
     static constexpr size_t ways = 8;
+
+    static size_t mix(int64_t row) {
+        const uint64_t x = static_cast<uint64_t>(row) * 0x9E3779B97F4A7C15ULL;
+        return static_cast<size_t>(x ^ (x >> 29));
+    }
+
+    size_t set_of(int64_t row) const {
+        const size_t h = mix(row);
+        return sets_mask_ ? (h & sets_mask_) : (h % sets_);
+    }
+
+    void touch(size_t set, uint32_t way) {
+        const uint32_t order = lru_[set];
+        if ((order & 0xFu) == way) return;
+        for (uint32_t pos = 1; pos < ways; ++pos) {
+            if (((order >> (pos * 4)) & 0xFu) == way) {
+                const uint32_t low_mask = (1u << (pos * 4)) - 1u;
+                const uint32_t hi_mask = pos == 7 ? 0u : (~0u << ((pos + 1) * 4));
+                lru_[set] = (order & hi_mask) | ((order & low_mask) << 4) | way;
+                return;
+            }
+        }
+    }
+
     size_t width_ = 0;
+    size_t sets_ = 0;
+    size_t sets_mask_ = 0;
     std::vector<int64_t> keys_;
-    std::vector<uint8_t> bytes_, victims_;
+    std::vector<uint8_t> bytes_;
+    std::vector<uint32_t> lru_;
 };
 
 struct PleReadStats {

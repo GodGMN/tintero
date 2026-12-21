@@ -807,6 +807,71 @@ def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dum
     return ids, logits, res.stdout, res.stderr
 
 
+def test_two_gpu(engine: Path, tmp: Path):
+    """The four layers include fused gate/up and separate projections. Cross pipelined tile and MMA boundaries."""
+    model, _, _ = build_mini_qwen4(tmp)
+    lines = ["GEN 12 temperature=0 " + ",".join(str((i * 7 + 3) % 120) for i in range(n))
+             for n in (6, 137, 6)]
+    base_settings = dict(TINTERO_QWEN4_NO_GRAPH="1", TINTERO_QWEN4_MTP="0",
+                         TINTERO_QWEN4_EXPERT_PROFILE="0", TINTERO_QWEN4_PREFIX="0",
+                         TINTERO_QWEN4_PREFILL_CHUNK="256", TINTERO_QWEN4_PREFILL_WINDOW="0",
+                         TINTERO_QWEN4_ELASTIC="0", TINTERO_QWEN4_DOORBELL="0",
+                         TINTERO_QWEN4_KEEP_BF16_KV_PROJ="1", TINTERO_QWEN4_KV="f16")
+    # 3 MiB holds the one Q5_K gate/up layer. 4 MiB on the primary forces cache misses.
+    # Tile 64 forces the 137-token prompt across three pipelined double-buffered tiles.
+    cases = (
+        ("partial", 3, 0, 1, "1", "64"),
+        ("all", 16, 0, 4, "1", "64"),
+        ("host", 16, 1, 4, "1", "64"),
+        ("mma-host", 16, 1, 4, "0", "64"),
+    )
+    references = {}
+    for fp32 in ("1", "0"):
+        ref_settings = dict(base_settings, TINTERO_QWEN4_FP32=fp32)
+        control, ref_rows = serve_requests(engine, model, lines, tmp, ref_settings)
+        if " gpus=1 " not in control:
+            raise RuntimeError(f"expected a one-GPU control (FP32={fp32}), got {control}")
+        references[fp32] = ref_rows
+    for label, budget, host, layers, fp32, tile in cases:
+        reference = references[fp32]
+        profile = label in ("all", "mma-host")
+        env = dict(base_settings, TINTERO_QWEN4_FP32=fp32, TINTERO_QWEN4_GPU1_MIB=str(budget),
+                   TINTERO_QWEN4_GPU1_HOST=str(host), TINTERO_QWEN4_GPU1_TILE=tile,
+                   TINTERO_QWEN4_GPU1_PROFILE=str(int(profile)),
+                   TINTERO_QWEN4_EXPERT_CACHE_MIB="4")
+        info, rows = serve_requests(engine, model, lines, tmp, env, gpus=2)
+        log = (tmp / "serve.err").read_text()
+        ok = " gpus=2 " in info and log.count("Qwen4 GPU 1: layer ") == layers
+        ok &= bool(re.search(r"GPU 1: [1-9]\d* prompt and [1-9]\d* decode expert-layer rows", log))
+        ok &= not host or "pinned host copies" in log
+        for phase in ("prefill", "decode"):
+            counts = re.search(rf"GPU 1: {phase} rows=(\d+) tiles=(\d+) bytes=(\d+)", log)
+            # Each row transfers the hidden state twice plus four route IDs and weights.
+            ok &= bool(counts and int(counts[2]) > 0 and int(counts[3]) == int(counts[1]) * 2 * (256 + 4) * 4)
+            timing = re.search(rf"GPU 1: {phase} input_ms=([\d.]+) output_ms=([\d.]+) "
+                               r"compute_ms=([\d.]+) wait_ms=([\d.]+)", log)
+            ok &= bool(timing) == profile
+            if timing:
+                ok &= float(timing[3]) > 0 and all(np.isfinite(float(x)) for x in timing.groups())
+        for i, (expected, actual) in enumerate(zip(reference, rows, strict=True), 1):
+            a, b = (np.frombuffer(row["logits"], dtype=np.float32) for row in (expected, actual))
+            valid = (a.size == b.size == 128 and np.isfinite(a).all() and np.isfinite(b).all())
+            norm = np.linalg.norm(a) * np.linalg.norm(b) if valid else 0
+            cos = float(np.dot(a, b) / norm) if norm > 0 else float("nan")
+            same = (not actual["error"] and not expected["error"] and bool(actual["ids"]) and
+                    actual["ids"] == expected["ids"])
+            if not (same and cos > 0.999):
+                ok = False
+                print(f"  request {i}, cosine={cos:.7f}, logits={a.size}/{b.size}, "
+                      f"errors={expected['error']!r}/{actual['error']!r}")
+                print(f"  one GPU {expected['ids']}, two GPUs {actual['ids']}")
+        print(f"[{'PASS' if ok else 'FAIL'}] two GPUs, {label}, {layers} remote expert layers")
+        if not ok:
+            print(info, log)
+            return False
+    return True
+
+
 def test_cpu_miss(engine: Path, tmp: Path):
     # 128 experts allow both full and partial host pools above the 64-slot minimum.
     model, _, draft = build_mini_qwen4(tmp, n_experts=32)
@@ -931,7 +996,7 @@ def test_serve_reset(engine: Path, model: Path, prompt1: list, prompt2: list, ex
     return ok
 
 
-def serve_requests(engine, model, lines, tmp, settings=None, draft=None):
+def serve_requests(engine, model, lines, tmp, settings=None, draft=None, *, gpus=1):
     """Send request lines to one --serve process. Returns its INFO line and, for each request,
     the generated tokens, the dumped prompt logits, the reused prompt tokens and any error."""
     dump, log = tmp / "serve.bin", tmp / "serve.err"
@@ -946,6 +1011,8 @@ def serve_requests(engine, model, lines, tmp, settings=None, draft=None):
     env.update(settings or {})
     env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump)
     cmd = [str(engine), "--model", str(model), "--max-context", "512", "--serve"]
+    if gpus != 1:
+        cmd += ["--gpus", str(gpus)]
     if draft:
         cmd += ["--draft", str(draft)]
     rows = []
@@ -2564,6 +2631,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("engine", type=Path, help="path/to/tintero")
     references = parser.add_mutually_exclusive_group()
+    references.add_argument("--two-gpu", action="store_true",
+                            help="compare two CUDA GPUs with one on a generated four-layer MoE")
     references.add_argument("--iq-reference", type=Path,
                             help="run only the IQ tile comparisons against this reference GPU executable")
     references.add_argument("--grouped-verify", action="store_true",
@@ -2615,6 +2684,8 @@ def main():
     engine = args.engine.resolve()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        if args.two_gpu:
+            sys.exit(0 if test_two_gpu(engine, tmp) else 1)
         if args.grouped_verify:
             sys.exit(0 if test_grouped_verify(engine, tmp) else 1)
         if args.k_gemv_verify:
