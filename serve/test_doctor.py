@@ -490,6 +490,69 @@ class DoctorContextAndPromptTests(unittest.TestCase):
             self.assertGreater(actual, 300)
 
 
+class DoctorSafeRuntimeEnvTests(unittest.TestCase):
+    def test_ik2_performance_knobs_are_reported_and_secrets_are_not(self):
+        # Every key below is a real engine knob (docs/SETTINGS.md, presets); doctor
+        # reports must carry them or two runs with different kernels look identical.
+        env = {
+            "IK2_BLACKWELL_NVFP4": "1",
+            "IK2_GROUP_MMA": "3",
+            "IK2_DRAFT_WIDTH": "8",
+            "IK2_DRAFT_ADAPT": "0",
+            "IK2_DFLASH2_QUANT": "q8",
+            "IK2_DFLASH2_SAMPLE": "prob",
+            "IK2_BATCH_GROUP_MOE": "2",
+            "IK2_ATTN_MMA": "3",
+            "IK2_BLOCK": "1",
+            "IK2_FAST_LOAD": "1",
+            # Not allowlisted: must never reach a shared report.
+            "IK2_MODEL_PATH": "/home/someone/models/secret.gguf",
+            "OPENAI_API_KEY": "sk-not-a-real-key",
+            "IK2_KV": "",  # empty values are dropped, not reported as set
+        }
+        out = D.safe_runtime_env(env)
+        self.assertEqual(out, {k: v for k, v in env.items()
+                               if k.startswith("IK2_") and k != "IK2_MODEL_PATH" and v})
+        self.assertTrue(set(out) <= D.SAFE_RUNTIME_ENV_KEYS)
+        self.assertEqual(D.safe_runtime_env(None), {})
+        self.assertEqual(D.safe_runtime_env("not-a-dict"), {})
+
+    def test_qwen4_graph_and_preset_knobs_are_reported(self):
+        # Graph toggles move decode by several percent and three shipped-preset
+        # keys were silently dropped, so stock-vs-coding and DGX reports hid
+        # real differences.
+        env = {
+            "TINTERO_QWEN4_NO_GRAPH": "1",
+            "TINTERO_QWEN4_CACHE_GRAPH": "0",
+            "TINTERO_QWEN4_CACHE_GRAPH_AFTER": "4",
+            "TINTERO_QWEN4_MTP_GRAPH": "0",
+            "TINTERO_QWEN4_VERIFY_GRAPH": "0",
+            "TINTERO_QWEN4_MTP_COND_GRAPH": "0",
+            "TINTERO_QWEN4_DOORBELL": "0",
+            "TINTERO_QWEN4_ZERO_COPY": "1",
+            "TINTERO_QWEN4_PREFIX_BRANCH": "1",
+            "TINTERO_QWEN4_HEAD_PROXY": "1",
+            "TINTERO_QWEN4_HEAD_PROXY_BITS": "4",
+            "TINTERO_QWEN4_HEAD_PROXY_K": "64",
+            "TINTERO_QWEN4_DRAFT_N_SAMPLED": "4",
+            "TINTERO_QWEN4_EXPERT_CACHE_MIB": "8192",
+            "TINTERO_QWEN4_HOST_CACHE_MIB": "16384",
+        }
+        self.assertEqual(D.safe_runtime_env(env), env)
+
+    def test_shipped_preset_env_keys_are_allowlisted(self):
+        # Guard: a preset knob doctor drops makes two different runs look
+        # identical in a shared report (PREFIX_BRANCH/HEAD_PROXY regressed so).
+        missing = {}
+        for preset in sorted((ROOT / "docs").glob("*/*.json")):
+            env = json.loads(preset.read_text(encoding="utf-8")).get("env") or {}
+            dropped = sorted(set(env) - D.SAFE_RUNTIME_ENV_KEYS
+                             - {"TINTERO_QWEN4_DRAFT_VOCAB_FILE"})
+            if dropped:
+                missing[preset.name] = dropped
+        self.assertEqual(missing, {})
+
+
 class DoctorBuildVersionTests(unittest.TestCase):
     def test_version_from_metrics_prefers_the_new_key_and_reads_the_old(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(D, "MAYA_VERSION", None):
