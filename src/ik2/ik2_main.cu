@@ -1898,9 +1898,11 @@ int main(int argc, char** argv) {
     // qwen35 is the same engine without hyper-connections, experts, PLE or sparse attention.
     if (arch && (arch->s == "qwen4exp" || arch->s == "qwen35")) {
 #ifdef TINTERO_QWEN4_CUDA
-        if (!serve_maya || n_gpu != 1 || cache_slots != 1 || batch_width != 1 || !dump.empty())
-            die("native Qwen4 requires a single CUDA stream and does not support layer dumps");
-        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args);
+        if (!serve_maya || cache_slots != 1 || batch_width != 1 || !dump.empty())
+            die("native Qwen4 does not support IK2 serving options or layer dumps");
+        if (n_gpu != 1 && !(n_gpu == 2 && arch->s == "qwen4exp"))
+            die("only Qwen4 MoE supports --gpus 2, other Qwen models require --gpus 1");
+        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args, n_gpu);
 #else
         die("native Qwen4 requires a CUDA build");
 #endif
@@ -4466,6 +4468,38 @@ int main(int argc, char** argv) {
             if (const auto* e = S.get("tokenizer.ggml.eos_token_id")) eos_ids.push_back((int) e->u);
             eos_ids.push_back(199999);   // (Inkling 2's <|endoftext|>)
         }
+        // Extract GGUF tokenizer tables before S.files may be closed so native JSON
+        // grammar decoding can build its vocabulary index lazily on first use.
+        struct Ik2TokMeta {
+            std::string model;
+            std::vector<std::string> tokens;
+            std::vector<int32_t> token_types;
+        } tok_meta;
+        if (!S.files.empty()) {
+            if (const auto* m = S.files[0]->get("tokenizer.ggml.model")) tok_meta.model = m->s;
+            strata::MetaValue entries;
+            if (S.files[0]->get_full("tokenizer.ggml.tokens", entries)) {
+                tok_meta.tokens.reserve(entries.items.size());
+                for (const auto& item : entries.items) tok_meta.tokens.push_back(item.s);
+            }
+            strata::MetaValue types;
+            if (S.files[0]->get_full("tokenizer.ggml.token_type", types)) {
+                tok_meta.token_types.reserve(types.items.size());
+                for (const auto& item : types.items) tok_meta.token_types.push_back(static_cast<int32_t>(item.u));
+            }
+        }
+        std::unique_ptr<tintero::json_grammar::Vocab> grammar_vocab;
+        auto ensure_grammar_vocab = [&]() -> const tintero::json_grammar::Vocab& {
+            if (!grammar_vocab) {
+                if (tok_meta.tokens.empty())
+                    throw tintero::json_grammar::SchemaError("model GGUF is missing tokenizer.ggml.tokens");
+                grammar_vocab = std::make_unique<tintero::json_grammar::Vocab>(
+                    tintero::json_grammar::Vocab::from_gguf(tok_meta.tokens, tok_meta.token_types, tok_meta.model));
+                tok_meta.tokens.clear();
+                tok_meta.token_types.clear();
+            }
+            return *grammar_vocab;
+        };
         std::vector<uint8_t> embd_owned;
         if (g_fast && host_mmap && !g_managed_experts) {
             const size_t embd_bytes = (size_t) c.n_vocab * (c.C / k::block_values(M.embd_type)) * k::block_bytes(M.embd_type);
@@ -4897,7 +4931,8 @@ int main(int argc, char** argv) {
         if (batch_width > 1) {
             serve_sequences(M, batch_width, ctx, chunk, image_token, eos_ids, drafter, draft_head,
                             slot_park_mib, live_lora, lora_command, select_live_lora,
-                            [&](uint64_t id) { return id == 0 || live_loras.count(id); });
+                            [&](uint64_t id) { return id == 0 || live_loras.count(id); },
+                            ensure_grammar_vocab);
             pop_dump();
             return 0;
         }
@@ -5038,7 +5073,7 @@ int main(int argc, char** argv) {
             const bool drafts = drafter && g_fast && g_block;   // (the request loop's spec_on)
             const bool adaptive_suffix = !getenv("IK2_SPEC_SUFFIX") || atoi(getenv("IK2_SPEC_SUFFIX"));   // (SpecCtl::suffix_on)
             const int lookup = suffix_window > 0 || (drafts && adaptive_suffix) ? 1 : 0;
-            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d ablate_per_request=%d slot_park_mib=%zu slot_disk_mib=%zu live_lora=%d dflash=%d mtp=%d lookup=%d%s\n",
+            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d ablate_per_request=%d slot_park_mib=%zu slot_disk_mib=%zu live_lora=%d json_grammar=1 dflash=%d mtp=%d lookup=%d%s\n",
                         kv_format_name(), ctx, n_gpu, cache_slots, has_ablate, has_ablate,
                         slot_park_host ? slot_park_mib : 0, slot_disk_mib, live_lora ? 1 : 0, drafts && dflash ? 1 : 0,
                         drafts && !dflash ? 1 : 0, lookup, g_expert_info.c_str());
@@ -5127,6 +5162,9 @@ int main(int argc, char** argv) {
             std::string ablate_err;
             uint64_t req_lora_gen = 0;
             std::string lora_parse_err;
+            std::string json_schema_hex, grammar_err;
+            bool grammar_in_think = false;
+            int grammar_think_start = -1, grammar_think_end = -1;
             if (serve_maya) {
                 stops = eos_ids;
                 in >> max_new;
@@ -5143,6 +5181,13 @@ int main(int argc, char** argv) {
                     const std::string k = w.substr(0, eq), v = w.substr(eq + 1);
                     if (k == "seed") seed = std::atoll(v.c_str());
                     else if (k == "stop_token") stops.push_back(std::atoi(v.c_str()));
+                    else if (k == "json_schema") json_schema_hex = v;
+                    else if (k == "grammar_in_think") {
+                        if (v == "0") grammar_in_think = false;
+                        else if (v == "1") grammar_in_think = true;
+                        else grammar_err = "grammar_in_think: expected 0 or 1";
+                    } else if (k == "grammar_think_start") grammar_think_start = std::atoi(v.c_str());
+                    else if (k == "grammar_think_end") grammar_think_end = std::atoi(v.c_str());
                     else if (k == "ablate") {
                         if (v == "0") req_ablate = false;
                         else if (v == "1") req_ablate = true;
@@ -5162,6 +5207,29 @@ int main(int argc, char** argv) {
                 stops = parse_ints(stops_s);
             }
             const std::vector<int> ids = parse_ints(ids_s);
+            std::unique_ptr<tintero::json_grammar::GrammarSession> grammar;
+            if (grammar_err.empty() && !json_schema_hex.empty()) {
+                try {
+                    const std::string schema_json = tintero::json_grammar::hex_decode_schema(json_schema_hex);
+                    const auto compiled = tintero::json_grammar::CompiledSchema::compile(schema_json, false);
+                    const auto& gvocab = ensure_grammar_vocab();
+                    tintero::json_grammar::ThinkConfig tc;
+                    tc.think_start_id = grammar_think_start >= 0 ? grammar_think_start : gvocab.find_token_id("<think>");
+                    tc.think_end_id = grammar_think_end >= 0 ? grammar_think_end : gvocab.find_token_id("</think>");
+                    if (grammar_in_think) tc.mode = tintero::json_grammar::ThinkMode::InThink;
+                    else if (grammar_think_start >= 0 || grammar_think_end >= 0)
+                        tc.mode = tintero::json_grammar::ThinkMode::Optional;
+                    else tc.mode = tintero::json_grammar::ThinkMode::Disabled;
+                    grammar = std::make_unique<tintero::json_grammar::GrammarSession>(compiled, gvocab, stops, tc);
+                } catch (const std::exception& e) {
+                    grammar_err = e.what();
+                }
+            }
+            if (!grammar_err.empty()) {
+                std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0\n", grammar_err.c_str(), ids.size());
+                std::fflush(stdout);
+                continue;
+            }
             if (!ablate_err.empty()) {
                 std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0\n", ablate_err.c_str(), ids.size());
                 std::fflush(stdout);
@@ -5472,12 +5540,35 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < g_cand.n; ++i) candidates[i] = {g_cand.val[i], g_cand.idx[i]};
                 return pick_weighted(candidates, sc, rng);
             };
+            const uint64_t grammar_seed = seed >= 0 ? static_cast<uint64_t>(seed) : 0x54494e5445524fULL;
+            auto lazy_constrain = [&](int proposed, const std::vector<float>& cpu_logits, bool was_argmax,
+                                      uint64_t pos_idx) -> int {
+                if (!grammar) return proposed;
+                std::vector<float> lazy_buf;
+                return tintero::json_grammar::lazy_check_and_redraw(
+                    *grammar, proposed, grammar_seed, pos_idx,
+                    [&]() -> const float* {
+                        if (cpu_logits.size() >= (size_t) c.n_vocab) return cpu_logits.data();
+                        download_last_logits_row(M, 0, 1, was_argmax, lazy_buf);
+                        return lazy_buf.data();
+                    },
+                    [&](const float* masked, int vocab_size, std::mt19937_64& redraw_rng) -> int {
+                        auto all_cands = logit_candidates(masked, vocab_size, sc, penalties);
+                        std::vector<std::pair<float, int>> valid;
+                        valid.reserve(all_cands.size());
+                        for (const auto& entry : all_cands) {
+                            if (std::isfinite(entry.first)) valid.push_back(entry);
+                        }
+                        if (valid.empty()) return proposed;
+                        return pick_weighted(valid, sc, redraw_rng);
+                    });
+            };
             // Penalties can move a token into the candidate set, so apply them to the full vocabulary.
             const bool use_cand = !sc.penalizes() && !(getenv("IK2_CAND") && !std::atoi(getenv("IK2_CAND")));
             bool cand = false;
             const char* reason = "length";
             int n_out = 0;
-            int greedy_tok = greedy && !last.empty() ? pick(last.data()) : -1;
+            int greedy_tok = greedy && !last.empty() ? lazy_constrain(pick(last.data()), last, false, 0) : -1;
             int pending_sample = -1;
             RowSampler suffix_sample;
             if (!device_greedy) suffix_sample = [&](const float* logits, int input) {
@@ -5507,11 +5598,15 @@ int main(int argc, char** argv) {
                     reason = "cancelled";
                     break;
                 }
-                const int tok = greedy              ? greedy_tok
-                                : pending_sample >= 0 ? pending_sample
-                                : cand                ? pick_cand()
-                                                      : pick(last.data());
+                const int raw_tok = greedy              ? greedy_tok
+                                    : pending_sample >= 0 ? pending_sample
+                                    : cand                ? pick_cand()
+                                                          : pick(last.data());
+                const int tok = (greedy || pending_sample >= 0)
+                                    ? raw_tok
+                                    : lazy_constrain(raw_tok, last, false, static_cast<uint64_t>(n_out));
                 pending_sample = -1;
+                if (grammar) grammar->accept_token(tok);
                 ++n_out;
                 if (spec_metrics_on) pending_metrics.emit();
                 std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", tok);
@@ -5521,16 +5616,18 @@ int main(int argc, char** argv) {
                     break;
                 }
                 if (i + 1 == max_new) break;
+                const GrammarHook ghook{grammar.get(), grammar_seed, static_cast<uint64_t>(n_out), &sc, &penalties};
                 if (suffix_window && i >= suffix_at) {
                     ensure_kv_slabs(M, (int)hist.size() + suffix_window + 1);
                     std::vector<int> next;
                     tintero::SpecWindow window;
                     const int n =
                         verify_suffix(M, hist, tok, max_new - i - 1, stops, next, t_exp, suffix_stats, suffix_sample,
-                                      spec_metrics_on ? &window : nullptr);
+                                      spec_metrics_on ? &window : nullptr, grammar ? &ghook : nullptr);
                     if (n) {
                         hist.push_back(tok);
                         for (int j = 0; j < n - 1; ++j) {
+                            if (grammar) grammar->accept_token(next[j]);
                             std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
                             hist.push_back(next[j]);
                         }
@@ -5559,9 +5656,10 @@ int main(int argc, char** argv) {
                     std::vector<int> next;
                     SpecStepMetrics metrics;
                     spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next, penalties, &sctl, &hist, room,
-                              spec_metrics_on ? &metrics : nullptr);
+                              spec_metrics_on ? &metrics : nullptr, grammar ? &ghook : nullptr);
                     hist.push_back(tok);
                     for (size_t j = 0; j + 1 < next.size(); ++j) {
+                        if (grammar) grammar->accept_token(next[j]);
                         std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
                         hist.push_back(next[j]);
                     }
@@ -5587,7 +5685,7 @@ int main(int argc, char** argv) {
                     std::vector<float> lo;
                     std::vector<int> ag;
                     forward(M, &tok, 1, (int) hist.size(), false, OutMode::kArgmax, std::string(), lo, &ag, t_exp, true);
-                    greedy_tok = ag[0];
+                    greedy_tok = lazy_constrain(ag[0], lo, true, static_cast<uint64_t>(n_out));
                     last.clear();
                 } else {
                     std::vector<float> lo;
@@ -5595,7 +5693,7 @@ int main(int argc, char** argv) {
                             std::string(), lo, nullptr, t_exp, true);
                     cand = use_cand && g_cand.n >= 0;
                     last = std::move(lo);
-                    if (greedy) greedy_tok = pick(last.data());
+                    if (greedy) greedy_tok = lazy_constrain(pick(last.data()), last, false, static_cast<uint64_t>(n_out));
                 }
                 if (spec_on) {   // (the drafter's context for the token: its taps, row 0)
                     ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, 1, (int) hist.size());

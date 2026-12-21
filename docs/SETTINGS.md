@@ -353,6 +353,35 @@ against the last saved boundary. Inkling restores the entire original prompt.
 python3 tools/prefix_disk_bench.py --restart --engine build/tintero --model /path/to/model.gguf --directory /path/to/ssd --depth 32768 --context 36864
 ```
 
+## Qwen4 on two CUDA GPUs (experimental)
+
+Use `"gpu": [0, 1]` in a single-sequence Qwen4 MoE configuration or pass `--gpus 2` to the native engine.
+The first visible GPU holds attention, KV and recurrent state, the router, shared experts and output.
+The second holds all routed experts of selected layers. At startup the loader measures free VRAM on
+GPU 1 after allocating scratch, leaves the configured VRAM reserve and places larger expert layers first.
+The remaining layers use the usual GPU 0 memory plan. Placement stays fixed for the life of the engine.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 ./build/tintero --model "$QWEN_GGUF" --gpus 2 --ctx 2048 --tokens 1,5,17,42,99,3 --gen 32
+```
+
+- `TINTERO_QWEN4_GPU1_MIB` caps the space for expert weights on GPU 1. Leave it unset for automatic
+  sizing. If a whole layer cannot fit, startup fails. On unequal cards try both orders.
+- `TINTERO_QWEN4_GPU1_HOST=1` forces transfers through pinned host memory. This is also the fallback
+  when either direction lacks peer access. Otherwise the engine uses `cudaMemcpyPeerAsync`.
+- `TINTERO_QWEN4_GPU1_TILE` overrides the token tile size sent to GPU 1 per pipelined batch
+  (default `512`, capped at `1024`). Prefill chunks at or above the MMA threshold run grouped
+  tensor-core MoE kernels on GPU 1 with double-buffered transfer/compute overlap.
+- Use a single text sequence without a draft model, LoRA, slot parking or CPU reference mode.
+  The two-GPU path disables embedded MTP, CUDA graphs and persistent prefix storage.
+  Qwen3.5 dense and HIP still require a single GPU.
+
+For a small synthetic check, run `python3 tools/qwen4_gpu_parity.py build/tintero --two-gpu` with
+NumPy and two visible CUDA devices. It compares greedy tokens and prompt logits with a one-GPU
+control for partial placement, full placement and pinned host transfers. The engine logs the layers on
+GPU 1 and prints the number of prompt and decode rows sent there on normal shutdown. Check throughput
+separately. GPU 1 uses row projections during prefill and each remote layer adds a round trip.
+
 ## Qwen4 concurrent batching
 
 By default the native Qwen4 engine serves one active request at a time. Set `TINTERO_QWEN4_BATCH` to serve multiple concurrent conversations on one GPU; admission is independent of the 16-token speculative verification window and scales down automatically when VRAM is tight.
