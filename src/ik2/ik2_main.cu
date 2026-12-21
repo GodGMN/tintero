@@ -28,6 +28,7 @@
 #include "ik2_memory_plan.hpp"
 #include "ik2_slot_rows.hpp"
 #include "../persistent_prefix.hpp"
+#include <array>
 #include <cerrno>
 #include <list>
 #ifdef TINTERO_QWEN4_CUDA
@@ -3480,9 +3481,6 @@ int main(int argc, char** argv) {
                 device_allocated += free_before - std::min(free_before, free_after);
             }
             draft_mask = ik2::draft::dflash2_mask(drafter);
-#ifdef STRATA_USE_HIP
-            if (batch_draft && !draft_mask) die("batched HIP drafting requires DFlash2");
-#endif
             if (draft_mask && (g_final_tap != 3 || c.n_vocab != 200058))
                 die("DFlash2 requires the Inkling-2-Mini target");
             if (!draft_head && M.out_w.q8 && !draft_mask) {

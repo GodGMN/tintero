@@ -43,7 +43,7 @@ __global__ void draft_attn_online_part_kernel(const float* __restrict__ q, const
                                               int k_hi_arg, int window, const float* __restrict__ kb,
                                               const float* __restrict__ vb, int nq, int H, int Hkv, float scale,
                                               float* __restrict__ part_o, float2* __restrict__ part_ml, int cap, const int* slots = nullptr) {
-    if constexpr (row_window) {
+    if (slots || row_window) {
         const int i = blockIdx.z;
         const size_t cache = slots ? size_t(slots[i]) * cap * Hkv * 128 : 0;
         kc += cache;
@@ -159,7 +159,7 @@ __global__ void silu_mul_bf16_kernel(const float* gu, int T, int F, uint16_t* ou
 }
 
 __global__ void rnn_inputs_kernel(const float* state, const uint16_t* emb, const int* prev, const float* hidden,
-                                  const float* f, int R, int C, uint16_t* out) {
+                                  const float* f, int R, int C, uint16_t* out, const int* slot) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int W = 2 * R + 2 * C;
     if (i >= W) return;
@@ -167,7 +167,7 @@ __global__ void rnn_inputs_kernel(const float* state, const uint16_t* emb, const
     if (i < R) v = state[i];
     else if (i < 2 * R) v = bf2f(emb[(size_t) (*prev) * R + (i - R)]);
     else if (i < 2 * R + C) v = hidden[i - 2 * R];
-    else v = f[i - 2 * R - C];
+    else v = f[(slot ? *slot * C : 0) + i - 2 * R - C];
     out[i] = f2bf_rn(v);
 }
 
@@ -237,8 +237,8 @@ void draft_attn_f16(const float* q, const uint16_t* kc, const uint16_t* vc, int 
 }
 void draft_attn_graph(const float* q, const float* kc, const float* vc, const int* d_P, int window, const float* kb,
                       const float* vb, int nq, int H, int Hkv, float scale, int S, float* scratch, float* out,
-                      cudaStream_t s, int cap) {
-    draft_attn_online_impl<float>(q, kc, vc, d_P, 0, 0, window, kb, vb, nq, H, Hkv, scale, S, scratch, out, s, cap);
+                      cudaStream_t s, int cap, int active, const int* slots) {
+    draft_attn_online_impl<float>(q, kc, vc, d_P, 0, 0, window, kb, vb, nq, H, Hkv, scale, S, scratch, out, s, cap, active, slots);
 }
 void dflash2_attn(const float* q, const float* kc, const float* vc, const int* d_P, int window, const float* kb,
                       const float* vb, int nq, int H, int Hkv, float scale, int S, float* scratch, float* out,
@@ -247,16 +247,16 @@ void dflash2_attn(const float* q, const float* kc, const float* vc, const int* d
 }
 void draft_attn_f16_graph(const float* q, const uint16_t* kc, const uint16_t* vc, const int* d_P, int window,
                           const float* kb, const float* vb, int nq, int H, int Hkv, float scale, int S, float* scratch,
-                          float* out, cudaStream_t s, int cap) {
-    draft_attn_online_impl<uint16_t>(q, kc, vc, d_P, 0, 0, window, kb, vb, nq, H, Hkv, scale, S, scratch, out, s, cap);
+                          float* out, cudaStream_t s, int cap, int active, const int* slots) {
+    draft_attn_online_impl<uint16_t>(q, kc, vc, d_P, 0, 0, window, kb, vb, nq, H, Hkv, scale, S, scratch, out, s, cap, active, slots);
 }
 void silu_mul_bf16(const float* gu, int T, int F, uint16_t* out, cudaStream_t s) {
     silu_mul_bf16_kernel<<<grid((size_t) T * F), kBlk, 0, s>>>(gu, T, F, out);
     check("silu_mul_bf16");
 }
 void rnn_inputs(const float* state, const uint16_t* emb, const int* prev, const float* hidden, const float* f, int R,
-                int C, uint16_t* out, cudaStream_t s) {
-    rnn_inputs_kernel<<<grid((size_t) 2 * R + 2 * C), kBlk, 0, s>>>(state, emb, prev, hidden, f, R, C, out);
+                int C, uint16_t* out, cudaStream_t s, const int* slot) {
+    rnn_inputs_kernel<<<grid((size_t) 2 * R + 2 * C), kBlk, 0, s>>>(state, emb, prev, hidden, f, R, C, out, slot);
     check("rnn_inputs");
 }
 void rnn_gates(const float* proj, const float* bias, int R, float* state, float* latent, cudaStream_t s) {

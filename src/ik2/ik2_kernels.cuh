@@ -506,18 +506,18 @@ void draft_attn_f16(const float* q, const uint16_t* kc, const uint16_t* vc, int 
 /// Graph-capturable online-softmax draft attention (reads P from device pointer d_P, fixed split count S).
 void draft_attn_graph(const float* q, const float* kc, const float* vc, const int* d_P, int window, const float* kb,
                       const float* vb, int nq, int H, int Hkv, float scale, int S, float* scratch, float* out,
-                      cudaStream_t s, int cap);
+                      cudaStream_t s, int cap, int active = 1, const int* slots = nullptr);
 void dflash2_attn(const float* q, const float* kc, const float* vc, const int* d_P, int window, const float* kb,
                       const float* vb, int nq, int H, int Hkv, float scale, int S, float* scratch, float* out,
                       cudaStream_t s, int cap, int active = 1, const int* slots = nullptr);
 void draft_attn_f16_graph(const float* q, const uint16_t* kc, const uint16_t* vc, const int* d_P, int window,
                           const float* kb, const float* vb, int nq, int H, int Hkv, float scale, int S, float* scratch,
-                          float* out, cudaStream_t s, int cap);
+                          float* out, cudaStream_t s, int cap, int active = 1, const int* slots = nullptr);
 /// out [T][F] BF16 = silu(gu[t][f]) * gu[t][F + f] (gu [T][2 F] F32: gate's then up's).
 void silu_mul_bf16(const float* gu, int T, int F, uint16_t* out, cudaStream_t s);
 /// The Markov head's input [state (R); emb[prev] (R, BF16 table); hidden (C); f (C)] as BF16 into out [2 R + 2 C].
 void rnn_inputs(const float* state, const uint16_t* emb, const int* prev, const float* hidden, const float* f, int R,
-                int C, uint16_t* out, cudaStream_t s);
+                int C, uint16_t* out, cudaStream_t s, const int* slot = nullptr);
 /// The GRU-like step over proj [3 R] (+ bias [3 R]): gate = sigmoid, cand = tanh, out = tanh; state = gate state +
 /// (1 - gate) cand (in place), latent = out.
 void rnn_gates(const float* proj, const float* bias, int R, float* state, float* latent, cudaStream_t s);

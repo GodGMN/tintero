@@ -53,6 +53,29 @@ int main() {
     b.took_plain(.001);
     check(b.c_plain != a.c_plain, "legacy timing feedback disabled");
 
+    // A single elapsed sample covers every active slot, including mixed
+    // outcomes. Captures may update acceptance, never the steady-state cost.
+    SpecCtl shared;
+    shared.deterministic = false;
+    shared.wmax = 7;
+    shared.probe = 2;
+    shared.decay = 0.85;
+    const double initial_plain = shared.c_plain;
+    shared.took_batch(4, 5, 2, .035, true);
+    check(shared.S == 4 * shared.decay + 5 && shared.F == shared.decay + 2, "wrong batch evidence");
+    check(shared.round_ == 0, "capture changed speculative cost");
+    shared.took_batch(4, 0, 4, .035, false);
+    check(shared.round_ == 1, "shared time counted once per slot");
+    check(shared.choose(7) == 1, "poor batch should fall back to plain");
+    shared.took_batch(1, 0, 0, .03, true);
+    check(shared.c_plain == initial_plain && shared.choose(7) == 1, "plain capture changed cost or probe");
+    shared.took_batch(1, 0, 0, .012, false);
+    check(shared.c_plain != initial_plain && shared.choose(3) == 3, "probe should respect context room");
+    for (int i = 0; i < 10; ++i) shared.took_batch(4, 12, 0, .010, false);
+    check(shared.choose(7) > 1 && shared.plain_run == 0, "batch failed to recover");
+    shared.adapt = false;
+    check(shared.choose(16) == 7 && shared.choose(1) == 1, "fixed batch exceeded budget");
+
     // Verify 16-token window policy support and monotonic cost priors.
     static_assert(ik2::engine::kBlockMax == 16);
     for (int t = 2; t <= ik2::engine::kBlockMax; ++t)

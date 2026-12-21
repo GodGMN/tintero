@@ -342,7 +342,7 @@ static void projection_test() {
 
 #endif
 
-static void proposals_test(const char* checkpoint) {
+static void proposals_test(const char* checkpoint, bool mtp) {
     using namespace ik2::draft;
     constexpr int slots = 8, C = df::width, ld = slots * kDFlash2BlockMax;
     cudaStream_t stream;
@@ -350,20 +350,28 @@ static void proposals_test(const char* checkpoint) {
     gpu(cudaStreamCreate(&stream));
     check(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS, "create BLAS handle");
     check(cublasSetStream(blas, stream) == CUBLAS_STATUS_SUCCESS, "set BLAS stream");
-    auto* batch = load(checkpoint, C, 32, blas, stream, slots);
-    auto* reference = load(checkpoint, C, 32, blas, stream);
+    const int context = mtp ? 2048 : 32;
+    const int vocab = mtp ? 4096 : df::vocab;
+    auto* batch = load(checkpoint, C, context, blas, stream, slots);
+    auto* reference = load(checkpoint, C, context, blas, stream);
+    check(is_dflash2(batch) == !mtp, "wrong draft checkpoint type");
     std::mt19937 rng(217);
-    std::vector<int8_t> q(size_t(df::vocab) * C);
+    std::vector<int8_t> q(size_t(vocab) * C);
     for (auto& x : q) x = int(rng() % 255) - 127;
     auto* head = upload(q);
     auto* scales = upload(std::vector<uint16_t>(q.size() / 32, 0x2000));
     std::vector<float> data(4 * ld * C);
     for (auto& x : data) x = (int(rng() % 8192) - 4096) / 1024.f;
     auto* taps = upload(data);
+    uint16_t* folded_head = nullptr;
+    if (mtp) {
+        gpu(cudaMalloc(&folded_head, q.size() * sizeof(uint16_t)));
+        ik2::k::decode_q8p_f16(head, scales, q.size(), folded_head, stream);
+    }
     for (auto* d : {batch, reference}) {
-        check(dflash2_mask(d) != nullptr, "expected a DFlash2 checkpoint");
-        check(max_block(d) == kDFlash2BlockMax, "expected DFlash2 max block 16");
-        gpu(cudaMemcpy(dflash2_mask(d), data.data(), C * sizeof(float), cudaMemcpyHostToDevice));
+        check(max_block(d) == (mtp ? kDSparkBlock : kDFlash2BlockMax), "wrong proposal width");
+        if (mtp) fold(d, folded_head, vocab);
+        else gpu(cudaMemcpy(dflash2_mask(d), data.data(), C * sizeof(float), cudaMemcpyHostToDevice));
         set_head_q8(d, head, scales);
     }
     struct Step {
@@ -378,7 +386,7 @@ static void proposals_test(const char* checkpoint) {
     for (int n = 0; n < int(steps.size()); ++n) {
         auto& step = steps[n];
         const int active = (n == 5 || n == 8) ? slots : (2 + n % 7);
-        step.window = windows[n];
+        step.window = std::min(windows[n], max_block(batch));
         std::rotate(order.begin(), order.begin() + 1, order.end());
         step.ids.assign(order.begin(), order.begin() + active);
         for (int i = 0; i < active; ++i) {
@@ -387,7 +395,7 @@ static void proposals_test(const char* checkpoint) {
             if (n == 8 && i == 0) lengths[slot] = 0;
             step.writes.push_back({slot, i * kDFlash2BlockMax, count, lengths[slot]});
             step.positions.push_back(lengths[slot] += count);
-            step.anchors.push_back(rng() % df::vocab);
+            step.anchors.push_back(rng() % vocab);
         }
         step.expected.resize(active * step.window);
     }
@@ -399,10 +407,11 @@ static void proposals_test(const char* checkpoint) {
                 const auto& w = step.writes[i];
                 if (w.slot != slot) continue;
                 write_context(reference, taps, ld, w.first, w.count, w.position);
+                set_f_rnn(reference, taps, ld, w.first + w.count - 1);
                 int* out = step.expected.data() + i * step.window;
                 out[0] = step.anchors[i];
                 propose(reference, out[0], taps + (n + i + 1) * C, step.positions[i], nullptr,
-                        df::vocab, df::vocab, out + 1, step.window - 1);
+                        vocab, vocab, out + 1, step.window - 1);
             }
         }
     }
@@ -417,7 +426,7 @@ static void proposals_test(const char* checkpoint) {
                             cudaMemcpyDeviceToDevice, stream));
         commit_windows(batch, taps, ld, step.writes);
         propose_batch(batch, active, step.ids.data(), step.positions.data(), embeddings, nullptr,
-                      df::vocab, df::vocab, step.window, actual.data());
+                      vocab, vocab, step.window, actual.data());
         for (int j = 0; j < int(actual.size()); ++j) {
             if (actual[j] == step.expected[j]) continue;
             const int i = j / step.window;
@@ -425,6 +434,10 @@ static void proposals_test(const char* checkpoint) {
                          n, step.ids[i], step.positions[i], j % step.window, actual[j], step.expected[j]);
             check(false, "batched draft IDs differ from independent proposals");
         }
+    }
+    if (mtp) {
+        std::puts("Batched MTP proposals matched independent slots across unequal commits and slot reuse");
+        return;
     }
     auto* long_ctx = load(checkpoint, C, 4096, blas, stream);
     gpu(cudaMemcpy(dflash2_mask(long_ctx), data.data(), C*sizeof(float), cudaMemcpyHostToDevice));
@@ -465,8 +478,8 @@ int main(int argc, char** argv) {
         if (ik2::k::cuda_kernel_arch() < 80) return 77;
         projection_test();
 #endif
-        if (argc == 3 && std::strcmp(argv[1], "--checkpoint") == 0) {
-            proposals_test(argv[2]);
+        if (argc == 3 && (!std::strcmp(argv[1], "--checkpoint") || !std::strcmp(argv[1], "--mtp"))) {
+            proposals_test(argv[2], !std::strcmp(argv[1], "--mtp"));
             return 0;
         }
         quantized_projection_test<8>();
