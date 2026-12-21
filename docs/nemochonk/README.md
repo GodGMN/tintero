@@ -1,8 +1,8 @@
-# NemoChonk Nano on CUDA
+# NemoChonk Nano
 
 [L4 checks and benchmark results](RESULTS.md)
 
-Experimental text support for Mistral 5 Nano 95B-A7B. Build from this checkout. Both presets load the tokenizer from the GGUF and use the same Mistral v15 conversation format, including tool calls on IQ2_XXS. The presets select low reasoning effort, greedy decoding, 512-token prefill chunks and a 4,096-token context.
+Experimental text support for Mistral 5 Nano 95B-A7B. Build from this checkout. The presets load the tokenizer from the GGUF and use the same Mistral v15 conversation format, including tool calls on IQ2_XXS. They select low reasoning effort, greedy decoding, 512-token prefill chunks and a 4,096-token context.
 
 | Preset | GGUF | Bytes | SHA-256 |
 | --- | --- | ---: | --- |
@@ -10,6 +10,8 @@ Experimental text support for Mistral 5 Nano 95B-A7B. Build from this checkout. 
 | [IQ2_XXS](iq2-xxs.json) | [AtomicChat, IQ2_XXS](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/resolve/bba6846a4e3ac82f21905d03d70607fab2810fda/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf) | 28,946,523,744 | `732e39afe86a93aadc70bb652716581f37943d619f45cb8ce36b851aeb47bd2d` |
 
 Start with DMix. IQ2_XXS saves about 1.63 GiB on disk and reduces the size of the routed experts when other applications need RAM. Put one GGUF in `models/` or supply its path with `--model`.
+
+## NVIDIA CUDA
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_CUDA=ON -DTINTERO_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=native
@@ -19,6 +21,48 @@ python3 serve/server.py --engine tintero --config docs/nemochonk/dmix.json --mod
 ```
 
 With the server running, use `python3 tools/nemochonk/smoke.py` to check chat, tool calls and results, streamed output, Responses, Messages and a complete Python answer. It checks generated text without executing it.
+
+## AMD RDNA (HIP)
+
+The HIP port is experimental and awaits validation on a physical Radeon. Use Linux with the ROCm development toolkit (including hipBLAS, hipCUB and rocPRIM), CMake 3.24+, Ninja and a C++20 compiler. Run from the repository root with an idle GPU. Set `ROCM` if the installation is outside `/opt/rocm`.
+
+### Check the GPU without downloading weights
+
+The script detects the architecture with `amdgpu-arch`. If multiple architectures appear, select one GPU with `HIP_VISIBLE_DEVICES` and pass its architecture as the first argument to both commands, for example `gfx1100` for the RX 7900 XTX or `gfx1201` for the Radeon AI PRO R9700.
+
+```bash
+tools/nemochonk/check_hip.sh
+```
+
+This builds the host cache test and `nemochonk_cuda_test` in `build-hip/`. Despite its name, the latter runs HIP projections, routing, recurrence and sparse attention on this build. A skipped device test (exit 77) stops the script. Only proceed after both tests pass.
+
+### Check inference
+
+Download one [GGUF from the table above](#nemochonk-nano) to a local SSD. The script uses the [HIP preset](dmix-hip.json) with the supplied model path for either quantization. It prints the SHA-256 for comparison with the table.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r docker/requirements.txt
+tools/nemochonk/check_hip.sh /path/to/model.gguf
+```
+
+The script repeats the hardware checks, builds the engine, tests the embedded tokenizer and starts a private server on a free loopback port. It runs the eight API checks in [smoke.py](../../tools/nemochonk/smoke.py) and stops its server on exit. Look for `NemoChonk HIP inference passed.` Report the commit, GPU, HIP version, GGUF, command and first failure or final success line. The script prints the server log path. Review logs for local paths before sharing.
+
+### Optional numerical comparison
+
+To compare logits with llama.cpp, build the native helper with the HIP compiler and the shim in place of `nvcc`:
+
+```sh
+export ROCM="${ROCM:-/opt/rocm}"
+arch=gfx1100  # replace with your GPU target
+"$ROCM/llvm/bin/clang++" -x hip --offload-arch="$arch" -O3 -std=c++20 -DSTRATA_USE_HIP=1 \
+  -Iinclude/strata/hip_compat -include include/strata/hip_compat/cuda_runtime.h \
+  tools/nemochonk/logits.cpp src/nemochonk/engine.cu src/nemochonk/model.cpp \
+  -L"$ROCM/lib" -lamdhip64 -o build-hip/nemo-logits
+```
+
+`tools/nemochonk/limit.py` only works with CUDA.
 
 ## Memory and features
 

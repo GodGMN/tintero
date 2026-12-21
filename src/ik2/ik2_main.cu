@@ -1888,11 +1888,11 @@ int main(int argc, char** argv) {
 #ifdef TINTERO_NEMOCHONK_CUDA
         if (!serve_maya || n_gpu != 1 || cache_slots != 1 || batch_width != 1 || !dump.empty() ||
             !draft_path.empty() || !lora_args.empty())
-            die("NemoChonk requires one CUDA stream and a text model without draft or LoRA");
+            die("NemoChonk requires one GPU stream and a text model without draft or LoRA");
         return nemo::run(model, toks, gen, explicit_ctx ? ctx : 4096, serve, eos_ids,
                          {vram_limit, cache_limit, ram_limit, explicit_chunk ? std::min(chunk, 512) : 128});
 #else
-        die("native NemoChonk requires a CUDA build");
+        die("native NemoChonk requires a CUDA or HIP build");
 #endif
     }
     // qwen35 is the same engine without hyper-connections, experts, PLE or sparse attention.
