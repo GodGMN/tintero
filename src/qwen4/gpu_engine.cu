@@ -663,13 +663,14 @@ __device__ __forceinline__ uint32_t iq_signs8_dev(uint32_t s7) {
     return s7 | (static_cast<uint32_t>(__popc(s7) & 1) << 7);
 }
 
-__device__ __forceinline__ int q3k_scale_at(const uint8_t* scales, int is) {
-    if (is < 4) return (scales[is] & 15) | ((scales[8 + is] & 3) << 4);
-    if (is < 8) return (scales[is] & 15) | (((scales[8 + is - 4] >> 2) & 3) << 4);
-    if (is < 12) return (scales[is - 8] >> 4) | (((scales[8 + is - 8] >> 4) & 3) << 4);
-    return (scales[is - 8] >> 4) | (((scales[8 + is - 12] >> 6) & 3) << 4);
+// Branch-free 6-bit Q3_K scale decode (0..63): avoids warp divergence on CUDA and RDNA2/3/4.
+__host__ __device__ __forceinline__ int q3k_scale_at(const uint8_t* __restrict__ scales, int is) {
+    const int lo = (scales[is & 7] >> (4 * (is >> 3))) & 0xF;
+    const int hi = (scales[8 + (is & 3)] >> (2 * (is >> 2))) & 3;
+    return lo | (hi << 4);
 }
 
+using tintero::q4k::i32_to_f32_fast_dp4a;
 using tintero::q4k::load_half_u8;
 
 __device__ __forceinline__ float load_bf16_u8(const uint8_t* p) {
@@ -1620,7 +1621,7 @@ __device__ __forceinline__ void dot_q8_0_q8_1_rows(const uint8_t* __restrict__ r
             int acc = __dp4a(w0, xv.x, 0);
             acc = __dp4a(w1, xv.y, acc);
             const float dx = __low2float(xds_base[size_t(t) * nb + b]);
-            sum[t] = fmaf(dw * dx, static_cast<float>(acc), sum[t]);
+            sum[t] = fmaf(dw * dx, i32_to_f32_fast_dp4a(acc), sum[t]);
         }
     }
     #pragma unroll
@@ -1711,7 +1712,7 @@ __global__ void gemv_q8_0_q8_1_u4_smem_rows_kernel(const uint8_t* __restrict__ w
                 for (int t = 0; t < NT; ++t) {
                     int acc = __dp4a(w0, xv[t].x, 0);
                     acc = __dp4a(w1, xv[t].y, acc);
-                    sum[r][t] = fmaf(dw * dx[t], static_cast<float>(acc), sum[r][t]);
+                    sum[r][t] = fmaf(dw * dx[t], i32_to_f32_fast_dp4a(acc), sum[r][t]);
                 }
             }
         }
@@ -1771,10 +1772,10 @@ __global__ void shexp_fused_gate_up_swiglu_q8_multi_kernel(const uint8_t* __rest
             const float dx = __low2float(xds[size_t(t) * nb + b]);
             int gacc = __dp4a(gw0, xv.x, 0);
             gacc = __dp4a(gw1, xv.y, gacc);
-            g_sum[t] = fmaf(gd * dx, static_cast<float>(gacc), g_sum[t]);
+            g_sum[t] = fmaf(gd * dx, i32_to_f32_fast_dp4a(gacc), g_sum[t]);
             int uacc = __dp4a(uw0, xv.x, 0);
             uacc = __dp4a(uw1, xv.y, uacc);
-            u_sum[t] = fmaf(ud * dx, static_cast<float>(uacc), u_sum[t]);
+            u_sum[t] = fmaf(ud * dx, i32_to_f32_fast_dp4a(uacc), u_sum[t]);
         }
     }
     __shared__ float sm_g[4][NT];
@@ -1901,13 +1902,13 @@ __device__ __forceinline__ void dot_q4k_q8_1_gate_up_rows(const uint8_t* __restr
 
             const int gdl = __dp4a(gql, xl, 0);
             const int gdh = __dp4a(gqh, xh, 0);
-            g_sum[t] = fmaf(gds_lo * dsx_lo.x, static_cast<float>(gdl), g_sum[t]);
-            g_sum[t] = fmaf(gds_hi * dsx_hi.x, static_cast<float>(gdh), g_sum[t]);
+            g_sum[t] = fmaf(gds_lo * dsx_lo.x, i32_to_f32_fast_dp4a(gdl), g_sum[t]);
+            g_sum[t] = fmaf(gds_hi * dsx_hi.x, i32_to_f32_fast_dp4a(gdh), g_sum[t]);
 
             const int udl = __dp4a(uql, xl, 0);
             const int udh = __dp4a(uqh, xh, 0);
-            u_sum[t] = fmaf(uds_lo * dsx_lo.x, static_cast<float>(udl), u_sum[t]);
-            u_sum[t] = fmaf(uds_hi * dsx_hi.x, static_cast<float>(udh), u_sum[t]);
+            u_sum[t] = fmaf(uds_lo * dsx_lo.x, i32_to_f32_fast_dp4a(udl), u_sum[t]);
+            u_sum[t] = fmaf(uds_hi * dsx_hi.x, i32_to_f32_fast_dp4a(udh), u_sum[t]);
 
             if (first_in_sub) {
                 g_sum[t] = fmaf(gdm_lo, dsx_lo.y, g_sum[t]);
@@ -2002,8 +2003,8 @@ __device__ __forceinline__ void dot_q5k_q8_1_rows(const uint8_t* __restrict__ ro
                 dsx_lo = __half22float2(xds_t[sb_lo]);
                 dsx_hi = __half22float2(xds_t[sb_hi]);
             }
-            sum[t] = fmaf(ds_lo * dsx_lo.x, static_cast<float>(dl), sum[t]);
-            sum[t] = fmaf(ds_hi * dsx_hi.x, static_cast<float>(dh), sum[t]);
+            sum[t] = fmaf(ds_lo * dsx_lo.x, i32_to_f32_fast_dp4a(dl), sum[t]);
+            sum[t] = fmaf(ds_hi * dsx_hi.x, i32_to_f32_fast_dp4a(dh), sum[t]);
             if (first_in_sub) {
                 sum[t] = fmaf(dm_lo, dsx_lo.y, sum[t]);
                 sum[t] = fmaf(dm_hi, dsx_hi.y, sum[t]);
@@ -2078,8 +2079,8 @@ __device__ __forceinline__ void dot_q6k_q8_1_rows(const uint8_t* __restrict__ ro
                 dx1 = __low2float(xds_t[sb1]);
                 dx2 = __low2float(xds_t[sb2]);
             }
-            sum[t] = fmaf(ds1 * dx1, static_cast<float>(__dp4a(q1, x1, 0)), sum[t]);
-            sum[t] = fmaf(ds2 * dx2, static_cast<float>(__dp4a(q2, x2, 0)), sum[t]);
+            sum[t] = fmaf(ds1 * dx1, i32_to_f32_fast_dp4a(__dp4a(q1, x1, 0)), sum[t]);
+            sum[t] = fmaf(ds2 * dx2, i32_to_f32_fast_dp4a(__dp4a(q2, x2, 0)), sum[t]);
         }
     }
     #pragma unroll
@@ -14750,7 +14751,10 @@ struct GpuModel::Impl {
             d_slab_updates.alloc(size_t(kMaxSlabUpdates) * sizeof(SlabUpdate));
         }
 
-        verify_snap_slots = has_dflash ? df_max_n : mtp_snap_slots;
+        verify_snap_slots = has_dflash
+            ? std::clamp(env_flag("TINTERO_QWEN4_DFLASH_LOOK") ? (kMaxVerifyTokens - 1) : df_max_n,
+                         df_max_n, kMaxVerifyTokens - 1)
+            : mtp_snap_slots;
         max_idx_k_cap = max_idx_k;
         max_idx_q_cap = max_idx_q;
         with_expert_reclaim([&] { alloc_startup_scratch(min_pool_size, max_sel_pos); });
@@ -15514,7 +15518,9 @@ struct GpuModel::Impl {
     int max_batch_rows_for_slots(int slots) const {
         if (slots <= 1) return kMaxVerifyTokens;
         if (has_mtp || has_dflash) {
-            const int per_slot = has_dflash ? (df_max_n + 1) : std::max(verify_snap_slots + 1, mtp_steps + 1);
+            const int per_slot = has_dflash
+                ? std::max(verify_snap_slots + 1, df_max_n + 1)
+                : std::max(verify_snap_slots + 1, mtp_steps + 1);
             return std::max(kMaxVerifyTokens, slots * per_slot);
         }
         return std::max(kMaxVerifyTokens, slots);
@@ -26752,7 +26758,7 @@ struct GpuModel::Impl {
                     !ahead.stop_extra.load(std::memory_order_relaxed)) {
                     auto ids = ple_prefetch.rows(tokens, end, end + std::min(W, following - W));
                     ids.erase(std::remove_if(ids.begin(), ids.end(), [&](int64_t row) {
-                        return ple_device.find(row) >= 0 || ple_rows.find(row);
+                        return ple_device.find(row) >= 0 || static_cast<const PleRowCache&>(ple_rows).find(row);
                     }), ids.end());
                     ple_extra_hints += ple_pages.warm(ids, ple_table.row_bytes, ahead.stop_extra);
                 }

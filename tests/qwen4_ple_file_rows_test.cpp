@@ -125,8 +125,27 @@ void test_file_cache() {
     f.gather(rows);
     require(f.reads == 9, "warm repeated rows read from disk");
     f.gather({5, 6, 7, 8, 9});
-    f.gather({0});  // Oldest entry was evicted.
-    require(f.reads == 11, "round-robin eviction failed");
+    f.gather({0});  // Least-recently-used entries were evicted.
+    require(f.reads == 11, "LRU eviction failed");
+
+    // Verify true LRU retention: touching the oldest entry spares it while the untouched next-oldest is evicted.
+    f.cache.init(f.width, 8 * f.width);
+    f.gather({10, 11, 12, 13, 14, 15, 16, 17});
+    const int after_fill = f.reads;
+    require(f.cache.find(10) != nullptr, "touched oldest entry missing");
+    // Const lookup must not perturb LRU order.
+    const auto& const_cache = f.cache;
+    require(const_cache.find(11) != nullptr, "const peek failed");
+    f.gather({18});
+    require(f.reads == after_fill + 1, "new row did not miss");
+    require(const_cache.find(10) != nullptr, "recently touched entry was evicted");
+    require(const_cache.find(11) == nullptr, "least-recently-used entry survived");
+    // Inserting an already-present key promotes it without creating duplicate slots.
+    f.cache.insert(12, f.data.data() + 12 * f.width);
+    f.gather({19});
+    require(const_cache.find(12) != nullptr && const_cache.find(13) == nullptr,
+            "duplicate insert polluted cache ways");
+
     f.cache.init(f.width, 8 * f.width);
     bool failed = false;
     try {

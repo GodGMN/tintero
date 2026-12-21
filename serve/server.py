@@ -2744,6 +2744,10 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False, tool_sampling_defaults: dict | None = None):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        # Recent assistant thinking keyed by answer text + tool calls so clients that strip
+        # reasoning_content from history still hit the KV prefix cache on follow-up turns.
+        self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
+        self._reasoning_lock = threading.Lock()
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.tool_sampling_defaults = dict(tool_sampling_defaults or {})  # overrides applied when tools are present
@@ -3596,6 +3600,7 @@ class Service:
                 raise ValueError(f"{self.model} reads pictures, not videos")
             if self.vision is None:
                 raise ValueError("this server was started without a vision encoder, so it cannot read images or videos")
+        messages = self._restore_reasoning(messages)
         ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
         if not media:
             hint = self._qwen4_system_prefix(messages, tools, kwargs, ids)
@@ -4396,8 +4401,91 @@ class Service:
             if guard.events and guard.events[-1].kind == loop_guard.STOP:
                 yield LOOP_STOP                         # (run(): the answer ends here, finish "stop")
 
+    @staticmethod
+    def _answer_key(content, calls=()) -> str:
+        """An assistant turn's answer text and normalized tool calls (name and arguments)."""
+        if isinstance(content, list):
+            content = "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+        text = content.strip() if isinstance(content, str) else ""
+        norm = []
+        for c in calls or ():
+            if hasattr(c, "name") and hasattr(c, "arguments"):
+                name, args = c.name, c.arguments
+            elif isinstance(c, dict):
+                f = c.get("function") if isinstance(c.get("function"), dict) else c
+                name, args = f.get("name"), f.get("arguments")
+            else:
+                continue
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    pass
+            norm.append([name, args])
+        return text + ("\n\0" + json.dumps(norm, sort_keys=True, ensure_ascii=False) if norm else "")
+
+    def _remember_reasoning(self, ids, content, calls, reasoning):
+        """Remember a finished reply's thinking by its answer and prompt tail for _restore_reasoning."""
+        key = self._answer_key(content, calls)
+        if not key or not reasoning:
+            return
+        tail = self.tok.decode(ids[-160:])
+        with self._reasoning_lock:
+            written = self.recent_reasoning.setdefault(key, [])
+            written.append((tail, reasoning))
+            del written[:-32]
+            self.recent_reasoning.move_to_end(key)
+            while len(self.recent_reasoning) > 4096:
+                self.recent_reasoning.popitem(last=False)
+
+    @staticmethod
+    def _reasoning_for(written, before):
+        """Match the reply whose prompt ended with the message this assistant turn follows."""
+        if not written or before is None:
+            return None
+        text = before.get("content")
+        if isinstance(text, list):
+            text = "".join(p.get("text", "") for p in text if isinstance(p, dict) and p.get("type") == "text")
+        tail = text.strip()[-48:] if isinstance(text, str) else ""
+        if not tail:
+            return None
+        for ctx, r in reversed(written):
+            at = ctx.rfind(tail)
+            if at >= 0 and len(ctx) - at - len(tail) <= 80:
+                return r
+        return None
+
+    def _restore_reasoning(self, messages):
+        """Restore server-generated reasoning_content dropped by clients so follow-up prompts keep KV prefix hits."""
+        with self._reasoning_lock:
+            if not self.recent_reasoning:
+                return messages
+            restored = None
+            for i, m in enumerate(messages):
+                if m.get("role") != "assistant" or (m.get("reasoning_content") or "").strip():
+                    continue
+                key = self._answer_key(m.get("content"), m.get("tool_calls"))
+                r = self._reasoning_for(self.recent_reasoning.get(key), messages[i - 1] if i else None)
+                if r:
+                    if restored is None:
+                        restored = list(messages)
+                    restored[i] = {**m, "reasoning_content": r}
+                    self.recent_reasoning.move_to_end(key)
+            return restored if restored is not None else messages
+
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..})."""
+        reasoning_parts, content_parts, tool_calls = [], [], []
+        for item in self._run_events(ids, thinking, tools, max_new, sampling, cancel):
+            if item[0] == "event" and item[1].kind in ("reasoning", "content"):
+                (reasoning_parts if item[1].kind == "reasoning" else content_parts).append(item[1].text or "")
+            elif item[0] == "event" and item[1].kind == "tool_call" and item[1].call is not None:
+                tool_calls.append(item[1].call)
+            elif item[0] == "done" and (item[1] or {}).get("finish") != "cancel":
+                self._remember_reasoning(ids, "".join(content_parts), tool_calls, "".join(reasoning_parts).strip())
+            yield item
+
+    def _run_events(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         defaults = self.sampling_defaults                     # the run config's
         tool_defaults = getattr(self, "tool_sampling_defaults", None) if tools else None
         if defaults or tool_defaults:  # the request's own fields win (explicit 0 stays greedy / disables penalty)
