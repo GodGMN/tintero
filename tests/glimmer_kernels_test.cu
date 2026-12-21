@@ -67,17 +67,17 @@ void test_projection(int cols) {
 
     // Grouped matrices with a partial final chunk. Streaming uses one tile.
     using Schedule = ProjectionSchedule;
-    auto check_group = [&]<int N, Schedule mode = Schedule::Default>() {
+    auto check_group = [&]<int N, Schedule mode = Schedule::Default, int tiles = 2>() {
         constexpr bool stream_tile = mode == Schedule::Stream || mode == Schedule::StreamStaged;
-        constexpr int chunks = stream_tile ? 1 : 2;
+        constexpr int chunks = stream_tile ? 1 : tiles;
         constexpr int n = chunks * N - (N == 8 || stream_tile ? 3 : 9);
-        Managed<float> input2(2 * N * cols), out2(2 * N * rows), second(2 * N * rows);
-        Managed<int8_t> quant2(2 * N * cols);
-        Managed<Scale<N>> ds2(2 * N * cols / 32);
-        for (int i = 0; i < 2 * N; ++i)
+        Managed<float> input2(tiles * N * cols), out2(tiles * N * rows), second(tiles * N * rows);
+        Managed<int8_t> quant2(tiles * N * cols);
+        Managed<Scale<N>> ds2(tiles * N * cols / 32);
+        for (int i = 0; i < tiles * N; ++i)
             std::copy_n(input.p + ((i + i / batch) % batch) * cols, cols, input2.p + i * cols);
-        check(cudaMemset(quant2.p, 0, 2 * N * cols));
-        check(cudaMemset(ds2.p, 0, 2 * N * cols / 32 * sizeof(Scale<N>)));
+        check(cudaMemset(quant2.p, 0, tiles * N * cols));
+        check(cudaMemset(ds2.p, 0, tiles * N * cols / 32 * sizeof(Scale<N>)));
         pack_input<N><<<cols * n / 128, dim3(32, 4)>>>(input2.p, quant2.p, ds2.p, cols / 32, n);
         jobs.count = 2;
         jobs.parts[0] = {packed.p, out2.p, rows};
@@ -135,6 +135,7 @@ void test_projection(int cols) {
 #endif
     check_group.operator()<32>();
     check_group.operator()<64>();
+    if (cols == 256) check_group.operator()<64, Schedule::Default, 16>();
 }
 
 Tree branching_tree() {
@@ -378,7 +379,7 @@ void test_paired_attention() {
     check(cudaGetDevice(&device));
     check(cudaGetDeviceProperties(&prop, device));
     if (!std::string(prop.gcnArchName).starts_with("gfx1201")) return;
-    constexpr int n = batch, capacity = window + prefill;
+    constexpr int n = batch, capacity = window + default_prefill;
     Managed<half> cache(2 * capacity * 1024);
     Managed<float> q(n * queries), gate(n * queries), expected(n * queries), actual(n * queries);
     Managed<Paths> paths(1);
@@ -410,14 +411,14 @@ void test_paired_attention() {
     }
 }
 
-template <bool Local> void test_attention_tiles(int splits, int pos) {
+template <bool Local> void test_attention_tiles(int splits, int pos, int n = Local ? 37 : 7, int rows = default_prefill) {
     int device;
     cudaDeviceProp prop{};
     check(cudaGetDevice(&device));
     check(cudaGetDeviceProperties(&prop, device));
     if (!std::string(prop.gcnArchName).starts_with("gfx1201")) return;
-    constexpr int n = Local ? 37 : 7, kv = 256;
-    const int capacity = Local ? window + prefill : pos + n;
+    constexpr int kv = 256;
+    const int capacity = Local ? window + rows : pos + n;
     Managed<half> cache(2 * capacity * kv);
     Managed<float> q(n * queries), gate(n * queries), expected(n * queries), actual(n * queries);
     Managed<float> partial(n * 32 * splits * partial_stride);
@@ -437,7 +438,7 @@ template <bool Local> void test_attention_tiles(int splits, int pos) {
         paths.p->slot[t][1] = t;
     }
     for (const Paths* tree : {static_cast<Paths*>(nullptr), paths.p}) {
-        if (Local && tree) continue;
+        if (tree && (Local || n > batch)) continue;
         attend<<<dim3(32, n), dim3(32, 8)>>>(q.p, cache.p, gate.p, expected.p, pos, capacity, kv, Local, false, tree);
         attention_tiles<Local><<<dim3(2, n, splits), 32>>>(q.p, cache.p, partial.p, 0, capacity, tree, position.p);
         merge_tiles<<<32 * n, head>>>(partial.p, gate.p, actual.p, splits);
@@ -498,7 +499,10 @@ int main(int argc, char** argv) try {
     for (int splits = 16; splits <= max_splits; splits *= 2)
         test_attention_tiles<false>(splits, 1031);
     test_attention_tiles<false>(max_splits, max_splits * 16 + 7);
-    test_attention_tiles<true>(16, 3 * (window + prefill) - 13);
+    test_attention_tiles<true>(16, 3 * (window + default_prefill) - 13);
+    test_attention_tiles<true>(16, 2 * (window + 256) - 7, 256, 256);
+    test_attention_tiles<true>(16, 2 * (window + 1024) - 7, 513, 1024);
+    test_attention_tiles<false>(16, 1031, 255, 256);
 #endif
     test_feedback();
     test_tree();

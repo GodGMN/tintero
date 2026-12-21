@@ -48,8 +48,8 @@ struct Model {
     Buffer<uint8_t> weights;
     Buffer<half> cache;
 
-    Model(const strata::GgufFile& file, bool draft, int context)
-        : layout(file, draft, context), weights(file.file_size() - file.data_start()), cache(layout.cache_size) {
+    Model(const strata::GgufFile& file, bool draft, int context, int prefill)
+        : layout(file, draft, context, prefill), weights(file.file_size() - file.data_start()), cache(layout.cache_size) {
         const size_t bytes = file.file_size() - file.data_start();
         const auto& first = *file.find("output_norm.weight");
         const auto* start = file.tensor_data(first) - first.offset;
@@ -83,10 +83,25 @@ struct Model {
 };
 
 struct Engine {
+    static bool is_gfx1201() {
+#ifdef STRATA_USE_HIP
+        int device;
+        cudaDeviceProp prop{};
+        check(cudaGetDevice(&device));
+        check(cudaGetDeviceProperties(&prop, device));
+        return std::string_view(prop.gcnArchName).starts_with("gfx1201");
+#else
+        return false;
+#endif
+    }
+
+    const bool tensor_cores = packed_path_supported() && !std::getenv("TINTERO_GLIMMER_DP4A");
+    const bool gfx1201 = is_gfx1201();
+    const PrefillConfig config;
+    const bool rdna4 = gfx1201 && (tensor_cores || config.local_flash || config.global_flash);
+    const size_t prefill;
     Model target;
     const int capacity;
-    bool tensor_cores = false;
-    bool rdna4 = false;
     std::unique_ptr<Model> draft;
     Buffer<int> ids{prefill}, winners{batch};
     Buffer<Transitions> lattice{1};
@@ -108,26 +123,19 @@ struct Engine {
     Buffer<qwen4::RankedLogit> top{batch * qwen4::shortlist};
 
     Engine(const char* path, int context, const char* assistant)
-        : target(strata::GgufFile(path), false, context), capacity(context) {
+        : config(prefill_config(gfx1201, tensor_cores, context, std::getenv("TINTERO_GLIMMER_PREFILL"),
+                                std::getenv("TINTERO_GLIMMER_FLASH"), std::getenv("TINTERO_GLIMMER_LOCAL_FLASH"))),
+          prefill(config.rows), target(strata::GgufFile(path), false, context, config.rows), capacity(context) {
         for (int i = 0; i < layers; ++i) {
             map.offsets[i] = target.layout.blocks[i].cache;
             map.capacities[i] = target.layout.blocks[i].capacity;
         }
-        tensor_cores = packed_path_supported() && !std::getenv("TINTERO_GLIMMER_DP4A");
 #ifdef STRATA_USE_HIP
-        if (tensor_cores || local_flash || global_flash) {
-            int device;
-            cudaDeviceProp prop{};
-            check(cudaGetDevice(&device));
-            check(cudaGetDeviceProperties(&prop, device));
-            rdna4 = std::string(prop.gcnArchName).starts_with("gfx1201");
-            if (rdna4 && (local_flash || (context > 1024 && global_flash)))
-                partial = std::make_unique<Buffer<float>>(prefill * 32 * std::max(32, global_splits(context, prefill)) *
-                                                          partial_stride);
-        }
+        const int tiles = attention_workspace_tiles(config, context);
+        if (tiles) partial = std::make_unique<Buffer<float>>(size_t(tiles) * 32 * partial_stride);
 #endif
         if (tensor_cores) target.pack(false);
-        if (assistant) draft = std::make_unique<Model>(strata::GgufFile(assistant), true, context);
+        if (assistant) draft = std::make_unique<Model>(strata::GgufFile(assistant), true, context, config.rows);
         if (draft && tensor_cores) draft->pack(true);
         check(cudaMemset(lattice.p, 0, sizeof(Transitions)));
         check(cudaMemset(quant.p, 0, prefill * taps * width));
@@ -148,18 +156,11 @@ struct Engine {
         return value && std::string(value) == "1";
     }
 
-    const bool local_flash = enabled("TINTERO_GLIMMER_LOCAL_FLASH");
-    const bool global_flash = enabled("TINTERO_GLIMMER_FLASH");
     const bool adaptive = enabled("TINTERO_GLIMMER_ADAPTIVE");
     const bool feedback = enabled("TINTERO_GLIMMER_FEEDBACK");
 
-    // Round up to stable launch shapes for graph replay. For a fixed context
-    // allow up to 4096 tiles for short prompts with a partial final chunk.
     int global_splits(int pos, int n) const {
-        if (!global_flash || pos < 1024) return 0;
-        int splits = 16;
-        while (splits < max_splits && (splits * n < 2048 || splits * 512 < pos)) splits *= 2;
-        return splits;
+        return config.global_flash ? attention_splits(pos, n) : 0;
     }
 
     struct Replay {
@@ -331,7 +332,7 @@ struct Engine {
 #ifdef STRATA_USE_HIP
             // The local ring has at most 2048 entries. Its split count stays
             // independent of the total context and the global graph buckets.
-            const int splits = l.local ? (local_flash && !proposing && n > batch ? 16 : 0) : global_splits(pos, n);
+            const int splits = l.local ? (config.local_flash && !proposing && n > batch ? 16 : 0) : global_splits(pos, n);
             if (partial && splits) {
                 auto launch = [&]<bool Local, bool StageKeys = false>() {
                     attention_tiles<Local, StageKeys><<<dim3(2, n, splits), 32, 0, stream>>>(
@@ -518,7 +519,7 @@ struct Engine {
         }
         const auto begin = Clock::now();
         const bool cache = serving && !dump && reuse_enabled() && saved.prepare(target, draft.get());
-        const int chunk = tensor_cores ? prefill : batch;
+        const int chunk = tensor_cores ? config.rows : batch;
         const int reused = cache ? saved.match(prompt, chunk) : 0;
         const bool repeat = reused == int(prompt.size());
         if (reused) {
@@ -529,7 +530,7 @@ struct Engine {
             saved.transfer(target, draft.get(), false);
             // Shortening a prompt cannot recover slots already evicted by
             // an earlier, longer prompt. Carry this bound across rewinds.
-            saved.earliest = std::max(reused ? saved.earliest : 0, length - (window + prefill));
+            saved.earliest = std::max(reused ? saved.earliest : 0, length - (window + config.rows));
             saved.ids.assign(prompt.begin(), prompt.begin() + length);
             saved.first = -1;
         };
@@ -565,8 +566,8 @@ struct Engine {
         int exploration_rounds = 0, penalty_rounds = 0;
         VerificationFeedback history;
 #ifdef STRATA_USE_HIP
-        const bool use_feedback = feedback && rdna4 && global_flash;
-        const bool use_context = (adaptive || feedback) && rdna4 && global_flash && partial;
+        const bool use_feedback = feedback && rdna4 && config.global_flash;
+        const bool use_context = (adaptive || feedback) && rdna4 && config.global_flash && partial;
 #else
         constexpr bool use_feedback = false;
         constexpr bool use_context = false;

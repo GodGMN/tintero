@@ -36,7 +36,7 @@ curl -sS http://127.0.0.1:8085/v1/chat/completions \
 
 The server keeps one in-memory checkpoint of the most recent prompt. It compares token IDs after chat formatting. A repeat restores the checkpoint and the first prediction, then generates the rest of the answer normally. A continuation or edit reuses complete prefill blocks from the common prefix. The engine reprocesses a partial block so its attention shape matches a cold run. Generated tokens are not part of this checkpoint.
 
-Global attention keeps its prefix in place. The engine saves the target and optional draft sliding-window rings before decoding can overwrite them. This costs about 83 MiB of extra VRAM without DFlash or 125 MiB with it, independent of prompt length. If the checkpoint allocation fails or an edit needs evicted history, the server runs a cold prefill. Cancelling during prefill preserves the completed blocks for a retry.
+Global attention keeps its prefix in place. The engine saves the target and optional draft sliding-window rings before decoding can overwrite them. With 128-token chunks this costs about 83 MiB of extra VRAM without DFlash or 125 MiB with it. With 256-token chunks the costs are about 88 MiB and 133 MiB respectively. If the checkpoint allocation fails or an edit needs evicted history, the server runs a cold prefill. Cancelling during prefill preserves the completed blocks for a retry.
 
 The checkpoint belongs to the engine process and is shared across its requests. Restarting clears it. Reuse is on by default in HIP builds, where it was verified. CUDA builds have not run it yet, so there it starts only with `TINTERO_GLIMMER_REUSE=1`. Set `TINTERO_GLIMMER_NO_REUSE=1` before starting the server to disable reuse, for example on a shared endpoint where matching-prefix timing could reveal information. One-shot prompts, logit dumps and the regular benchmarks keep their cold behavior.
 
@@ -84,21 +84,33 @@ The kernel test compares the emulated projections with the DP4A kernels and chec
 
 The default reasoning effort is `low`. The chat template also understands `medium`, `high` and `xhigh`. Use `--effort` or the request's `reasoning_effort`. The server emits only text addressed to the user. Generation limits include all tokens, so a response can reach the limit before the answer begins.
 
-### HIP graphs and global attention
+### HIP graphs and attention
 
-Both experiments are opt-in. Set `TINTERO_GLIMMER_GRAPHS=1` to capture recurring target prompt and decode shapes on HIP. The engine updates the position on the GPU before replay. The final prompt chunk, shorter decode tails and the draft model use regular launches. On the R9700, graphs alone gave 99.35 vs 99.20 decode tokens/s at 16,384 input tokens and slightly increased prompt time. All output IDs matched the ordinary path in this test.
+Set `TINTERO_GLIMMER_GRAPHS=1` to capture recurring target prompt and decode shapes on HIP. The engine updates the position on the GPU before replay and recaptures when the number of attention partitions changes. The final prompt chunk, shorter decode tails and the draft model use regular launches. On the R9700, graphs alone gave 99.35 vs 99.20 decode tokens/s at 16,384 input tokens and slightly increased prompt time. All output IDs matched the ordinary path in this test.
 
-Set `TINTERO_GLIMMER_FLASH=1` on gfx1201 to share global keys and values across 16 query heads, starting at position 1024. The kernel partitions the history across waves, uses FP16 WMMA with FP32 accumulators and merges the partial softmax results. By default local attention and draft attention stay on the original path. This can change greedy output due to rounding. Leave it off when exact parity is important. With both options enabled, the engine recaptures when the number of partitions changes.
+On gfx1201 (including the R9700) the packed path enables both WMMA attention kernels by default. Global attention shares keys and values across 16 query heads for blocks starting at position 1024 or later. Local target attention uses the 2,048-token sliding window for prefill blocks larger than 16 tokens. Draft attention stays unchanged. Use `TINTERO_GLIMMER_FLASH=0` or `TINTERO_GLIMMER_LOCAL_FLASH=0` to disable each kernel independently. Rounding can affect greedy output. In five previous comparisons against global WMMA alone, adding local WMMA changed the first prediction on one full prompt and one synthetic prefix.
 
-On gfx1201, `TINTERO_GLIMMER_LOCAL_FLASH=1` independently enables WMMA for local target attention during prefill batches larger than 16 tokens. It uses the 2,048-token sliding window and leaves draft and decode attention unchanged. This option is experimental. In five comparisons against global WMMA alone, the first prediction differed on one full prompt and one synthetic prefix. Leave it unset for reproducible comparisons with earlier versions.
+The gfx1201 packed path uses 256-token prefill chunks for configured contexts up to 65,536 tokens. Larger contexts keep 128 to limit VRAM use. Override with `TINTERO_GLIMMER_PREFILL=128`, `256`, `512` or `1024`. Larger chunks increase activation, KV ring and attention workspace allocations. The DP4A fallback keeps 16-token chunks. CUDA and other HIP targets keep their existing defaults.
 
-Use the same model variables and HIP build as above. The context benchmark repeats the Python prompt from the code benchmark and writes one JSON record per length after a warmup. Prompt time includes the first prediction. Decode speed depends on how many speculative tokens are accepted. Run again without the environment variable for the control.
+To reproduce the earlier gfx1201 defaults, set both attention flags to `0` and the chunk size to `128`. To isolate chunk size, leave both flags enabled and compare fresh processes on the same input. The [R9700 report](https://github.com/GodGMN/tintero/issues/244) tested both flags with 128-token chunks. Larger chunks still need hardware measurements.
 
 ```sh
-TINTERO_GLIMMER_FLASH=1 python3 tools/glimmer_context.py "models/$model" \
+for rows in 128 256 512 1024; do
+  TINTERO_GLIMMER_PREFILL=$rows python3 tools/glimmer_context.py "models/$model" \
+    --exe build-hip/tintero-glimmer --draft "models/$draft" --width 15 \
+    --context 40960 --lengths 1024 10164 32933 > "prefill-$rows.jsonl"
+done
+```
+
+Compare `tokens`, `prompt_ms` and `prefill_tps`. Check the answers on real prompts too. For the historical global-only measurements below, set `TINTERO_GLIMMER_LOCAL_FLASH=0` and `TINTERO_GLIMMER_PREFILL=128`.
+
+Use the same model variables and HIP build as above. The context benchmark repeats the Python prompt from the code benchmark and writes one JSON record per length after a warmup. Prompt time includes the first prediction. Decode speed depends on how many speculative tokens are accepted. Set both attention flags to `0` for the control.
+
+```sh
+TINTERO_GLIMMER_LOCAL_FLASH=0 TINTERO_GLIMMER_FLASH=1 python3 tools/glimmer_context.py "models/$model" \
   --exe build-hip/tintero-glimmer --draft "models/$draft" --width 15 \
   --context 1048576 --lengths 128 2048 8192 16384 32768 65536 131072 250000
-TINTERO_GLIMMER_FLASH=1 python3 tools/glimmer_context.py "models/$model" \
+TINTERO_GLIMMER_LOCAL_FLASH=0 TINTERO_GLIMMER_FLASH=1 python3 tools/glimmer_context.py "models/$model" \
   --exe build-hip/tintero-glimmer --draft "models/$draft" --width 15 \
   --context 1048576 --tail --tokens 64 \
   --lengths 2048 8192 16384 32768 65536 131072 262144 524288 1048512
@@ -120,7 +132,7 @@ For the synthetic sweep, the final 128 input tokens at position 1,048,512 ran at
 
 ### R9700 prefill comparison
 
-The following full-input runs compare `8577ae0c` with `43842b7f`. All used global WMMA, DFlash-2 width 15, context 1,048,576, HIP graphs off and 96 output tokens. Rates include the first prediction. Each length was measured once with the repeated code prompt. To reproduce, use the full-prompt command above with `--lengths 2048 8192 16384 32768`. For the last column, also set `TINTERO_GLIMMER_LOCAL_FLASH=1` and add 250000 to the lengths.
+The following full-input runs compare `8577ae0c` with `43842b7f`. All used global WMMA, DFlash-2 width 15, context 1,048,576, HIP graphs off and 96 output tokens. Rates include the first prediction. Each length was measured once with the repeated code prompt. To reproduce, use the full-prompt command above with `--lengths 2048 8192 16384 32768`. For the last column, change the command to use `TINTERO_GLIMMER_LOCAL_FLASH=1` and add 250000 to the lengths.
 
 | Input tokens | Earlier prefill (tokens/s) | Optimized prefill (tokens/s) | With local WMMA (tokens/s) |
 | ---: | ---: | ---: | ---: |

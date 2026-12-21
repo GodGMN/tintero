@@ -5,7 +5,6 @@ namespace glimmer {
 
 // One wave shares K and V across the 16 query heads of a target KV head.
 // Partition the history so even one decode token can occupy the GPU.
-constexpr int max_splits = 256;
 constexpr int partial_stride = head + 2;
 template <bool Local, bool StageKeys = false>
 __global__ void attention_tiles(const float* q, const half* cache, float* partial, int pos, int capacity,

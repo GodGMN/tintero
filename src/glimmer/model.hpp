@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../ik2/gguf_reader.hpp"
+#include "prefill.hpp"
 
 #include <cmath>
 #include <string>
@@ -10,7 +11,6 @@ namespace glimmer {
 
 constexpr int width = 6656, ffn = 19968, head = 128, queries = 4096, vocab = 202048;
 constexpr int layers = 52, taps = 5, window = 2048, batch = 16, group = 16, rank = 256;
-constexpr int prefill = 128;
 constexpr int mask_token = 201818, eos = 200001, eot = 200008;
 constexpr float epsilon = 1e-5f, theta = 500000.f;
 constexpr int tap_layers[taps] = {2, 14, 26, 38, 50};
@@ -35,7 +35,7 @@ struct Layout {
     size_t cache_size = 0;
     float scale = 1, cap = 0;
 
-    Layout(const strata::GgufFile& file, bool draft, int context) {
+    Layout(const strata::GgufFile& file, bool draft, int context, int prefill) {
         const std::string arch = draft ? "dflash" : "muse-glimmer";
         auto meta = [&](const std::string& name) -> const strata::MetaValue& {
             auto* value = file.get(name);
