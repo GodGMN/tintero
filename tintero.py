@@ -7,6 +7,10 @@ import sys
 
 def _main(argv=None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] == ["glimmer"]:
+        from tools.glimmer import main as glimmer_main
+        glimmer_main(args[1:], prog=f"{Path(sys.argv[0]).name} glimmer")
+        return 0
     if args[:1] == ["doctor"]:
         from serve.doctor import main as doctor_main
         prog = f"{Path(sys.argv[0]).name} doctor"

@@ -12,6 +12,7 @@
 #include "ik2_sampler.hpp"
 #include "ik2_spec_policy.hpp"
 #include "ik2_head_proxy.cuh"
+#include "../head_bitplane.cuh"
 #include "../spec_metrics.hpp"
 #ifndef STRATA_USE_HIP
 #include "../qwen4/elastic_vmm.hpp"
@@ -175,6 +176,7 @@ struct Layer {
     // down [rank][2 C], forget and gain [rank][C] - and the four messages' queries [4][C] in that order (F32)
     float *lp_down[4] = {}, *lp_forget[4] = {}, *lp_gain[4] = {}, *lp_query = nullptr;
     uint16_t* lp_bf[4][3] = {};
+    uint8_t* lp_q8[4][3] = {};   // Q8_ROW D [R][2 C], F [C][R], G [C][R] when IK2_GATE_Q8=1 (replaces F32 & BF16)
     // the resident token path (every expert in VRAM): where each expert's blocks are, and the experts' scales, on the
     // device ([E] each; a scale's null: 1)
     uint8_t* tier_cold = nullptr;
@@ -194,9 +196,9 @@ struct Layer {
 #ifdef STRATA_USE_HIP
         if (kv_slab_shift > 0 && kc8_slabs && vc8_slabs)
             return k::Fp8KvLayout::global_slabs(paged_kv, fp4_kv, kv_slab_shift, kc8_slabs, vc8_slabs);
-        if (paged_kv) return k::Fp8KvLayout::global_pages(fp4_kv);
         if (fp4_kv && sliding) return k::Fp8KvLayout::fp4_ring(kv_cap);
 #endif
+        if (paged_kv) return k::Fp8KvLayout::global_pages(fp4_kv);
         if (fp4_kv) return k::Fp8KvLayout::global_fp4();
         return sliding ? kv_cap : 0;
     }
@@ -252,6 +254,7 @@ extern cudaEvent_t g_ev;
 extern bool g_overlap;
 extern ik2::cpu::Pool* g_pool;
 extern ik2::HeadProxy g_head_proxy;
+extern tintero::bitplane::HeadBitplane g_head_bitplane;
 extern bool g_kv_vmm_enabled;
 extern double g_t_cpu, g_t_up;
 extern uint64_t g_n_cpu, g_n_wait;
@@ -922,7 +925,6 @@ extern bool gpu_served;
 extern bool g_sparse_decode;
 extern bool g_graph;
 extern bool g_block;
-extern uint64_t g_block_windows;
 extern int g_attn_mma;
 extern int g_mma_split;
 

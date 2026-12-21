@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -55,11 +56,113 @@ struct PleReadStats {
     uint64_t rows = 0, hits = 0, reads = 0;
 };
 
+// Host directory for packed rows in VRAM. A gather reads the old slots and
+// a contiguous tail of uploaded misses. Only after that gather may a scatter
+// replace old slots, including ones referenced earlier in the same chunk.
+class PleDeviceRows {
+    static constexpr size_t ways = 4;
+    static constexpr int32_t empty = INT32_MAX;
+    struct Set {
+        int32_t keys[ways] = {empty, empty, empty, empty};
+        unsigned next = 0;
+    };
+    std::vector<Set> sets_;
+
+public:
+    static size_t capacity(size_t limit, size_t free_vram, size_t reserve, size_t available_ram,
+                           size_t row_bytes, size_t table_rows, size_t chunk_rows) {
+        if (!row_bytes || table_rows > INT32_MAX || free_vram <= reserve) return 0;
+        // Keep half the remaining GPU headroom for transient allocations.
+        // The upload tail must hold a completely cold chunk and its scatter map.
+        const size_t budget = std::min(limit, (free_vram - reserve) / 2);
+        if (budget < 3 || chunk_rows > (budget - 3) / (row_bytes + sizeof(int32_t))) return 0;
+        const size_t data = budget - 3 - chunk_rows * (row_bytes + sizeof(int32_t));
+        const size_t sets = std::min({table_rows / ways, data / row_bytes / ways,
+                                      available_ram / 16 / sizeof(Set)});
+        return sets * ways;
+    }
+
+    void init(size_t slots) { sets_.assign(slots / ways, Set{}); }
+    size_t size() const { return sets_.size() * ways; }
+    int32_t find(int64_t row) const {
+        if (sets_.empty()) return -1;
+        const size_t set = size_t(row) % sets_.size();
+        for (size_t i = 0; i < ways; ++i)
+            if (sets_[set].keys[i] == row) return int32_t(set * ways + i);
+        return -1;
+    }
+
+    // Rewrite the authoritative indices in place. The read-ahead worker
+    // only probes the directory and is joined before any replacement.
+    void lookup(int64_t* ids, size_t n, std::vector<int64_t>& misses) const {
+        misses.clear();
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t slot = find(ids[i]);
+            if (slot >= 0) ids[i] = slot;
+            else {
+                misses.push_back(ids[i]);
+                ids[i] = int64_t(size() + misses.size() - 1);
+            }
+        }
+    }
+
+    // Called after all required file reads succeed. Temporary negative keys
+    // prevent duplicate writes or two victims claiming the same slot. Extra
+    // collisions use the upload tail for this gather and bypass admission.
+    void admit(const std::vector<int64_t>& misses, int32_t* destinations) {
+        for (size_t i = 0; i < misses.size(); ++i) {
+            const int32_t row = int32_t(misses[i]);
+            const size_t set = size_t(row) % sets_.size();
+            Set& s = sets_[set];
+            destinations[i] = -1;
+            if (std::find(s.keys, s.keys + ways, ~row) != s.keys + ways || s.keys[s.next] < 0) continue;
+            destinations[i] = int32_t(set * ways + s.next);
+            s.keys[s.next] = ~row;
+            s.next = (s.next + 1) % ways;
+        }
+        for (size_t i = 0; i < misses.size(); ++i) {
+            if (destinations[i] < 0) continue;
+            const size_t slot = size_t(destinations[i]);
+            sets_[slot / ways].keys[slot % ways] = int32_t(misses[i]);
+        }
+    }
+};
+
+// File offsets matter for packed rows that straddle a page. Merge requests
+// only while every page in the resulting span contains a requested byte.
+struct PlePageHints {
+    uint64_t offset = 0;
+    size_t page = 0, depth = 0;
+    std::function<void(int64_t, size_t)> hint;
+
+    bool gap(int64_t prev, int64_t row, size_t width) const {
+        const uint64_t last = offset + (uint64_t(prev) + 1) * width - 1;
+        return (offset + uint64_t(row) * width) / page > last / page + 1;
+    }
+
+    // Spend remaining overlap on the window after the prefetched one.
+    // This warms only the OS cache, without evicting the next chunk's RAM rows.
+    size_t warm(std::vector<int64_t>& ids, size_t width, const std::atomic<bool>& stop) const {
+        std::sort(ids.begin(), ids.end());
+        const size_t rows_per_read = std::max<size_t>(1, 16384 / width);
+        size_t issued = 0;
+        for (size_t i = 0; i < ids.size() && !stop.load(std::memory_order_relaxed);) {
+            const int64_t first = ids[i++];
+            while (i < ids.size() && uint64_t(ids[i] - first) < rows_per_read &&
+                   !gap(ids[i - 1], ids[i], width)) ++i;
+            hint(first, size_t(ids[i - 1] - first + 1) * width);
+            ++issued;
+        }
+        return issued;
+    }
+};
+
 // Read each group of adjacent missing rows once. Each worker writes only its
 // assigned output slots. Cache entries become visible after all reads succeed.
 template<class ParallelFor, class Read, class Consume>
 void read_ple_rows(const int64_t* ids, size_t count, size_t width, PleRowCache& cache,
-                   ParallelFor parallel_for, Read read, Consume consume, PleReadStats* stats = nullptr) {
+                   ParallelFor parallel_for, Read read, Consume consume, PleReadStats* stats = nullptr,
+                   const PlePageHints* pages = nullptr) {
     struct Item { int64_t row; size_t slot; };
     std::vector<Item> misses;
     misses.reserve(count);
@@ -78,12 +181,23 @@ void read_ple_rows(const int64_t* ids, size_t count, size_t width, PleRowCache& 
     const size_t rows_per_read = std::max<size_t>(1, 16384 / width);
     std::vector<size_t> runs{0};
     for (size_t i = 1; i < misses.size(); ++i) {
-        if (uint64_t(misses[i].row - misses[runs.back()].row) >= rows_per_read) runs.push_back(i);
+        if (uint64_t(misses[i].row - misses[runs.back()].row) >= rows_per_read ||
+            (pages && pages->gap(misses[i - 1].row, misses[i].row, width))) runs.push_back(i);
     }
     runs.push_back(misses.size());
     if (stats) stats->reads += runs.size() - 1;
     std::vector<uint8_t> packed(cache.enabled() ? misses.size() * width : 0);
-    parallel_for(static_cast<int>(runs.size() - 1), [&](int r) {
+    // Prime the device queue once, then each worker advances it by one run.
+    // Small batches (including decode) just use the existing blocking reads.
+    const size_t nr = runs.size() - 1;
+    const size_t depth = pages && nr > pages->depth ? pages->depth : 0;
+    const auto hint = [&](size_t r) {
+        const int64_t row = misses[runs[r]].row;
+        pages->hint(row, size_t(misses[runs[r + 1] - 1].row - row + 1) * width);
+    };
+    for (size_t r = 0; r < depth; ++r) hint(r);
+    parallel_for(static_cast<int>(nr), [&](int r) {
+        if (depth && r + depth < nr) hint(r + depth);
         const size_t first = runs[r], end = runs[r + 1];
         const int64_t row = misses[first].row;
         const size_t size = size_t(misses[end - 1].row - row + 1) * width;
@@ -156,12 +270,43 @@ struct PlePrefetchHash {
     }
 };
 
+// Advisory only. Each draft round starts from emitted output, so rejected
+// proposals cannot enter the next round's hash. Never fill either cache here.
+struct PleDraftHints {
+    std::vector<int> tail;
+
+    void begin(const std::vector<int>& output, size_t dilation) {
+        const size_t n = std::min(output.size(), dilation);
+        tail.assign(output.end() - n, output.end());
+    }
+
+    size_t issue(const PlePrefetchHash& hash, const PlePageHints& pages, size_t width,
+                 const PleDeviceRows& device, const PleRowCache& host) const {
+        if (tail.size() < hash.mults.size()) return 0;
+        const int end = static_cast<int>(tail.size());
+        size_t issued = 0;
+        for (int64_t row : hash.rows(tail.data(), end - 1, end)) {
+            if (issued >= pages.depth) break;
+            if (device.find(row) >= 0 || host.find(row)) continue;
+            pages.hint(row, width);
+            ++issued;
+        }
+        return issued;
+    }
+};
+
 // Destruction also joins an in-flight read when a prefill unwinds early.
 struct PleReadAhead {
     using Work = std::function<void(int, int)>;
     Work read;
     int next = 0, end = 0, chunk = 0, following = 0;
+    std::atomic<bool> stop_extra{false};
     std::future<void> pending;
+
+    ~PleReadAhead() {
+        stop_extra.store(true, std::memory_order_relaxed);
+        if (pending.valid()) pending.wait();
+    }
 
     void start_next() {
         if (!read || next > end || (next == end && !following)) return;
@@ -169,6 +314,7 @@ struct PleReadAhead {
         // Its task joins before this window releases the prompt or row cache.
         const int begin = next;
         next += next == end ? following : std::min(chunk, end - next);
+        stop_extra.store(false, std::memory_order_relaxed);
         try {
             pending = std::async(std::launch::async, read, begin, next);
         } catch (const std::system_error&) {
@@ -178,6 +324,7 @@ struct PleReadAhead {
 
     void wait() {
         if (!pending.valid()) return;
+        stop_extra.store(true, std::memory_order_relaxed);
         try {
             pending.get();
         } catch (const std::exception&) {

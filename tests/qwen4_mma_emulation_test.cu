@@ -220,6 +220,55 @@ void test_s8(std::mt19937& rng) {
 }
 
 #if defined(STRATA_USE_HIP) && !defined(QWEN4_NO_RDNA4_WMMA)
+__global__ void iq_mid_kernel(const float* values, int8_t* q, __half2* ds, int blocks) {
+#if QWEN4_DEVICE_RDNA4_WMMA
+    const int block = threadIdx.x / 16;
+    if (block >= blocks) return;
+    const int row = block * 32 + (threadIdx.x & 15);
+    qwen4::store_iq_mid_q8(q + block * 32, ds + block, values[row], values[row + 16]);
+#endif
+}
+
+void test_iq_mid(std::mt19937& rng) {
+    // Include a zero block, ties after FP16 rounding, maxima in either
+    // half and a final wave with only its first token active.
+    constexpr int blocks = 15;
+    std::vector<float> x((blocks + 1) * 32);
+    x[32] = -127.0f;
+    x[33] = 0.50001f;
+    x[63] = -1.49999f;
+    x[95] = 254.0f;
+    std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+    for (int i = 96; i < blocks * 32; ++i) x[i] = dist(rng);
+    auto values = upload(x);
+    auto q = upload(std::vector<int8_t>(x.size(), -128));
+    auto ds = upload(std::vector<__half2>(blocks + 1, __floats2half2_rn(-1.0f, -1.0f)));
+    iq_mid_kernel<<<1, 256>>>(values, q, ds, blocks);
+    check(cudaGetLastError(), "IQ Q8 store");
+    const auto bytes = download(q, x.size());
+    const auto scales = download(ds, blocks + 1);
+    int mismatches = 0;
+    for (int b = 0; b < blocks; ++b) {
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            float& v = x[b * 32 + j];
+            v = __half2float(__float2half_rn(v));
+            amax = std::fmax(amax, std::fabs(v));
+        }
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        for (int j = 0; j < 32; ++j)
+            mismatches += bytes[b * 32 + j] != std::nearbyint(x[b * 32 + j] * inv);
+        mismatches += __low2float(scales[b]) != __half2float(__float2half_rn(amax * (1.0f / 127.0f)));
+        mismatches += __high2float(scales[b]) != 0.0f;
+    }
+    for (int i = blocks * 32; i < (blocks + 1) * 32; ++i) mismatches += bytes[i] != -128;
+    mismatches += __low2float(scales[blocks]) != -1.0f || __high2float(scales[blocks]) != -1.0f;
+    report("gfx1201 IQ Q8 mismatches", mismatches, 0);
+    check(cudaFree(values), "free input");
+    check(cudaFree(q), "free Q8 values");
+    check(cudaFree(ds), "free Q8 scales");
+}
+
 // Use the production activation loaders and a pair of waves per token
 // range, one for each weight scale layout. Check padded tokens too.
 template <int TokenTiles, bool Compact = false>
@@ -263,6 +312,7 @@ void test_iq_tile(std::mt19937& rng) {
     cudaDeviceProp prop{};
     check(cudaGetDeviceProperties(&prop, 0), "get device properties");
     if (std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0) return;
+    test_iq_mid(rng);
     std::uniform_int_distribution<int> byte(-128, 127);
     std::vector<int8_t> w(32 * 64), x(64 * 64);
     std::vector<float> d(32 * 4);

@@ -3,6 +3,21 @@
 
 #include <stdexcept>
 
+using qwen4::mtp_cond_graph_enabled;
+
+// WDDM must take the same path as TINTERO_QWEN4_MTP_COND_GRAPH=0 by default.
+static_assert(!mtp_cond_graph_enabled(true, nullptr));
+static_assert(!mtp_cond_graph_enabled(true, ""));
+static_assert(!mtp_cond_graph_enabled(true, "0"));
+static_assert(!mtp_cond_graph_enabled(true, "auto"));
+static_assert(mtp_cond_graph_enabled(true, "1"));
+
+// Linux and Windows TCC retain the default-on behavior.
+static_assert(mtp_cond_graph_enabled(false, nullptr));
+static_assert(mtp_cond_graph_enabled(false, ""));
+static_assert(!mtp_cond_graph_enabled(false, "0"));
+static_assert(mtp_cond_graph_enabled(false, "1"));
+
 static void check_edit(int removed, int added, int room, bool enabled) {
     qwen4::SuffixDraft draft;
     auto sequence = [&](int start, int count) {

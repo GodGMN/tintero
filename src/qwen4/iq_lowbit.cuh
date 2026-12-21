@@ -7,7 +7,17 @@
 #include <cstdint>
 #include <cstring>
 
+#ifdef TINTERO_SYCL
+#ifdef __SYCL_DEVICE_ONLY__
+#include <sycl/sycl.hpp>
+#endif
+#define Q4_INLINE inline
+#define Q4_HD
+#else
 #include <cuda_fp16.h>
+#define Q4_INLINE __host__ __device__ __forceinline__
+#define Q4_HD __host__ __device__
+#endif
 
 #include "device_arch.cuh"
 #include "iq_lowbit_tables.h"
@@ -15,6 +25,7 @@
 
 namespace qwen4::iq_lowbit {
 
+#ifndef TINTERO_SYCL
 static __device__ __constant__ int8_t kIQ4NLValues[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
        1,   13,  25,  38,  53,  69,  89, 113
@@ -44,11 +55,12 @@ static __device__ const uint64_t d_iq2xs_grid[512] = {Q4_IQ2XS_GRID};
 static __device__ const uint64_t d_iq2s_grid[1024] = {Q4_IQ2S_GRID};
 static __device__ const uint32_t d_iq3s_grid[512] = {Q4_IQ3S_GRID};
 static __device__ const uint64_t d_iq1s_grid[2048] = {Q4_IQ1S_GRID};
-[[maybe_unused]] static const uint64_t h_iq2xxs_grid[256] = {Q4_IQ2XXS_GRID};
-[[maybe_unused]] static const uint64_t h_iq2xs_grid[512] = {Q4_IQ2XS_GRID};
-[[maybe_unused]] static const uint64_t h_iq2s_grid[1024] = {Q4_IQ2S_GRID};
-[[maybe_unused]] static const uint32_t h_iq3s_grid[512] = {Q4_IQ3S_GRID};
-[[maybe_unused]] static const uint64_t h_iq1s_grid[2048] = {Q4_IQ1S_GRID};
+#endif
+[[maybe_unused]] static constexpr uint64_t h_iq2xxs_grid[256] = {Q4_IQ2XXS_GRID};
+[[maybe_unused]] static constexpr uint64_t h_iq2xs_grid[512] = {Q4_IQ2XS_GRID};
+[[maybe_unused]] static constexpr uint64_t h_iq2s_grid[1024] = {Q4_IQ2S_GRID};
+[[maybe_unused]] static constexpr uint32_t h_iq3s_grid[512] = {Q4_IQ3S_GRID};
+[[maybe_unused]] static constexpr uint64_t h_iq1s_grid[2048] = {Q4_IQ1S_GRID};
 
 #if QWEN4_DEVICE_PASS
 #define Q4_IQ_GRID(name, i) __ldg(d_##name + (i))
@@ -56,18 +68,22 @@ static __device__ const uint64_t d_iq1s_grid[2048] = {Q4_IQ1S_GRID};
 #define Q4_IQ_GRID(name, i) h_##name[i]
 #endif
 
-__host__ __device__ constexpr bool is_type(uint32_t q) {
+Q4_HD constexpr bool is_type(uint32_t q) {
     return q == QUANT_IQ2_XXS || q == QUANT_IQ2_XS || q == QUANT_IQ2_S || q == QUANT_IQ3_S || q == QUANT_IQ1_M;
 }
 
-__host__ __device__ constexpr int block_bytes(uint32_t q) {
+Q4_HD constexpr int block_bytes(uint32_t q) {
     return q == QUANT_IQ2_XXS ? 66 : q == QUANT_IQ2_XS ? 74 : q == QUANT_IQ2_S ? 82 : q == QUANT_IQ3_S ? 110
          : q == QUANT_IQ1_M ? 56 : 0;
 }
 
-__host__ __device__ __forceinline__ float half_bits_to_float(uint16_t bits) {
+Q4_INLINE float half_bits_to_float(uint16_t bits) {
 #if QWEN4_DEVICE_PASS
     return __half2float(__ushort_as_half(bits));
+#elif defined(TINTERO_SYCL) && defined(__SYCL_DEVICE_ONLY__)
+    // Let the SYCL compiler lower the binary16 conversion directly. Keep
+    // the scalar reference independent of the device implementation.
+    return static_cast<float>(sycl::bit_cast<sycl::half>(bits));
 #else
     const uint32_t sign = uint32_t(bits >> 15) << 31;
     uint32_t exp = (bits >> 10) & 31u, man = bits & 1023u, out;
@@ -90,12 +106,12 @@ __host__ __device__ __forceinline__ float half_bits_to_float(uint16_t bits) {
 #endif
 }
 
-__host__ __device__ __forceinline__ uint32_t u16_at(const uint8_t* p) { return uint32_t(p[0]) | (uint32_t(p[1]) << 8); }
+Q4_INLINE uint32_t u16_at(const uint8_t* p) { return uint32_t(p[0]) | (uint32_t(p[1]) << 8); }
 
-__host__ __device__ __forceinline__ uint32_t u32_at(const uint8_t* p) { return u16_at(p) | (u16_at(p + 2) << 16); }
+Q4_INLINE uint32_t u32_at(const uint8_t* p) { return u16_at(p) | (u16_at(p + 2) << 16); }
 
 // ggml's ksigns_iq2xs: seven sign bits and an eighth that makes the count even.
-__host__ __device__ __forceinline__ uint32_t signs8(uint32_t s7) {
+Q4_INLINE uint32_t signs8(uint32_t s7) {
 #if QWEN4_DEVICE_PASS
     return s7 | (static_cast<uint32_t>(__popc(s7) & 1) << 7);
 #else
@@ -106,7 +122,7 @@ __host__ __device__ __forceinline__ uint32_t signs8(uint32_t s7) {
 #endif
 }
 
-__host__ __device__ __forceinline__ uint32_t grid_byte(uint64_t g, int j) { return uint32_t(g >> (8 * j)) & 0xFFu; }
+Q4_INLINE uint32_t grid_byte(uint64_t g, int j) { return uint32_t(g >> (8 * j)) & 0xFFu; }
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 
@@ -119,14 +135,49 @@ __device__ __forceinline__ float ld_half_aligned2(const uint8_t* p) {
 }
 
 // Pack 4 non-zero unsigned grid bytes (in [1..127]) with 4 sign bits into 4 signed int8 bytes (for __dp4a).
+template <bool Permute = false>
 __device__ __forceinline__ int32_t sign_u8x4_i8(uint32_t g, uint32_t s4) {
+#if QWEN4_DEVICE_RDNA4_WMMA
+    if constexpr (Permute) {
+        // With nonzero grid bytes, subtracting from four packed copies
+        // of 256 gives the bytewise negatives. Bit 2 selects the sign.
+        const uint32_t sel = (((s4 & 15u) * 0x00810204u) & 0x04040404u) | 0x03020100u;
+        return __builtin_amdgcn_perm(0x01010100u - g, g, sel);
+    }
+#endif
     const uint32_t m = ((s4 & 0xFu) * 0x00204081u) & 0x01010101u;
     return static_cast<int32_t>((g ^ (m * 0xFFu)) + m);
 }
 
+#if QWEN4_DEVICE_RDNA4_WMMA
+struct Iq3SGroup {
+    int32_t w[8];
+    float scale;
+};
+
+// One lane stages 32 IQ3_S weights for the WMMA tile. The 110-byte
+// blocks guarantee only two-byte alignment for the grid indices.
+__device__ __forceinline__ Iq3SGroup decode32_iq3_s(const uint8_t* blk, int ib32) {
+    Iq3SGroup g{};
+    const uint32_t sc = (blk[106 + (ib32 >> 1)] >> (4 * (ib32 & 1))) & 15u;
+    g.scale = ld_half_aligned2(blk) * float(1u + 2u * sc);
+    const uint32_t qh = blk[66 + ib32];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t pair = ld_u16_aligned2(blk + 2 + 8 * ib32 + (j & ~1));
+        const uint32_t idx = ((pair >> (8 * (j & 1))) & 255u) | ((qh << (8 - j)) & 256u);
+        const uint32_t signs = blk[74 + 4 * ib32 + j / 2] >> (4 * (j & 1));
+        const uint32_t v = __ldg(d_iq3s_grid + idx);
+        g.w[j] = sign_u8x4_i8<true>(v, signs);
+    }
+    return g;
+}
+#endif
+
 // Unpack 4 non-zero unsigned grid bytes (in [1..127]) with 4 sign bits into 4 signed floats.
+template <bool Permute = false>
 __device__ __forceinline__ void unpack_u8x4_signed_f32(uint32_t g, uint32_t s4, float w[4]) {
-    const int32_t sg = sign_u8x4_i8(g, s4);
+    const int32_t sg = sign_u8x4_i8<Permute>(g, s4);
     w[0] = static_cast<float>(static_cast<int8_t>(sg));
     w[1] = static_cast<float>(static_cast<int8_t>(sg >> 8));
     w[2] = static_cast<float>(static_cast<int8_t>(sg >> 16));
@@ -150,7 +201,7 @@ __device__ __forceinline__ void store_half2_4(float db, const float w[4], uint32
 // Decode one 8-weight group `g8` (0..31) of the 256-weight block at `blk` into scale `db`, two packed int8x4
 // words (`w0`, `w1`) for __dp4a, and `delta` (non-zero only for IQ1_M, where weight j is db * (int8(w) + delta)).
 // Caller's block pointers must be 2-byte aligned for IQ2_* and IQ3_S; IQ1_M is 1-byte safe.
-template <uint32_t Q>
+template <uint32_t Q, bool Permute = false>
 __device__ __forceinline__ void decode8_i8(const uint8_t* __restrict__ blk, int g8,
                                            float& db, int32_t& w0, int32_t& w1, float& delta) {
     const int ib32 = g8 >> 2, l = g8 & 3;
@@ -162,8 +213,8 @@ __device__ __forceinline__ void decode8_i8(const uint8_t* __restrict__ blk, int 
         db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.25f;
         const uint32_t signs = signs8((aux >> (7 * l)) & 127u);
         const uint64_t g = __ldg(d_iq2xxs_grid + q[l]);
-        w0 = sign_u8x4_i8(static_cast<uint32_t>(g), signs);
-        w1 = sign_u8x4_i8(static_cast<uint32_t>(g >> 32), signs >> 4);
+        w0 = sign_u8x4_i8<Permute>(static_cast<uint32_t>(g), signs);
+        w1 = sign_u8x4_i8<Permute>(static_cast<uint32_t>(g >> 32), signs >> 4);
         delta = 0.0f;
     } else if constexpr (Q == QUANT_IQ2_XS) {
         const float d = ld_half_aligned2(blk);
@@ -172,8 +223,8 @@ __device__ __forceinline__ void decode8_i8(const uint8_t* __restrict__ blk, int 
         db = d * (0.5f + static_cast<float>(sc)) * 0.25f;
         const uint32_t signs = signs8(q >> 9);
         const uint64_t g = __ldg(d_iq2xs_grid + (q & 511u));
-        w0 = sign_u8x4_i8(static_cast<uint32_t>(g), signs);
-        w1 = sign_u8x4_i8(static_cast<uint32_t>(g >> 32), signs >> 4);
+        w0 = sign_u8x4_i8<Permute>(static_cast<uint32_t>(g), signs);
+        w1 = sign_u8x4_i8<Permute>(static_cast<uint32_t>(g >> 32), signs >> 4);
         delta = 0.0f;
     } else if constexpr (Q == QUANT_IQ2_S) {
         const float d = ld_half_aligned2(blk);
@@ -182,8 +233,8 @@ __device__ __forceinline__ void decode8_i8(const uint8_t* __restrict__ blk, int 
         const uint32_t sc = (blk[74 + ib32] >> (4 * (l >> 1))) & 15u;
         db = d * (0.5f + static_cast<float>(sc)) * 0.25f;
         const uint64_t g = __ldg(d_iq2s_grid + idx);
-        w0 = sign_u8x4_i8(static_cast<uint32_t>(g), signs);
-        w1 = sign_u8x4_i8(static_cast<uint32_t>(g >> 32), signs >> 4);
+        w0 = sign_u8x4_i8<Permute>(static_cast<uint32_t>(g), signs);
+        w1 = sign_u8x4_i8<Permute>(static_cast<uint32_t>(g >> 32), signs >> 4);
         delta = 0.0f;
     } else if constexpr (Q == QUANT_IQ3_S) {
         const float d = ld_half_aligned2(blk);
@@ -196,8 +247,8 @@ __device__ __forceinline__ void decode8_i8(const uint8_t* __restrict__ blk, int 
         db = d * static_cast<float>(1u + 2u * sc);
         const uint32_t g0 = __ldg(d_iq3s_grid + idx0);
         const uint32_t g1 = __ldg(d_iq3s_grid + idx1);
-        w0 = sign_u8x4_i8(g0, signs);
-        w1 = sign_u8x4_i8(g1, signs >> 4);
+        w0 = sign_u8x4_i8<Permute>(g0, signs);
+        w1 = sign_u8x4_i8<Permute>(g1, signs >> 4);
         delta = 0.0f;
     } else {
         static_assert(Q == QUANT_IQ1_M);
@@ -217,11 +268,11 @@ __device__ __forceinline__ void decode8_i8(const uint8_t* __restrict__ blk, int 
 }
 
 // Decode one 8-weight group `g8` (0..31) of the 256-weight block at `blk` into scale `db` and 8 signed weights `w`.
-template <uint32_t Q>
+template <uint32_t Q, bool Permute = false>
 __device__ __forceinline__ void decode8(const uint8_t* __restrict__ blk, int g8, float& db, float w[8]) {
     int32_t w0, w1;
     float delta;
-    decode8_i8<Q>(blk, g8, db, w0, w1, delta);
+    decode8_i8<Q, Permute>(blk, g8, db, w0, w1, delta);
     if constexpr (Q == QUANT_IQ1_M) {
         unpack_i8x4_delta_f32(static_cast<uint32_t>(w0), delta, w);
         unpack_i8x4_delta_f32(static_cast<uint32_t>(w1), delta, w + 4);
@@ -350,7 +401,7 @@ __device__ __forceinline__ void unpack16(const uint8_t* __restrict__ row, int k,
 
 // Weight `loc` (0..255) of the block at `blk`.
 template <uint32_t Q>
-__host__ __device__ __forceinline__ float value(const uint8_t* blk, int loc) {
+Q4_INLINE float value(const uint8_t* blk, int loc) {
     const int ib32 = loc >> 5, l = (loc >> 3) & 3, j = loc & 7;
     if constexpr (Q == QUANT_IQ2_XXS) {
         // d, then per 32: 4 grid bytes and a u32 of 4 x 7 sign bits and a 4-bit scale
@@ -404,3 +455,6 @@ __host__ __device__ __forceinline__ float value(const uint8_t* blk, int loc) {
 }
 
 }  // namespace qwen4::iq_lowbit
+
+#undef Q4_INLINE
+#undef Q4_HD

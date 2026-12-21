@@ -1,0 +1,19 @@
+{
+  "backend": "cuda",
+  "exe": "build/tintero",
+  "args": [
+    "--model",
+    "models/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf",
+    "--max-context",
+    "4096",
+    "--chunk",
+    "512"
+  ],
+  "tokenizer_from_model": true,
+  "model_name": "nemochonk-nano",
+  "reasoning_effort": "low",
+  "sampling": {
+    "temperature": 0.0
+  },
+  "thinking_budget": 0
+}

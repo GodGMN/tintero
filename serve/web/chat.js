@@ -1,5 +1,5 @@
 // Chat: conversations kept in this browser, answers streamed from /v1/chat/completions with their thinking and speed.
-import {S, copy, h, headers, int, n1, prefs, secs, setText} from "./lib.js";
+import {S, ask, copy, h, headers, icon, int, n1, prefs, secs, select, setText, toggle} from "./lib.js";
 import {render} from "./md.js";
 
 const STORE = "tintero.chats";
@@ -18,7 +18,7 @@ function load() {
 }
 function save() {
   // pictures stay in memory only: a few of them would fill the browser's storage
-  const slim = chats.filter((c) => c.messages.length).map((c) => ({...c, messages: c.messages.map(({node, thinkOpen, thinkSpan, ...m}) => ({
+  const slim = chats.filter((c) => c.messages.length).map((c) => ({...c, messages: c.messages.map(({node, view, thinkOpen, thinkSpan, ...m}) => ({
     ...m, files: (m.files || []).map((f) => (f.kind === "image" || f.kind === "file" ? {name: f.name, kind: f.kind} : f)),
   }))}));
   try { localStorage.setItem(STORE, JSON.stringify(slim)); } catch { /* full: this session keeps them */ }
@@ -41,32 +41,32 @@ export function mount(root) {
   });
   el.file = h("input", {type: "file", multiple: true, hidden: true, onchange: () => { attach([...el.file.files]); el.file.value = ""; }});
   el.attached = h("div", {class: "attached"});
-  el.effort = h("select", {"aria-label": "Thinking", onchange: () => prefs.set({thinking: el.effort.value})},
-    EFFORTS.map((e) => h("option", {value: e}, EFFORT_LABEL[e])));
-  el.ablate = h("input", {type: "checkbox", onchange: () => prefs.set({ablate: el.ablate.checked})});
-  el.ablateWrap = h("label", {class: "toggle", hidden: true, title: "Apply the refusal direction to this request"},
-    el.ablate, "Ablate");
-  el.mcp = h("input", {type: "checkbox", onchange: () => prefs.set({mcp: el.mcp.checked})});
-  el.mcpWrap = h("label", {class: "toggle", hidden: true, title: "Let the model call the server's MCP tools"}, el.mcp, "Tools");
-  el.model = h("select", {"aria-label": "Model", hidden: true, title: "The base model or one of its LoRA adapters",
-    onchange: () => prefs.set({model: el.model.value})});
-  el.send = h("button", {class: "btn primary", type: "button", onclick: () => (running ? stop() : send())}, "Send");
+  el.effort = select({label: "Thinking", onchange: (v) => prefs.set({thinking: v}),
+    options: EFFORTS.map((e) => ({value: e, label: EFFORT_LABEL[e]}))});
+  el.ablate = toggle({label: "Ablate", title: "Apply the refusal direction to this request",
+    onchange: (on) => prefs.set({ablate: on})});
+  el.ablateWrap = el.ablate;
+  el.mcp = toggle({label: "Tools", title: "Let the model call the server's MCP tools", onchange: (on) => prefs.set({mcp: on})});
+  el.mcpWrap = el.mcp;
+  el.model = select({label: "Model", title: "The base model or one of its LoRA adapters",
+    onchange: (v) => prefs.set({model: v})});
+  el.send = h("button", {class: "btn primary send", type: "button", onclick: () => (running ? stop() : send())});
+  sendLabel();
   el.notice = h("div", {class: "composer-notice", role: "alert", hidden: true});
-  el.hintLeft = h("span");
-  el.hintRight = h("span");
+  el.hint = h("div", {class: "hint"});
 
   root.append(
     h("aside", {class: "chat-list"},
-      h("button", {class: "btn", type: "button", onclick: () => open(null)}, "New chat"), el.list),
+      h("button", {class: "btn new-chat", type: "button", onclick: () => open(null)}, icon("plus", 14), "New chat"), el.list),
     h("div", {class: "chat-main"},
       el.messages,
       h("div", {class: "composer"},
         h("div", {class: "composer-box"}, el.attached, el.input,
           h("div", {class: "row"},
-            h("button", {class: "btn small quiet", type: "button", title: "Attach files: text, code, PDF, Office documents or pictures",
-              onclick: () => el.file.click()}, "Attach"),
+            h("button", {class: "icon-btn", type: "button", title: "Attach files: text, code, PDF, Office documents or pictures",
+              "aria-label": "Attach files", onclick: () => el.file.click()}, icon("clip", 18)),
             el.file, el.model, el.effort, el.ablateWrap, el.mcpWrap, h("span", {class: "grow"}), el.send)),
-        el.notice, h("div", {class: "hint"}, el.hintLeft, el.hintRight))));
+        el.notice, el.hint)));
   el.messages.addEventListener("dragover", (e) => e.preventDefault());
   el.messages.addEventListener("drop", (e) => { e.preventDefault(); attach([...(e.dataTransfer?.files || [])]); });
   const want = localStorage.getItem("tintero.chat.current");
@@ -89,19 +89,26 @@ export function update() {
   el.model.hidden = models.length < 2;
   if (models.length > 1 && el.model.dataset.ids !== models.join("\0")) {
     el.model.dataset.ids = models.join("\0");
-    el.model.replaceChildren(...models.map((id) => h("option", {value: id}, id)));
+    el.model.setOptions(models.map((id) => ({value: id, label: id})));
   }
   if (models.length > 1) el.model.value = models.includes(p.model) ? p.model : models[0];
   el.mcpWrap.hidden = !hl.mcp_tools;
   el.mcp.checked = !!p.mcp;
   const ready = hl.ready && S.conn === "ok";
-  setText(el.hintLeft, ready ? `${hl.model_label || hl.model} · ${int(hl.max_context)} tokens of context`
-    : hl.unloaded ? "The model is unloaded: the next message loads it" : "The model is not ready yet");
-  setText(el.hintRight, "Enter sends · Shift+Enter new line");
+  // only when the next message will not be answered right away
+  setText(el.hint, ready ? "" : hl.unloaded ? "The model is unloaded. Your next message loads it."
+    : "The model is still loading.");
+  el.hint.hidden = ready;
+  if (el.emptyName?.isConnected) setText(el.emptyName, hl.model_label || hl.model || "the model");
 }
 
 // the switch only when the engine takes ablate per request: otherwise false is a 400 (it is set at start)
 const perRequestAblation = () => !!S.health?.ablate?.available && S.metrics?.engine?.ablate_per_request === 1;
+
+function sendLabel() {
+  el.send.replaceChildren(icon(running ? "stop" : "send", 14), running ? "Stop" : "Send");
+  el.send.classList.toggle("primary", !running);
+}
 
 function grow() {
   el.input.style.height = "auto";
@@ -118,8 +125,8 @@ function open(chat) {
   el.input.focus();
 }
 
-function remove(chat) {
-  if (!confirm(`Delete "${chat.title || "this chat"}"?`)) return;
+async function remove(chat) {
+  if (!await ask(`Delete "${chat.title || "this chat"}"?`, {action: "Delete", danger: true})) return;
   chats = chats.filter((c) => c !== chat);
   save();
   if (cur === chat) open(null); else drawList();
@@ -128,7 +135,7 @@ function remove(chat) {
 function drawList() {
   el.list.replaceChildren(...chats.map((c) => h("li", {class: c === cur ? "on" : ""},
     h("a", {href: "#chat", title: c.title, onclick: (e) => { e.preventDefault(); open(c); }}, c.title || "Untitled"),
-    h("button", {type: "button", title: "Delete", "aria-label": `Delete ${c.title}`, onclick: () => remove(c)}, "×"))));
+    h("button", {type: "button", title: "Delete", "aria-label": `Delete ${c.title}`, onclick: () => remove(c)}, icon("close", 14)))));
 }
 
 function drawMessages() {
@@ -136,8 +143,8 @@ function drawMessages() {
   if (!cur.messages.length) {
     const hl = S.health || {};
     el.inner.append(h("div", {class: "chat-empty"},
-      h("h1", null, "Ask ", h("em", null, hl.model_label || hl.model || "the model"), "."),
-      h("p", null, "Runs on this machine. Chats stay in this browser.")));
+      h("h1", null, "Ask ", el.emptyName = h("em", null, hl.model_label || hl.model || "the model"), "."),
+));
     return;
   }
   cur.messages.forEach((m, i) => el.inner.append(messageView(m, i)));
@@ -147,46 +154,90 @@ function drawMessages() {
 function messageView(m, i) {
   const node = h("div", {class: `msg ${m.role}`});
   m.node = node;
+  m.view = null;
   paint(m, i);
   return node;
 }
 
-// one message's contents; also called on every streamed piece of an answer
+// One message's contents; also called on every streamed piece of an answer. An answer keeps its nodes from piece to
+// piece and gets only what is new: rebuilt, the thinking box would lose its scroll position (and its open state)
+// on every token.
 function paint(m, i = cur.messages.indexOf(m)) {
   const node = m.node;
   if (!node) return;
   const last = i === cur.messages.length - 1;
+  const streaming = m === running?.msg;
+  const name = m.role === "user" ? "You" : (S.health?.model_label || S.health?.model || "Model");
+  if (m.role === "user") {
+    node.replaceChildren(h("div", {class: "who"}, name, msgTools(m, last)), h("div", {class: "body"}, m.content),
+      m.files?.length ? h("div", {class: "files"}, m.files.map(fileChip)) : "");
+    return;
+  }
+  let v = m.view;
+  if (!v) {
+    v = m.view = {tools: h("span", {class: "tools"}), toolKey: null, think: null, calls: h("div"), callsN: -1,
+      body: h("div", {class: "md"}), shown: null, foot: h("div")};
+    v.who = h("div", {class: "who"}, h("span", {class: "who-name"}, name), v.tools);
+    node.replaceChildren(v.who, v.calls, v.body, v.foot);
+  }
+  const key = `${!!m.content}|${last && !running}`;
+  if (v.toolKey !== key) { v.toolKey = key; v.tools.replaceWith(v.tools = msgTools(m, last)); }
+
+  if (m.reasoning) {
+    if (!v.think) {
+      v.thinkLabel = h("span");
+      v.thinkBody = h("div", {class: "think-body"});
+      // the reader's choice is taken on the click itself (a click, or Enter on the summary): the toggle event comes
+      // a task later, and a streamed piece painted in between would undo it
+      const summary = h("summary", {onclick: () => {
+        m.thinkOpen = !v.think.open;
+        if (m.thinkOpen) requestAnimationFrame(() => {
+          // opened while it thinks: at the newest line; opened afterwards: from the start, to read it
+          v.thinkBody.scrollTop = m === running?.msg && !m.content ? v.thinkBody.scrollHeight : 0;
+        });
+      }}, v.thinkLabel);
+      v.think = h("details", {class: "thinking"}, summary, v.thinkBody);
+      // scrolled up to read while it thinks: it stays open when the answer starts (only the reader scrolls away from
+      // the end; this code only ever scrolls to it)
+      v.thinkBody.addEventListener("scroll", () => {
+        const tb = v.thinkBody;
+        if (m === running?.msg && !m.content && tb.scrollHeight - tb.scrollTop - tb.clientHeight >= 24) m.thinkOpen ??= true;
+      }, {passive: true});
+      v.thinkLen = 0;
+      v.who.after(v.think);
+    }
+    const thinkingNow = streaming && !m.content;
+    const took = m.stats?.think_s ?? (m.thinkSpan ? (m.thinkSpan[1] - m.thinkSpan[0]) / 1000 : null);
+    setText(v.thinkLabel, thinkingNow ? "Thinking…" : took != null ? `Thought for ${secs(took)}` : "Thinking");
+    v.think.classList.toggle("live", thinkingNow);
+    const want = m.thinkOpen ?? thinkingNow;
+    if (v.think.open !== want) v.think.open = want;
+    const tb = v.thinkBody;
+    if (m.reasoning.length < v.thinkLen) { tb.textContent = ""; v.thinkLen = 0; }
+    if (m.reasoning.length > v.thinkLen) {
+      // follows the end while the reader is there; scrolled up to read, it stays put
+      const atEnd = tb.scrollHeight - tb.scrollTop - tb.clientHeight < 24;
+      tb.append(m.reasoning.slice(v.thinkLen));
+      v.thinkLen = m.reasoning.length;
+      if (atEnd) tb.scrollTop = tb.scrollHeight;
+    }
+  }
+  const n = m.tools?.length || 0;
+  if (n !== v.callsN) { v.callsN = n; v.calls.replaceChildren(n ? toolLines(m.tools) : ""); }
+  if (v.shown !== m.content) { v.shown = m.content; v.body.replaceChildren(render(m.content)); }
+  v.body.classList.toggle("cursor", streaming);
+  v.foot.replaceChildren(m.error ? h("div", {class: "error"}, m.error) : "",
+    m.stats && !streaming ? statsView(m.stats) : "");
+}
+
+function msgTools(m, last) {
   const tools = h("span", {class: "tools"});
   if (m.content) {
     const b = h("button", {type: "button", onclick: () => copy(m.content, b)}, "Copy");
     tools.append(b);
   }
   if (m.role === "assistant" && last && !running) tools.append(h("button", {type: "button", onclick: retry}, "Retry"));
-  const who = h("div", {class: "who"}, m.role === "user" ? "You" : (S.health?.model_label || S.health?.model || "Model"), tools);
-  const parts = [who];
-  if (m.role === "user") {
-    parts.push(h("div", {class: "body"}, m.content));
-    if (m.files?.length) parts.push(h("div", {class: "files"}, m.files.map(fileChip)));
-  } else {
-    if (m.reasoning) {
-      const thinkingNow = m === running?.msg && !m.content;
-      const took = m.stats?.think_s ?? (m.thinkSpan ? (m.thinkSpan[1] - m.thinkSpan[0]) / 1000 : null);
-      const label = thinkingNow ? "Thinking…" : took != null ? `Thought for ${secs(took)}` : "Thinking";
-      const want = m.thinkOpen ?? thinkingNow;
-      const d = h("details", {class: "thinking"}, h("summary", null, label), h("div", {class: "think-body"}, m.reasoning));
-      d.open = want;
-      d.addEventListener("toggle", () => { if (d.open !== want) m.thinkOpen = d.open; });
-      parts.push(d);
-    }
-    if (m.tools?.length) parts.push(toolLines(m.tools));
-    const body = h("div", {class: "md"});
-    body.append(render(m.content));
-    if (m === running?.msg) body.classList.add("cursor");
-    parts.push(body);
-    if (m.error) parts.push(h("div", {class: "error"}, m.error));
-    if (m.stats && m !== running?.msg) parts.push(statsView(m.stats));
-  }
-  node.replaceChildren(...parts);
+  return tools;
 }
 
 // the server's MCP tool calls in this answer: which tool, and how it went
@@ -231,9 +282,13 @@ function fileChip(f, k, list) {
 }
 
 function scroll(force) {
+  if (force || atEnd()) el.messages.scrollTop = el.messages.scrollHeight;
+}
+// the reader is at the end of the conversation (asked before a repaint: after it, a long piece would look like a
+// scroll upwards)
+function atEnd() {
   const box = el.messages;
-  const near = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
-  if (force || near) box.scrollTop = box.scrollHeight;
+  return box.scrollHeight - box.scrollTop - box.clientHeight < 80;
 }
 
 // ---------------------------------------------------------------- attachments
@@ -364,15 +419,20 @@ async function answer(asked) {
   chat.messages.push(msg);
   el.inner.append(messageView(msg));
   scroll(true);
-  setText(el.send, "Stop");
-  el.send.classList.remove("primary");
+  sendLabel();
 
   const t0 = performance.now();
   let first = null, thinkEnd = null, usage = null, finish = null, timings = null;
   let frame = 0;
   const repaint = () => {
     if (frame) return;
-    frame = requestAnimationFrame(() => { frame = 0; if (cur === chat) { paint(msg); scroll(); } });
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (cur !== chat) return;
+      const follow = atEnd();
+      paint(msg);
+      if (follow) scroll(true);
+    });
   };
   const handle = (event) => {
     for (const line of event.split("\n")) {
@@ -451,8 +511,7 @@ async function answer(asked) {
       }
     }
     if (running?.msg === msg) running = null;
-    setText(el.send, "Send");
-    el.send.classList.add("primary");
+    sendLabel();
     if (cur === chat) {
       say(refused);
       if (!chat.messages.length) drawMessages();
@@ -475,14 +534,14 @@ async function answer(asked) {
   if (finish === "stopped" && !msg.error) msg.error = "Stopped.";
   if (running?.msg === msg) {
     running = null;
-    setText(el.send, "Send");
-    el.send.classList.add("primary");
+    sendLabel();
   }
   if (cur === chat) {
+    const follow = atEnd();
     paint(msg);
     const prev = chat.messages[chat.messages.length - 2];
     if (prev) paint(prev);
-    scroll();
+    if (follow) scroll(true);
   }
   save();
 }

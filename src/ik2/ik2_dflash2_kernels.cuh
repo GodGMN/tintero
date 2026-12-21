@@ -272,8 +272,9 @@ static __global__ void gather(const float* taps, int ld, int first, uint16_t* pa
             bits(taps[(size_t(blockIdx.z) * ld + first + blockIdx.y) * width + col]);
 }
 
+constexpr int kContextBatch = 128;
 struct ContextRows {
-    int tap[64], position[64], slot[64];
+    int tap[kContextBatch], position[kContextBatch], slot[kContextBatch];
 };
 
 static __global__ void gather_context(const float* taps, int ld, ContextRows rows, uint16_t* packed, int* pos) {
@@ -318,14 +319,14 @@ static __global__ void norm(const float* x, float* residual, const float* weight
     }
 }
 
-static __global__ void conv(const float* x, const float* dynamic, const uint16_t* base, int side, float* out) {
+static __global__ void conv(const float* x, const float* dynamic, const uint16_t* base, int side, int block, float* out) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (c >= width) return;
     const float* d = dynamic + row * dyn_width + side * 2 * groups + c / 16;
     base += side * 2 * width + c;
     x += row * width + c;
     float y = (expand(base[0]) + rounded(d[0])) * rounded(x[0]);
-    if (row % 8) y += (expand(base[width]) + rounded(d[groups])) * rounded(x[-width]);
+    if (row % block) y += (expand(base[width]) + rounded(d[groups])) * rounded(x[-width]);
     out[row * width + c] = rounded(y);
 }
 

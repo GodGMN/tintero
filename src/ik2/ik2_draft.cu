@@ -106,10 +106,12 @@ struct Drafter {
         const float* anchor_h = nullptr;
         int n_rows = 0, n_vocab = 0;
     };
-    struct SlotGraphs { PropGraph width[kBlock][5]; };
+    struct SlotGraphs { PropGraph width[kBlockMax][5]; };
     std::vector<SlotGraphs> graphs;
-    PropGraph batch_graph[kBlock + 1][kBlock + 1][2];  // [active][verify width]
+    static constexpr int kBatchSlotsMax = 8;
+    PropGraph batch_graph[kBatchSlotsMax + 1][kBlockMax + 1][2];  // [active][verify width]
     int slot = 0;
+    int work_rows = 0;
 };
 
 namespace {
@@ -134,7 +136,7 @@ __global__ void init_block_kernel(const float* anchor_h, const float* mask, floa
 }
 
 __global__ void init_block_kernel_d(const float* anchor_h, const float* mask, float* res, int* pos, int* toks, int T,
-                                    int C, const int* meta, int window = kBlock) {
+                                    int C, const int* meta, int window = kDSparkBlock) {
     const int batch = blockIdx.z;
     anchor_h += batch * C;
     res += batch * T * C;
@@ -248,10 +250,11 @@ void gemm_bf(Drafter* d, const uint16_t* W, int N, int K, const uint16_t* X, int
 #endif
 #ifdef STRATA_USE_HIP
     static const bool bf16_mv = !getenv("IK2_DRAFT_BF16_MV") || atoi(getenv("IK2_DRAFT_BF16_MV"));
-    const int mv_rows = d->flash ? kBlock * kBlock : kBlock;
+    constexpr int kBf16MvChunk = 8;
+    const int mv_rows = d->flash ? Drafter::kBatchSlotsMax * kDFlash2BlockMax : kDSparkBlock;
     if (bf16_mv && T >= 1 && T <= mv_rows && K % 128 == 0 && ((uintptr_t)W & 7) == 0 && ((uintptr_t)X & 7) == 0) {
-        for (int t = 0; t < T; t += kBlock)
-            k::rdna3_bf16_gemm(W, N, K, X + t*K, std::min(kBlock, T-t), Y + t*ldy, ldy, d->s);
+        for (int t = 0; t < T; t += kBf16MvChunk)
+            k::rdna3_bf16_gemm(W, N, K, X + t*K, std::min(kBf16MvChunk, T-t), Y + t*ldy, ldy, d->s);
         return;
     }
 #endif
@@ -261,7 +264,7 @@ void gemm_bf(Drafter* d, const uint16_t* W, int N, int K, const uint16_t* X, int
        "gemm_bf");
 }
 void project_backbone(Drafter* d, Backbone w, int n, int kdim, const uint16_t* x, int rows, float* y, int ld,
-                      [[maybe_unused]] int active = 1) {
+                      [[maybe_unused]] int active = 0) {
     if (d->bits == 16) return gemm_bf(d, w.data, n, kdim, x, rows, y, ld);
 #ifndef STRATA_USE_HIP
     if (d->bits == 8) df2::project_rows<false, 8>(w.data, x, n, kdim, rows, y, ld, d->s, w.scales);
@@ -271,8 +274,10 @@ void project_backbone(Drafter* d, Backbone w, int n, int kdim, const uint16_t* x
     // Mode 2 keeps the independent eight-row reduction order across proposal slots.
     // Context writes still use the original dispatch even for multiples of eight.
     static const int df2_mv8 = getenv("IK2_DF2_MV8") ? atoi(getenv("IK2_DF2_MV8")) : 1;
-    const int groups = df2_mv8 == 2 ? active : 1;
-    if (df2_mv8 && rows == groups * kBlock && kdim % 256 == 0 && ((uintptr_t)weights & 7) == 0 && ((uintptr_t)x & 15) == 0) {
+    const int groups = (df2_mv8 == 2 && active > 0)
+                           ? (rows % kDSparkBlock == 0 ? rows / kDSparkBlock : 0)
+                           : (rows == kDSparkBlock ? 1 : 0);
+    if (df2_mv8 && groups > 0 && kdim % 256 == 0 && ((uintptr_t)weights & 7) == 0 && ((uintptr_t)x & 15) == 0) {
         const dim3 blocks((n + 3) / 4, groups);
         if (d->bits == 8) df2::project_quant_mv8<8><<<blocks, 128, 0, d->s>>>(weights, w.scales, x, n, kdim, y, ld);
         else df2::project_quant_mv8<4><<<blocks, 128, 0, d->s>>>(weights, w.scales, x, n, kdim, y, ld);
@@ -300,7 +305,7 @@ void gemm_h(Drafter* d, const uint16_t* W, int N, int K, const void* X, int T, f
 }
 
 void layer_attn(Drafter* d, DLayer& l, int P, float* out, int graph_splits = 0) {
-    const int T = kBlock, HD = d->H * 128, KD = d->KV * 128;
+    const int T = kDSparkBlock, HD = d->H * 128, KD = d->KV * 128;
     k::to_bf16(d->h, (size_t) T * d->C, d->hb, d->s);
     project_backbone(d, l.wq, HD, d->C, d->hb, T, d->q, HD);
     project_backbone(d, l.wk, KD, d->C, d->hb, T, d->kk, KD);
@@ -334,7 +339,7 @@ void layer_attn(Drafter* d, DLayer& l, int P, float* out, int graph_splits = 0) 
 }
 
 void layer_mlp(Drafter* d, DLayer& l, float* out) {
-    const int T = kBlock;
+    const int T = kDSparkBlock;
     k::to_bf16(d->h, (size_t) T * d->C, d->hb, d->s);
     project_backbone(d, l.wgu, 2 * d->F, d->C, d->hb, T, d->gu, 2 * d->F);
     k::silu_mul_bf16(d->gu, T, d->F, d->hb2, d->s);
@@ -450,24 +455,25 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
     d->norm = up32(d, st_bf16(f, "norm.weight", {C}));
     if (d->flash) {
         auto& flash = *d->flash;
+        constexpr int max_prop = kDFlash2BlockMax - 1;
         flash.draws = dalloc<Draws>(slots);
-        flash.mass = dalloc<DraftMass>(slots * (kBlock - 1));
-        flash.conf = dalloc<float>(slots * (kBlock - 1));
+        flash.mass = dalloc<DraftMass>((size_t) slots * max_prop);
+        flash.conf = dalloc<float>((size_t) slots * max_prop);
         cu(cudaHostAlloc(&flash.host_draws, slots*sizeof(Draws), cudaHostAllocDefault), "draft draws");
-        cu(cudaHostAlloc(&flash.host_mass, slots*(kBlock-1)*sizeof(DraftMass), cudaHostAllocDefault), "draft probabilities");
-        cu(cudaHostAlloc(&flash.host_conf, slots*(kBlock-1)*sizeof(float), cudaHostAllocDefault), "draft confidence");
+        cu(cudaHostAlloc(&flash.host_mass, (size_t) slots * max_prop * sizeof(DraftMass), cudaHostAllocDefault), "draft probabilities");
+        cu(cudaHostAlloc(&flash.host_conf, (size_t) slots * max_prop * sizeof(float), cudaHostAllocDefault), "draft confidence");
         flash.fc = projection(d, st_bf16(f, "fc.weight", {C, 4 * C}), 4 * C);
         flash.hidden_norm = up32(d, st_bf16(f, "hidden_norm.weight", {C}));
         flash.selector = projection(d, st_bf16(f, "candidate_selector.hidden_projection.weight", {R, C}), C);
         flash.pred = up16(d, st_bf16(f, "candidate_selector.predecessor_codebook", {df2::codebook_rows, R}));
         flash.succ = up16(d, st_bf16(f, "candidate_selector.successor_codebook", {df2::codebook_rows, R}));
         flash.packed = dalloc<uint16_t>(kMixRows * 4 * C);
-        flash.dynamic = dalloc<float>(slots * kBlock * df2::dyn_width);
-        flash.parts = dalloc<int>(slots * (kBlock - 1) * df2::parts * df2::top);
-        flash.ids = dalloc<int>(slots * (kBlock - 1) * df2::top);
+        flash.dynamic = dalloc<float>((size_t) slots * kDFlash2BlockMax * df2::dyn_width);
+        flash.parts = dalloc<int>((size_t) slots * max_prop * df2::parts * df2::top);
+        flash.ids = dalloc<int>((size_t) slots * max_prop * df2::top);
         d->mask = dalloc<float>(C);
-        d->proj = dalloc<float>(slots * (kBlock - 1) * R);
-        d->base = dalloc<float>(slots * (kBlock - 1) * df2::vocab);
+        d->proj = dalloc<float>((size_t) slots * max_prop * R);
+        d->base = dalloc<float>((size_t) slots * max_prop * df2::vocab);
     } else {
         d->mask = up32(d, st_bf16(f, "mask_embed", {C}));
         d->mk_dflare = up32(d, st_bf16(f, "markov_head.dflare_norm.weight", {C}));
@@ -478,16 +484,18 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
         d->hout_b = st_bf16(f, "markov_head.hidden_out.bias", {C});
     }
     // work buffers
-    const size_t T = kBlock * (d->flash ? slots : 1);
+    const int max_blk = d->flash ? kDFlash2BlockMax : kDSparkBlock;
+    const size_t T = (size_t) max_blk * (d->flash ? slots : 1);
+    d->work_rows = (int) T;
     d->x = dalloc<float>(T * C), d->res = dalloc<float>(T * C), d->h = dalloc<float>(T * C);
     d->q = dalloc<float>(T * H * 128), d->o = dalloc<float>(T * H * 128);
     d->kk = dalloc<float>((d->flash ? T : kMixRows) * KV * 128), d->vv = dalloc<float>(T * KV * 128);
     d->gu = dalloc<float>(T * 2 * F);
     d->hb = dalloc<uint16_t>(std::max<size_t>(T * std::max<int64_t>(C, H * 128), (size_t) kMixRows * C));
     d->hb2 = dalloc<uint16_t>(T * F);
-    // (online-softmax draft_attn's: only the chunks' outputs [64][H][8][128] and (max, sum))
+    // (online-softmax draft_attn's: only the chunks' outputs [splits][H][max_blk][128] and (max, sum))
     if (!d->flash) d->ctx_tmp = dalloc<float>((size_t) 2 * kMixRows * KV * 128);
-    d->scratch = dalloc<float>((size_t) (d->flash ? slots * 8 : 64) * H * 8 * 130);
+    d->scratch = dalloc<float>((size_t) (d->flash ? slots * 8 : 64) * H * max_blk * 130);
     d->mix = dalloc<float>((size_t) kMixRows * C);
     if (!d->flash) {
         d->f_rnn = dalloc<float>((size_t)slots * C);
@@ -531,6 +539,7 @@ void select_slot(Drafter* d, int slot) {
 
 bool probabilistic(const Drafter* d) { return d && d->flash && d->flash->sample; }
 bool is_dflash2(const Drafter* d) { return d && d->flash != nullptr; }
+int max_block(const Drafter* d) { return !d ? 0 : d->flash ? kDFlash2BlockMax : kDSparkBlock; }
 
 float* dflash2_mask(Drafter* d) { return d->flash ? d->mask : nullptr; }
 
@@ -543,7 +552,7 @@ void fold(Drafter* d, const uint16_t* lm_f16, int n_rows) {
     }
     if (getenv("IK2_DRAFT_SHORTLIST") && atoi(getenv("IK2_DRAFT_SHORTLIST"))) {
         const int stride = (n_rows + 31) / 32;
-        d->shortlist = dalloc<int>((kBlock - 1) * stride);
+        d->shortlist = dalloc<int>((kDSparkBlock - 1) * stride);
         d->shortlist_scores = dalloc<float>(stride);
     }
     // fold_w [R][n_rows] = (lm . hidden_out)^T, fold_b [n_rows] = lm . b (stored as FP16 to halve Markov traffic).
@@ -562,7 +571,7 @@ void fold(Drafter* d, const uint16_t* lm_f16, int n_rows) {
     float* dfb = dalloc<float>(chunk);
     d->fold_w = dalloc<uint16_t>((size_t) R * n_rows);
     d->fold_b = dalloc<uint16_t>(n_rows);
-    d->base = dalloc<float>((size_t) (kBlock - 1) * n_rows);
+    d->base = dalloc<float>((size_t) (kDSparkBlock - 1) * n_rows);
     const float one = 1.0f, zero = 0.0f;
     for (int r0 = 0; r0 < n_rows; r0 += chunk) {
         const int m = std::min(chunk, n_rows - r0);
@@ -579,7 +588,7 @@ void fold(Drafter* d, const uint16_t* lm_f16, int n_rows) {
     }
     cu(cudaStreamSynchronize(d->s), "fold");
     for (auto* p : {dht, dhb, dlm, dfw, dfb}) cu(cudaFree(p), "fold cleanup");
-    d->vram += ((size_t) R + 1) * n_rows * 2 + (size_t) (kBlock - 1) * n_rows * 4;
+    d->vram += ((size_t) R + 1) * n_rows * 2 + (size_t) (kDSparkBlock - 1) * n_rows * 4;
 }
 
 #include "ik2_dflash2.cuh"
@@ -629,27 +638,34 @@ void commit_windows(Drafter* d, const float* taps, int ld, const std::vector<Con
     }
 
     select_slot(d, 0);
+    auto& f = *d->flash;
+    const int kd = d->KV * df2::head_dim;
+    const int chunk_cap = std::min(df2::kContextBatch, d->work_rows);
     df2::ContextRows rows{};
     int n = 0;
+    auto flush = [&] {
+        if (!n) return;
+        df2::gather_context<<<dim3(d->C / 256, n, 4), 256, 0, d->s>>>(taps, ld, rows, f.packed, d->ctx_pos);
+        gemm_bf(d, f.fc, d->C, 4 * d->C, f.packed, n, d->mix, d->C);
+        df2::norm<<<n, 256, 0, d->s>>>(d->mix, nullptr, f.hidden_norm, d->C, d->mix);
+        backbone_input(d, d->mix, n * d->C, d->hb);
+        for (auto& l : d->L) {
+            project_backbone(d, l.wk, kd, d->C, d->hb, n, d->kk, kd);
+            project_backbone(d, l.wv, kd, d->C, d->hb, n, d->vv, kd);
+            df2::prepare_keys(d, d->kk, l.k_norm, n, d->KV, d->ctx_pos);
+            df2::scatter_context<<<dim3(kd / 256, n), 256, 0, d->s>>>(d->kk, d->vv, rows, l.cap, kd, l.kc, l.vc);
+        }
+        n = 0;
+    };
     for (const auto& w : windows) {
-        for (int j = 0; j < w.count; ++j, ++n) {
+        for (int j = 0; j < w.count; ++j) {
             rows.tap[n] = w.first + j;
             rows.position[n] = w.position + j;
             rows.slot[n] = w.slot;
+            if (++n == chunk_cap) flush();
         }
     }
-    auto& f = *d->flash;
-    df2::gather_context<<<dim3(d->C / 256, n, 4), 256, 0, d->s>>>(taps, ld, rows, f.packed, d->ctx_pos);
-    gemm_bf(d, f.fc, d->C, 4 * d->C, f.packed, n, d->mix, d->C);
-    df2::norm<<<n, 256, 0, d->s>>>(d->mix, nullptr, f.hidden_norm, d->C, d->mix);
-    backbone_input(d, d->mix, n * d->C, d->hb);
-    const int kd = d->KV * df2::head_dim;
-    for (auto& l : d->L) {
-        project_backbone(d, l.wk, kd, d->C, d->hb, n, d->kk, kd);
-        project_backbone(d, l.wv, kd, d->C, d->hb, n, d->vv, kd);
-        df2::prepare_keys(d, d->kk, l.k_norm, n, d->KV, d->ctx_pos);
-        df2::scatter_context<<<dim3(kd / 256, n), 256, 0, d->s>>>(d->kk, d->vv, rows, l.cap, kd, l.kc, l.vc);
-    }
+    flush();
 }
 
 void set_f_rnn(Drafter* d, const float* taps, int ld, int row) {
@@ -659,7 +675,7 @@ void set_f_rnn(Drafter* d, const float* taps, int ld, int row) {
 }
 
 static void dspark_block(Drafter* d, int proposals, int P, const uint16_t* lm_f16, int n_rows, int n_vocab, int splits) {
-    const int C = d->C, T = kBlock;
+    const int C = d->C, T = kDSparkBlock;
     const size_t TC = (size_t) T * C;
     const int shortlist_n = (n_vocab + 31) / 32;
     // pre-norm layers, the residual carried apart (res = x + res before each norm)
@@ -705,12 +721,16 @@ static void dspark_block(Drafter* d, int proposals, int P, const uint16_t* lm_f1
 
 void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows, int n_vocab,
              int* out, int proposals, const Draws* draws, DraftMass* mass, float* conf) {
+    const int max_blk = max_block(d);
+    if (proposals < 1 || proposals >= max_blk)
+        throw std::runtime_error("drafter: proposal count out of range");
     if (draws) *d->flash->host_draws = *draws;
-    const int C = d->C, T = kBlock;
+    const int C = d->C;
+    const int T = d->flash ? std::max(kDSparkBlock, proposals + 1) : kDSparkBlock;
     if (d->flash && (n_vocab != df2::vocab || n_rows < n_vocab || anchor < 0 || anchor >= n_vocab))
         throw std::runtime_error("DFlash2 requires the Inkling-2-Mini vocabulary");
     static const bool use_graph = !getenv("IK2_DRAFT_GRAPH") || atoi(getenv("IK2_DRAFT_GRAPH"));
-    bool graph_ok = use_graph && (d->head_q8 || d->flash) && proposals >= 1 && proposals < kBlock;
+    bool graph_ok = use_graph && (d->head_q8 || d->flash) && proposals >= 1 && proposals < max_blk;
 #ifdef STRATA_USE_HIP
     static const bool bf16_mv = !getenv("IK2_DRAFT_BF16_MV") || atoi(getenv("IK2_DRAFT_BF16_MV"));
     graph_ok = graph_ok && bf16_mv && C % 128 == 0 && d->F % 128 == 0 && (2 * d->R + 2 * C) % 128 == 0;
@@ -776,6 +796,9 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
 void propose_batch(Drafter* d, int active, const int* slots, const int* positions, const float* embeddings,
                    const uint16_t* lm_f16, int n_rows, int n_vocab, int window, int* tokens,
                    const Draws* draws, DraftMass* mass) {
+    const int max_blk = max_block(d);
+    if (window < 2 || window > max_blk)
+        throw std::runtime_error("drafter: batch window out of range");
     if (!d->flash || active == 1) {
         for (int i = 0; i < active; ++i) {
             select_slot(d, slots[i]);
@@ -785,19 +808,22 @@ void propose_batch(Drafter* d, int active, const int* slots, const int* position
         }
         return;
     }
+    if (active > Drafter::kBatchSlotsMax)
+        throw std::runtime_error("drafter: active batch exceeds slot limit");
     select_slot(d, 0);
     for (int i = 0; i < active; ++i) {
         d->h_meta[2*i] = positions[i];
         d->h_meta[2*i+1] = tokens[i * window];
         d->h_meta[2*active+i] = slots[i];
     }
+    const int block = std::max(kDSparkBlock, window);
     const size_t bytes = active * window * sizeof(int);
     if (draws) std::copy_n(draws, active, d->flash->host_draws);
     auto launch = [&] {
         if (draws) cu(cudaMemcpyAsync(d->flash->draws, d->flash->host_draws, active*sizeof(Draws), cudaMemcpyHostToDevice, d->s), "batch draws");
         cu(cudaMemcpyAsync(d->d_meta, d->h_meta, 3 * active * sizeof(int), cudaMemcpyHostToDevice, d->s), "batch metadata");
-        init_block_kernel_d<<<dim3((d->C + 255) / 256, kBlock, active), 256, 0, d->s>>>(
-            embeddings, d->mask, d->res, d->pos, d->toks, kBlock, d->C, d->d_meta, window);
+        init_block_kernel_d<<<dim3((d->C + 255) / 256, block, active), 256, 0, d->s>>>(
+            embeddings, d->mask, d->res, d->pos, d->toks, block, d->C, d->d_meta, window);
         df2::block(d, window - 1, active, d->d_meta + 2*active, draws != nullptr);
         if (draws) cu(cudaMemcpyAsync(d->flash->host_mass, d->flash->mass, active*(window-1)*sizeof(DraftMass),
                                      cudaMemcpyDeviceToHost, d->s), "batch probabilities");
@@ -847,10 +873,10 @@ void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) {
         const size_t n_s2 = (size_t) df2::kScrTiles * df2::kScrGroups * 16;
         f.scr_q2 = dalloc<uint4>(n_q2);
         f.scr_s2 = dalloc<uint16_t>(n_s2);
-        f.scr_cand = dalloc<float2>((size_t) (kBlock - 1) * df2::kScrCand);
-        f.scr_ids = dalloc<int>((size_t) (kBlock - 1) * df2::kScrRescore);
-        f.scr_logits = dalloc<float>((size_t) (kBlock - 1) * df2::kScrRescore);
-        f.top_logits = dalloc<float>((size_t) (kBlock - 1) * df2::top);
+        f.scr_cand = dalloc<float2>((size_t) (kDSparkBlock - 1) * df2::kScrCand);
+        f.scr_ids = dalloc<int>((size_t) (kDSparkBlock - 1) * df2::kScrRescore);
+        f.scr_logits = dalloc<float>((size_t) (kDSparkBlock - 1) * df2::kScrRescore);
+        f.top_logits = dalloc<float>((size_t) (kDSparkBlock - 1) * df2::top);
         d->vram += n_q2 * sizeof(uint4) + n_s2 * sizeof(uint16_t);
         const size_t total = (size_t) df2::kScrTiles * 16 * df2::kScrGroups;
         df2::pack_head_q2<<<(unsigned) ((total + 255) / 256), 256, 0, d->s>>>(q8, q8d, f.scr_q2, f.scr_s2);

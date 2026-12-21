@@ -23,16 +23,84 @@ __device__ __forceinline__ float mixer_wave_sum(float value) {
     return value;
 }
 
+// One Wave32 processes 256 Q8_0 weights per iteration. Keep the FP32
+// products in lane order and apply each scale after eight products.
+template<int Groups>
+__device__ __forceinline__ float mixer_q8_dot(const uint8_t* row, const float* x, int first) {
+    const int lane = threadIdx.x;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < Groups; ++j) {
+        const int group = first + j * 8;
+        const uint8_t* block = row + (group * 8 + lane / 4) * 34;
+        __half scale;
+        int8_t q[8];
+        __builtin_memcpy(&scale, block, sizeof(scale));
+        __builtin_memcpy(q, block + 2 + (lane % 4) * 8, sizeof(q));
+        const float4* v = reinterpret_cast<const float4*>(x + group * 256 + lane * 8);
+        float acc = fmaf(float(q[0]), v[0].x, 0.0f);
+        acc = fmaf(float(q[1]), v[0].y, acc);
+        acc = fmaf(float(q[2]), v[0].z, acc);
+        acc = fmaf(float(q[3]), v[0].w, acc);
+        acc = fmaf(float(q[4]), v[1].x, acc);
+        acc = fmaf(float(q[5]), v[1].y, acc);
+        acc = fmaf(float(q[6]), v[1].z, acc);
+        acc = fmaf(float(q[7]), v[1].w, acc);
+        sum = fmaf(__half2float(scale), acc, sum);
+    }
+    return mixer_wave_sum<16>(sum);
+}
+
+// Four 2,048-wide streams, rank 256. The eight waves split the input
+// exactly as in hc_down_kernel, including the final serial sum.
+static __global__ void mixer_down_q8_decode_kernel(
+        const uint8_t* __restrict__ w, size_t row_bytes, const float* __restrict__ norm,
+        float* __restrict__ low, float* __restrict__ scatter, int rows) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const float v = mixer_q8_dot<4>(w + size_t(row) * row_bytes, norm, threadIdx.y);
+    __shared__ float partial[8];
+    if (threadIdx.x == 0) partial[threadIdx.y] = v;
+    __syncthreads();
+    if (threadIdx.y == 0 && threadIdx.x == 0) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) sum += partial[i];
+        sum *= 0.25f;
+        const float gate = 1.0f / (1.0f + expf(-sum));
+        if (row < 256) low[row] = sum * gate;
+        else scatter[row - 256] = 2.0f * gate;
+    }
+}
+
+static __global__ void mixer_up_q8_decode_kernel(
+        const uint8_t* __restrict__ w, size_t row_bytes, const float* __restrict__ low,
+        const float* __restrict__ norm, float* __restrict__ hidden) {
+    const int i = blockIdx.x * 4 + threadIdx.y;
+    if (i >= 2048) return;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int st = 0; st < 4; ++st) {
+        const int row = st * 2048 + i;
+        const float v = mixer_q8_dot<1>(w + size_t(row) * row_bytes, low, 0);
+        if (threadIdx.x == 0) sum = fmaf(norm[row], 1.0f / (1.0f + expf(-v)), sum);
+    }
+    if (threadIdx.x == 0) hidden[i] = sum * 0.25f;
+}
+
 // A block shares gamma across tokens and each block output across
 // streams. Adjacent blocks cover the remaining streams of the same tile.
-template<int Streams, int Tokens = 1>
+template<int Streams, int Tokens = 1, bool Reverse = false>
 static __global__ void mixer_rmsnorm_fp16_kernel(
         float4* __restrict__ residual, const float4* __restrict__ gamma, __half* __restrict__ norm,
         float eps, const float4* __restrict__ block, const float* __restrict__ scatter) {
     static_assert((Tokens == 1 && (Streams == 1 || Streams == 4)) || (Tokens == 4 && Streams == 2));
     constexpr int rows = Streams * Tokens;
+    // At 2,048 tokens visit the end of the block output first, leaving
+    // the first normalized rows for the first 1,024-row down GEMM.
+    const int tile = Reverse ? gridDim.x - 1 - blockIdx.x : blockIdx.x;
     // With four tokens, each pair of blocks starts at stream 0 or 2.
-    const int row = Tokens == 1 ? blockIdx.x * Streams : (blockIdx.x / 2) * 16 + (blockIdx.x % 2) * 2;
+    const int row = Tokens == 1 ? tile * Streams : (tile / 2) * 16 + (tile % 2) * 2;
     const int token = row / 4;
     const int tid = threadIdx.x;
     const int base = row * 512;
@@ -114,6 +182,8 @@ inline void launch_mixer_rmsnorm_fp16(float4* residual, const float4* gamma, __h
     // Four-token tiles hurt the following GEMM on large chunks.
     if (tokens >= 256 && tokens < 512 && tokens % 4 == 0) {
         mixer_rmsnorm_fp16_kernel<2, 4><<<tokens / 2, 256, 0, stream>>>(residual, gamma, norm, eps, block, scatter);
+    } else if (tokens == 2048) {
+        mixer_rmsnorm_fp16_kernel<4, 1, true><<<tokens, 256, 0, stream>>>(residual, gamma, norm, eps, block, scatter);
     } else if (tokens >= 512 && tokens <= 1024) {
         mixer_rmsnorm_fp16_kernel<4><<<tokens, 256, 0, stream>>>(residual, gamma, norm, eps, block, scatter);
     } else {

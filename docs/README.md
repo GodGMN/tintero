@@ -2,8 +2,10 @@
 
 ## Build and run
 
-- [Quick start](../README.md#quick-start) (Docker on Linux, 24 GB+ GPUs)
-- [12 GB CUDA cards](PRESETS.md#12-gb-cuda-cards) and [native Windows builds](../README.md#quick-start) (source build, under *Without Docker*)
+- [Guided installer](INSTALLER.md) and [HTTP API](API.md)
+- [Qwen4 on NVIDIA](qwen4/README.md) and [experimental AMD builds](qwen4/HIP.md)
+- [Muse Glimmer 1.5 on NVIDIA and AMD (experimental)](glimmer/README.md)
+- [Inkling with Docker or from source](INKLING-SETUP.md), [12 GB CUDA cards](PRESETS.md#12-gb-cuda-cards), [Windows](INKLING2-MINI.md#native-windows-startup) and [Apple Silicon](METAL.md)
 - [Build the HIP engine and tests](HIP-PORT.md#build-the-hip-engine)
 - [Export the tokenizer and start the API server](HIP-PORT.md#serve-the-iq4_nl-model-on-gfx1100)
 - [Upstream RTX 3090 build and model files](INKLING2-MINI.md)
@@ -18,6 +20,8 @@
 
 ## Tests and measurements
 
+- [Generation speed by model and GPU](RESULTS.md)
+- [Reproduce an Inkling benchmark](BENCHMARK.md)
 - [Run `tintero doctor` for reproducible performance reports](DOCTOR.md)
 - [Run or schedule the local GPU smoke check](GPU-SMOKE.md)
 - [Run the kernel and host reference tests](HIP-PORT.md#verification)

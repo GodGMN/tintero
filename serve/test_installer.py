@@ -66,7 +66,7 @@ class InstallerTests(unittest.TestCase):
             ("gfx1100", 24, 32, "inkling", "ik2-mini-gfx1100"),
             ("gfx1201", 32, 64, "inkling", "ik2-mini-gfx1201"),
             ("89", 12, 32, "qwen4", "native-iq3-xxs"),
-            ("120", 32, 64, "qwen4", "native-q4-k-m"),
+            ("120", 32, 64, "qwen4", "native-q4-k-s"),
         ]:
             with self.subTest(expected):
                 p = planner.plan(machine(arch, vram, ram), arguments(["--model", model]))
@@ -155,10 +155,11 @@ class InstallerTests(unittest.TestCase):
             install.assert_not_called()
 
     def test_shards(self):
-        iq = list(artifacts.files("iq3"))
-        self.assertIn("00002-of-00002", iq[1][0].name)
-        self.assertIn("/ngram/", iq[1][1])
-        self.assertEqual(len(list(artifacts.files("q4"))), 3)
+        for key in ("iq3", "q4"):
+            shards = list(artifacts.files(key))
+            self.assertEqual(len(shards), 2)
+            self.assertIn("00002-of-00002", shards[1][0].name)
+            self.assertIn("/ngram/", shards[1][1])
         self.assertEqual(len(list(artifacts.files("inkling", "dgx-spark-quality"))), 2)
 
     def test_download_resume_and_integrity(self):
@@ -241,9 +242,9 @@ class InstallerTests(unittest.TestCase):
             response = {"stream_error": False, "delta_chunks": 1}
             client.return_value.stream_chat.return_value = response
             self.assertEqual(setup.install(plan, opts), 0)
-            self.assertEqual(fetch.call_count, 3)
+            self.assertEqual(fetch.call_count, 2)
             saved = config.read_text()
-            self.assertIn("00001-of-00003", saved)
+            self.assertIn("Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf", saved)
             response["stream_error"] = True
             plan["gpu"] = 1
             with self.assertRaises(RuntimeError):

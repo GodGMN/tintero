@@ -14,6 +14,25 @@ constexpr bool can_resume_prompt_end(size_t shared, size_t previous, size_t tota
     return shared % chunk == 0 || (shared / chunk == total / chunk && shared % chunk % tile == 0);
 }
 
+// When resuming from an unaligned position (e.g. end of a previous turn), stop the first
+// prefill step at the next chunk boundary if the prompt extends past it, so subsequent
+// chunks and windows stay aligned to `chunk` and intermediate checkpoints align cleanly.
+constexpr size_t next_aligned_span(size_t off, size_t total, size_t chunk, size_t step_w) {
+    if (off >= total || !step_w) return 0;
+    if (chunk && off % chunk != 0) {
+        const size_t next_chunk = (off / chunk + 1) * chunk;
+        if (next_chunk < total) return std::min(next_chunk - off, step_w);
+    }
+    return std::min(total - off, step_w);
+}
+
+// Never cross the checkpoint inside a single GPU launch. A restored half
+// block first runs to the next compute boundary, then full blocks resume.
+constexpr size_t next_prefix_span(size_t off, size_t total, size_t checkpoint, size_t compute_chunk) {
+    const size_t stop = off < checkpoint ? checkpoint : total;
+    return next_aligned_span(off, stop, compute_chunk, compute_chunk);
+}
+
 // Input positions are strictly increasing. They include surviving checkpoints
 // and the boundaries we will actually cross while reading the rest of the prompt.
 inline std::vector<size_t> prefix_window_plan(const std::vector<size_t>& positions, size_t limit, bool spread,

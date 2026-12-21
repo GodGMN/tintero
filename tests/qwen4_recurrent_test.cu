@@ -60,6 +60,48 @@ static __global__ void reference_norm(float* out) {
     for (int i = threadIdx.x; i < 128; i += 32) row[i] *= scale;
 }
 
+template<int Rows>
+static void test_verify_conv(const std::vector<float>& input, const std::vector<float>& state,
+                             const std::vector<float>& expected, float* weights, int* pos, int slot) {
+    constexpr int heads = 3;
+    for (bool merged : {false, true}) {
+        const int pitch = merged ? stride : channels;
+        const int ba_stride = merged ? 2 * heads : heads;
+        std::vector<float> rows(Rows * pitch), ring = state;
+        std::vector<float> ba(2 * Rows * heads);
+        for (size_t i = 0; i < ba.size(); ++i) ba[i] = float(i) - 7.5f;
+        const int alpha = merged ? heads : Rows * heads;
+        for (int m = 0; m < Rows; ++m)
+            std::memcpy(rows.data() + m * pitch, input.data() + m * stride, pitch * sizeof(float));
+        std::vector<float> snaps(Rows * ring.size(), -123.0f), saved(Rows * channels, -123.0f);
+        std::vector<float> saved_ba(2 * Rows * heads, -123.0f);
+        float *x = upload(rows), *history = upload(ring), *values = upload(ba);
+        float *snap = upload(snaps), *qkv = upload(saved), *gates = upload(saved_ba);
+        qwen4::recurrent_verify_conv4_kernel<Rows><<<channels / 128, 32>>>(
+            x, pitch, history, weights, channels, pos, qk, eps, snap, qkv,
+            values, values + alpha, ba_stride, heads, gates);
+        check(hipGetLastError());
+        for (int m = 0; m < Rows; ++m) {
+            std::memcpy(ring.data() + ((slot + m) % 4) * channels,
+                        input.data() + m * stride, channels * sizeof(float));
+            std::memcpy(rows.data() + m * pitch, expected.data() + m * channels, channels * sizeof(float));
+            if (m + 1 == Rows) break; // Last snapshot row is a guard.
+            std::memcpy(snaps.data() + m * ring.size(), ring.data(), ring.size() * sizeof(float));
+            std::memcpy(saved.data() + m * channels, expected.data() + m * channels, channels * sizeof(float));
+            for (int h = 0; h < heads; ++h) {
+                saved_ba[2 * m * heads + h] = ba[m * ba_stride + h];
+                saved_ba[(2 * m + 1) * heads + h] = ba[alpha + m * ba_stride + h];
+            }
+        }
+        compare("verify QKV and gate", x, rows);
+        compare("verify ring", history, ring);
+        compare("rollback ring", snap, snaps);
+        compare("rollback QKV", qkv, saved);
+        compare("rollback beta/alpha", gates, saved_ba);
+        for (float* p : {x, history, values, snap, qkv, gates}) check(hipFree(p));
+    }
+}
+
 static void test_conv(std::mt19937& rng) {
     std::uniform_real_distribution<float> sample(-2, 2);
     std::vector<float> x(35 * stride), state(4 * channels), weights(4 * channels);
@@ -79,6 +121,26 @@ static void test_conv(std::mt19937& rng) {
         check(hipMemcpy(expected.data(), ref, expected.size() * sizeof(float), hipMemcpyDeviceToHost));
         compare("conv", out, expected);
         compare("state", ring, state);
+
+        // The in-place decode path must leave the adjacent gate untouched
+        // and store the original input, not the normalized output, in the ring.
+        std::vector<float> row(x.begin(), x.begin() + stride), history = state;
+        auto* token = upload(row);
+        auto* slots = upload(history);
+        auto* position = upload(std::vector<int>{pos + 8});
+        qwen4::recurrent_conv4_decode_kernel<<<channels / 128, 32>>>(
+            token, slots, w, channels, position, qk, eps);
+        check(hipGetLastError());
+        std::memcpy(history.data() + pos * channels, x.data(), channels * sizeof(float));
+        std::memcpy(row.data(), expected.data(), channels * sizeof(float));
+        compare("decode conv and gate", token, row);
+        compare("decode ring", slots, history);
+        test_verify_conv<2>(x, state, expected, w, position, pos);
+        test_verify_conv<3>(x, state, expected, w, position, pos);
+        test_verify_conv<4>(x, state, expected, w, position, pos);
+        check(hipFree(position));
+        check(hipFree(slots));
+        check(hipFree(token));
         check(hipFree(ref));
         check(hipFree(out));
     }
@@ -136,6 +198,65 @@ static __device__ float dot16(const __half* a, const __half* b, int stride = 1) 
         sum = qwen4::mma_emu::dot2_f16(__builtin_bit_cast(uint32_t, x), __builtin_bit_cast(uint32_t, y), sum);
     }
     return sum;
+}
+
+// Check the full-tile preparation products before masking or decay.
+template<bool Reference>
+static __global__ void prep_products(const __half* a, const __half* b, const __half* t,
+                                     float* gram, __half* out) {
+    const int tid = threadIdx.x;
+    if constexpr (Reference) {
+        for (int i = tid; i < 32 * 32; i += 128) {
+            float sum = 0.0f;
+            for (int d = 0; d < 128; d += 16)
+                sum += dot16(a + (i / 32) * 128 + d, b + (i % 32) * 128 + d);
+            gram[i] = sum;
+        }
+        for (int i = tid; i < 2 * 32 * 128; i += 128) {
+            const __half* rhs = (i < 32 * 128 ? a : b) + i % 128;
+            const __half* row = t + (i / 128 % 32) * 32;
+            float sum = 0.0f;
+            for (int d = 0; d < 32; d += 16) sum += dot16(row + d, rhs + d * 128, 128);
+            out[i] = __float2half_rn(sum);
+        }
+        return;
+    }
+    __shared__ __half x[32][136], y[32][136], z[32][40];
+    for (int i = 0; i < 32; ++i) {
+        x[i][tid] = a[i * 128 + tid];
+        y[i][tid] = b[i * 128 + tid];
+        if (tid < 32) z[i][tid] = t[i * 32 + tid];
+    }
+    __syncthreads();
+    if (tid < 64) {
+        const int row = (tid / 32) * 16 + (tid % 32) / 4;
+        float acc[4][4] = {};
+        qwen4::wy_gram_rdna4(acc, x, y, row, tid % 4);
+        for (int g = 0; g < 4; ++g)
+            for (int i = 0; i < 4; ++i)
+                gram[(row + (i / 2) * 8) * 32 + g * 8 + (tid % 4) * 2 + i % 2] = acc[g][i];
+    }
+    qwen4::wy_transform_rdna4(z, x, y, out, out + 32 * 128);
+}
+
+static void test_prep(std::mt19937& rng) {
+    std::uniform_real_distribution<float> sample(-0.15f, 0.15f);
+    std::vector<__half> data(2 * 32 * 128 + 32 * 32), out(2 * 32 * 128);
+    std::vector<float> gram(32 * 32);
+    for (auto& x : data) x = __float2half_rn(sample(rng));
+    auto a = upload(data), b = a + 32 * 128, t = b + 32 * 128;
+    auto ref = upload(out), actual = upload(out);
+    auto ref_g = upload(gram), actual_g = upload(gram);
+    prep_products<true><<<1, 128>>>(a, b, t, ref_g, ref);
+    check(hipGetLastError());
+    prep_products<false><<<1, 128>>>(a, b, t, actual_g, actual);
+    check(hipGetLastError());
+    check(hipMemcpy(gram.data(), ref_g, gram.size() * sizeof(float), hipMemcpyDeviceToHost));
+    check(hipMemcpy(out.data(), ref, out.size() * sizeof(__half), hipMemcpyDeviceToHost));
+    compare("WY Gram", actual_g, gram);
+    compare("WY transforms", actual, out);
+    for (auto p : {a, ref, actual}) check(hipFree(p));
+    for (auto p : {ref_g, actual_g}) check(hipFree(p));
 }
 
 template<bool Reference>
@@ -208,6 +329,7 @@ int main() {
     test_conv(rng);
     test_solve(rng);
     test_scan(rng);
-    std::puts("gfx1201 recurrent convolution, WY solve and scan match the references");
+    test_prep(rng);
+    std::puts("gfx1201 recurrent convolution, WY solve, preparation and scan match the references");
     return 0;
 }

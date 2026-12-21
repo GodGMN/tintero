@@ -21,6 +21,7 @@ tintero_option(TINTERO_ENABLE_CUDA "Build for NVIDIA Turing or newer" OFF
   MAYA_ENABLE_CUDA STRATA_ENABLE_CUDA)
 tintero_option(TINTERO_ENABLE_METAL "Build for Apple Silicon with Metal" OFF
   MAYA_ENABLE_METAL STRATA_ENABLE_METAL)
+option(TINTERO_ENABLE_SYCL "Build experimental Intel GPU projection kernels" OFF)
 tintero_option(TINTERO_BUILD_TESTS "Build numerical reference tests" ON
   MAYA_BUILD_TESTS STRATA_BUILD_TESTS BUILD_TESTING)
 # Use native wave32 WMMA for Qwen4 FP16 prompt tiles on gfx1100.
@@ -33,10 +34,11 @@ set(STRATA_BUILD_TESTS "${TINTERO_BUILD_TESTS}")
 set(STRATA_ENABLE_HIP "${TINTERO_ENABLE_HIP}")
 set(STRATA_ENABLE_CUDA "${TINTERO_ENABLE_CUDA}")
 
-if((TINTERO_ENABLE_HIP AND TINTERO_ENABLE_CUDA) OR
+if((TINTERO_ENABLE_SYCL AND (TINTERO_ENABLE_HIP OR TINTERO_ENABLE_CUDA OR TINTERO_ENABLE_METAL)) OR
+   (TINTERO_ENABLE_HIP AND TINTERO_ENABLE_CUDA) OR
    (TINTERO_ENABLE_METAL AND (TINTERO_ENABLE_HIP OR TINTERO_ENABLE_CUDA)))
   message(FATAL_ERROR "Select one GPU backend per build directory")
-elseif(NOT TINTERO_ENABLE_HIP AND NOT TINTERO_ENABLE_CUDA AND NOT TINTERO_ENABLE_METAL)
+elseif(NOT TINTERO_ENABLE_SYCL AND NOT TINTERO_ENABLE_HIP AND NOT TINTERO_ENABLE_CUDA AND NOT TINTERO_ENABLE_METAL)
   return()
 endif()
 
@@ -49,6 +51,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
   add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>")
 endif()
 find_package(Threads REQUIRED)
+
+if(TINTERO_ENABLE_SYCL)
+  include(cmake/sycl.cmake)
+  return()
+endif()
 
 if(TINTERO_ENABLE_METAL)
   include(cmake/metal.cmake)
@@ -72,6 +79,7 @@ set(ik2_engine_sources
 set(qwen4_gpu_sources
   src/qwen4/weights.cu
   src/qwen4/gpu_engine.cu
+  src/qwen4/hadamard.cu
 )
 set(qwen4_sources
   ${qwen4_gpu_sources}
@@ -101,7 +109,9 @@ if(TINTERO_ENABLE_HIP)
     tests/qwen4_elastic_vmm_test.cu tests/qwen4_iq_lowbit_test.cu tests/qwen4_qsa_topk_test.cu
     tests/qwen4_mma_wmma_parity_test.cu tests/qwen4_dense_wmma_parity_test.cu
     tests/qwen4_router_fp32_test.cu tests/qwen4_prefill_fp16_test.cu tests/qwen4_mixer_test.cu
-    tests/qwen4_recurrent_test.cu tests/qwen4_moe_down_test.cu
+    tests/qwen4_ple_prefill_test.cu tests/qwen4_recurrent_test.cu tests/qwen4_moe_down_test.cu tests/qwen4_splitkv_test.cu
+    tests/qwen4_hadamard_gpu_test.cu tests/qwen4_tq1_0_test.cu
+    src/glimmer/main.cu tests/glimmer_kernels_test.cu
     PROPERTIES LANGUAGE HIP)
 else()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -136,13 +146,20 @@ else()
     message(FATAL_ERROR "No native CUDA device detected. Set CMAKE_CUDA_ARCHITECTURES explicitly.")
   endif()
   set(CMAKE_CUDA_ARCHITECTURES "${archs}")
+  add_executable(tintero-glimmer EXCLUDE_FROM_ALL src/glimmer/main.cu)
+  if(TINTERO_BUILD_TESTS)
+    add_executable(glimmer_kernels_test tests/glimmer_kernels_test.cu)
+    add_test(NAME glimmer_kernels_test COMMAND glimmer_kernels_test)
+    set_tests_properties(glimmer_kernels_test PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 endif()
 
 add_library(ik2_kernels STATIC ${ik2_kernel_sources})
 target_include_directories(ik2_kernels PUBLIC src/ik2)
 add_library(ik2_draft STATIC src/ik2/ik2_draft.cu)
 target_link_libraries(ik2_draft PUBLIC ik2_kernels)
-add_executable(tintero ${ik2_engine_sources} src/ik2/ik2_cpu.cpp)
+add_executable(tintero ${ik2_engine_sources} src/ik2/ik2_cpu.cpp src/prefix_store.cpp src/persistent_prefix.cpp
+               src/prefix_archive.cpp)
 target_link_libraries(tintero PRIVATE ik2_draft Threads::Threads)
 
 if(TINTERO_ENABLE_HIP)
@@ -161,9 +178,20 @@ if(TINTERO_ENABLE_HIP)
   # engine, not the vendor).
   target_sources(tintero PRIVATE ${qwen4_sources})
   target_compile_definitions(tintero PRIVATE TINTERO_QWEN4_CUDA=1)
+  # Glimmer takes the shim and HIP runtime from ik2_kernels.
+  add_executable(tintero-glimmer EXCLUDE_FROM_ALL src/glimmer/main.cu)
+  target_link_libraries(tintero-glimmer PRIVATE ik2_kernels)
+  if(TINTERO_BUILD_TESTS)
+    add_executable(glimmer_kernels_test tests/glimmer_kernels_test.cu)
+    target_link_libraries(glimmer_kernels_test PRIVATE ik2_kernels)
+    add_test(NAME glimmer_kernels_test COMMAND glimmer_kernels_test)
+    set_tests_properties(glimmer_kernels_test PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 else()
   target_sources(tintero PRIVATE ${qwen4_sources})
   target_compile_definitions(tintero PRIVATE TINTERO_QWEN4_CUDA=1)
+  target_sources(tintero PRIVATE src/nemochonk/engine.cu src/nemochonk/model.cpp src/nemochonk/protocol.cpp)
+  target_compile_definitions(tintero PRIVATE TINTERO_NEMOCHONK_CUDA=1)
   target_link_libraries(tintero PRIVATE CUDA::cuda_driver)
   if(MSVC)
     # Allow CLI startup on Windows without the NVIDIA driver installed.
@@ -200,6 +228,19 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILE
 endif()
 
 if(STRATA_BUILD_TESTS)
+  add_executable(nemochonk_cache_test tests/nemochonk_cache_test.cpp)
+  add_test(NAME nemochonk_cache_test COMMAND nemochonk_cache_test)
+  add_executable(prefix_store_test tests/prefix_store_test.cpp src/prefix_store.cpp)
+  target_link_libraries(prefix_store_test PRIVATE Threads::Threads)
+  add_test(NAME prefix_store_test COMMAND prefix_store_test)
+  add_executable(prefix_archive_test tests/prefix_archive_test.cpp src/prefix_archive.cpp)
+  target_link_libraries(prefix_archive_test PRIVATE Threads::Threads)
+  add_test(NAME prefix_archive_test COMMAND prefix_archive_test)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(persistent_prefix_test tests/persistent_prefix_test.cpp src/persistent_prefix.cpp)
+    target_link_libraries(persistent_prefix_test PRIVATE Threads::Threads)
+    add_test(NAME persistent_prefix_test COMMAND persistent_prefix_test)
+  endif()
   if(TARGET qwen4_cpu_experts)
     add_executable(qwen4_cpu_experts_test tests/qwen4_cpu_experts_test.cpp)
     target_link_libraries(qwen4_cpu_experts_test PRIVATE qwen4_cpu_experts)
@@ -213,6 +254,9 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME qwen4_prefix_windows_test COMMAND qwen4_prefix_windows_test)
   add_executable(qwen4_cache_decay_test tests/qwen4_cache_decay_test.cpp)
   add_test(NAME qwen4_cache_decay_test COMMAND qwen4_cache_decay_test)
+  add_executable(qwen4_doorbell_guard_test tests/qwen4_doorbell_guard_test.cpp)
+  target_link_libraries(qwen4_doorbell_guard_test PRIVATE Threads::Threads)
+  add_test(NAME qwen4_doorbell_guard_test COMMAND qwen4_doorbell_guard_test)
   add_executable(qwen4_draft_test tests/qwen4_draft_test.cpp)
   add_test(NAME qwen4_draft_test COMMAND qwen4_draft_test)
   add_executable(qwen4_vision_test tests/qwen4_vision_test.cpp)
@@ -224,6 +268,8 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME qwen4_system_prefix_test COMMAND qwen4_system_prefix_test)
   add_executable(qwen4_lora_test tests/qwen4_lora_test.cpp)
   add_test(NAME qwen4_lora_test COMMAND qwen4_lora_test)
+  add_executable(qwen4_hadamard_test tests/qwen4_hadamard_test.cpp)
+  add_test(NAME qwen4_hadamard_test COMMAND qwen4_hadamard_test)
   add_executable(qwen4_draft_vocab_test tests/qwen4_draft_vocab_test.cpp)
   add_test(NAME qwen4_draft_vocab_test COMMAND qwen4_draft_vocab_test
     "${CMAKE_CURRENT_SOURCE_DIR}/data/qwen4-draft/qwen4-code-es-40960.u32"
@@ -243,6 +289,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(spec_metrics_test tests/spec_metrics_test.cpp)
   target_include_directories(spec_metrics_test PRIVATE src)
   add_test(NAME spec_metrics_test COMMAND spec_metrics_test)
+  add_executable(head_bitplane_test tests/head_bitplane_test.cpp)
+  target_include_directories(head_bitplane_test PRIVATE src)
+  add_test(NAME head_bitplane_test COMMAND head_bitplane_test)
   add_executable(ik2_served_policy_test tests/ik2_served_policy_test.cpp)
   target_include_directories(ik2_served_policy_test PRIVATE src/ik2)
   add_test(NAME ik2_served_policy_test COMMAND ik2_served_policy_test)
@@ -254,6 +303,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(ik2_memory_plan_test PRIVATE src/ik2)
   target_link_libraries(ik2_memory_plan_test PRIVATE Threads::Threads)
   add_test(NAME ik2_memory_plan_test COMMAND ik2_memory_plan_test)
+  add_executable(ik2_coda_transcode_test tests/ik2_coda_transcode_test.cpp)
+  target_include_directories(ik2_coda_transcode_test PRIVATE src/ik2)
+  add_test(NAME ik2_coda_transcode_test COMMAND ik2_coda_transcode_test)
+  add_executable(ik2_loop_q8_test tests/ik2_loop_q8_test.cpp)
+  target_include_directories(ik2_loop_q8_test PRIVATE src/ik2)
+  add_test(NAME ik2_loop_q8_test COMMAND ik2_loop_q8_test)
   enable_testing()
   add_executable(ik2_host_ref_test tests/ik2_host_ref_test.cpp src/ik2/ik2_cpu.cpp)
   target_link_libraries(ik2_host_ref_test PRIVATE ik2_kernels Threads::Threads)
@@ -270,6 +325,9 @@ if(STRATA_BUILD_TESTS)
     add_test(NAME ik2_batch_group_moe COMMAND ik2_kernels_test --batch-group)
   endif()
   if(STRATA_ENABLE_CUDA)
+    add_executable(nemochonk_cuda_test tests/nemochonk_cuda_test.cu)
+    add_test(NAME nemochonk_cuda_test COMMAND nemochonk_cuda_test)
+    set_tests_properties(nemochonk_cuda_test PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(qwen4_doorbell_test tests/qwen4_doorbell_test.cu)
     add_test(NAME qwen4_doorbell_test COMMAND qwen4_doorbell_test)
     set_tests_properties(qwen4_doorbell_test PROPERTIES SKIP_RETURN_CODE 77)
@@ -284,6 +342,9 @@ if(STRATA_BUILD_TESTS)
     set_tests_properties(qwen4_qsa_topk_test PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(qwen4_iq_lowbit_test tests/qwen4_iq_lowbit_test.cu)
     add_test(NAME qwen4_iq_lowbit_test COMMAND qwen4_iq_lowbit_test)
+    add_executable(qwen4_tq1_0_test tests/qwen4_tq1_0_test.cu)
+    add_test(NAME qwen4_tq1_0_test COMMAND qwen4_tq1_0_test)
+    set_tests_properties(qwen4_tq1_0_test PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(qwen4_elastic_vmm_test tests/qwen4_elastic_vmm_test.cu)
     target_link_libraries(qwen4_elastic_vmm_test PRIVATE CUDA::cuda_driver)
     add_test(NAME qwen4_elastic_vmm_test COMMAND qwen4_elastic_vmm_test)
@@ -314,13 +375,25 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(qwen4_mma_emulation_test PRIVATE ik2_kernels)
   add_test(NAME qwen4_mma_emulation_test COMMAND qwen4_mma_emulation_test)
   set_tests_properties(qwen4_mma_emulation_test PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(qwen4_hadamard_gpu_test tests/qwen4_hadamard_gpu_test.cu src/qwen4/hadamard.cu)
+  target_link_libraries(qwen4_hadamard_gpu_test PRIVATE ik2_kernels)
+  add_test(NAME qwen4_hadamard_gpu_test COMMAND qwen4_hadamard_gpu_test)
+  set_tests_properties(qwen4_hadamard_gpu_test PROPERTIES SKIP_RETURN_CODE 77)
+  # The same checks against the NumPy reference of the transform.
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME qwen4_hadamard_numpy COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_hadamard_test.py"
+      $<TARGET_FILE:qwen4_hadamard_test> $<TARGET_FILE:qwen4_hadamard_gpu_test>)
+    set_tests_properties(qwen4_hadamard_numpy PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
   if(STRATA_ENABLE_HIP)
     # Shared Qwen4 kernel tests through the HIP shim, plus the RDNA 3 WMMA parity checks and the
-    # gfx1201 projections, mixer, recurrent and MoE kernels.
+    # gfx1201 projections, mixer, PLE, recurrent and MoE kernels.
     foreach(test qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test qwen4_iq_lowbit_test
                  qwen4_qsa_topk_test qwen4_mma_wmma_parity_test qwen4_dense_wmma_parity_test
-                 qwen4_router_fp32_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_recurrent_test
-                 qwen4_moe_down_test)
+                 qwen4_router_fp32_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_ple_prefill_test qwen4_recurrent_test
+                 qwen4_moe_down_test qwen4_splitkv_test qwen4_tq1_0_test)
       add_executable(${test} tests/${test}.cu)
       target_link_libraries(${test} PRIVATE ik2_kernels)
       add_test(NAME ${test} COMMAND ${test})

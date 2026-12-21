@@ -11,8 +11,8 @@ BASE=http://127.0.0.1:8085
 KEY=your-key   # leave out the Authorization header when the server has no key
 ```
 
-Text generation requires a loaded model. The [quick start](../README.md#quick-start) covers
-24 GB+ GPUs and the 12 GB CUDA preset. The HTTP server can continue answering status requests after a model unload.
+Text generation requires a loaded model. Follow the [Qwen4 quick start](../README.md#quick-start)
+or [Inkling setup guide](INKLING-SETUP.md). The HTTP server can continue answering status requests after a model unload.
 To exercise the API with canned responses, run
 `python3 serve/server.py --engine mock`.
 
@@ -122,8 +122,9 @@ that waits 300 seconds on one socket read or write is dropped (`TINTERO_REQUEST_
 
 ## Readiness
 
-The port opens after the initial model load. Poll the public `/health` endpoint and check
-that `ready` is true. Docker Compose checks the same field.
+The port opens after the initial model load. With `start_unloaded` it opens at once and `ready` stays
+false until a generation request loads the model ([Loading the model on demand](SETTINGS.md#loading-the-model-on-demand)).
+Poll the public `/health` endpoint and check that `ready` is true. Docker Compose checks the same field.
 
 ```sh
 until curl -fsS "$BASE/health" | python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["ready"] is not True)' 2>/dev/null; do
@@ -134,7 +135,8 @@ curl -fsS "$BASE/health"
 
 ```json
 {"status": "ok", "ready": true, "max_context": 32768, "model": "inkling-2-mini", "version": "0.4.1",
- "api_key": true, "images": false, "videos": false, "unloaded": false, "mcp_tools": false,
+ "api_key": true, "images": false, "videos": false, "unloaded": false, "start_unloaded": false,
+ "load_error": null, "mcp_tools": false,
  "defaults": {}, "history_thinking": true, "ablate": {"available": true, "default": false, "why": ""}}
 ```
 
@@ -143,8 +145,11 @@ little with the model and config.)
 
 - `status` is `ok` or `reloading` (the model is restarting after a context change).
   The HTTP status stays 200 in both. `ready` is false during reload, unload or engine failure.
-- `unloaded: true` means idle unload freed the GPU. The next generation request loads the model
-  again, which takes about as long as a start.
+- `unloaded: true` means the model is not loaded: idle unload freed the GPU, or the server started
+  with `start_unloaded`. The next generation request loads the model, which takes about as long as
+  a start. During that load `unloaded` and `ready` are both false.
+- `start_unloaded` reports the setting. `load_error` holds the reason the last load failed, or
+  `null`. A failed load returns 503 to its request, and the next request tries again.
 - While `reloading`, `/v1/chat/completions`, `/v1/responses` and `/v1/messages`
   return 503 with `Retry-After: 30` and `{"error": {"type": "overloaded_error", ...}}`.
 
@@ -292,12 +297,12 @@ give `"experts": null`.
 | `upload_mib_session`, `disk_mib_session` | Expert MiB copied to VRAM, and read from disk, by the requests (prompt and decode) |
 
 The cache counts only the layers it serves, so a fully resident model has no lookups and a
-`null` hit rate. So does an Inkling request on the GPU-served path that drafted: its verify windows
-read missing experts in place and count no lookups. Each row in `requests` has `hit_rate`, `expert_upload_mib` and
+`null` hit rate. Each row in `requests` has `hit_rate`, `expert_upload_mib` and
 `expert_disk_mib` for that request. When several requests run at once on Qwen4
 (`--parallel`), each request's figures cover every step taken while it ran. `totals` sums
 `expert_hits`, `expert_lookups`, `expert_upload_mib` and `expert_disk_mib`, and gives
-`expert_hit_rate`.
+`expert_hit_rate`. On Qwen4, `doorbell_stalls` in a row and in `totals` counts the decode
+rounds the doorbell stall guard released and repeated (see `TINTERO_QWEN4_DOORBELL_GUARD`).
 
 `engine.speculation` lists the drafters in use. Inkling reports `DFlash2` or `MTP`, and
 `Lookup` for suffix drafts. On Inkling, a request's `drafts_offered` and `drafts_accepted` count
@@ -307,8 +312,8 @@ drafter's windows only.
 The engine line protocol carries these figures. INFO adds `experts_total`, `experts_vram`,
 `experts_ram`, `experts_disk`, `expert_cache_mib` and `host_pool_mib`, and on Inkling `dflash`,
 `mtp` and `lookup`. Fields 9 to 12 of DONE hold the request's decode hits and lookups and
-the MiB it uploaded and read from disk. The server still accepts DONE lines with 5, 8 or 10
-fields.
+the MiB it uploaded and read from disk, and field 13 the doorbell rounds repeated after a
+stall. The server still accepts DONE lines with 5, 8, 10 or 12 fields.
 
 ### Metrics
 
@@ -318,7 +323,7 @@ llama.cpp's counters (`llamacpp:prompt_tokens_total`, `llamacpp:tokens_predicted
 (`tintero:requests_total`, `tintero:engine_alive`, `tintero:loop_guard_*`,
 `tintero:responses_cache_*`, `tintero:responses_jobs_*`, `tintero:expert_cache_decode_hits_total`,
 `tintero:expert_cache_decode_lookups_total`, `tintero:expert_upload_mib_total`,
-`tintero:expert_disk_read_mib_total`). Each `tintero:` series is also sent
+`tintero:expert_disk_read_mib_total`, `tintero:doorbell_stalls_total`). Each `tintero:` series is also sent
 under its older `maya:` name for one release; move dashboards to the new prefix. None contain
 prompts or key material. A scrape job with a key:
 
@@ -380,7 +385,10 @@ wins over the config.
   every five seconds, with `loaded`, `unloaded` or `loading`.
 
 When it is off these return 404. `--idle-unload SECONDS` (or `"idle_unload_s"`) does the same
-automatically after a quiet period.
+automatically after a quiet period, and `--start-unloaded` (or `"start_unloaded": true`) starts the
+server in the unloaded state ([Loading the model on demand](SETTINGS.md#loading-the-model-on-demand)).
+`/v1/models` reports the same `loaded`, `loading` or `unloaded` state in `status.value`. Unloading
+also ends the vision encoder.
 
 ## Runtime controls
 

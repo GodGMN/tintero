@@ -6,6 +6,112 @@
 
 namespace qwen4 {
 
+// One Wave32 owns a whole 128-channel head. Read the other three
+// ring slots and commit the unfiltered input before overwriting QKV.
+static __global__ void recurrent_conv4_decode_kernel(float* __restrict__ qkv,
+                                                      float* __restrict__ state,
+                                                      const float* __restrict__ weights,
+                                                      int channels, const int* __restrict__ pos,
+                                                      int qk_channels, float eps) {
+    const int base = blockIdx.x * 128;
+    const int lane = threadIdx.x;
+    const int slot = *pos & 3;
+    float v[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int c = base + lane + j * 32;
+        float4 w;
+        __builtin_memcpy(&w, weights + c * 4, sizeof(w));
+        const float x = qkv[c];
+        float y = fmaf(state[((slot + 1) & 3) * channels + c], w.x, 0.0f);
+        y = fmaf(state[((slot + 2) & 3) * channels + c], w.y, y);
+        y = fmaf(state[((slot + 3) & 3) * channels + c], w.z, y);
+        y = fmaf(x, w.w, y);
+        state[slot * channels + c] = x;
+        v[j] = y * (1.0f / (1.0f + expf(-y)));
+    }
+    if (base < qk_channels) {
+        float sq = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) sq = fmaf(v[j], v[j], sq);
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) sq += __shfl_down(sq, d);
+        const float scale = rsqrtf(__shfl(sq, 0) + eps);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= scale;
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) qkv[base + lane + j * 32] = v[j];
+}
+
+// A wave owns one head across all verification rows. Read the original
+// inputs before overwriting QKV and keep each prefix's physical ring
+// layout for rollback. The optional gate after each QKV row is untouched.
+template<int Rows>
+static __global__ void recurrent_verify_conv4_kernel(
+        float* __restrict__ qkv, size_t stride, float* __restrict__ state,
+        const float* __restrict__ weights, int channels, const int* __restrict__ pos,
+        int qk_channels, float eps, float* __restrict__ snapshots,
+        float* __restrict__ saved_qkv, const float* beta, const float* alpha,
+        size_t ba_stride, int heads, float* __restrict__ saved_ba) {
+    static_assert(Rows >= 2 && Rows <= 4);
+    const int base = blockIdx.x * 128;
+    const int lane = threadIdx.x;
+    const int slot = *pos & 3;
+    float v[Rows][4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int c = base + lane + j * 32;
+        float4 w;
+        __builtin_memcpy(&w, weights + c * 4, sizeof(w));
+        float x[Rows + 3];
+        #pragma unroll
+        for (int i = 0; i < 3; ++i)
+            x[i] = state[((slot + 1 + i) & 3) * channels + c];
+        #pragma unroll
+        for (int m = 0; m < Rows; ++m) {
+            x[m + 3] = qkv[m * stride + c];
+            float y = fmaf(x[m], w.x, 0.0f);
+            y = fmaf(x[m + 1], w.y, y);
+            y = fmaf(x[m + 2], w.z, y);
+            y = fmaf(x[m + 3], w.w, y);
+            v[m][j] = y * (1.0f / (1.0f + expf(-y)));
+            state[((slot + m) & 3) * channels + c] = x[m + 3];
+            if (m + 1 < Rows) {
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    const int ring = (slot + m + 1 + t) & 3;
+                    snapshots[(m * 4 + ring) * channels + c] = x[m + t];
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < Rows; ++m) {
+        if (base < qk_channels) {
+            float sq = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) sq = fmaf(v[m][j], v[m][j], sq);
+            #pragma unroll
+            for (int d = 16; d; d >>= 1) sq += __shfl_down(sq, d);
+            const float scale = rsqrtf(__shfl(sq, 0) + eps);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) v[m][j] *= scale;
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int c = base + lane + j * 32;
+            qkv[m * stride + c] = v[m][j];
+            if (m + 1 < Rows) saved_qkv[m * channels + c] = v[m][j];
+        }
+        const int h = blockIdx.x * 32 + lane;
+        if (m + 1 < Rows && h < heads) {
+            saved_ba[2 * m * heads + h] = beta[m * ba_stride + h];
+            saved_ba[(2 * m + 1) * heads + h] = alpha[m * ba_stride + h];
+        }
+    }
+}
+
 // One Wave32 handles four consecutive tokens of one 128-channel head.
 // Only the first tile reads the ring. Later tiles reuse the previous
 // three input rows, so the state update still runs after all readers.
@@ -97,6 +203,62 @@ __device__ __forceinline__ float wy_dot16(const WyTile16& a, const WyTile16& b) 
         sum = mma_emu::dot2_f16(a.pair[j + 4], b.pair[j + 4], sum);
     }
     return sum;
+}
+
+// Full WY preparation tiles use the same dot order as the scan. Keep
+// the MMA output layout so the causal masks and decay stay identical.
+__device__ __forceinline__ void wy_gram_rdna4(float (&acc)[4][4], const __half lhs[32][136],
+                                              const __half keys[32][136], int r0, int tig) {
+    #pragma unroll 1
+    for (int k = 0; k < 128; k += 16) {
+        const auto a0 = wy_load16(&lhs[r0][k]);
+        const auto a1 = wy_load16(&lhs[r0 + 8][k]);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const auto b = wy_load16(&keys[g * 8 + 2 * tig + i][k]);
+                acc[g][i] += wy_dot16(a0, b);
+                acc[g][i + 2] += wy_dot16(a1, b);
+            }
+        }
+    }
+}
+
+// Each wave computes eight rows of W and U. Reuse four adjacent
+// columns of the right operand across all eight rows in a lane.
+__device__ __forceinline__ void wy_transform_rdna4(const __half t[32][40], const __half bk[32][136],
+                                                   const __half bv[32][136], __half* w, __half* u) {
+    const int r0 = (threadIdx.x >> 5) * 8, col = (threadIdx.x & 31) * 4;
+    for (int pass = 0; pass < 2; ++pass) {
+        const __half (*rhs)[136] = pass == 0 ? bk : bv;
+        __half* dst = pass == 0 ? w : u;
+        float acc[8][4] = {};
+        // Keep one K16 slice live at a time to avoid scratch spills on gfx1201.
+        #pragma unroll 1
+        for (int k = 0; k < 32; k += 16) {
+            WyTile16 b[4];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const __half2 pair = __halves2half2(rhs[k + 2 * j][col + i], rhs[k + 2 * j + 1][col + i]);
+                    __builtin_memcpy(&b[i].pair[j], &pair, sizeof(pair));
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const auto a = wy_load16(&t[r0 + r][k]);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) acc[r][i] += wy_dot16(a, b[i]);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) dst[(r0 + r) * 128 + col + i] = __float2half_rn(acc[r][i]);
+        }
+    }
 }
 
 // One 128-thread block owns 32 value rows of a 128-wide state.

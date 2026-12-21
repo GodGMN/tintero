@@ -235,6 +235,92 @@ inline size_t query_win32_nvml_free_vram(const char* pci_bus_id, unsigned int fa
 #endif
 }
 
+// The same NVML reading for callers that poll: the library and device handle are opened once
+// and kept, so a call costs one nvmlDeviceGetMemoryInfo. free_bytes() returns false when NVML
+// is unavailable (always on other platforms).
+class Win32NvmlFreeVram {
+public:
+    Win32NvmlFreeVram() = default;
+    Win32NvmlFreeVram(const Win32NvmlFreeVram&) = delete;
+    Win32NvmlFreeVram& operator=(const Win32NvmlFreeVram&) = delete;
+    ~Win32NvmlFreeVram() { close(); }
+
+    bool open(const char* pci_bus_id, unsigned int fallback_index = 0) {
+#ifdef _WIN32
+        close();
+        using InitFn = int (*)(void);
+        using ByPciFn = int (*)(const char*, void**);
+        using ByIdxFn = int (*)(unsigned int, void**);
+        lib_ = LoadLibraryA("nvml.dll");
+        if (!lib_) lib_ = LoadLibraryA("C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll");
+        if (!lib_) return false;
+        auto init_fn = reinterpret_cast<InitFn>(GetProcAddress(lib_, "nvmlInit_v2"));
+        auto by_pci = reinterpret_cast<ByPciFn>(GetProcAddress(lib_, "nvmlDeviceGetHandleByPciBusId_v2"));
+        auto by_idx = reinterpret_cast<ByIdxFn>(GetProcAddress(lib_, "nvmlDeviceGetHandleByIndex_v2"));
+        shut_fn_ = reinterpret_cast<ShutFn>(GetProcAddress(lib_, "nvmlShutdown"));
+        mem_fn_ = reinterpret_cast<MemFn>(GetProcAddress(lib_, "nvmlDeviceGetMemoryInfo"));
+        if (!init_fn || !shut_fn_ || !mem_fn_ || init_fn() != 0) {
+            FreeLibrary(lib_);
+            lib_ = nullptr;
+            return false;
+        }
+        inited_ = true;
+        int rc = (pci_bus_id && pci_bus_id[0] && by_pci) ? by_pci(pci_bus_id, &dev_) : -1;
+        if ((rc != 0 || !dev_) && by_idx) rc = by_idx(fallback_index, &dev_);
+        if (rc != 0 || !dev_) {
+            close();
+            return false;
+        }
+        return true;
+#else
+        (void)pci_bus_id;
+        (void)fallback_index;
+        return false;
+#endif
+    }
+
+    bool free_bytes(size_t& out) const {
+#ifdef _WIN32
+        if (!dev_ || !mem_fn_) return false;
+        NvmlMem m{};
+        if (mem_fn_(dev_, &m) != 0) return false;
+        out = static_cast<size_t>(m.free);
+        return true;
+#else
+        (void)out;
+        return false;
+#endif
+    }
+
+    void close() {
+#ifdef _WIN32
+        if (inited_ && shut_fn_) shut_fn_();
+        if (lib_) FreeLibrary(lib_);
+        lib_ = nullptr;
+        dev_ = nullptr;
+        shut_fn_ = nullptr;
+        mem_fn_ = nullptr;
+        inited_ = false;
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    struct NvmlMem {
+        unsigned long long total;
+        unsigned long long free;
+        unsigned long long used;
+    };
+    using ShutFn = int (*)(void);
+    using MemFn = int (*)(void*, NvmlMem*);
+    HMODULE lib_ = nullptr;
+    void* dev_ = nullptr;
+    ShutFn shut_fn_ = nullptr;
+    MemFn mem_fn_ = nullptr;
+    bool inited_ = false;
+#endif
+};
+
 struct Win32DxgiVramInfo {
     size_t dedicated = 0;
     size_t budget = 0;
@@ -430,8 +516,15 @@ public:
     uint64_t file_size() const { return size_; }
     const std::string& path() const { return path_; }
 
+#if defined(__linux__)
+    // Advisory only. A later pread still checks the exact bytes and reports errors.
+    void will_need(uint64_t offset, size_t bytes) const {
+        (void)::posix_fadvise(fd_, (off_t)offset, (off_t)bytes, POSIX_FADV_WILLNEED);
+    }
+#endif
+
     // Thread-safe exact read of `bytes` at 64-bit `offset` into `dst` (arbitrary alignment).
-    void pread_exact(uint64_t offset, size_t bytes, uint8_t* dst) const {
+    void pread_exact(uint64_t offset, size_t bytes, uint8_t* dst, bool discard = true) const {
         if (bytes == 0) return;
         if (offset + bytes > size_) throw std::runtime_error("DirectFile: read past EOF in " + path_);
 
@@ -446,7 +539,7 @@ public:
                 done += got;
             }
 #ifndef _WIN32
-            ::posix_fadvise(fd_, (off_t)offset, (off_t)bytes, POSIX_FADV_DONTNEED);
+            if (discard) ::posix_fadvise(fd_, (off_t)offset, (off_t)bytes, POSIX_FADV_DONTNEED);
 #endif
             return;
         }
