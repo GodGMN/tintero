@@ -710,19 +710,26 @@ def probe_memory() -> dict[str, Any]:
 
 
 def _nvidia_smi_probe() -> tuple[str | None, list[dict[str, Any]]]:
-    """Fallback GPU/driver probe via nvidia-smi when NVML is unavailable or omits driver version."""
+    """Probe NVIDIA GPU, driver and optional compute capability using nvidia-smi."""
     fields = (
         "index,name,driver_version,memory.total,memory.used,memory.free,"
         "utilization.gpu,temperature.gpu,power.draw,power.limit,"
-        "pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max,"
-        "compute_cap"
+        "pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max"
     )
-    try:
-        kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
-        res = subprocess.run(
-            ["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"],
+    kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+
+    def query(columns: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["nvidia-smi", f"--query-gpu={columns}", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=6, **kw,
         )
+
+    try:
+        res = query(f"{fields},compute_cap")
+        if res.returncode != 0:
+            # Older nvidia-smi versions can reject the entire query for an
+            # unknown field. Preserve the previously available GPU fields.
+            res = query(fields)
     except (OSError, subprocess.SubprocessError):
         return None, []
     if res.returncode != 0 or not res.stdout.strip():

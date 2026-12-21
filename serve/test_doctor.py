@@ -944,6 +944,25 @@ class DoctorEndToEndAndPrivacyTests(unittest.TestCase):
         self.assertEqual(driver, "580.82.07")
         self.assertEqual([g["arch"] for g in gpus], ["8.9", None])
 
+    def test_nvidia_smi_probe_retries_without_an_unsupported_compute_cap(self):
+        rejected = subprocess.CompletedProcess([], 2, stdout="", stderr="Field 'compute_cap' is not a valid field to query.")
+        legacy = subprocess.CompletedProcess([], 0, stdout=(
+            "0, NVIDIA L4, 580.82.07, 23034, 100, 22934, 0, 40, 30, 72, 4, 4, 16, 16\n"), stderr="")
+        with mock.patch.object(D.subprocess, "run", side_effect=[rejected, legacy]) as run_mock:
+            driver, gpus = D._nvidia_smi_probe()
+        self.assertEqual(run_mock.call_count, 2)
+        first, second = [call.args[0][1] for call in run_mock.call_args_list]
+        self.assertEqual(first, second + ",compute_cap")
+        self.assertEqual(driver, "580.82.07")
+        self.assertEqual([(g["name"], g["arch"], g["vram_total_mib"]) for g in gpus],
+                         [("NVIDIA L4", None, 23034)])
+
+    def test_nvidia_smi_probe_keeps_normal_failure_when_both_queries_fail(self):
+        fail = subprocess.CompletedProcess([], 1, stdout="", stderr="Driver unavailable")
+        with mock.patch.object(D.subprocess, "run", return_value=fail) as run_mock:
+            self.assertEqual(D._nvidia_smi_probe(), (None, []))
+        self.assertEqual(run_mock.call_count, 2)
+
     def test_schema_validator_rejects_extra_keys(self):
         report = D.run_doctor(no_bench=True, nvml_reader=_AbsentNvmlReader(), allow_nvidia_smi=False)
         D.validate_report_schema(report)
