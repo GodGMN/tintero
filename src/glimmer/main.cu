@@ -2,9 +2,11 @@
 #include "mma.cuh"
 #include "rdna4_attention.cuh"
 
+#include <charconv>
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <list>
 #include <memory>
 #include <sstream>
 #ifndef _WIN32
@@ -439,11 +441,10 @@ struct Engine {
 
     // A single resident prompt. Decode appends to global KV, but overwrites
     // the local rings (including DFlash), so keep just those rings on device.
-    struct PromptCache {
+    struct Prefix {
         std::vector<int> ids;
         int first = -1;
         int earliest = 0;
-        std::unique_ptr<Buffer<half>> rings;
 
         int match(const std::vector<int>& prompt, int chunk) const {
             auto mismatch = std::mismatch(ids.begin(), ids.end(), prompt.begin(), prompt.end());
@@ -454,15 +455,19 @@ struct Engine {
             const int aligned = std::min(common, int(prompt.size()) - 1) / chunk * chunk;
             return earliest <= std::max(0, aligned + 1 - window) ? aligned : 0;
         }
+    };
+
+    struct PromptCache : Prefix {
+        std::unique_ptr<Buffer<half>> rings;
+        size_t ring_count = 0;
 
         bool prepare(Model& target, Model* draft) {
             if (!rings) {
-                size_t count = 0;
                 for (auto* model : {&target, draft})
                     if (model)
                         for (const auto& layer : model->layout.blocks)
-                            if (layer.local) count += size_t(2) * layer.capacity * layer.k.rows;
-                rings = std::make_unique<Buffer<half>>(count, true);
+                            if (layer.local) ring_count += size_t(2) * layer.capacity * layer.k.rows;
+                rings = std::make_unique<Buffer<half>>(ring_count, true);
             }
             return rings->p != nullptr;
         }
@@ -482,6 +487,84 @@ struct Engine {
             }
         }
     } saved;
+
+    // Inactive prompts live in host RAM. Only global target layers need
+    // length-dependent storage. The draft has sliding-window layers only.
+    struct Archive : Prefix {
+        std::unique_ptr<half[]> data;
+        size_t bytes;
+    };
+    std::list<Archive> history;
+    size_t archive_limit = 0, archive_used = 0;
+    size_t max_prefill = 0;
+
+    void transfer_archive(Archive& entry, bool restore) {
+        half* host = entry.data.get();
+        auto copy = [&](half* device, size_t count) {
+            if (restore) check(cudaMemcpy(device, host, count * sizeof(half), cudaMemcpyHostToDevice));
+            else check(cudaMemcpy(host, device, count * sizeof(half), cudaMemcpyDeviceToHost));
+            host += count;
+        };
+        // Decode may already have overwritten the live local rings.
+        copy(saved.rings->p, saved.ring_count);
+        for (const auto& layer : target.layout.blocks) {
+            if (layer.local) continue;
+            half* keys = target.cache.p + layer.cache;
+            size_t count = entry.ids.size() * layer.k.rows;
+            copy(keys, count);
+            copy(keys + size_t(layer.capacity) * layer.k.rows, count);
+        }
+    }
+
+    void archive_prompt(std::list<Archive>::iterator hit) {
+        // Protect the incoming snapshot while making space for the outgoing
+        // one. Both count against the budget for the duration of a switch.
+        if (hit != history.end()) history.splice(history.begin(), history, hit);
+        size_t count = saved.ring_count;
+        for (const auto& layer : target.layout.blocks)
+            if (!layer.local) count += 2 * saved.ids.size() * layer.k.rows;
+        const size_t bytes = count * sizeof(half) + saved.ids.size() * sizeof(int);
+        if (bytes > archive_limit || (hit != history.end() && hit->bytes > archive_limit - bytes)) return;
+        while (archive_used > archive_limit - bytes) {
+            archive_used -= history.back().bytes;
+            history.pop_back();
+        }
+        try {
+            Archive outgoing{saved, std::unique_ptr<half[]>(new half[count]), bytes};
+            transfer_archive(outgoing, false);
+            history.push_front(std::move(outgoing));
+            archive_used += bytes;
+        } catch (const std::bad_alloc&) {
+            // A missed checkpoint only costs a future cold prefill.
+        }
+    }
+
+    int select_prompt(const std::vector<int>& prompt, int chunk) {
+        int best = saved.match(prompt, chunk);
+        if (!archive_limit || saved.ids.empty()) return best;
+        auto hit = history.end();
+        for (auto it = history.begin(); it != history.end(); ++it) {
+            int n = it->match(prompt, chunk);
+            if (n > best) {
+                best = n;
+                hit = it;
+            }
+        }
+        // Continue a growing conversation in place, including its partial block.
+        if (hit == history.end() && saved.ids.size() <= prompt.size() &&
+            std::equal(saved.ids.begin(), saved.ids.end(), prompt.begin())) return best;
+
+        if (max_prefill && prompt.size() - best > max_prefill) return best;
+        archive_prompt(hit);
+        if (hit != history.end()) {
+            transfer_archive(*hit, true);
+            static_cast<Prefix&>(saved) = std::move(*hit);
+            archive_used -= hit->bytes;
+            history.erase(hit);
+        }
+        return best;
+    }
+
     bool serving = false;
     // Verified on HIP only, so other builds ask for it with TINTERO_GLIMMER_REUSE=1.
     static bool reuse_enabled() {
@@ -519,7 +602,11 @@ struct Engine {
         const auto begin = Clock::now();
         const bool cache = serving && !dump && reuse_enabled() && saved.prepare(target, draft.get());
         const int chunk = tensor_cores ? prefill : batch;
-        const int reused = cache ? saved.match(prompt, chunk) : 0;
+        const int reused = cache ? select_prompt(prompt, chunk) : 0;
+        if (serving && max_prefill && prompt.size() - reused > max_prefill) {
+            std::cout << "ERR Glimmer prefill limit exceeded" << std::endl;
+            return;
+        }
         const bool repeat = reused == int(prompt.size());
         if (reused) {
             saved.transfer(target, draft.get(), true);
@@ -669,6 +756,19 @@ int main(int argc, char** argv) try {
     Engine engine(argv[1], context, argc == 5 ? argv[3] : nullptr);
     engine.serving = serving;
     if (serving) {
+        auto setting = [](const char* name, size_t limit) -> size_t {
+            const char* value = std::getenv(name);
+            if (!value) return 0;
+            const char* end = value + std::char_traits<char>::length(value);
+            size_t n = 0;
+            auto result = std::from_chars(value, end, n);
+            if (result.ec != std::errc{} || result.ptr != end || n > limit)
+                throw std::runtime_error(std::string("invalid ") + name);
+            return n;
+        };
+        engine.archive_limit = setting("TINTERO_GLIMMER_ARCHIVE_MIB", SIZE_MAX >> 20) << 20;
+        engine.max_prefill = setting("TINTERO_GLIMMER_MAX_PREFILL", 1048576);
+        if (engine.max_prefill) std::cout << "INFO max_prefill=" << engine.max_prefill << '\n';
         std::cout << "READY " << context;
 #ifndef _WIN32
         std::cout << " stop";

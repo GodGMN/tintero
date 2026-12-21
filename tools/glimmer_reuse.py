@@ -50,6 +50,9 @@ def main():
     if args.draft:
         cmd.extend([args.draft, str(args.width)])
     env = {**os.environ, "TINTERO_GLIMMER_REUSE": "1"}  # CUDA builds reuse only on request
+    # These controls rely on a one-token request evicting every earlier prompt.
+    env.pop("TINTERO_GLIMMER_ARCHIVE_MIB", None)
+    env.pop("TINTERO_GLIMMER_MAX_PREFILL", None)
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as engine:
         if not engine.stdout.readline().startswith("READY "):
             raise RuntimeError("startup failed")
