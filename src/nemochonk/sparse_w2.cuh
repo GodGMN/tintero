@@ -806,7 +806,9 @@ __global__ void sparse_w2_gemv_kernel(const uint8_t* __restrict__ w_single,
                                       const uint8_t* const* __restrict__ routes,
                                       SparseW2Layout l,
                                       const float* __restrict__ x,
-                                      float* __restrict__ y) {
+                                      float* __restrict__ y,
+                                      const int* __restrict__ n_active,
+                                      const int* __restrict__ out_slots) {
     constexpr int Rpt = (Type == 10) ? 4 : (Type == 18 ? 2 : 3);
     constexpr int GroupCols = (Type == 10 || Type == 17) ? 16 : 32;
     constexpr int LocalGroups = 256 / GroupCols;
@@ -814,6 +816,8 @@ __global__ void sparse_w2_gemv_kernel(const uint8_t* __restrict__ w_single,
     const int lane = int(threadIdx.x); // 0..31
     const int warp = int(threadIdx.y); // 0..NW-1
     const int tok = int(blockIdx.y);
+    if (n_active && tok >= *n_active) return;
+    const int out_tok = out_slots ? out_slots[tok] : tok;
     const int byte_idx = int(blockIdx.x) * 32 + lane;
     const int r0 = byte_idx * Rpt;
     const int rows = l.rows;
@@ -824,7 +828,7 @@ __global__ void sparse_w2_gemv_kernel(const uint8_t* __restrict__ w_single,
     const uint8_t* const sc_sec = base + l.sc_off;
     const uint8_t* const qs_sec = base + l.qs_off;
     const float* const x_vec = x + size_t(tok) * size_t(l.cols);
-    float* const y_vec = y + size_t(tok) * size_t(rows);
+    float* const y_vec = y + size_t(out_tok) * size_t(rows);
 
     float acc[Rpt] = {};
 
@@ -1056,18 +1060,24 @@ inline void repack_w2_col_major_gpu(int type, const uint8_t* d_src, uint8_t* d_d
 }
 
 inline void sparse_w2_project(Weight w, const float* x, float* y, int tokens,
-                              const uint8_t* const* routes = nullptr, cudaStream_t stream = nullptr) {
+                              const uint8_t* const* routes = nullptr,
+                              const int* n_active = nullptr,
+                              const int* out_slots = nullptr,
+                              cudaStream_t stream = nullptr) {
     if (tokens <= 0) return;
     const SparseW2Layout l = sparse_w2_layout(w.type, w.rows, w.cols);
     auto launch = [&]<int Type, int Rpt>() {
         const int rows_per_block = 32 * Rpt;
         const dim3 grid((w.rows + rows_per_block - 1) / rows_per_block, tokens);
         if (tokens <= 32 && l.n_blk >= 16) {
-            sparse_w2_detail::sparse_w2_gemv_kernel<Type, 16><<<grid, dim3(32, 16), 0, stream>>>(w.data, routes, l, x, y);
+            sparse_w2_detail::sparse_w2_gemv_kernel<Type, 16><<<grid, dim3(32, 16), 0, stream>>>(
+                w.data, routes, l, x, y, n_active, out_slots);
         } else if (l.n_blk >= 4) {
-            sparse_w2_detail::sparse_w2_gemv_kernel<Type, 4><<<grid, dim3(32, 4), 0, stream>>>(w.data, routes, l, x, y);
+            sparse_w2_detail::sparse_w2_gemv_kernel<Type, 4><<<grid, dim3(32, 4), 0, stream>>>(
+                w.data, routes, l, x, y, n_active, out_slots);
         } else {
-            sparse_w2_detail::sparse_w2_gemv_kernel<Type, 1><<<grid, dim3(32, 1), 0, stream>>>(w.data, routes, l, x, y);
+            sparse_w2_detail::sparse_w2_gemv_kernel<Type, 1><<<grid, dim3(32, 1), 0, stream>>>(
+                w.data, routes, l, x, y, n_active, out_slots);
         }
     };
     switch (w.type) {

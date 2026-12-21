@@ -174,7 +174,13 @@ ALLOWED_BUILD_KEYS = frozenset({
     "tintero_version", "package_type", "git_commit", "git_dirty",
     "engine_binary_present", "engine_binary_name", "engine_binary_size_bytes",
     "engine_binary_sha256_prefix", "build_json_version", "bundled_cuda_dlls",
-    "server_engine_version", "server_build_info",
+    "server_engine_version", "server_build_info", "wmma_probe",
+})
+
+ALLOWED_WMMA_PROBE_KEYS = frozenset({
+    "status", "backend", "arch", "reason",
+    "f16_passed", "f16_total", "iu8_passed", "iu8_total",
+    "elapsed_ms", "source",
 })
 
 ALLOWED_GGUF_KEYS = frozenset({
@@ -282,7 +288,7 @@ ALLOWED_DIAGNOSTICS_KEYS = frozenset({
     "host_pool_fallback_reason", "host_pool_requested_gib", "host_pool_backed_off_gib",
     "mtp_draft_vocab_fixed", "mtp_draft_vocab_fifo", "mtp_draft_vocab_total",
     "expert_cache_summary", "expert_traffic", "host_store_summary", "ple_stats",
-    "cache_trace_summary", "spec_metrics",
+    "cache_trace_summary", "spec_metrics", "wmma_probe",
 })
 
 ALLOWED_AVAILABILITY_KEYS = frozenset({
@@ -1030,10 +1036,95 @@ def _sha256_prefix(path: Path, max_bytes: int | None = None) -> str | None:
         return None
 
 
+_RE_SAFE_TOKEN = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
+
+
+def _clean_token(value: str | None) -> str | None:
+    if not value:
+        return None
+    val = str(value).strip()
+    if _RE_SAFE_TOKEN.fullmatch(val):
+        return val
+    return None
+
+
+def parse_wmma_probe_line(line: str, source: str = "binary_probe") -> dict[str, Any] | None:
+    """Parse a structured `WMMA_PROBE key=value ...` line into strictly allowlisted fields."""
+    text = line.strip()
+    if not text.startswith("WMMA_PROBE "):
+        return None
+    kv: dict[str, str] = {}
+    for part in text.split()[1:]:
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        kv[k] = v
+    status = kv.get("status")
+    if status not in ("pass", "fail", "skip"):
+        return None
+    out: dict[str, Any] = {
+        "status": status,
+        "backend": _clean_token(kv.get("backend")),
+        "arch": _clean_token(kv.get("arch")),
+        "reason": _clean_token(kv.get("reason")),
+        "source": source,
+    }
+    for op in ("f16", "iu8"):
+        frac = kv.get(op, "")
+        if "/" in frac:
+            p_str, t_str = frac.split("/", 1)
+            if p_str.isdigit() and t_str.isdigit():
+                out[f"{op}_passed"] = int(p_str)
+                out[f"{op}_total"] = int(t_str)
+    if "elapsed_ms" in kv:
+        try:
+            out["elapsed_ms"] = clean_float(float(kv["elapsed_ms"]), 3)
+        except ValueError:
+            pass
+    return _allow_dict(out, ALLOWED_WMMA_PROBE_KEYS)
+
+
+def probe_wmma(exe_path: Path | None, timeout: float = 5.0) -> dict[str, Any]:
+    """Invoke `tintero --wmma-probe` (no model weights loaded) and return allowlisted fields."""
+    if exe_path is None or not exe_path.is_file():
+        return _allow_dict({
+            "status": "unavailable",
+            "reason": "engine_binary_not_found",
+            "source": "binary_probe",
+        }, ALLOWED_WMMA_PROBE_KEYS)
+    try:
+        res = subprocess.run(
+            [str(exe_path), "--wmma-probe"],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return _allow_dict({
+            "status": "unavailable",
+            "reason": "probe_timeout",
+            "source": "binary_probe",
+        }, ALLOWED_WMMA_PROBE_KEYS)
+    except OSError:
+        return _allow_dict({
+            "status": "unavailable",
+            "reason": "probe_exec_failed",
+            "source": "binary_probe",
+        }, ALLOWED_WMMA_PROBE_KEYS)
+    for line in (res.stdout or "").splitlines():
+        parsed = parse_wmma_probe_line(line, source="binary_probe")
+        if parsed is not None:
+            return parsed
+    return _allow_dict({
+        "status": "unavailable",
+        "reason": "unsupported_by_binary",
+        "source": "binary_probe",
+    }, ALLOWED_WMMA_PROBE_KEYS)
+
+
 def probe_build(root: Path = ROOT, config: dict[str, Any] | None = None,
                 server_metrics: dict[str, Any] | None = None,
                 server_health: dict[str, Any] | None = None,
-                server_props: dict[str, Any] | None = None) -> dict[str, Any]:
+                server_props: dict[str, Any] | None = None,
+                run_wmma_probe: bool = True) -> dict[str, Any]:
     """Identify Tintero version, git revision (if checkout), engine binary hash, and bundled CUDA DLLs."""
     version = None
     try:
@@ -1092,6 +1183,7 @@ def probe_build(root: Path = ROOT, config: dict[str, Any] | None = None,
                 cuda_dlls.append(dll.name)
 
     eng = (server_metrics or {}).get("engine") or {}
+    wmma = probe_wmma(exe_path) if run_wmma_probe else None
     return _allow_dict({
         "tintero_version": str(version) if version else None,
         "package_type": package_type,
@@ -1105,6 +1197,7 @@ def probe_build(root: Path = ROOT, config: dict[str, Any] | None = None,
         "bundled_cuda_dlls": sorted(set(cuda_dlls)),
         "server_engine_version": sanitize_text(eng.get("version"), 80),
         "server_build_info": sanitize_text((server_props or {}).get("build_info"), 120),
+        "wmma_probe": wmma,
     }, ALLOWED_BUILD_KEYS)
 
 
@@ -1264,6 +1357,15 @@ _RE_PLE = re.compile(
 _RE_CACHE_TRACE = re.compile(
     r"qwen4 cache trace:\s+tokens=(\d+)\s+misses=(\d+)\s+uploaded_mib=([0-9.]+)\s+disk_mib=([0-9.]+)\s+rows=(\d+)"
 )
+_RE_WMMA_PASS = re.compile(
+    r"tintero:\s+RDNA 4 WMMA probe PASS\s+\(([A-Za-z0-9_-]+),\s+f16=(\d+)/(\d+),\s+iu8=(\d+)/(\d+),\s+([0-9.]+)\s+ms\)"
+)
+_RE_WMMA_FAIL = re.compile(
+    r"tintero:\s+RDNA 4 WMMA probe FAIL\s+\(([A-Za-z0-9_-]+)(?:,\s+reason=([A-Za-z0-9_-]+))?\)"
+)
+_RE_WMMA_SKIP = re.compile(
+    r"tintero:\s+RDNA 4 WMMA probe skipped by TINTERO_SKIP_WMMA_PROBE=1\s+\(([A-Za-z0-9_-]+)\)"
+)
 
 
 def parse_engine_log(lines: list[str], source: str = "engine_log") -> dict[str, Any]:
@@ -1390,6 +1492,43 @@ def parse_engine_log(lines: list[str], source: str = "engine_log") -> dict[str, 
             trace_uploaded.append(float(m.group(3)))
             trace_disk.append(float(m.group(4)))
             trace_rows.append(int(m.group(5)))
+            out["available"] = True
+            continue
+        m = _RE_WMMA_PASS.search(line)
+        if m:
+            out["wmma_probe"] = _allow_dict({
+                "status": "pass",
+                "backend": "hip",
+                "arch": _clean_token(m.group(1)),
+                "f16_passed": int(m.group(2)),
+                "f16_total": int(m.group(3)),
+                "iu8_passed": int(m.group(4)),
+                "iu8_total": int(m.group(5)),
+                "elapsed_ms": clean_float(float(m.group(6)), 3),
+                "source": "engine_log",
+            }, ALLOWED_WMMA_PROBE_KEYS)
+            out["available"] = True
+            continue
+        m = _RE_WMMA_FAIL.search(line)
+        if m:
+            out["wmma_probe"] = _allow_dict({
+                "status": "fail",
+                "backend": "hip",
+                "arch": _clean_token(m.group(1)),
+                "reason": _clean_token(m.group(2)) or "layout_mismatch",
+                "source": "engine_log",
+            }, ALLOWED_WMMA_PROBE_KEYS)
+            out["available"] = True
+            continue
+        m = _RE_WMMA_SKIP.search(line)
+        if m:
+            out["wmma_probe"] = _allow_dict({
+                "status": "skip",
+                "backend": "hip",
+                "arch": _clean_token(m.group(1)),
+                "reason": "skipped_by_env",
+                "source": "engine_log",
+            }, ALLOWED_WMMA_PROBE_KEYS)
             out["available"] = True
             continue
 
@@ -2586,6 +2725,12 @@ def build_availability_and_notes(
         notes.append(
             "Some NVML calls were skipped for safety after crashing or timing out: " + ", ".join(drv["nvml_skipped_calls"])
         )
+    wmma_diag = (diagnostics or {}).get("wmma_probe")
+    if isinstance(wmma_diag, dict) and wmma_diag.get("status") == "fail":
+        notes.append(
+            f"RDNA 4 WMMA startup probe failed on {wmma_diag.get('arch') or 'unknown'} "
+            f"(reason: {wmma_diag.get('reason') or 'layout_mismatch'})."
+        )
     notes.extend(hardware.get("pcie_warnings") or [])
     return availability, notes
 
@@ -2617,6 +2762,15 @@ def validate_report_schema(report: dict[str, Any]) -> None:
         extra = set(gpu.keys()) - ALLOWED_GPU_KEYS
         if extra:
             raise ValueError(f"Disallowed keys in hardware.gpus: {sorted(extra)}")
+    for parent in ("build", "engine_diagnostics"):
+        wp = (report.get(parent) or {}).get("wmma_probe")
+        if wp is not None:
+            if not isinstance(wp, dict):
+                raise ValueError(f"{parent}.wmma_probe must be a dict")
+            extra_w = set(wp.keys()) - ALLOWED_WMMA_PROBE_KEYS
+            if extra_w:
+                raise ValueError(f"Disallowed keys in {parent}.wmma_probe: {sorted(extra_w)}")
+
     def _validate_run_telemetry(run: dict[str, Any]) -> None:
         for win in ("telemetry_prefill", "telemetry_decode", "telemetry_overall"):
             w = run.get(win)
@@ -2665,6 +2819,27 @@ def _fmt(val: Any, suffix: str = "", digits: int | None = None) -> str:
     return f"{val}{suffix}"
 
 
+def _fmt_wmma_probe(wp: dict[str, Any] | None) -> str | None:
+    if not isinstance(wp, dict) or not wp.get("status"):
+        return None
+    st = wp["status"]
+    if st == "pass":
+        return (
+            f"`pass` (`{_fmt(wp.get('arch'))}`, "
+            f"f16 `{_fmt(wp.get('f16_passed'))}/{_fmt(wp.get('f16_total'))}`, "
+            f"iu8 `{_fmt(wp.get('iu8_passed'))}/{_fmt(wp.get('iu8_total'))}`, "
+            f"`{_fmt(wp.get('elapsed_ms'), ' ms', 2)}`)"
+        )
+    if st == "fail":
+        extra = f", reason `{wp['reason']}`" if wp.get("reason") else ""
+        return f"`fail` (`{_fmt(wp.get('arch'))}`{extra})"
+    if st == "skip":
+        reason = wp.get("reason") or "not_applicable"
+        return f"`skip` (`{_fmt(wp.get('backend'))}`, arch `{_fmt(wp.get('arch'))}`, reason `{reason}`)"
+    reason = wp.get("reason") or "unavailable"
+    return f"`N/A` (reason: `{reason}`)"
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     """Render a compact, readable Markdown report suitable for sharing in an issue."""
     env = report["environment"]
@@ -2686,6 +2861,11 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Tintero: `{_fmt(bld.get('tintero_version'))}` (`{bld.get('package_type')}`, commit `{_fmt(bld.get('git_commit'))}`, server `{_fmt(bld.get('server_engine_version'))}`)",
         f"- Binary: `{_fmt(bld.get('engine_binary_name'))}` (sha256 `{_fmt(bld.get('engine_binary_sha256_prefix'))}`)"
         + (f" | Bundled CUDA DLLs: `{', '.join(bld['bundled_cuda_dlls'])}`" if bld.get("bundled_cuda_dlls") else ""),
+        *(
+            [f"- WMMA probe: {_fmt_wmma_probe(bld.get('wmma_probe'))}"]
+            if _fmt_wmma_probe(bld.get("wmma_probe")) is not None
+            else []
+        ),
         "",
         "## Hardware, Drivers & Memory",
         "",
@@ -2737,6 +2917,8 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     if diag.get("available"):
         lines += ["", "## Engine Diagnostics (Structured Log Counters)", ""]
+        if _fmt_wmma_probe(diag.get("wmma_probe")) is not None:
+            lines.append(f"- RDNA 4 WMMA startup probe: {_fmt_wmma_probe(diag.get('wmma_probe'))}")
         if diag.get("expert_cache_gpu_experts") is not None:
             if diag.get("host_pool_fallback_reason") is not None and diag.get("host_pool_experts") is None:
                 host_pool_desc = (

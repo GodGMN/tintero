@@ -1382,6 +1382,68 @@ class DoctorCliAndPackagingTests(unittest.TestCase):
         self.assertIn("| 8K | #0 | 22% / 22% |", md)
         self.assertIn("| 8K | #1 | 96% / 96% |", md)
 
+    def test_wmma_probe_binary_parsing_and_doctor_no_bench(self):
+        parsed = D.parse_wmma_probe_line(
+            "WMMA_PROBE status=pass backend=hip arch=gfx1201 f16=6/6 iu8=6/6 elapsed_ms=0.184"
+        )
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["status"], "pass")
+        self.assertEqual(parsed["arch"], "gfx1201")
+        self.assertEqual(parsed["f16_passed"], 6)
+        self.assertEqual(parsed["iu8_passed"], 6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "tintero"
+            fake_bin.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"--wmma-probe\" ]; then\n"
+                "  echo 'WMMA_PROBE status=pass backend=hip arch=gfx1201 f16=6/6 iu8=6/6 elapsed_ms=0.210'\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+            probe = D.probe_wmma(fake_bin)
+            self.assertEqual(probe["status"], "pass")
+            self.assertEqual(probe["arch"], "gfx1201")
+
+            legacy_bin = Path(tmp) / "tintero-old"
+            legacy_bin.write_text("#!/bin/sh\necho 'tintero: unknown argument --wmma-probe' >&2\nexit 1\n",
+                                  encoding="utf-8")
+            legacy_bin.chmod(0o755)
+            old_probe = D.probe_wmma(legacy_bin)
+            self.assertEqual(old_probe["status"], "unavailable")
+            self.assertEqual(old_probe["reason"], "unsupported_by_binary")
+
+            # Verify --no-bench doctor report includes build.wmma_probe and passes schema validation.
+            cfg = Path(tmp) / "preset.json"
+            cfg.write_text(json.dumps({"exe": str(fake_bin), "backend": "hip", "args": []}), encoding="utf-8")
+            report = D.run_doctor(config_path=cfg, no_bench=True, allow_nvidia_smi=False)
+            D.validate_report_schema(report)
+            self.assertEqual(report["build"]["wmma_probe"]["status"], "pass")
+            self.assertEqual(report["build"]["wmma_probe"]["arch"], "gfx1201")
+            md = D.render_markdown(report)
+            self.assertIn("WMMA probe: `pass` (`gfx1201`, f16 `6/6`, iu8 `6/6`", md)
+
+    def test_parse_engine_log_captures_wmma_probe_lines(self):
+        diag_pass = D.parse_engine_log([
+            "tintero: RDNA 4 WMMA probe PASS (gfx1201, f16=6/6, iu8=6/6, 0.24 ms)",
+        ])
+        self.assertTrue(diag_pass["available"])
+        self.assertEqual(diag_pass["wmma_probe"]["status"], "pass")
+        self.assertEqual(diag_pass["wmma_probe"]["f16_passed"], 6)
+        self.assertEqual(diag_pass["wmma_probe"]["iu8_passed"], 6)
+
+        diag_fail = D.parse_engine_log([
+            "tintero: RDNA 4 WMMA probe FAIL (gfx1201, reason=layout_mismatch)",
+            "  f16 basis[2] A[1][0]*B[0][0]: expected (lane=0,comp=1)=1, observed (lane=16,comp=0)=1",
+        ])
+        self.assertTrue(diag_fail["available"])
+        self.assertEqual(diag_fail["wmma_probe"]["status"], "fail")
+        self.assertEqual(diag_fail["wmma_probe"]["reason"], "layout_mismatch")
+        self.assertNotIn("basis[2]", json.dumps(diag_fail))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

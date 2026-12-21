@@ -197,7 +197,11 @@ Settings worth knowing (the model-specific ones are in [SETTINGS.md](SETTINGS.md
 - `reasoning_effort`: `none` (also `off` and `minimal`) turns thinking off, `low`, `medium`,
   `high`, `xhigh` and `max` pick a level, and `auto` uses the model's default. Any other word is a
   400 that lists the accepted ones. Without the field the preset's default applies.
-- `thinking_budget`: a per-request cap on thinking tokens (0 removes the cap).
+- `thinking_budget`: a per-request cap on thinking tokens. The Qwen4 presets inherit the server
+  default of 32,768 tokens. With a positive budget, Qwen4 also reserves a quarter of the
+  available output, up to 1,024 tokens, for the answer or a tool call. It can end reasoning
+  at a sentence or line boundary shortly before the cap. Set `thinking_budget` to 0 to
+  disable both the cap and the reserve, which lets reasoning consume the entire output.
 - `loop_guard`: boolean override for the repetition guard on this request.
 - `ablate`: per-request boolean toggle when the engine loaded a refusal direction. Native and Docker
   launches automatically load the bundled direction for Qwen4-35B-A3B and single-GPU Inkling-2-Mini

@@ -4207,7 +4207,7 @@ class Service:
                loop_guard.STOP: "stopped"}[act.kind]] += 1
 
     def _sliced(self, ids, max_new, sampling, cancel, emb, hold, stat, calls, guard=None,
-                ink_budget: InklingThinkingBudget | None = None) -> Iterator[int | None]:
+                ink_budget: InklingThinkingBudget | None = None, qwen_budget: int = 0) -> Iterator[int | None]:
         """engine.generate(), in fair slices (MAYA_FAIR_SLICE_S): once this answer has been decoding that long and
         another request waits for the engine, the engine stops here, the FIFO goes to the next request and this one
         queues behind it.  Back in turn, it goes on with prompt + what it already wrote as the new prompt: the
@@ -4229,6 +4229,14 @@ class Service:
         # reasoning, the first token that ends one is followed by the end of the thinking - this call stops there and
         # the next goes on with it (the engine's own close, its think_budget, comes later, for reasoning with none)
         soft, think_end = (sampling or {}).get("_think_soft"), (sampling or {}).get("_think_end")
+        hard, reserve = None, 1
+        if qwen_budget > 0 and max_new >= 3:
+            # Native Qwen4 ignores think_budget. Close on the server, reserving the same answer
+            # space as Inkling and one token for </think>. Prefer a boundary near the limit.
+            reserve = max(1, min(1024, max_new // 4))
+            hard = min(qwen_budget, max_new - reserve - 1)
+            soft = hard - min(THINK_GRACE, hard // 4)
+            think_end = self.think_end_id
         soft_text = self._guard_piece() if isinstance(soft, int) and isinstance(think_end, int) else None
         tail_text = ""
         while True:
@@ -4256,7 +4264,8 @@ class Service:
                             soft_text = None            # (closed: by the model, or the engine's budget)
                         else:
                             tail_text = (tail_text + (soft_text(t) or ""))[-16:]
-                            if len(produced) >= soft and think_boundary(tail_text) and len(produced) < max_new - 1:
+                            if soft <= len(produced) < max_new - 1 and (
+                                    (hard is not None and len(produced) >= hard) or think_boundary(tail_text)):
                                 closed = True
                     if guard is not None:
                         got += 1
@@ -4303,10 +4312,10 @@ class Service:
                         break
                     cur = list(ids) + produced
                     continue
-            if closed and ink_budget is None:           # the budget, at a sentence's or line's end: the thinking ends
-                later = len(produced) - soft
+            if closed and ink_budget is None:
+                written = len(produced)
                 canon = self._closed_as_rendered(ids, produced, think_end)
-                if canon is not None:                   # (the engine goes on from a checkpoint inside the answer)
+                if canon is not None and written < len(canon) <= max_new - reserve:
                     produced[:] = canon
                 else:
                     produced.append(think_end)
@@ -4315,8 +4324,7 @@ class Service:
                 yield think_end
                 if guard is not None:
                     guard.thinking_closed(produced)
-                print(f"[tintero] thinking reached its budget ({soft} tokens): closed at the end of a sentence or line, "
-                      f"{later} tokens later; answering", flush=True)
+                print(f"[tintero] thinking closed after {written} tokens; answering", flush=True)
                 if cancel.is_set() or self.stopping:
                     break
                 cur, left = list(ids) + produced, max_new - len(produced)
@@ -4328,6 +4336,7 @@ class Service:
                     produced.extend(guard.close_tokens[:max_new - len(produced)])
                     if ink_budget is not None:
                         ink_budget.active = False
+                    soft_text = None
                 guard.resume(produced, act)
                 self._loop_noted(act, len(produced))
                 if act.kind == loop_guard.STOP or len(produced) >= max_new or cancel.is_set() or self.stopping:
@@ -4513,8 +4522,9 @@ class Service:
                     # Disabling reasoning takes precedence over any token allowance.
                     ink_budget = InklingThinkingBudget(self.inkling_marks, think_budget if thinking else 0,
                                                        max_new, allow_tools=bool(tools))
-                budgeted = in_think and think_budget > 0   # (0 = no budget: the end token is still tracked)
-                # The thinking budget is the config's ("thinking_budget"); a request's max_tokens (or the context
+                qwen_budget = think_budget if in_think and getattr(self.template, "qwen4", False) else 0
+                budgeted = in_think and think_budget > 0 and not qwen_budget
+                # For engines with native budget support, a request's max_tokens (or the context
                 # left) lowers it only when that output limit is tiny, THINK_TINY_LIMIT (1024) tokens or fewer - a
                 # side request such as a title, which must still get an answer: a reserve is kept for it (a quarter,
                 # with a preferred floor of TINTERO_THINK_RESERVE, 1024, capped at half the limit). A larger
@@ -4555,7 +4565,9 @@ class Service:
                             guard = loop_guard.ToolSafeGuard(self.think_end_id, parser.state == "reasoning",
                                                              piece=self._guard_piece())
                     guards[:] = [guard] if guard is not None else []
-                    yield from self._sliced(prompt, left, sampling, cancel, emb, hold, stat, calls, guard, ink_budget)
+                    remaining = max(1, qwen_budget - n) if qwen_budget and parser.state == "reasoning" else 0
+                    yield from self._sliced(prompt, left, sampling, cancel, emb, hold, stat, calls, guard, ink_budget,
+                                            qwen_budget=remaining)
                 def segments():
                     """After a blocked call (seg["next"]) the engine again on that prompt.  That prompt
                     also holds the server's own tokens (the call's result or KEEP_NOTE, a steer), which max_new - n
@@ -4618,7 +4630,7 @@ class Service:
                         end_think = bool(in_think and t == self.think_end_id)
                         if end_think:
                             in_think = False
-                            if think_budget > 0 and n == think_budget + 1:
+                            if budgeted and n == think_budget + 1:
                                 print(f"[tintero] thinking reached its budget ({think_budget} tokens"
                                       f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
                                       ": closed, answering", flush=True)
