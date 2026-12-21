@@ -1265,6 +1265,123 @@ class DoctorCliAndPackagingTests(unittest.TestCase):
         self.assertEqual(rep["gpus"][0]["values"]["pcie_gen_max"], 5)
         self.assertEqual(rep["gpus"][0]["arch"], "12.0")
 
+    def test_phase_telemetry_sampler_records_per_gpu_metrics_on_multi_gpu_host(self):
+        class FakeNvmlReader:
+            off = False
+
+            def __init__(self):
+                self.calls = []
+
+            def call(self, req):
+                self.calls.append(req)
+                return {
+                    "ok": True,
+                    "gpus": [
+                        {
+                            "util": 22.0,
+                            "mem_used": 7600 * (1 << 20),
+                            "pcie_rx_mb": 740.0,
+                            "pcie_tx_mb": 180.0,
+                            "pcie_gen": 3,
+                            "pcie_width": 8,
+                            "power": 110.0,
+                            "temp": 60.0,
+                        },
+                        {
+                            "util": 96.0,
+                            "mem_used": 7550 * (1 << 20),
+                            "pcie_rx_mb": 190.0,
+                            "pcie_tx_mb": 750.0,
+                            "pcie_gen": 3,
+                            "pcie_width": 8,
+                            "power": 165.0,
+                            "temp": 71.0,
+                        },
+                    ],
+                }
+
+        reader = FakeNvmlReader()
+        sampler = D.PhaseTelemetrySampler(nvml_reader=reader, gpu_index=0, gpu_indices=[0, 1])
+        s1 = sampler._read_once()
+        s2 = sampler._read_once()
+        self.assertEqual(reader.calls[0], {"op": "read", "idx": [0, 1]})
+        self.assertEqual(s1["gpu_util"], 22.0)
+        self.assertIn("gpus", s1)
+        self.assertEqual(set(s1["gpus"].keys()), {0, 1})
+
+        win = D.PhaseTelemetrySampler.summarize_window([s1, s2])
+        self.assertEqual(win["gpu_util_pct_mean"], 22.0)
+        self.assertIn("per_gpu", win)
+        self.assertEqual([g["index"] for g in win["per_gpu"]], [0, 1])
+        self.assertEqual(win["per_gpu"][0]["gpu_util_pct_mean"], 22.0)
+        self.assertEqual(win["per_gpu"][1]["gpu_util_pct_mean"], 96.0)
+        self.assertEqual(win["per_gpu"][1]["vram_used_mib_max"], 7550.0)
+        self.assertEqual(win["per_gpu"][1]["pcie_tx_mb_s_mean"], 750.0)
+
+        # Single-GPU runs omit per_gpu to preserve compact v1 output.
+        single_sampler = D.PhaseTelemetrySampler(nvml_reader=reader, gpu_index=0)
+        single_win = D.PhaseTelemetrySampler.summarize_window([single_sampler._read_once()])
+        self.assertNotIn("per_gpu", single_win)
+
+        # Depth aggregation and markdown rendering include per-GPU rows and pass schema validation.
+        res = D._extract_request_result(
+            "prefill_cold", 1, 8192,
+            {"wall_s": 5.0, "ttft_ms": 2000.0, "usage": {"prompt_tokens": 8192, "completion_tokens": 128},
+             "timings": {"prompt_ms": 2000.0, "decode_ms": 2500.0, "prompt_per_second": 4096.0, "predicted_per_second": 51.2},
+             "finish_reason": "length", "stream_error": False},
+            None, win, win, win,
+        )
+        agg = D._aggregate_depth([res], [])
+        self.assertIn("per_gpu", agg)
+        self.assertEqual([g["index"] for g in agg["per_gpu"]], [0, 1])
+        self.assertEqual(agg["per_gpu"][1]["prefill_gpu_util_pct_mean"], 96.0)
+        self.assertEqual(agg["per_gpu"][1]["peak_vram_used_mib"], 7550.0)
+
+        report = {
+            "schema_version": D.SCHEMA_VERSION,
+            "tool": "tintero-doctor",
+            "generated_at_utc": "2026-12-21T00:00:00Z",
+            "mode": "attach",
+            "environment": {"os_system": "Linux", "os_release": "6.8", "os_version": "6.8", "architecture": "x86_64", "python_version": "3.12"},
+            "hardware": {
+                "cpu": {"name": "Test CPU", "physical_cores": 8, "logical_threads": 16},
+                "memory": {"ram_total_gib": 32.0, "ram_used_gib": 12.0, "ram_available_gib": 20.0, "pagefile_or_swap_total_gib": 0.0, "pagefile_or_swap_used_gib": 0.0, "psutil_available": False},
+                "drivers": {"nvidia_driver_version": "580.0", "cuda_driver_version": "13.0", "amdgpu_driver_version": None, "probe_source": "nvml", "nvml_skipped_calls": []},
+                "gpus": [],
+                "gpu_count": 2,
+                "pcie_warnings": [],
+            },
+            "build": {"tintero_version": "0.4.1", "package_type": "git_checkout", "git_commit": "abc123", "git_dirty": False,
+                      "engine_binary_present": True, "engine_binary_name": "tintero", "engine_binary_size_bytes": 100,
+                      "engine_binary_sha256_prefix": "deadbeef", "build_json_version": None, "bundled_cuda_dlls": [],
+                      "server_engine_version": "qwen4-native", "server_build_info": "Tintero"},
+            "gguf": {"available": False, "unavailable_reason": "none"},
+            "engine_config": {"server_target": "loopback_http", "api_key_configured": False, "sources": []},
+            "benchmark": {
+                "enabled": True, "skipped_reason": None, "simulated_engine": False,
+                "corpus_id": D.CORPUS_ID, "corpus_seed": D.CORPUS_SEED, "sizing_method": "calibrated_chars",
+                "calibrated_chars_per_token": 4.0, "calibrated_template_overhead": 20,
+                "requested_depths": [8192], "gen_tokens": 128, "repeats": 1, "warmup_runs_requested": 0,
+                "prefix_reuse_enabled": False, "temperature": 0.0, "reasoning_effort_sent": "server-default",
+                "max_context": 32768, "warmup": [],
+                "depths": [{
+                    "nominal_depth": 8192, "status": "ok", "skip_reason": None,
+                    "target_cold_prompt_tokens": 8192, "target_reuse_prompt_tokens": None,
+                    "output_reserve_tokens": 128, "clamped_for_output_reserve": False,
+                    "cold_runs": [res], "reuse_runs": [], "summary": agg,
+                }],
+                "decode_summary": [],
+            },
+            "engine_diagnostics": {"source": "none", "available": False, "unavailable_reason": "none"},
+            "availability": {},
+            "comparability_notes": [],
+        }
+        D.validate_report_schema(report)
+        md = D.render_markdown(report)
+        self.assertIn("### Per-GPU Telemetry by Depth", md)
+        self.assertIn("| 8K | #0 | 22% / 22% |", md)
+        self.assertIn("| 8K | #1 | 96% / 96% |", md)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
