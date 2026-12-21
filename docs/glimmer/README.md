@@ -38,17 +38,19 @@ The server keeps one in-memory checkpoint of the most recent prompt. It compares
 
 Global attention keeps its prefix in place. The engine saves the target and optional draft sliding-window rings before decoding can overwrite them. This costs about 83 MiB of extra VRAM without DFlash or 125 MiB with it, independent of prompt length. If the checkpoint allocation fails or an edit needs evicted history, the server runs a cold prefill. Cancelling during prefill preserves the completed blocks for a retry.
 
-The checkpoint belongs to the engine process and is shared across its requests. Restarting clears it. Reuse is on by default in HIP builds, where it was verified. CUDA builds have not run it yet, so there it starts only with `TINTERO_GLIMMER_REUSE=1`. Set `TINTERO_GLIMMER_NO_REUSE=1` before starting the server to disable reuse, for example on a shared endpoint where matching-prefix timing could reveal information. One-shot prompts, logit dumps and the regular benchmarks keep their cold behavior.
+The checkpoint belongs to the engine process and is shared across its requests. Restarting clears it. Reuse is on by default in HIP and CUDA builds. It was verified on HIP (R9700) and on CUDA (L4, sm_89; see below). Set `TINTERO_GLIMMER_NO_REUSE=1` before starting the server to disable reuse, for example on a shared endpoint where matching-prefix timing could reveal information. One-shot prompts, logit dumps and the regular benchmarks keep their cold behavior.
 
 The chat API reports `usage.prompt_tokens_details.cached_tokens` and `timings.cache_n`. Start the native verification tool with the same model variables as above. It compares responses with cold controls and tests repeated prompts, extensions, edits, truncation and unrelated inputs.
 
 ```sh
-python3 tools/glimmer_reuse.py "models/$model" --exe build-hip/tintero-glimmer --draft "models/$draft"
+python3 tools/glimmer_reuse.py "models/$model" --exe build/tintero-glimmer --draft "models/$draft"
 ```
 
 Omit `--draft` to test target-only generation. To test cancellation, use `--cancel-after 1` with a prompt long enough to interrupt during prefill. For long prompts, `--quick` still checks the exact repeats but skips cold controls for the edited prompts. Times include token ID serialization and the engine pipe round trip up to the first token. They exclude tokenization and HTTP.
 
 On the R9700 with DFlash width 15, global and local WMMA enabled and HIP graphs off, `--length 250000 --tokens 96 --quick` measured 468.86 s to the first token cold and 63.49 / 63.38 ms on two exact repeats. Both repeats matched the cold output. Appending 47 tokens reused 249,984 IDs and took 227.92 ms. The remaining 63 inputs include 16 replayed tokens from the previous partial block.
+
+On an L4 (sm_89, 23034 MiB, driver 580.82.07, CUDA 13.0) with DFlash width 15, `--length 4231 --tokens 96` measured 11984.90 ms to the first token cold and 3.66 / 3.57 ms on two exact repeats. Both repeats, the append, edit, truncate and unrelated cases matched their cold controls token for token. Appending 47 tokens reused 4224 IDs and took 196.83 ms.
 
 ## AMD RDNA (HIP)
 
