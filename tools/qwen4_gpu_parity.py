@@ -834,14 +834,25 @@ def test_two_gpu(engine: Path, tmp: Path):
         references[fp32] = ref_rows
     for label, budget, host, layers, fp32, tile in cases:
         reference = references[fp32]
+        profile = label in ("all", "mma-host")
         env = dict(base_settings, TINTERO_QWEN4_FP32=fp32, TINTERO_QWEN4_GPU1_MIB=str(budget),
                    TINTERO_QWEN4_GPU1_HOST=str(host), TINTERO_QWEN4_GPU1_TILE=tile,
+                   TINTERO_QWEN4_GPU1_PROFILE=str(int(profile)),
                    TINTERO_QWEN4_EXPERT_CACHE_MIB="4")
         info, rows = serve_requests(engine, model, lines, tmp, env, gpus=2)
         log = (tmp / "serve.err").read_text()
         ok = " gpus=2 " in info and log.count("Qwen4 GPU 1: layer ") == layers
         ok &= bool(re.search(r"GPU 1: [1-9]\d* prompt and [1-9]\d* decode expert-layer rows", log))
         ok &= not host or "pinned host copies" in log
+        for phase in ("prefill", "decode"):
+            counts = re.search(rf"GPU 1: {phase} rows=(\d+) tiles=(\d+) bytes=(\d+)", log)
+            # Each row transfers the hidden state twice plus four route IDs and weights.
+            ok &= bool(counts and int(counts[2]) > 0 and int(counts[3]) == int(counts[1]) * 2 * (256 + 4) * 4)
+            timing = re.search(rf"GPU 1: {phase} input_ms=([\d.]+) output_ms=([\d.]+) "
+                               r"compute_ms=([\d.]+) wait_ms=([\d.]+)", log)
+            ok &= bool(timing) == profile
+            if timing:
+                ok &= float(timing[3]) > 0 and all(np.isfinite(float(x)) for x in timing.groups())
         for i, (expected, actual) in enumerate(zip(reference, rows, strict=True), 1):
             a, b = (np.frombuffer(row["logits"], dtype=np.float32) for row in (expected, actual))
             valid = (a.size == b.size == 128 and np.isfinite(a).all() and np.isfinite(b).all())

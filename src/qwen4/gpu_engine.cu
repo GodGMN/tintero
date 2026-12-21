@@ -13977,7 +13977,8 @@ struct GpuModel::Impl {
                 if (tile_override <= 0) throw std::invalid_argument("TINTERO_QWEN4_GPU1_TILE must be positive");
             }
             secondary_budget = secondary->init(width, ff_dim, k_used, n_experts, vram_headroom,
-                                               env_flag("TINTERO_QWEN4_GPU1_HOST"), tile_override);
+                                               env_flag("TINTERO_QWEN4_GPU1_HOST"), tile_override,
+                                               env_flag("TINTERO_QWEN4_GPU1_PROFILE"));
             size_t cap = 0;
             if (parse_env_mib("TINTERO_QWEN4_GPU1_MIB", cap)) {
                 if (!cap) throw std::invalid_argument("TINTERO_QWEN4_GPU1_MIB must be positive");

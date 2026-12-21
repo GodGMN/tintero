@@ -91,6 +91,20 @@ From a release container or tarball entrypoint:
 ./entrypoint.sh doctor --url http://127.0.0.1:8085 --quick --out tintero-doctor
 ```
 
+## Qwen4 remote experts on GPU 1
+
+Use a [two-GPU CUDA preset](SETTINGS.md#qwen4-on-two-cuda-gpus-experimental) with `"gpu": [0, 1]`. Run Doctor in managed mode so the engine flushes its counters on shutdown. For a second diagnostic run, add `"TINTERO_QWEN4_GPU1_PROFILE": "1"` to the preset's `env` and change the output name. Keep profiling off for throughput comparisons.
+
+```sh
+./tintero.sh doctor --config cfg-2gpu.json --depths 1k,8k,16k --gen 128 --repeats 3 --out doctor-2gpu
+```
+
+The Markdown report and `engine_diagnostics.gpu1` in JSON include the selected copy path, tile size, remote layer IDs, resident expert counts and weight bytes. With an existing server, use `--log` to read its engine log. A live log may contain only startup information. After a clean shutdown, `./tintero.sh doctor --no-bench --log engine.log --out gpu1` reads the totals.
+
+- Prefill and decode each report tiles, expert-layer rows and logical payload bytes. One token visiting four remote layers counts as four rows. Payload includes activations, routing IDs, routing weights and results. Each payload counts once even when staged through host memory. The copy API alone cannot establish the physical PCIe path.
+- With profiling enabled, input and output times include both legs of a staged copy. Compute covers routed kernels on GPU 1. Wait measures time on the primary GPU 0 stream waiting for results and reusable input slots. Each CUDA event pair uses one device and one stream. The engine reuses bounded event queues and may wait for old measurements when they fill.
+- These intervals overlap. Adding them would overstate elapsed time. Totals cover the whole engine lifetime including warmup and reuse requests. Missing timings appear as `N/A`.
+
 ## What `tintero doctor` measures
 
 1. **Hardware, drivers, PCIe, RAM/VRAM**: OS, CPU cores/threads, RAM and swap/Windows pagefile commit, GPU name, GPU architecture / compute capability (NVIDIA, via crash-isolated NVML with `nvidia-smi` fallback), NVIDIA driver and CUDA driver version (via crash-isolated NVML, with `nvidia-smi` fallback; amdgpu sysfs on Linux AMD; DXGI/PDH on Windows AMD), PCIe link generation and width (idle and under load), PCIe RX/TX throughput, temperature, power, and baseline/peak VRAM.
