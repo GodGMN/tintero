@@ -509,6 +509,37 @@ bool served_prefill_warm_enabled() {
     return enabled;
 }
 
+ik2::DynamicPrefillStageConfig served_prefill_stage_cfg() {
+    static const ik2::DynamicPrefillStageConfig cfg = []() {
+        ik2::DynamicPrefillStageConfig c{};
+        if (const char* v = getenv("IK2_DYNAMIC_PREFILL_STAGE")) c.dynamic_ring = atoi(v) != 0;
+        if (const char* v = getenv("IK2_ZERO_COPY_PROMOTE")) c.zero_copy_promote = atoi(v) != 0;
+        if (const char* v = getenv("IK2_PREFILL_STAGE_MAX_FRAC"); v && *v) {
+            c.max_borrow_frac = std::clamp(static_cast<float>(atof(v)), 0.0f, 0.50f);
+        }
+        if (const char* v = getenv("IK2_PREFILL_PROMOTE_MARGIN"); v && *v) {
+            c.promote_margin = std::max(0.0f, static_cast<float>(atof(v)));
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+ik2::PrefillRecencyConfig served_prefill_recency_cfg() {
+    static const ik2::PrefillRecencyConfig cfg = []() {
+        ik2::PrefillRecencyConfig c{};
+        if (const char* v = getenv("IK2_FINAL_CHUNK_RECENCY")) c.enabled = atoi(v) != 0;
+        if (const char* v = getenv("IK2_RECENCY_WINDOW"); v && *v) {
+            c.window_tokens = std::clamp(atoi(v), 64, 32768);
+        }
+        if (const char* v = getenv("IK2_RECENCY_SHARE"); v && *v) {
+            c.tail_heat_share = std::clamp(static_cast<float>(atof(v)), 0.05f, 0.95f);
+        }
+        return c;
+    }();
+    return cfg;
+}
+
 void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq16, const int* top, const float* w,
                      const float* r_in, float* h_out, Work& W, ExpertCache& EC, double& t_exp, int pass = 0) {
     const Config& c = M.c;
@@ -596,13 +627,37 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         }
         const int n_miss = (int) X.miss_exps.size();
         constexpr int kSB = ServedExperts::kStageBatch, kSR = ServedExperts::kStageRing;
-        const int n_stage = staged ? (n_miss + kSB - 1) / kSB : 0;
-        // a staged batch b: its experts into ring entry b % kSR once the entry's last batch has run (b - kSR here,
-        // or a batch of an earlier layer)
+        const bool exact_order = prefill_exact_order_enabled();
+        const bool last_pass = staged && l < (int) served.layers.size() && pass + 1 >= served.layers[l].visits;
+        const bool use_dynamic_stage = staged && served.arena_mode && served.stage_slots > 0 &&
+                                       l < (int) served.layers.size() && n_miss > 0 && !exact_order;
+        ik2::ServedPrefillRingPlan stage_plan;
+        int stage_bs = kSB;
+        int stage_rd = kSR;
+        if (use_dynamic_stage) {
+            auto stage_cfg = served_prefill_stage_cfg();
+            stage_cfg.promote_margin = std::max(stage_cfg.promote_margin, served.direct_margin);
+            const bool allow_promote = served_prefill_warm_enabled() && last_pass;
+            const auto& sl = served.layers[l];
+            const int base_slots = served.stage_slots;
+            stage_plan = served.decayed
+                ? ik2::plan_served_prefill_staging(sl.pool, served.scores.layer(l), X.hit_exps, X.miss_exps,
+                                                   base_slots, kSR, T, allow_promote, stage_cfg)
+                : ik2::plan_served_prefill_staging(sl.pool, W.use.data() + (size_t) l * c.E, X.hit_exps, X.miss_exps,
+                                                   base_slots, kSR, T, allow_promote, stage_cfg);
+            if (!stage_plan.miss_order.empty()) {
+                X.miss_exps = stage_plan.miss_order;
+                stage_bs = stage_plan.batch_size;
+                stage_rd = stage_plan.ring_depth;
+            }
+        }
+        const int n_stage = staged ? (n_miss + stage_bs - 1) / stage_bs : 0;
+        // a staged batch b: its experts into ring entry b % stage_rd once the entry's last batch has run (b - stage_rd
+        // here, or a batch of an earlier layer)
         auto stage_batch = [&](int b) {
-            const int r = b % kSR;
+            const int r = b % stage_rd;
             CU(cudaStreamWaitEvent(cst, served.stage_done[r], 0));
-            for (int m = b * kSB; m < std::min(n_miss, (b + 1) * kSB); ++m) {
+            for (int m = b * stage_bs; m < std::min(n_miss, (b + 1) * stage_bs); ++m) {
                 const int e = X.miss_exps[m];
                 XC.copy_in(Ly, l, e, X.slot_ptrs[e], cst);
                 served.stage_bytes += Ly.slot_bytes;
@@ -611,9 +666,19 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         };
         if (staged) {
             served.stage_hits += X.hit_exps.size(), served.stage_misses += n_miss;
-            for (int m = 0; m < n_miss; ++m)
-                X.slot_ptrs[X.miss_exps[m]] = served.stage + ((size_t) (m / kSB % kSR) * kSB + m % kSB) * served.stage_slot;
-            for (int b = 0; b < std::min(n_stage, kSR); ++b) stage_batch(b);
+            if (use_dynamic_stage && !stage_plan.miss_ring_slot.empty()) {
+                auto& sl = served.layers[l];
+                for (int m = 0; m < n_miss; ++m) {
+                    const auto& rs = stage_plan.ring_slots[(size_t) stage_plan.miss_ring_slot[(size_t) m]];
+                    X.slot_ptrs[X.miss_exps[m]] = rs.from_pool
+                        ? (sl.cache + (size_t) rs.index * sl.bytes)
+                        : (served.stage + (size_t) rs.index * served.stage_slot);
+                }
+            } else {
+                for (int m = 0; m < n_miss; ++m)
+                    X.slot_ptrs[X.miss_exps[m]] = served.stage + ((size_t) (m / stage_bs % stage_rd) * stage_bs + m % stage_bs) * served.stage_slot;
+            }
+            for (int b = 0; b < std::min(n_stage, stage_rd); ++b) stage_batch(b);
         } else {
             for (int e : X.miss_exps) X.slot_ptrs[e] = XC.get(Ly, l, e, tick, cst, nullptr, false, true);
         }
@@ -647,10 +712,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         const bool pf = X.pf_layers[pr] == l && (int) X.pf_bs[pr].size() == c.E;
         const int* pf_bs_ptr = (!staged && pf) ? X.pf_bs[pr].data() : nullptr;
         static const bool batch_prefill = getenv("IK2_BATCH_PREFILL") && atoi(getenv("IK2_BATCH_PREFILL"));
-        const bool exact_order = prefill_exact_order_enabled();
         const bool want_batch = !blackwell && batch_prefill && d == -1 && T >= 64 && C % 8 == 0;
         const auto plan = ik2::plan_prefill_moe(W.cnt.data(), X.hit_exps, X.miss_exps, pf_bs_ptr,
-                                                staged ? kSB : Work::kMissBatch, want_batch, C, F, S,
+                                                staged ? stage_bs : Work::kMissBatch, want_batch, C, F, S,
                                                 X.lg_cap * sizeof(float), X.gu32_bytes);
         if (d < 0) pack_rows(plan.use_batch ? &plan.row_order : nullptr);
         if (plan.use_batch) ik2::sort_token_rows_by_expert(top, inv, T, c.K);
@@ -660,31 +724,36 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         CU(cudaMemcpyAsync(X.su, su, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
         CU(cudaMemcpyAsync(X.wtr, wtr, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
 
-        // On the layer's last pass in a chunk, D2D-promote hot missed experts straight from the staging
-        // ring into VRAM hot slots (zero extra PCIe traffic) once all resident hits have finished on g_s.
-        const bool last_pass = staged && l < (int) served.layers.size() && pass + 1 >= served.layers[l].visits;
+        // On the layer's last pass in a chunk, promote hot missed experts via zero-copy pointer swap
+        // (for misses staged in borrowed pool slots) and disjoint D2D copies (for overflow misses).
         const bool staged_promote = staged && served.arena_mode && served_prefill_warm_enabled() && last_pass &&
                                     n_miss > 0 && (plan.use_batch || !exact_order);
         std::vector<int> promo_slot;
-        bool has_promos = false;
-        if (staged_promote) {
+        bool has_d2d_promos = false;
+        if (use_dynamic_stage) {
+            if (!stage_plan.d2d_promotions.empty()) {
+                promo_slot.assign(c.E, -1);
+                for (const auto& dp : stage_plan.d2d_promotions) promo_slot[dp.expert] = dp.dst_slot;
+                has_d2d_promos = true;
+            }
+        } else if (staged_promote) {
             auto& sl = served.layers[l];
             std::vector<std::pair<int, int>> miss_pairs;
             miss_pairs.reserve(X.miss_exps.size());
             for (int e : X.miss_exps) miss_pairs.push_back({e, -1});
             const auto promos = served.decayed
-                ? sl.pool.plan_promotions(miss_pairs, served.scores.layer(l))
-                : sl.pool.plan_promotions(miss_pairs, W.use.data() + (size_t) l * c.E);
+                ? sl.pool.plan_promotions(miss_pairs, served.scores.layer(l), served.direct_margin)
+                : sl.pool.plan_promotions(miss_pairs, W.use.data() + (size_t) l * c.E, served.direct_margin);
             if (!promos.empty()) {
                 promo_slot.assign(c.E, -1);
                 for (const auto& pr_item : promos) promo_slot[pr_item.expert] = pr_item.slot;
-                has_promos = true;
+                has_d2d_promos = true;
             }
         }
         auto promote_staged_batch = [&](int b) {
-            if (!has_promos) return;
+            if (!has_d2d_promos) return;
             auto& sl = served.layers[l];
-            for (int m = b * kSB; m < std::min(n_miss, (b + 1) * kSB); ++m) {
+            for (int m = b * stage_bs; m < std::min(n_miss, (b + 1) * stage_bs); ++m) {
                 const int e = X.miss_exps[m];
                 const int dst_slot = promo_slot[e];
                 if (dst_slot >= 0) {
@@ -696,7 +765,27 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             }
         };
         auto commit_promos = [&]() {
-            if (!has_promos) return;
+            if (use_dynamic_stage) {
+                auto& sl = served.layers[l];
+                const bool any_pool_change = (stage_plan.zero_copy_promos > 0) || has_d2d_promos;
+                if (any_pool_change) {
+                    const int zc = ik2::apply_served_prefill_staging(sl.pool, stage_plan, /*apply_d2d=*/true);
+                    served.direct_promos += (uint64_t) zc;
+                    served.refills += (uint64_t) zc;
+                }
+                for (const auto& rs : stage_plan.ring_slots) {
+                    if (!rs.need_restore) continue;
+                    XC.copy_in(Ly, l, rs.orig_expert, sl.cache + (size_t) rs.index * sl.bytes, g_s);
+                    served.stage_bytes += Ly.slot_bytes;
+                }
+                if (any_pool_change) {
+                    served.build_table(Ly, sl, c.E);
+                    CU(cudaMemcpyAsync(served.device + sl.offset, served.host + sl.offset,
+                                       (size_t) c.E * sizeof(*served.host), cudaMemcpyHostToDevice, g_s));
+                }
+                return;
+            }
+            if (!has_d2d_promos) return;
             auto& sl = served.layers[l];
             served.build_table(Ly, sl, c.E);
             CU(cudaMemcpyAsync(served.device + sl.offset, served.host + sl.offset,
@@ -731,7 +820,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                         CU(cudaStreamWaitEvent(g_s, X.pf_evs[pr][pf_waited = g.wait_batch], 0));
                 } else if (g.kind == ik2::PrefillMoeGroup::Kind::kMissBatch) {
                     if (staged) {
-                        CU(cudaStreamWaitEvent(g_s, served.stage_copied[g.wait_batch % kSR], 0));
+                        CU(cudaStreamWaitEvent(g_s, served.stage_copied[g.wait_batch % stage_rd], 0));
                     } else if (cst != g_s && g.wait_batch > miss_waited) {
                         CU(cudaStreamWaitEvent(g_s, X.miss_ev[miss_waited = g.wait_batch], 0));
                     }
@@ -756,8 +845,8 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 if (staged && g.kind == ik2::PrefillMoeGroup::Kind::kMissBatch) {
                     const int b = g.wait_batch;
                     promote_staged_batch(b);
-                    CU(cudaEventRecord(served.stage_done[b % kSR], g_s));
-                    if (b + kSR < n_stage) stage_batch(b + kSR);
+                    CU(cudaEventRecord(served.stage_done[b % stage_rd], g_s));
+                    if (b + stage_rd < n_stage) stage_batch(b + stage_rd);
                 }
             }
             combine_prefill_groups<<<T, 256, 0, g_s>>>(sorted_out, X.inv, X.wtr, C, c.K, X.tmp);
@@ -799,7 +888,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                         CU(cudaStreamWaitEvent(g_s, X.pf_evs[pr][pf_waited = g.wait_batch], 0));
                 } else if (g.kind == ik2::PrefillMoeGroup::Kind::kMissBatch) {
                     if (staged) {
-                        CU(cudaStreamWaitEvent(g_s, served.stage_copied[g.wait_batch % kSR], 0));
+                        CU(cudaStreamWaitEvent(g_s, served.stage_copied[g.wait_batch % stage_rd], 0));
                     } else if (cst != g_s && g.wait_batch > miss_waited) {
                         CU(cudaStreamWaitEvent(g_s, X.miss_ev[miss_waited = g.wait_batch], 0));
                     }
@@ -808,8 +897,8 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 if (staged && g.kind == ik2::PrefillMoeGroup::Kind::kMissBatch) {
                     const int b = g.wait_batch;
                     promote_staged_batch(b);
-                    CU(cudaEventRecord(served.stage_done[b % kSR], g_s));
-                    if (b + kSR < n_stage) stage_batch(b + kSR);
+                    CU(cudaEventRecord(served.stage_done[b % stage_rd], g_s));
+                    if (b + stage_rd < n_stage) stage_batch(b + stage_rd);
                 }
             }
             commit_promos();
@@ -1269,7 +1358,10 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         const float* w = (const float*) (W.route_h + S);
         pop_count(l, top, S);
         if (gpu_served && served.decayed && served_prefill_warm_enabled()) {
-            served.scores.observe_prefill(l, top, T, c.K, M.V[vis].pass == 0);
+            const bool is_final_chunk = !generation && (out_mode != OutMode::kNone);
+            const int visits = l < (int) served.layers.size() ? served.layers[l].visits : 1;
+            served.scores.observe_prefill_with_recency(l, top, T, c.K, M.V[vis].pass == 0,
+                                                       is_final_chunk, visits, served_prefill_recency_cfg());
         }
         g_pf.lap(g_pf.route);
         if (!dump.empty()) {   // the experts picked, [T][K] int32 (compare with the reference's blk.L.picks)
@@ -2103,7 +2195,10 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         const float* w_h = (const float*) (W.route_h + S);
         pop_count(l, top_h, S);
         if (gpu_served && served.decayed && served_prefill_warm_enabled()) {
-            served.scores.observe_prefill(l, top_h, T, c.K, M.V[vis].pass == 0);
+            const bool is_final_chunk = (out_mode != OutMode::kNone);
+            const int visits = l < (int) served.layers.size() ? served.layers[l].visits : 1;
+            served.scores.observe_prefill_with_recency(l, top_h, T, c.K, M.V[vis].pass == 0,
+                                                       is_final_chunk, visits, served_prefill_recency_cfg());
         }
         g_pf.lap(g_pf.route);
         if (g_trace) {
