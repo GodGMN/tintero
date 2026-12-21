@@ -82,7 +82,7 @@ From a release container or tarball entrypoint:
      - `warmup` — excluded from measured depth medians (also calibrates characters-per-token when no local GGUF tokenizer is available).
      - `prefill_cold` — fresh uncached prompt with a unique deterministic prefix tag, measuring cold prefill time, tok/s, TTFT, and decode tok/s.
      - `prefix_reuse` — follow-up sharing the exact cold prompt prefix plus a short deterministic suffix, measuring reused tokens, reuse ratio, delta prefill latency, and warm decode tok/s.
-     - `decode` — summary table across depths separating cold and warm/reused decode, speculative draft acceptance, per-request expert-cache hit rate (when emitted), GPU utilization, PCIe RX/TX, and peak VRAM.
+     - `decode` — summary table across depths separating cold and warm/reused decode, speculative draft acceptance, per-request expert-cache hit rate (when emitted), GPU utilization, PCIe RX/TX, and peak VRAM. On multi-GPU hosts, live telemetry polls all visible GPUs and records per-GPU utilization, PCIe RX/TX, link state, and peak VRAM alongside the primary GPU summary.
 
 ## Interpreting `N/A` vs `0` and comparing runs
 
