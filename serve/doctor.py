@@ -56,6 +56,7 @@ SAFE_RUNTIME_ENV_KEYS = frozenset({
     "TINTERO_QWEN4_APPEND_END",
     "TINTERO_QWEN4_PREFIX_WINDOWS", "TINTERO_QWEN4_PREFIX_SPREAD", "TINTERO_QWEN4_PREFIX_BRANCH",
     "TINTERO_QWEN4_SYSTEM_PREFIX_MIB",
+    "TINTERO_QWEN4_GPU1_TILE", "TINTERO_QWEN4_GPU1_HOST", "TINTERO_QWEN4_GPU1_MIB", "TINTERO_QWEN4_GPU1_PROFILE",
     "TINTERO_QWEN4_PREFILL_CHUNK", "TINTERO_QWEN4_PREFILL_WINDOW",
     "TINTERO_QWEN4_WIN_MOE_BM", "TINTERO_QWEN4_WIN_MOE_SLICE",
     "TINTERO_QWEN4_LAZY_AFTER_PREFILL", "TINTERO_QWEN4_PLE_READ_AHEAD", "TINTERO_QWEN4_PLE_NEXT_WINDOW",
@@ -103,6 +104,8 @@ def safe_runtime_env(env: dict[str, Any] | None) -> dict[str, str]:
         return out
     for k in sorted(SAFE_RUNTIME_ENV_KEYS):
         v = env.get(k)
+        if k.startswith("TINTERO_QWEN4_GPU1_") and not re.fullmatch(r"[0-9]+", str(v)):
+            continue
         if v is not None and str(v) != "":
             out[k] = str(v)
     vocab_file = env.get("TINTERO_QWEN4_DRAFT_VOCAB_FILE")
@@ -288,8 +291,12 @@ ALLOWED_DIAGNOSTICS_KEYS = frozenset({
     "host_pool_fallback_reason", "host_pool_requested_gib", "host_pool_backed_off_gib",
     "mtp_draft_vocab_fixed", "mtp_draft_vocab_fifo", "mtp_draft_vocab_total",
     "expert_cache_summary", "expert_traffic", "host_store_summary", "ple_stats",
-    "cache_trace_summary", "spec_metrics", "wmma_probe",
+    "cache_trace_summary", "spec_metrics", "wmma_probe", "gpu1",
 })
+
+GPU1_FIELDS = frozenset({"tile", "copy_path", "layers", "prompt_rows", "decode_rows", "bytes", "prefill", "decode"})
+GPU1_LAYER_FIELDS = frozenset({"index", "experts", "bytes"})
+GPU1_PHASE_FIELDS = frozenset({"rows", "tiles", "bytes", "input_ms", "output_ms", "compute_ms", "wait_ms"})
 
 ALLOWED_AVAILABILITY_KEYS = frozenset({
     "gpu_telemetry", "pcie_link", "pcie_transfers", "driver_info",
@@ -1307,6 +1314,37 @@ def probe_gguf(model_path: str | Path | None) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------------------------------------ engine log parser
+_RE_GPU1_START = re.compile(
+    r"\d+ MiB free after scratch(?: \(tile (\d+), cc \d+\.x\))?, \d+ MiB reserved, (pinned host|cudaMemcpyPeerAsync) copies"
+)
+_RE_GPU1_LAYER = re.compile(r"layer (\d+), (\d+) resident experts \((\d+) bytes\)")
+_RE_GPU1_TOTAL = re.compile(r"(\d+) prompt and (\d+) decode expert-layer rows, (\d+) bytes transferred")
+_RE_GPU1_PHASE = re.compile(r"(prefill|decode) rows=(\d+) tiles=(\d+) bytes=(\d+)")
+_RE_GPU1_TIMING = re.compile(
+    r"(prefill|decode) input_ms=(\d+\.\d+) output_ms=(\d+\.\d+) compute_ms=(\d+\.\d+) wait_ms=(\d+\.\d+)"
+)
+
+
+def _parse_gpu1_line(gpu: dict[str, Any], line: str) -> None:
+    if m := _RE_GPU1_START.fullmatch(line):
+        # Logs can span multiple engine lifetimes. Counters belong to the latest startup.
+        gpu.clear()
+        gpu["copy_path"] = m[2]
+        if m[1]:
+            gpu["tile"] = int(m[1])
+    elif m := _RE_GPU1_LAYER.fullmatch(line):
+        gpu.setdefault("layers", []).append({"index": int(m[1]), "experts": int(m[2]), "bytes": int(m[3])})
+    elif m := _RE_GPU1_TOTAL.fullmatch(line):
+        gpu.update(prompt_rows=int(m[1]), decode_rows=int(m[2]), bytes=int(m[3]))
+    elif m := _RE_GPU1_PHASE.fullmatch(line):
+        gpu.setdefault(m[1], {}).update(rows=int(m[2]), tiles=int(m[3]), bytes=int(m[4]))
+    elif m := _RE_GPU1_TIMING.fullmatch(line):
+        gpu.setdefault(m[1], {}).update(
+            input_ms=clean_float(float(m[2]), 6), output_ms=clean_float(float(m[3]), 6),
+            compute_ms=clean_float(float(m[4]), 6), wait_ms=clean_float(float(m[5]), 6),
+        )
+
+
 _RE_WEIGHTS = re.compile(
     r"tintero:\s+Qwen4 GPU weights loaded:\s+([0-9.]+)\s+GiB on GPU\s+\((\d+)/(\d+)\s+MoE expert layers GPU-resident,"
     r"\s+embd on\s+([^,]+),\s+PLE on\s+([^),]+)"
@@ -1381,8 +1419,12 @@ def parse_engine_log(lines: list[str], source: str = "engine_log") -> dict[str, 
     trace_disk: list[float] = []
     trace_rows: list[int] = []
     spec_lines: list[str] = []
+    gpu1: dict[str, Any] = {}
 
     for line in lines:
+        if line.startswith("Qwen4 GPU 1: "):
+            _parse_gpu1_line(gpu1, line.removeprefix("Qwen4 GPU 1: ").strip())
+            continue
         if line.startswith("SPEC_METRICS "):
             spec_lines.append(line)
             continue
@@ -1532,6 +1574,9 @@ def parse_engine_log(lines: list[str], source: str = "engine_log") -> dict[str, 
             out["available"] = True
             continue
 
+    if gpu1:
+        out["gpu1"] = gpu1
+        out["available"] = True
     if traffic:
         out["expert_traffic"] = traffic
     if ple_stats:
@@ -2774,6 +2819,18 @@ def validate_report_schema(report: dict[str, Any]) -> None:
             if extra_w:
                 raise ValueError(f"Disallowed keys in {parent}.wmma_probe: {sorted(extra_w)}")
 
+    remote = report["engine_diagnostics"].get("gpu1")
+    if remote is not None:
+        if not isinstance(remote, dict) or set(remote) - GPU1_FIELDS:
+            raise ValueError("Invalid GPU 1 diagnostics")
+        for layer in remote.get("layers", []):
+            if not isinstance(layer, dict) or set(layer) - GPU1_LAYER_FIELDS:
+                raise ValueError("Invalid GPU 1 layer")
+        for phase in ("prefill", "decode"):
+            metrics = remote.get(phase, {})
+            if not isinstance(metrics, dict) or set(metrics) - GPU1_PHASE_FIELDS:
+                raise ValueError("Invalid GPU 1 phase")
+
     def _validate_run_telemetry(run: dict[str, Any]) -> None:
         for win in ("telemetry_prefill", "telemetry_decode", "telemetry_overall"):
             w = run.get(win)
@@ -2841,6 +2898,36 @@ def _fmt_wmma_probe(wp: dict[str, Any] | None) -> str | None:
         return f"`skip` (`{_fmt(wp.get('backend'))}`, arch `{_fmt(wp.get('arch'))}`, reason `{reason}`)"
     reason = wp.get("reason") or "unavailable"
     return f"`N/A` (reason: `{reason}`)"
+
+
+def _render_gpu1(gpu: dict[str, Any]) -> list[str]:
+    lines = [
+        "", "### Qwen4 remote experts on GPU 1", "",
+        f"- Copy path `{_fmt(gpu.get('copy_path'))}`, tile size `{_fmt(gpu.get('tile'))}` tokens",
+    ]
+    layers = gpu.get("layers", [])
+    if layers:
+        experts = sum(layer["experts"] for layer in layers)
+        weight_mib = sum(layer["bytes"] for layer in layers) / 2**20
+        ids = ", ".join(str(layer["index"]) for layer in layers)
+        lines.append(f"- {experts} resident experts ({weight_mib:.1f} MiB) across {len(layers)} layers (`{ids}`)")
+    if "bytes" in gpu:
+        lines.append(f"- {gpu['prompt_rows']} prefill and {gpu['decode_rows']} decode expert-layer rows, "
+                     f"{gpu['bytes']} payload bytes in total")
+    if "prefill" in gpu or "decode" in gpu:
+        lines += [
+            "", "| Phase | Rows | Tiles | Payload (bytes) | Input (ms) | Output (ms) | GPU 1 compute (ms) | GPU 0 wait (ms) |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for phase in ("prefill", "decode"):
+            if phase in gpu:
+                cells = [_fmt(gpu[phase].get(k)) for k in
+                         ("rows", "tiles", "bytes", "input_ms", "output_ms", "compute_ms", "wait_ms")]
+                lines.append(f"| {phase} | " + " | ".join(cells) + " |")
+        lines += ["", "Engine totals include warmup. CUDA intervals overlap. Their sum does not measure wall time.",
+                  "Enable `TINTERO_QWEN4_GPU1_PROFILE=1` for timings. Profiling can affect throughput."]
+    lines.append("")
+    return lines
 
 
 def render_markdown(report: dict[str, Any]) -> str:
@@ -2920,6 +3007,8 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     if diag.get("available"):
         lines += ["", "## Engine Diagnostics (Structured Log Counters)", ""]
+        if diag.get("gpu1"):
+            lines.extend(_render_gpu1(diag["gpu1"]))
         if _fmt_wmma_probe(diag.get("wmma_probe")) is not None:
             lines.append(f"- RDNA 4 WMMA startup probe: {_fmt_wmma_probe(diag.get('wmma_probe'))}")
         if diag.get("expert_cache_gpu_experts") is not None:

@@ -50,8 +50,70 @@ class ExpertDevice {
     int width = 0, routes = 0, n_experts = 0;
     int tile = kDefaultRemoteTile;
     int dev_cc_major = 0;
-    size_t transferred = 0;
-    size_t prompt_rows = 0, decode_rows = 0;
+    struct Phase {
+        size_t rows = 0, tiles = 0, bytes = 0;
+        double input_ms = 0, output_ms = 0, compute_ms = 0, wait_ms = 0;
+    } prefill, decode;
+    bool profile = false;
+
+    // Each queue belongs to one device. Pair events on the same stream and
+    // defer reading them until slot reuse so the two tiles can still overlap.
+    struct Timers {
+        struct Span {
+            cudaEvent_t start = nullptr, stop = nullptr;
+            double* total = nullptr;
+
+            cudaError_t collect() {
+                if (!total) return cudaSuccess;
+                cudaError_t status = cudaEventSynchronize(stop);
+                if (status != cudaSuccess) return status;
+                float ms = 0;
+                status = cudaEventElapsedTime(&ms, start, stop);
+                if (status == cudaSuccess) *total += ms;
+                total = nullptr;
+                return status;
+            }
+        };
+        static constexpr size_t capacity = 256;
+        Span spans[capacity]{};
+        size_t next = 0;
+
+        void begin(cudaStream_t stream) {
+            Span& s = spans[next];
+            check(s.collect(), "collect profile events");
+            if (!s.start) {
+                check(cudaEventCreate(&s.start), "create profile start");
+                check(cudaEventCreate(&s.stop), "create profile stop");
+            }
+            check(cudaEventRecord(s.start, stream), "start profile interval");
+        }
+
+        void end(cudaStream_t stream, double& total) {
+            Span& s = spans[next];
+            check(cudaEventRecord(s.stop, stream), "end profile interval");
+            s.total = &total;
+            next = (next + 1) % capacity;
+        }
+
+        bool finish() {
+            bool ok = true;
+            for (Span& s : spans) {
+                if (s.collect() != cudaSuccess) ok = false;
+                if (s.start) cudaEventDestroy(s.start);
+                if (s.stop) cudaEventDestroy(s.stop);
+            }
+            return ok;
+        }
+    } primary_timers, remote_timers;
+
+    static void report(const char* phase, const Phase& p, bool timed) {
+        if (!p.rows) return;
+        std::fprintf(stderr, "Qwen4 GPU 1: %s rows=%zu tiles=%zu bytes=%zu\n",
+                     phase, p.rows, p.tiles, p.bytes);
+        if (timed)
+            std::fprintf(stderr, "Qwen4 GPU 1: %s input_ms=%.6f output_ms=%.6f compute_ms=%.6f wait_ms=%.6f\n",
+                         phase, p.input_ms, p.output_ms, p.compute_ms, p.wait_ms);
+    }
 
     struct SlotIO {
         float* hidden = nullptr;
@@ -110,11 +172,13 @@ public:
     int tile_rows() const { return tile; }
 
     ~ExpertDevice() {
+        bool timed = profile && primary_timers.finish();
         for (int s = 0; s < kSlots; ++s) {
             if (in_ready[s]) cudaEventDestroy(in_ready[s]);
             if (out_consumed[s]) cudaEventDestroy(out_consumed[s]);
         }
         if (cudaSetDevice(1) == cudaSuccess) {
+            if (profile && !remote_timers.finish()) timed = false;
             if (xfer_in) cudaStreamSynchronize(xfer_in);
             if (worker) cudaStreamSynchronize(worker);
             if (xfer_out) cudaStreamSynchronize(xfer_out);
@@ -128,18 +192,23 @@ public:
             if (xfer_in) cudaStreamDestroy(xfer_in);
             if (worker) cudaStreamDestroy(worker);
             if (xfer_out) cudaStreamDestroy(xfer_out);
+        } else {
+            timed = false;
         }
         cudaSetDevice(0);
         for (int s = 0; s < kSlots; ++s) {
             if (stage_in[s]) cudaFreeHost(stage_in[s]);
             if (stage_out[s]) cudaFreeHost(stage_out[s]);
         }
-        if (prompt_rows || decode_rows)
+        if (prefill.rows || decode.rows)
             std::fprintf(stderr, "Qwen4 GPU 1: %zu prompt and %zu decode expert-layer rows, %zu bytes transferred\n",
-                         prompt_rows, decode_rows, transferred);
+                         prefill.rows, decode.rows, prefill.bytes + decode.bytes);
+        report("prefill", prefill, timed);
+        report("decode", decode, timed);
     }
 
-    size_t init(int columns, int ff, int k, int experts, size_t reserve, bool force_host, int tile_override = 0) {
+    size_t init(int columns, int ff, int k, int experts, size_t reserve, bool force_host, int tile_override, bool measure) {
+        profile = measure;
         width = columns;
         routes = k;
         n_experts = experts;
@@ -217,16 +286,21 @@ public:
     void run(cudaStream_t primary, int count, bool prompt, const float* hidden, const int* ids,
              const float* weights, float* output, Compute compute, Shared shared) {
         if (count <= 0) return;
+        Phase& phase = prompt ? prefill : decode;
         const int num_tiles = (count + tile - 1) / tile;
         auto collect = [&](int t) {
             const int s = t & 1;
             const int off = t * tile;
             const int n = std::min(tile, count - off);
             const size_t hb = size_t(n) * width * sizeof(float);
+            if (profile) primary_timers.begin(primary);
             check(cudaStreamWaitEvent(primary, out_ready[s], 0), "wait for result");
+            if (profile) primary_timers.end(primary, phase.wait_ms);
             if (use_host) {
+                if (profile) primary_timers.begin(primary);
                 check(cudaMemcpyAsync(output + size_t(off) * width, stage_out[s], hb, cudaMemcpyHostToDevice, primary),
                       "read result");
+                if (profile) primary_timers.end(primary, phase.output_ms);
             }
             check(cudaEventRecord(out_consumed[s], primary), "record output consumed");
         };
@@ -243,19 +317,24 @@ public:
 
             if (t >= kSlots) {
                 collect(t - kSlots);
+                if (profile) primary_timers.begin(primary);
                 check(cudaStreamWaitEvent(primary, in_consumed[s], 0), "wait for input slot");
+                if (profile) primary_timers.end(primary, phase.wait_ms);
             }
             if (use_host) {
+                if (profile) primary_timers.begin(primary);
                 check(cudaMemcpyAsync(stage_in[s], src_hidden, hb, cudaMemcpyDeviceToHost, primary), "stage hidden");
                 check(cudaMemcpyAsync(stage_in[s] + h, src_ids, rb, cudaMemcpyDeviceToHost, primary), "stage routes");
                 check(cudaMemcpyAsync(stage_in[s] + h + r, src_weights, rb, cudaMemcpyDeviceToHost, primary),
                       "stage weights");
+                if (profile) primary_timers.end(primary, phase.input_ms);
             }
             check(cudaEventRecord(in_ready[s], primary), "record inputs");
             {
                 Switch guard;
                 check(cudaStreamWaitEvent(xfer_in, in_ready[s], 0), "wait for inputs");
                 if (t >= kSlots) check(cudaStreamWaitEvent(xfer_in, compute_done[s], 0), "wait for compute slot");
+                if (profile) remote_timers.begin(xfer_in);
                 if (use_host) {
                     check(cudaMemcpyAsync(io[s].hidden, stage_in[s], hb, cudaMemcpyHostToDevice, xfer_in),
                           "read hidden");
@@ -268,6 +347,7 @@ public:
                     check(cudaMemcpyPeerAsync(io[s].ids, 1, src_ids, 0, rb, xfer_in), "copy routes");
                     check(cudaMemcpyPeerAsync(io[s].weights, 1, src_weights, 0, rb, xfer_in), "copy weights");
                 }
+                if (profile) remote_timers.end(xfer_in, phase.input_ms);
                 check(cudaEventRecord(h2d_done[s], xfer_in), "record h2d done");
                 check(cudaEventRecord(in_consumed[s], xfer_in), "record input consumed");
 
@@ -283,22 +363,27 @@ public:
                     scratch.bucket_tok, scratch.bucket_w, scratch.bucket_pos,
                     io[s].output,
                 };
+                if (profile) remote_timers.begin(worker);
                 compute(view, n, worker);
+                if (profile) remote_timers.end(worker, phase.compute_ms);
                 check(cudaGetLastError(), "launch routed experts");
                 check(cudaEventRecord(compute_done[s], worker), "record compute done");
 
                 check(cudaStreamWaitEvent(xfer_out, compute_done[s], 0), "wait for compute");
                 if (t >= kSlots) check(cudaStreamWaitEvent(xfer_out, out_consumed[s], 0), "wait for output consumed");
+                if (profile) remote_timers.begin(xfer_out);
                 if (use_host)
                     check(cudaMemcpyAsync(stage_out[s], io[s].output, hb, cudaMemcpyDeviceToHost, xfer_out),
                           "stage result");
                 else
                     check(cudaMemcpyPeerAsync(dst_output, 0, io[s].output, 1, hb, xfer_out), "copy result");
+                if (profile) remote_timers.end(xfer_out, phase.output_ms);
                 check(cudaEventRecord(out_ready[s], xfer_out), "record result");
             }
             if (t == 0) shared();
-            transferred += 2 * (hb + rb);
-            (prompt ? prompt_rows : decode_rows) += n;
+            phase.bytes += 2 * (hb + rb);
+            phase.rows += n;
+            ++phase.tiles;
         }
         for (int t = std::max(0, num_tiles - kSlots); t < num_tiles; ++t) collect(t);
     }

@@ -372,6 +372,8 @@ CUDA_VISIBLE_DEVICES=0,1 ./build/tintero --model "$QWEN_GGUF" --gpus 2 --ctx 204
 - `TINTERO_QWEN4_GPU1_TILE` overrides the token tile size sent to GPU 1 per pipelined batch
   (default `512`, capped at `1024`). Prefill chunks at or above the MMA threshold run grouped
   tensor-core MoE kernels on GPU 1 with double-buffered transfer/compute overlap.
+- `TINTERO_QWEN4_GPU1_PROFILE=1` measures copies, GPU 1 compute and GPU 0 stream waits with CUDA events.
+  It defaults to off. See [Doctor](DOCTOR.md#qwen4-remote-experts-on-gpu-1) for the phase counters and timing limits.
 - Use a single text sequence without a draft model, LoRA, slot parking or CPU reference mode.
   The two-GPU path disables embedded MTP, CUDA graphs and persistent prefix storage.
   Qwen3.5 dense and HIP still require a single GPU.
@@ -380,7 +382,7 @@ For a small synthetic check, run `python3 tools/qwen4_gpu_parity.py build/tinter
 NumPy and two visible CUDA devices. It compares greedy tokens and prompt logits with a one-GPU
 control for partial placement, full placement and pinned host transfers. The engine logs the layers on
 GPU 1 and prints the number of prompt and decode rows sent there on normal shutdown. Check throughput
-separately. GPU 1 uses row projections during prefill and each remote layer adds a round trip.
+separately. The transfer and compute streams can overlap across tiles within a remote layer.
 
 ## Qwen4 concurrent batching
 

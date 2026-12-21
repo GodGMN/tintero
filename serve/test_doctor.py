@@ -606,6 +606,58 @@ class DoctorGgufAndLogTests(unittest.TestCase):
             write_synthetic_qwen4_gguf(model_nextn, nextn_layers=1)
             self.assertTrue(D.probe_gguf(model_nextn)["has_mtp_tensors"])
 
+    def test_gpu1_profile_log_and_markdown(self):
+        lines = [
+            "Qwen4 GPU 1: 7500 MiB free after scratch (tile 512, cc 7.x), 640 MiB reserved, pinned host copies",
+            "Qwen4 GPU 1: layer 2, 256 resident experts (2097152 bytes)",
+            "Qwen4 GPU 1: layer 7, 256 resident experts (1048576 bytes)",
+            "Qwen4 GPU 1: 8192 prompt and 128 decode expert-layer rows, 832000 bytes transferred",
+            "Qwen4 GPU 1: prefill rows=8192 tiles=16 bytes=819200",
+            "Qwen4 GPU 1: prefill input_ms=0.123456 output_ms=1.500000 compute_ms=2.750000 wait_ms=0.000000",
+            "Qwen4 GPU 1: decode rows=128 tiles=128 bytes=12800",
+            "Qwen4 GPU 1: decode input_ms=0.100000 output_ms=0.200000 compute_ms=1.000000 wait_ms=0.300000",
+            "Qwen4 GPU 1: layer 4, 256 resident experts (1048576 bytes) /private/secret",
+            "Qwen4 GPU 1: exception: /private/secret",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "engine.log"
+            log.write_text("\n".join(lines), encoding="utf-8")
+            report = D.run_doctor(log_path=log, no_bench=True, nvml_reader=_AbsentNvmlReader(), allow_nvidia_smi=False)
+        D.validate_report_schema(report)
+        gpu = report["engine_diagnostics"]["gpu1"]
+        self.assertEqual(gpu["tile"], 512)
+        self.assertEqual(gpu["copy_path"], "pinned host")
+        self.assertEqual([layer["index"] for layer in gpu["layers"]], [2, 7])
+        self.assertEqual(gpu["bytes"], gpu["prefill"]["bytes"] + gpu["decode"]["bytes"])
+        self.assertEqual(gpu["prefill"]["wait_ms"], 0)
+        self.assertEqual(gpu["decode"]["compute_ms"], 1)
+        md = D.render_markdown(report)
+        self.assertIn("512 resident experts (3.0 MiB)", md)
+        self.assertIn("| prefill | 8192 | 16 | 819200 | 0.123456 | 1.5 | 2.75 | 0.0 |", md)
+        self.assertNotIn("/private/secret", json.dumps(report) + md)
+        gpu["decode"]["raw"] = "private"
+        with self.assertRaises(ValueError):
+            D.validate_report_schema(report)
+
+    def test_gpu1_old_log_restart_and_disabled_timing(self):
+        startup = "Qwen4 GPU 1: 12000 MiB free after scratch (tile 64, cc 8.x), 640 MiB reserved, cudaMemcpyPeerAsync copies"
+        legacy = startup.replace(" (tile 64, cc 8.x)", "")
+        lines = [legacy, "Qwen4 GPU 1: 10 prompt and 0 decode expert-layer rows, 128 bytes transferred"]
+        gpu = D.parse_engine_log(lines)["gpu1"]
+        self.assertEqual(gpu["copy_path"], "cudaMemcpyPeerAsync")
+        self.assertEqual(gpu["decode_rows"], 0)
+        self.assertNotIn("tile", gpu)
+        self.assertNotIn("prefill", gpu)
+        gpu = D.parse_engine_log(lines + [startup, "Qwen4 GPU 1: prefill rows=64 tiles=1 bytes=1024"])["gpu1"]
+        self.assertNotIn("bytes", gpu)
+        self.assertNotIn("input_ms", gpu["prefill"])
+        self.assertIn("| prefill | 64 | 1 | 1024 | N/A | N/A | N/A | N/A |", D._render_gpu1(gpu))
+        self.assertNotIn("gpu1", D.parse_engine_log(["Qwen4 GPU 1: unrelated"]))
+        knobs = {"TINTERO_QWEN4_GPU1_" + k: v for k, v in
+                 (("PROFILE", "1"), ("HOST", "0"), ("MIB", "4096"), ("TILE", "256"))}
+        self.assertEqual(D.safe_runtime_env(knobs), knobs)
+        self.assertEqual(D.safe_runtime_env({"TINTERO_QWEN4_GPU1_HOST": "/private/secret"}), {})
+
     def test_parse_engine_log_extracts_allowlisted_counters_only(self):
         log_lines = [
             "SECRET_RAW_LOG_LINE C:\\Users\\Alice\\secret.gguf Bearer sk-1234567890",
