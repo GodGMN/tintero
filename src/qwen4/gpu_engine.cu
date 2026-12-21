@@ -13528,7 +13528,7 @@ struct GpuModel::Impl {
         }
     }
 
-    Impl(Weights& w, int requested_ctx, bool enable_mtp) : weights(w) {
+    Impl(Weights& w, int requested_ctx, bool enable_mtp, int requested_slots) : weights(w) {
         width = static_cast<int>(w.integer(w.key("embedding_length")));
         n_layers = static_cast<int>(w.integer(w.key("block_count")));
         if (w.has(w.key("nextn_predict_layers"))) {
@@ -13680,6 +13680,12 @@ struct GpuModel::Impl {
         }
         const std::string mtp_prefix = "blk." + std::to_string(n_layers) + ".";
         has_mtp = enable_mtp && !has_dflash && w.has(mtp_prefix + "nextn.eh_proj.weight");
+        const char* verify_setting = std::getenv("TINTERO_QWEN4_VERIFY_DECODE_MATH");
+        verify_decode_math = strict_draft_verification(has_mtp, requested_slots, verify_setting);
+        if (has_mtp && requested_slots > kMaxFastMtpSlots && !strict_draft_verification(true, 1, verify_setting)) {
+            std::fprintf(stderr, "qwen4: experimental fast MTP verification is limited to %d requested slots; "
+                                 "using exact verification per slot\n", kMaxFastMtpSlots);
+        }
         int mtp_snap_slots = 0;
         if (has_mtp) {
             ++n_attn;
@@ -16458,7 +16464,7 @@ struct GpuModel::Impl {
     // Batched decode of independent sequences: products of M rows through the single-token kernels' arithmetic
     // (each row bit-identical to its own M = 1 product), reading each weight once for all rows.
     const bool suffix_state_only = env_flag("TINTERO_QWEN4_SUFFIX_STATE_ONLY");
-    const bool verify_decode_math = env_flag("TINTERO_QWEN4_VERIFY_DECODE_MATH");
+    bool verify_decode_math = false;
     bool exact_rows = false;
 
     void run_mixer_read(const GpuMixer& mx, int M, bool sum_slots = false) {
@@ -24350,7 +24356,33 @@ struct GpuModel::Impl {
             std::fprintf(stderr, "qwen4 decode: gpu_batch_width=%d\n", count);
     }
 
+    void verify_one_slot(const GpuModel::VerifyRow& row) {
+        select_slot(row.slot);
+        if (!live_lora_bindings.empty() || active_lora_generation != 0 || layers_lora_mixed || row.lora_generation)
+            select_lora(row.lora_generation);
+        // The scheduler resumes the coroutine later. Its rollback and MTP
+        // residuals must survive other slots' prefill and verification.
+        const bool park_mtp_residual = has_mtp && sequences.size() > 1;
+        if (park_mtp_residual && row.count - 1 > verify_snap_slots)
+            throw std::invalid_argument("Qwen4 GPU: slotted MTP verification exceeds snapshot capacity");
+        *row.logits = verify(row.tokens, row.count, row.candidates, row.greedy);
+        if (park_mtp_residual) {
+            const size_t bytes = size_t(row.count) * streams * width * sizeof(float);
+            check_cuda(cudaMemcpyAsync(d_verify_residual.ptr, d_last_residual.ptr, bytes,
+                                       cudaMemcpyDeviceToDevice, stream), "park slotted MTP residuals");
+            verify_from_batch = true;
+        }
+    }
+
     void verify_batch(const std::vector<GpuModel::VerifyRow>& rows) {
+        if (has_mtp && verify_decode_math) {
+            // Exact evaluation cannot use the flattened group: the dispatch
+            // and the grouped expert arithmetic depend on its combined width.
+            for (const auto& row : rows) verify_one_slot(row);
+            if (!rows.empty() && env_flag("TINTERO_QWEN4_BATCH_TRACE"))
+                std::fprintf(stderr, "qwen4 verify: scheduled_width=%zu mode=exact-per-slot\n", rows.size());
+            return;
+        }
         // A final token without a draft uses the single-row MoE arithmetic.
         // Keep it out of the quantized multi-token group.
         if (rows.size() > 1 && std::any_of(rows.begin(), rows.end(), [](const auto& row) { return row.count == 1; })) {
@@ -24370,10 +24402,7 @@ struct GpuModel::Impl {
         const int S = static_cast<int>(rows.size());
         const bool any_live_lora = !live_lora_bindings.empty() || active_lora_generation != 0 || layers_lora_mixed;
         if (S == 1) {
-            const auto& row = rows.front();
-            select_slot(row.slot);
-            if (any_live_lora || row.lora_generation != 0) select_lora(row.lora_generation);
-            *row.logits = verify(row.tokens, row.count, row.candidates, row.greedy);
+            verify_one_slot(rows.front());
             return;
         }
         enter_decode_mode();
@@ -26095,8 +26124,10 @@ struct GpuModel::Impl {
     }
 };
 
-GpuModel::GpuModel(Weights& weights, int max_context, bool enable_mtp)
-    : impl_(std::make_unique<Impl>(weights, max_context, enable_mtp)) {}
+GpuModel::GpuModel(Weights& weights, int max_context, bool enable_mtp, int requested_slots)
+    : impl_(std::make_unique<Impl>(weights, max_context, enable_mtp, requested_slots)) {}
+bool GpuModel::strict_draft_verify() const { return impl_->verify_decode_math; }
+int GpuModel::mtp_verify_snapshots() const { return impl_->has_mtp ? impl_->verify_snap_slots : 0; }
 int GpuModel::configure_slots(int requested) { return impl_->configure_slots(requested); }
 void GpuModel::select_slot(int slot) { impl_->select_slot(slot); }
 void GpuModel::decode_batch(const std::vector<DecodeRow>& rows) { impl_->decode_batch(rows); }

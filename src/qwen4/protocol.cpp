@@ -355,6 +355,7 @@ struct Session {
                     cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, int(live_lora), context,
                     systems.budget ? gpu_model->prefill_chunk_size() : 0,
                     is_mtp ? (multi ? 7 : gpu_model->suffix_limit()) : 0);
+        if (is_mtp) std::printf(" mtp_verify=%s", gpu_model->strict_draft_verify() ? "exact" : "fast");
         if (disk_mib) std::printf(" slot_disk_mib=%d", disk_mib);
         if (gpu_model) {
             // Where the routed experts are at startup (GpuModel::expert_residency).
@@ -736,7 +737,7 @@ struct Session {
         const bool coupled = dflash_drafting && env_flag("TINTERO_QWEN4_DFLASH_COUPLED");
         const double draft_cutoff = coupled ? dflash_min_p() : 0.0;
         const bool serial_verify = env_flag("TINTERO_QWEN4_SERIAL_VERIFY");
-        const bool fast_verify = drafting && !env_flag("TINTERO_QWEN4_VERIFY_DECODE_MATH");
+        const bool fast_verify = drafting && !gpu_model->strict_draft_verify();
         if (serial_verify && (!drafting || dflash_drafting || !rid.empty()))
             throw std::invalid_argument("serial verification reference requires single-request text mode with MTP loaded");
         const int draft_steps = (drafting && !dflash_drafting) ? std::max(1, gpu_model->draft_steps()) : 0;
@@ -1045,9 +1046,11 @@ struct Session {
             // together, and every matching prefix stands. When suffix drafting is enabled, exact
             // n-gram continuations from prompt+output extend the batch up to width `kMaxVerifyTokens`.
             const size_t read = req.prompt.size() + out.size() - 1;
-            const int max_total_drafts = use_suffix
+            int max_total_drafts = use_suffix
                 ? std::min(kMaxMtpDrafts, std::max(draft_steps, 1 + suffix_max_extra))
                 : std::min(kMaxMtpDrafts, draft_steps);
+            if (drafting && !rid.empty())
+                max_total_drafts = std::min(max_total_drafts, gpu_model->mtp_verify_snapshots());
             const int max_ctx_drafts = static_cast<int>(std::min<size_t>(
                 static_cast<size_t>(max_total_drafts),
                 (static_cast<size_t>(context) > read + 1) ? (static_cast<size_t>(context) - read - 1) : 0));
@@ -1646,7 +1649,7 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         if (use_cpu_ref) {
             cpu_model = std::make_unique<Model>(weights);
         } else {
-            gpu_model = std::make_unique<GpuModel>(weights, context, enable_mtp);
+            gpu_model = std::make_unique<GpuModel>(weights, context, enable_mtp, serve ? requested : 1);
         }
         tintero::PrefixArchive persistent;
         Session session{weights, gpu_model.get(), cpu_model.get(), context, eos};
