@@ -68,7 +68,7 @@ TINTERO_GLIMMER_FLASH=1 TINTERO_GLIMMER_LOCAL_FLASH=1 TINTERO_GLIMMER_MAX_PREFIL
     --serve --draft "models/$draft" --context 500000 --parallel 2
 ```
 
-The scheduler rotates through prompts one block at a time (128 tokens on the packed path, 16 on DP4A). When output is ready it allows up to four decode rounds between blocks. Each round recomputes the active set. Draft proposals run independently, then one target pass shares projections and feed-forward work across the ready conversations. Each conversation has its own attention, positions, tree, cancellation and stopping criteria. With DFlash the 16 verification rows are split evenly across the active set, including each anchor. This can change proposal counts and numerical rounding. Multi-slot execution bypasses HIP graph replay and does not support logit dumps.
+The scheduler rotates through prompts one block at a time (128 tokens on the packed path, 16 on DP4A). When output is ready it allows up to four decode rounds between blocks. Each round recomputes the active set. On the packed path, one DFlash pass processes all active draft blocks, with a separate convolution boundary at every anchor. DP4A processes one draft block at a time. Both paths share the target projections and feed-forward work across ready conversations. Each conversation has its own attention, positions, tree, cancellation and stopping criteria. With DFlash the 16 verification rows are split evenly across the active set, including each anchor. This can change proposal counts and numerical rounding. Multi-slot execution bypasses HIP graph replay and does not support logit dumps.
 
 The native protocol reports `READY ... stop multi=N`. Use a positive `rid=N` on each GEN and `STOP N` to cancel only that request. The HTTP server handles these IDs. `timings.shared_rounds` counts target passes that also generated for another request. Per-request prompt and decode times include competing work. Use elapsed wall time to measure aggregate throughput. Equal-length prompts can both wait longer for their first token than the first request in a serial run.
 
@@ -159,6 +159,32 @@ To separate batching from prefix reuse, run `tools/glimmer_agents.py` with `--mo
 | --- | ---: | ---: | ---: | ---: |
 | Target only | 11.15 | 6.46 | 187 | 5.98 → 0.92 |
 | DFlash width 15 | 3.54 | 2.80 | 38 | 2.18 → 0.96 |
+
+### Sharing DFlash work during generation
+
+Each active draft sees one anchor and 15 masks. Up to four blocks fit in the existing prefill workspace. Each block keeps its own attention window and KV address. Only the rows needed for verification go through the vocabulary projection and shortlist selection. They fit in one 16-row tile. A request that needs only the target prediction skips the draft. The verifier keeps the same equal shares and the target chooses every output token.
+
+The R9700 measurements below compare `c0dbb0d3` with batched DFlash and the [global attention changes](#tiled-global-kv-on-the-r9700). Both used DFlash width 15, both WMMA attention paths and no graph replay. These are elapsed times for one warmed run per build through the resident engine, including prefill. Each agent read a 512-token prompt and generated 192 tokens in a single turn. All 1,152 output IDs matched by agent.
+
+| Agents and slots | Context per slot | Previous (s) | Batched (s) | Time saved |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 500,000 | 2.896 | 2.744 | 5.2% |
+| 4 | 32,768 | 5.014 | 4.483 | 10.6% |
+
+```sh
+export TINTERO_GLIMMER_FLASH=1 TINTERO_GLIMMER_LOCAL_FLASH=1
+for agents in 2 4; do
+  context=500000
+  if [ "$agents" = 4 ]; then context=32768; fi
+  python3 tools/glimmer_agents.py "models/$model" --exe build-hip/tintero-glimmer \
+    --draft "models/$draft" --mode concurrent --agents "$agents" --parallel "$agents" \
+    --context "$context" --length 512 --tokens 192 --turns 1
+done
+```
+
+With two agents, `--length 8192 --turns 2` and the same output limit, the full trace took 16.25 s before and 16.15 s after. Both builds processed 16,849 input tokens, reused 16,384 and produced the same 412 IDs. The cold prompts dominated wall time. The 0.6% difference in one run is too small to establish a consistent end-to-end gain.
+
+A separate two-slot decode experiment started both agents together at positions 4,096, 120,000, 250,000 and 499,712. Each agent processed the last 128 tokens of a coding prompt after a zero-filled prefix. Two pairs per position generated 160 tokens per agent, including the first prediction. Timing started after both first predictions. Across eight runs, decode took 23.71 s before and 22.20 s after (6.4% less). At position 499,712 the two pairs took 7.68 s and 7.24 s in total (5.8% less). All 2,560 IDs, proposal counts and 416 verification rounds matched. This measures the cost of reading long histories. It skips the work of building those histories and cannot establish retrieval quality.
 
 ### Accumulated context and retrieval
 
@@ -253,6 +279,8 @@ For the synthetic sweep, the final 128 input tokens at position 1,048,512 ran at
 ### Tiled global KV on the R9700
 
 On gfx1201 with `TINTERO_GLIMMER_FLASH=1` and a configured context of at least 16,384 positions, the target writes its global keys and values directly in 16-token tiles. Each wave loads the two FP16 operands in WMMA order. Complete history tiles skip the intermediate transpose and tree indexing. The last partial tile and speculative branches still look up the visible positions. The FP32 accumulation order, split count, sliding-window layers and draft cache stay the same.
+
+During prefill and generation, a wave skips rescaling its accumulated values when every running maximum stays unchanged across a complete history tile. The merge distributes the search for the largest split score across 32 lanes and retains the original order of the weighted sums. This changes neither the stored KV format nor the number of splits. In one single-agent run of the five fixed tails below, total decode time fell from 6.329 s at `c0dbb0d3` to 6.220 s (1.7%). Initial logits, all 480 output IDs and proposal counts matched.
 
 The layout is chosen when the engine starts. Set `TINTERO_GLIMMER_LINEAR_KV=1` to keep global WMMA with the previous row layout. A large configured context also selects tiled storage for short prompts. For a workload made up mostly of short requests, measure both modes. GPU allocations and RAM snapshots round up by at most 15 global rows (195 KiB per conversation). Disk checkpoints already end on complete tiles. The two formats have distinct archive identities. Switching layouts can lead to a cold prefill.
 

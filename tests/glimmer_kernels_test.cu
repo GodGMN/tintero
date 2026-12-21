@@ -18,6 +18,26 @@ template <typename T> struct Managed {
     ~Managed() { (void)cudaFree(p); }
 };
 
+void test_draft_convolution() {
+    constexpr int n = 3 * batch;
+    Managed<float> input(n * width), dynamic(n * 4 * width / group), base(4 * width);
+    Managed<float> expected(n * width), actual(n * width);
+    for (int i = 0; i < n * width; ++i) input.p[i] = float(i / width + 1);
+    std::fill_n(dynamic.p, n * 4 * width / group, 1.f);
+    std::fill_n(base.p, 4 * width, 2.f);
+    for (int side : {0, 1}) {
+        for (int t = 0; t < n; t += batch) {
+            const auto* x = input.p + t * width;
+            convolve<<<dim3(width / 256, batch), 256>>>(x, dynamic.p + t * 4 * width / group, base.p, side,
+                                                        expected.p + t * width, side ? x : nullptr);
+        }
+        convolve<<<dim3(width / 256, n), 256>>>(input.p, dynamic.p, base.p, side, actual.p, side ? input.p : nullptr);
+        check(cudaDeviceSynchronize());
+        if (memcmp(expected.p, actual.p, n * width * sizeof(float)))
+            throw std::runtime_error("draft convolution crossed a conversation boundary");
+    }
+}
+
 void test_projection(int cols) {
     constexpr int rows = 32;
     const int blocks = cols / 256;
@@ -550,6 +570,7 @@ int main(int argc, char** argv) try {
     }
     for (int cols : {256, 4096, width, ffn, taps * width}) test_projection(cols);
     test_window();
+    test_draft_convolution();
 #ifdef STRATA_USE_HIP
     test_rms_residual();
     test_swiglu_pack<1>();
@@ -563,6 +584,8 @@ int main(int argc, char** argv) try {
     for (int splits = 16; splits <= max_splits; splits *= 2)
         test_attention_tiles<false>(splits, 1031);
     test_attention_tiles<false>(max_splits, max_splits * 16 + 7);
+    // Revisit each split many times, with both stable and rising softmax maxima.
+    test_attention_tiles<false, 1>(16, 8197);
     test_attention_tiles<false, batch>(32, 1039);
     test_attention_tiles<false, prefill>(64, 4096);
     test_attention_tiles<true>(16, 3 * (window + prefill) - 13);

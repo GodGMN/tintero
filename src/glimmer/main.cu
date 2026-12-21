@@ -118,15 +118,16 @@ struct Engine {
     Model target;
     std::unique_ptr<Model> draft;
     Buffer<int> ids{prefill}, winners{batch};
-    Buffer<Transitions> lattice{1};
     static constexpr int max_slots = 4;
+    static_assert(max_slots * batch <= prefill);
+    Buffer<Transitions> lattice{max_slots};
     Buffer<Paths> paths{max_slots};
     CacheMap map;
     Buffer<float> x{prefill * width}, norm{prefill * width}, tmp{prefill * width}, conv{prefill * width};
     Buffer<float> q{prefill * queries}, k{prefill * 1024}, v{prefill * 1024}, gate{prefill * queries},
         attention{prefill * queries};
     Buffer<float> up{prefill * ffn}, act{prefill * ffn}, logits{batch * vocab}, features{prefill * taps * width};
-    Buffer<float> dynamic{batch * 4 * width / group}, hidden{batch * rank};
+    Buffer<float> dynamic{max_slots * batch * 4 * width / group}, hidden{batch * rank};
     Buffer<int8_t> quant{prefill * taps * width};
     Buffer<float2> packed_scales{prefill * taps * width / 32};
     Buffer<half2> scales{batch * taps * width / 32};
@@ -152,7 +153,7 @@ struct Engine {
         if (tensor_cores) target.pack(false);
         if (assistant) draft = std::make_unique<Model>(strata::GgufFile(assistant), true, context);
         if (draft && tensor_cores) draft->pack(true);
-        check(cudaMemset(lattice.p, 0, sizeof(Transitions)));
+        check(cudaMemset(lattice.p, 0, max_slots * sizeof(Transitions)));
         check(cudaMemset(quant.p, 0, prefill * taps * width));
         check(cudaMemset(packed_scales.p, 0, prefill * taps * width / 32 * sizeof(float2)));
         check(cudaMemset(scales.p, 0, batch * taps * width / 32 * sizeof(half2)));
@@ -424,21 +425,17 @@ struct Engine {
         rms<<<outputs, 256, 0, stream>>>(x.p + (n - outputs) * width, model.get(model.layout.norm), norm.p, epsilon);
         linear(target, target.layout.output, norm.p, logits.p, outputs);
         using namespace qwen4;
-        if (proposing) {
-            select_top20(logits.p, outputs, vocab, keys.p, reduced.p, top.p, nullptr, rdna4);
+        // Only the first prediction can be exported as a full logit dump.
+        // Verification can cap each logit directly in the first reduction.
+        if (rdna4 && outputs > 1) {
+            best_token<true, true><<<dim3(vocab_tiles, outputs), 256, 0, stream>>>(
+                logits.p, keys.p, winners.p, target.layout.scale, target.layout.cap);
         } else {
-            // Only the first prediction can be exported as a full logit dump.
-            // Verification can cap each logit directly in the first reduction.
-            if (rdna4 && outputs > 1) {
-                best_token<true, true><<<dim3(vocab_tiles, outputs), 256, 0, stream>>>(
-                    logits.p, keys.p, winners.p, target.layout.scale, target.layout.cap);
-            } else {
-                softcap<<<(outputs * vocab + 255) / 256, 256, 0, stream>>>(
-                    logits.p, target.layout.scale, target.layout.cap, outputs * vocab);
-                best_token<true><<<dim3(vocab_tiles, outputs), 256, 0, stream>>>(logits.p, keys.p, winners.p);
-            }
-            best_token<false><<<dim3(1, outputs), 256, 0, stream>>>(nullptr, keys.p, winners.p);
+            softcap<<<(outputs * vocab + 255) / 256, 256, 0, stream>>>(
+                logits.p, target.layout.scale, target.layout.cap, outputs * vocab);
+            best_token<true><<<dim3(vocab_tiles, outputs), 256, 0, stream>>>(logits.p, keys.p, winners.p);
         }
+        best_token<false><<<dim3(1, outputs), 256, 0, stream>>>(nullptr, keys.p, winners.p);
         check(cudaGetLastError());
     }
 
@@ -782,35 +779,63 @@ struct Engine {
 #endif
     }
 
-    int propose(Decode& state, Tree& tree, int proposals, bool benchmark) {
-        const int remaining = state.limit - int(state.tokens.size());
-        const int n = verification_size(proposals, remaining, capacity - state.pos);
-        const int anchor = state.tokens.back();
-        tree.ids[0] = anchor;
-        if (n == 1) return n;
-        // The non-causal draft sees all masks even with a smaller verifier.
-        int block[batch];
-        std::fill_n(block, batch, mask_token);
-        block[0] = anchor;
-        check(cudaMemcpy(ids.p, block, sizeof(block), cudaMemcpyHostToDevice));
-        forward(*draft, state.pos, batch, batch, nullptr, state.draft_cache);
-        const auto& d = draft->layout;
-        bf16(d.selector, norm.p, hidden.p, batch);
-        score_transitions<<<dim3(n - 1, candidates), dim3(32, candidates)>>>(
-            top.p, hidden.p, draft->get<__nv_bfloat16>(d.predecessor), draft->get<__nv_bfloat16>(d.successor),
-            anchor, lattice.p);
-        Transitions scores;
-        check(cudaMemcpy(&scores, lattice.p, sizeof(scores), cudaMemcpyDeviceToHost));
-        float cost = 0;
-#ifdef STRATA_USE_HIP
-        if ((adaptive || feedback) && rdna4 && global_flash && partial) cost = state.history.cost(state.pos);
-#endif
-        const float temperature = state.history.temperature(state.pos);
-        if (use_feedback() && benchmark) {
-            state.exploration_rounds += temperature > 1.3f;
-            state.penalty_rounds += cost > verification_cost(state.pos);
+    // Each non-causal draft sees its full block. Only the prefixes needed
+    // by the verifier go through the shared vocabulary projection.
+    void propose(std::span<Decode*> active, Tree* trees, int* sizes, int per_slot, bool benchmark) {
+        const int count = int(active.size());
+        struct Slice {
+            int slot, first;
+        };
+        Slice slices[max_slots];
+        Group groups[max_slots];
+        int block[max_slots * batch], drafts = 0, rows = 0;
+        std::fill_n(block, count * batch, mask_token);
+        for (int i = 0; i < count; ++i) {
+            const auto& state = *active[i];
+            const int remaining = state.limit - int(state.tokens.size());
+            sizes[i] = verification_size(per_slot, remaining, capacity - state.pos);
+            trees[i].ids[0] = state.tokens.back();
+            if (sizes[i] == 1) continue;
+            block[drafts * batch] = state.tokens.back();
+            groups[drafts] = {state.draft_cache, state.pos, drafts * batch, batch, nullptr};
+            slices[drafts++] = {i, rows};
+            rows += sizes[i];
         }
-        return tree.build(scores, anchor, n, remaining - 1, cost, temperature);
+        if (!rows) return;
+        const auto& d = draft->layout;
+        check(cudaMemcpy(ids.p, block, drafts * batch * sizeof(int), cudaMemcpyHostToDevice));
+        forward_groups(*draft, drafts * batch, 0, {groups, size_t(drafts)});
+        for (int j = 0; j < drafts; ++j) {
+            const auto [i, first] = slices[j];
+            rms<<<sizes[i], 256>>>(x.p + groups[j].first * width, draft->get(d.norm), norm.p + first * width, epsilon);
+        }
+        linear(target, target.layout.output, norm.p, logits.p, rows);
+        qwen4::select_top20(logits.p, rows, vocab, keys.p, reduced.p, top.p, nullptr, rdna4);
+        bf16(d.selector, norm.p, hidden.p, rows);
+        for (int j = 0; j < drafts; ++j) {
+            const auto [i, first] = slices[j];
+            score_transitions<<<dim3(sizes[i] - 1, candidates), dim3(32, candidates)>>>(
+                top.p + first * qwen4::shortlist, hidden.p + first * rank,
+                draft->get<__nv_bfloat16>(d.predecessor), draft->get<__nv_bfloat16>(d.successor),
+                trees[i].ids[0], lattice.p + j);
+        }
+        Transitions scores[max_slots];
+        check(cudaMemcpy(scores, lattice.p, drafts * sizeof(Transitions), cudaMemcpyDeviceToHost));
+        for (int j = 0; j < drafts; ++j) {
+            const int i = slices[j].slot;
+            auto& state = *active[i];
+            const int remaining = state.limit - int(state.tokens.size());
+            float cost = 0;
+#ifdef STRATA_USE_HIP
+            if ((adaptive || feedback) && rdna4 && global_flash && partial) cost = state.history.cost(state.pos);
+#endif
+            const float temperature = state.history.temperature(state.pos);
+            if (use_feedback() && benchmark) {
+                state.exploration_rounds += temperature > 1.3f;
+                state.penalty_rounds += cost > verification_cost(state.pos);
+            }
+            sizes[i] = trees[i].build(scores[j], state.tokens.back(), sizes[i], remaining - 1, cost, temperature);
+        }
     }
 
     // One target pass for the active set. Each draft gets a slice of the
@@ -818,12 +843,18 @@ struct Engine {
     void decode(std::span<Decode*> active, int proposals, bool benchmark = false) {
         Tree trees[max_slots];
         Group groups[max_slots];
-        int block[batch], rows = 0;
+        int block[batch], sizes[max_slots], rows = 0;
         const int count = int(active.size());
+        const int per_slot = std::min(proposals, batch / count - 1);
+        // DP4A projections are limited to 16 rows. Only the packed path
+        // can process multiple complete draft blocks in a single pass.
+        const int chunk = tensor_cores ? count : 1;
+        for (int i = 0; i < count; i += chunk)
+            propose(active.subspan(i, chunk), trees + i, sizes + i, per_slot, benchmark);
         for (int i = 0; i < count; ++i) {
             auto& state = *active[i];
             auto& tree = trees[i];
-            const int n = propose(state, tree, std::min(proposals, batch / count - 1), benchmark);
+            const int n = sizes[i];
             std::copy_n(tree.ids, n, block + rows);
             if (n > 1) check(cudaMemcpy(paths.p + i, &tree.paths, sizeof(Paths), cudaMemcpyHostToDevice));
             groups[i] = {state.cache, state.pos, rows, n, n > 1 ? paths.p + i : nullptr};

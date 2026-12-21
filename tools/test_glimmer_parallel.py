@@ -48,24 +48,40 @@ class GlimmerParallel(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "parallel mode needs POSIX pipes")
     def test_shared_decode_matches_isolated(self):
-        prompts = [[17, 26, 34] * 384, [61, 72, 81] * 384]
-        fifo = FairLock(2)
+        self.check_shared([([17, 26, 34] * 384, 64), ([61, 72, 81] * 384, 64)])
+
+    @unittest.skipUnless(os.name != "nt" and os.getenv("GLIMMER_TEST_DRAFT"), "needs POSIX pipes and DFlash")
+    def test_shared_draft_with_unequal_limits(self):
+        # Width three is the same when isolated or sharing four ways. A
+        # two-token request only needs its anchor after the first prediction.
+        self.cmd[-1] = "3"
+        self.check_shared([([11, 12] * 32, 2), ([21, 22] * 51, 35),
+                           ([31, 32] * 64, 21), ([41, 42] * 83, 49)], compare_draft=True)
+
+    def check_shared(self, requests, compare_draft=False):
+        count = len(requests)
+        self.env["TINTERO_GLIMMER_PARALLEL"] = str(count)
+        fifo = FairLock(count)
         with resident(self.exe, self.cmd, self.env) as engine:
-            self.assertEqual(engine.multi, 2)
-            controls = [generate(engine, fifo, ids, 64)[0] for ids in prompts]
-            barrier = threading.Barrier(2)
+            self.assertEqual(engine.multi, count)
+            controls = [generate(engine, fifo, *request) for request in requests]
+            barrier = threading.Barrier(count)
 
-            def repeat(ids):
+            def repeat(request):
                 barrier.wait(timeout=10)
-                return generate(engine, fifo, ids, 64)
+                return generate(engine, fifo, *request)
 
-            with ThreadPoolExecutor(max_workers=2) as workers:
-                results = list(workers.map(repeat, prompts))
-            for expected, (actual, stats) in zip(controls, results):
+            with ThreadPoolExecutor(max_workers=count) as workers:
+                results = list(workers.map(repeat, requests))
+            for (ids, limit), (expected, control), (actual, stats) in zip(requests, controls, results):
                 self.assertEqual(actual, expected)
-                self.assertEqual(stats["reused"], 1152)
+                self.assertEqual(stats["reused"], len(ids))
                 self.assertEqual(stats["cache_tier"], "gpu")
-                self.assertGreater(stats["shared_rounds"], 0)
+                if limit > 2:
+                    self.assertGreater(stats["shared_rounds"], 0)
+                if compare_draft:
+                    for field in ("drafts_offered", "drafts_accepted"):
+                        self.assertEqual(stats[field], control[field])
 
     @unittest.skipIf(os.name == "nt", "parallel mode needs POSIX pipes")
     def test_fall_back_through_all_three_tiers(self):

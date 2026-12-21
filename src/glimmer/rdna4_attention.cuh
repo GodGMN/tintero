@@ -78,11 +78,19 @@ __global__ void attention_tiles(const float* q, const half* cache, float* partia
         float next = maximum;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            scores[i] = p + side * 8 + i < end ? scores[i] * rsqrtf(float(head)) : -INFINITY;
+            scores[i] = Direct || p + side * 8 + i < end ? scores[i] * rsqrtf(float(head)) : -INFINITY;
             next = fmaxf(next, scores[i]);
         }
         next = fmaxf(next, __shfl_xor(next, 16));
         const float decay = __expf(maximum - next);
+        if constexpr (Direct) {
+            // Most history tiles leave every running maximum unchanged.
+            // Skip the 64 accumulator multiplies only for a unanimous wave.
+            if (__any(maximum != next)) {
+#pragma unroll
+                for (int d = 0; d < 8; ++d) sum[d] *= decay;
+            }
+        }
         H weights;
         float subtotal = 0;
 #pragma unroll
@@ -111,7 +119,7 @@ __global__ void attention_tiles(const float* q, const half* cache, float* partia
                 for (int i = 0; i < 8; ++i)
                     values[i] = transposed[side * 8 + i][d * 2 + lane / 8][lane % 8];
             }
-            sum[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(values, weights, sum[d] * decay);
+            sum[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(values, weights, Direct ? sum[d] : sum[d] * decay);
         }
     };
     int p = begin + blockIdx.z * 16;
@@ -138,11 +146,14 @@ __global__ void merge_tiles(const float* partial, const float* gate, float* outp
     const float* src = partial + row * splits * partial_stride;
     const float* stats = src + splits * head;
     float maximum = -INFINITY;
-    // Overlap loads from independent splits while keeping the FP32 reduction order.
-#pragma unroll 8
-    for (int i = 0; i < splits; ++i) maximum = fmaxf(maximum, stats[i * 2]);
+    // All columns use the same maximum. Divide that scan among the
+    // lanes, then keep the weighted sums in their original FP32 order.
+#pragma unroll 4
+    for (int i = threadIdx.x % 32; i < splits; i += 32) maximum = fmaxf(maximum, stats[i * 2]);
+#pragma unroll
+    for (int d = 16; d; d >>= 1) maximum = fmaxf(maximum, __shfl_xor(maximum, d, 32));
     float sum = 0, total = 0;
-#pragma unroll 8
+#pragma unroll 16
     for (int i = 0; i < splits; ++i, src += head) {
         const float scale = __expf(stats[i * 2] - maximum);
         sum += scale * src[threadIdx.x];

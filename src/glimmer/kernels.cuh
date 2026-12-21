@@ -294,7 +294,8 @@ __global__ void convolve(const float* x, const float* dynamic, const float* base
     const int k = (t * 4 + side * 2) * groups + j / group;
     const int b = side * 2 * width + j;
     float value = x[i] * (base[b] + dynamic[k]);
-    if (t) value += x[i - width] * (base[b + width] + dynamic[k + groups]);
+    // The anchor of each DFlash block has no predecessor in this convolution.
+    if (t % batch) value += x[i - width] * (base[b + width] + dynamic[k + groups]);
     y[i] = value + (residual ? residual[i] : 0.f);
 }
 
