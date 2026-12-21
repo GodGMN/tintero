@@ -7,6 +7,7 @@
 #include "prefix_windows.hpp"
 #include "../ik2/ik2_metal_dispatch.h"
 #include "../ik2/ik2_sampler.hpp"
+#include "../json_grammar.hpp"
 #include "../spec_metrics.hpp"
 #include "../prefix_store.hpp"
 #include "../prefix_archive.hpp"
@@ -135,6 +136,11 @@ struct Request {
     uint64_t lora_generation = 0;
     std::string image_file;
     std::string system_hint;
+    std::string json_schema_hex;
+    std::optional<tintero::json_grammar::CompiledSchema> compiled_schema;
+    bool grammar_in_think = false;
+    int grammar_think_start = -1;
+    int grammar_think_end = -1;
     int limit = 0;
     std::vector<int> prompt, stops;
     SampleCfg sampling;
@@ -260,6 +266,18 @@ struct Session {
     std::list<std::pair<Variant, Prefix>> saved_prefixes;
     std::optional<Variant> resident_prefix;
     uint64_t cpu_lora_generation = 0;
+    mutable std::shared_ptr<const tintero::json_grammar::Vocab> grammar_vocab;
+
+    const tintero::json_grammar::Vocab& ensure_grammar_vocab() const {
+        if (!grammar_vocab) {
+            const auto meta = weights.tokenizer_metadata();
+            if (meta.tokens.empty())
+                throw tintero::json_grammar::SchemaError("model GGUF is missing tokenizer.ggml.tokens");
+            grammar_vocab = std::make_shared<tintero::json_grammar::Vocab>(
+                tintero::json_grammar::Vocab::from_gguf(meta.tokens, meta.token_types, meta.model));
+        }
+        return *grammar_vocab;
+    }
 
     size_t saved_prefix_bytes() const {
         size_t bytes = 0;
@@ -351,7 +369,7 @@ struct Session {
         const int is_dflash = (gpu_model && gpu_model->has_dflash()) ? 1 : 0;
         const int is_mtp = (gpu_model && gpu_model->has_draft() && !is_dflash) ? 1 : 0;
         const int has_ablate = gpu_model && gpu_model->supports_ablate();
-        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=%d active_slots=%d slot_park_mib=%d image_input=%s dflash=%d mtp=%d ablate=%d ablate_per_request=%d live_lora=%d ctx=%d system_prefix=%d suffix_limit=%d",
+        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=%d active_slots=%d slot_park_mib=%d image_input=%s dflash=%d mtp=%d ablate=%d ablate_per_request=%d live_lora=%d json_grammar=1 ctx=%d system_prefix=%d suffix_limit=%d",
                     cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, int(live_lora), context,
                     systems.budget ? gpu_model->prefill_chunk_size() : 0,
                     is_mtp ? (multi ? 7 : gpu_model->suffix_limit()) : 0);
@@ -392,6 +410,11 @@ struct Session {
         }
         if (req.ablate && (!gpu_model || !gpu_model->supports_ablate()))
             throw std::invalid_argument("Qwen4 ablate: no block direction loaded");
+        if (!req.json_schema_hex.empty()) {
+            const std::string schema_json = tintero::json_grammar::hex_decode_schema(req.json_schema_hex);
+            req.compiled_schema = tintero::json_grammar::CompiledSchema::compile(schema_json, false);
+            (void)ensure_grammar_vocab();
+        }
         if (!req.image_file.empty()) {
             if (!image_input_enabled())
                 throw std::invalid_argument("Qwen4 images require native 35B-A3B CUDA");
@@ -424,8 +447,22 @@ struct Session {
                 saved_prefixes.erase(found);
             }
         }
+        std::optional<tintero::json_grammar::GrammarSession> grammar;
+        if (req.compiled_schema) {
+            const auto& gvocab = ensure_grammar_vocab();
+            tintero::json_grammar::ThinkConfig tc;
+            tc.think_start_id = req.grammar_think_start >= 0 ? req.grammar_think_start : gvocab.find_token_id("<think>");
+            tc.think_end_id = req.grammar_think_end >= 0 ? req.grammar_think_end : gvocab.find_token_id("</think>");
+            if (req.grammar_in_think) tc.mode = tintero::json_grammar::ThinkMode::InThink;
+            else if (req.grammar_think_start >= 0 || req.grammar_think_end >= 0)
+                tc.mode = tintero::json_grammar::ThinkMode::Optional;
+            else tc.mode = tintero::json_grammar::ThinkMode::Disabled;
+            grammar.emplace(*req.compiled_schema, gvocab, req.stops, tc);
+        }
+        const uint64_t grammar_seed = req.seed >= 0 ? static_cast<uint64_t>(req.seed) : 0x54494e5445524fULL;
         CandidateRows candidates;
         const bool use_top20 = gpu_model && env_flag_default_on("TINTERO_QWEN4_TOP20") &&
+                               (!grammar || rid.empty()) &&
                                !req.sampling.penalizes() && (req.sampling.temp <= 0 ||
                                (req.sampling.top_k > 0 && req.sampling.top_k <= 20));
         auto* compact = use_top20 ? &candidates : nullptr;
@@ -792,17 +829,62 @@ struct Session {
             metrics.emit_prefix(window, window.accepted);
             if (!finished) pending_metrics.set(metrics, window, window.accepted);
         };
-        auto pick = [&](const float* row) {
+        auto pick_raw = [&](const float* row) {
             if (!std::all_of(row, row + vocab, [](float x) { return std::isfinite(x); }))
                 throw std::runtime_error("invalid Qwen4 output logits");
             auto cands = ik2::engine::logit_candidates(row, static_cast<int>(vocab), req.sampling, history);
             return ik2::engine::pick_weighted(cands, req.sampling, rng);
         };
+        auto lazy_constrain = [&](int proposed, const Vec& full, int row) -> int {
+            if (!grammar) return proposed;
+            Vec lazy_buf;
+            return tintero::json_grammar::lazy_check_and_redraw(
+                *grammar, proposed, grammar_seed, static_cast<uint64_t>(out.size()),
+                [&]() -> const float* {
+                    if (full.size() >= size_t(row + 1) * static_cast<size_t>(vocab)) {
+                        return full.data() + size_t(row) * static_cast<size_t>(vocab);
+                    }
+                    if (!gpu_model) throw std::runtime_error("lazy grammar logits unavailable");
+                    lazy_buf = gpu_model->download_last_logits_row(row);
+                    return lazy_buf.data();
+                },
+                [&](const float* masked, int vocab_size, std::mt19937_64& redraw_rng) -> int {
+                    auto all_cands = ik2::engine::logit_candidates(masked, vocab_size, req.sampling, history);
+                    std::vector<std::pair<float, int>> valid;
+                    valid.reserve(all_cands.size());
+                    for (const auto& entry : all_cands) {
+                        if (std::isfinite(entry.first)) valid.push_back(entry);
+                    }
+                    if (valid.empty()) return proposed;
+                    return ik2::engine::pick_weighted(valid, req.sampling, redraw_rng);
+                });
+        };
+        auto pick = [&](const float* row) {
+            const int tok = pick_raw(row);
+            if (!grammar) return tok;
+            return tintero::json_grammar::lazy_check_and_redraw(
+                *grammar, tok, grammar_seed, static_cast<uint64_t>(out.size()),
+                [&]() -> const float* { return row; },
+                [&](const float* masked, int vocab_size, std::mt19937_64& redraw_rng) -> int {
+                    auto all_cands = ik2::engine::logit_candidates(masked, vocab_size, req.sampling, history);
+                    std::vector<std::pair<float, int>> valid;
+                    valid.reserve(all_cands.size());
+                    for (const auto& entry : all_cands) {
+                        if (std::isfinite(entry.first)) valid.push_back(entry);
+                    }
+                    if (valid.empty()) return tok;
+                    return ik2::engine::pick_weighted(valid, req.sampling, redraw_rng);
+                });
+        };
         auto pick_row = [&](const Vec& full, int row) {
-            if (!compact) return pick(full.data() + size_t(row) * vocab);
-            auto& available = candidates.at(row);
-            if (available.empty()) throw std::runtime_error("invalid Qwen4 output logits");
-            return ik2::engine::pick_weighted(available, req.sampling, rng);
+            int tok = -1;
+            if (!compact) tok = pick_raw(full.data() + size_t(row) * vocab);
+            else {
+                auto& available = candidates.at(row);
+                if (available.empty()) throw std::runtime_error("invalid Qwen4 output logits");
+                tok = ik2::engine::pick_weighted(available, req.sampling, rng);
+            }
+            return lazy_constrain(tok, full, row);
         };
         auto dist_row = [&](const Vec& full, int row) {
             if (!compact) {
@@ -833,6 +915,7 @@ struct Session {
         };
         // Returns false when the token ends the reply.
         auto emit = [&](int id) {
+            if (grammar) grammar->accept_token(id);
             out.push_back(id);
             if (fifo) fifo->push(id);
             if (draft_limit && id >= draft_limit) full_vocab_until = req.prompt.size() + out.size() + lookback;
@@ -974,9 +1057,13 @@ struct Session {
                     if (!finished && next_id < 0) next_id = pick_row(verify_rows, got);
                 } else {
                     for (int j = 0; j < got; ++j) {
-                        auto p = dist_row(verify_rows, j);
                         ++drafted;
                         const int d_tok = seq[j + 1];
+                        if (grammar && !grammar->is_token_allowed(d_tok)) {
+                            next_id = lazy_constrain(d_tok, verify_rows, j);
+                            break;
+                        }
+                        auto p = dist_row(verify_rows, j);
                         double pd = 0.0;
                         for (const auto& [tid, pr] : p) {
                             if (tid == d_tok) { pd = pr; break; }
@@ -999,7 +1086,7 @@ struct Session {
                                         }
                                     }
                                 }
-                                next_id = sample_from_dist(p, rng);
+                                next_id = lazy_constrain(sample_from_dist(p, rng), verify_rows, j);
                             }
                         } else {
                             if (std::uniform_real_distribution<double>(0.0, 1.0)(rng) < pd) {
@@ -1008,7 +1095,7 @@ struct Session {
                                 for (auto& [tid, pr] : p) {
                                     if (tid == d_tok) { pr = 0.0; break; }
                                 }
-                                next_id = sample_from_dist(p, rng);
+                                next_id = lazy_constrain(sample_from_dist(p, rng), verify_rows, j);
                             }
                         }
                         if (!ok) break;
@@ -1022,7 +1109,7 @@ struct Session {
                     }
                     if (!finished && next_id < 0) {
                         auto p_bonus = dist_row(verify_rows, got);
-                        next_id = sample_from_dist(p_bonus, rng);
+                        next_id = lazy_constrain(sample_from_dist(p_bonus, rng), verify_rows, got);
                     }
                 }
                 const auto t_k0 = Clock::now();
@@ -1247,6 +1334,13 @@ struct Session {
             if (key == "stop_token") req.stops.push_back(parse_int(value));
             else if (key == "seed") req.seed = std::stoll(value);
             else if (key == "system_prefix") req.system_hint = value;
+            else if (key == "json_schema") req.json_schema_hex = value;
+            else if (key == "grammar_in_think") {
+                if (value != "0" && value != "1")
+                    throw std::invalid_argument("Qwen4 grammar_in_think: expected 0 or 1");
+                req.grammar_in_think = value == "1";
+            } else if (key == "grammar_think_start") req.grammar_think_start = parse_int(value);
+            else if (key == "grammar_think_end") req.grammar_think_end = parse_int(value);
             else if (key == "lora_generation" && live_lora) req.lora_generation = parse_generation(value);
             else if (key == "ablate") {
                 if (value != "0" && value != "1")
@@ -1382,6 +1476,7 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                 resident[target].session->persistent = prototype.persistent;
                 resident[target].session->live_lora = prototype.live_lora;
                 resident[target].session->lora_cache_budget = prototype.lora_cache_budget;
+                resident[target].session->grammar_vocab = prototype.grammar_vocab;
             }
             resident[target].used = ++clock;
             return target;

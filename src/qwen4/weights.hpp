@@ -131,6 +131,14 @@ public:
     std::vector<int64_t> integers(const std::string& key) const;
 
     void check_draft_tokenizer() const;
+#ifndef TINTERO_SYCL
+    struct TokenizerMetadata {
+        std::string model;
+        std::vector<std::string> tokens;
+        std::vector<int32_t> token_types;
+    };
+    TokenizerMetadata tokenizer_metadata() const;
+#endif
     bool has_dflash() const;
     bool draft_has(const std::string& key) const;
     int64_t draft_integer(const std::string& key) const;
