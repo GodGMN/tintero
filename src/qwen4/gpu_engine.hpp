@@ -4,6 +4,7 @@
 #include "vision.hpp"
 
 #include <memory>
+#include <string_view>
 #include <vector>
 
 namespace qwen4 {
@@ -12,6 +13,13 @@ struct DraftVocab;
 class DraftFifo;
 
 using CandidateRows = std::vector<std::vector<std::pair<float, int>>>;
+
+// The conditional WHILE graph can crash at the start of decode on WDDM (#245).
+// Require an explicit opt-in there. The per-step MTP graphs remain independent.
+constexpr bool mtp_cond_graph_enabled(bool windows_wddm, const char* setting) {
+    const std::string_view value = setting ? setting : "";
+    return windows_wddm ? value == "1" : value != "0";
+}
 
 struct DraftStep {
     static constexpr int kMaxCandidates = 16;

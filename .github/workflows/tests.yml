@@ -179,6 +179,8 @@ jobs:
           ik2_sampler_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\qwen4_lora_test.cpp /Fe:qwen4_lora_test.exe || exit /b 1
           qwen4_lora_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\qwen4_draft_test.cpp /Fe:qwen4_draft_test.exe || exit /b 1
+          qwen4_draft_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\qwen4_ple_file_rows_test.cpp /Fe:qwen4_ple_file_rows_test.exe || exit /b 1
           qwen4_ple_file_rows_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /DTINTERO_QWEN4_CPU_EXPERTS /arch:AVX2 /fp:precise /c src\qwen4\cpu_experts.cpp || exit /b 1
