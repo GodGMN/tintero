@@ -38,6 +38,14 @@ int main() {
             for (int id : lru) check(cache.lookup(id) >= 0 && gpu.at(cache.lookup(id)) == id);
         }
     }
+    std::vector<int> groups;
+    for (int base : {0, 0, 4, 20})
+        for (int i = 0; i < nemo::selected; ++i) groups.push_back(base + i);
+    check(nemo::fitting_tokens(groups, 10) == 2);
+    check(nemo::fitting_tokens(groups, 13) == 2);
+    check(nemo::fitting_tokens(groups, 14) == 3);
+    check(nemo::fitting_tokens(groups, 24) == 4);
+    check(nemo::fitting_tokens(std::span(groups).subspan(20), 10) == 1);
     nemo::Cache small(2);
     int slots[3]{}, first[] = {7, 9}, second[] = {8, 7};
     auto no_upload = [](int,int) {};
