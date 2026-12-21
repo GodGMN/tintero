@@ -2985,6 +2985,45 @@ class ThinkTok(ByteTokenizer):
     SPECIALS = ByteTokenizer.SPECIALS + ["<think>", "</think>"]
 
 
+class Qwen4AnswerReserve(unittest.TestCase):
+    def answer(self, limit, reasoning, **request):
+        from serve.server import openai_chunks, openai_collect
+        tok = ThinkTok()
+        engine = MockEngine(tok, [reasoning, "Done."])
+        template = ChatTemplate(ROOT / "serve/chat_template.jinja", tokenizer_pre="qwen4")
+        svc = Service(engine, tok, template)
+        svc.think_budget = 32768
+        chunks = openai_chunks(svc, request, [1], True, [], limit, threading.Event())
+        out = openai_collect(chunks)
+        self.assertLessEqual(out["usage"]["completion_tokens"], limit)
+        return out["choices"][0]
+
+    def test_native_engine_without_budget_support_still_answers(self):
+        text = "".join(random.Random(7).choices(string.ascii_lowercase, k=9000))
+        for limit in (128, 8192):
+            with self.subTest(limit=limit):
+                choice = self.answer(limit, text)
+                self.assertEqual(choice["finish_reason"], "stop")
+                self.assertEqual(choice["message"]["content"], "Done.")
+                self.assertLessEqual(len(choice["message"]["reasoning_content"]), limit - min(1024, limit // 4) - 1)
+
+    def test_prefers_a_sentence_end_near_the_cap(self):
+        choice = self.answer(512, "a" * 52 + ". " + "b" * 100, thinking_budget=64)
+        self.assertEqual(choice["message"]["reasoning_content"].strip(), "a" * 52 + ".")
+        self.assertEqual(choice["message"]["content"], "Done.")
+
+    def test_request_can_lower_or_disable_budget(self):
+        text = "a" * 2048
+        choice = self.answer(1536, text, thinking_budget=64, loop_guard=False)
+        self.assertEqual(choice["message"]["content"], "Done.")
+        self.assertEqual(len(choice["message"]["reasoning_content"]), 64)
+        self.assertEqual(self.answer(1536, text, thinking_budget=0, loop_guard=False)["finish_reason"], "length")
+
+    def test_natural_close_leaves_long_answer_alone(self):
+        choice = self.answer(1024, "Ready.</think>" + ANSWER[:900], thinking_budget=64)
+        self.assertEqual(choice["message"]["content"], ANSWER[:900])
+
+
 class BudgetEngine(MockEngine):
     """Thinks `reasoning` (one id a byte) until the request's think_budget, where it closes the thinking itself as the
     real engines do; a prompt that ends with the end of the thinking (the server closed it) gets the answer only."""
