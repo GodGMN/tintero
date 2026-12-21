@@ -808,21 +808,34 @@ def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dum
 
 
 def test_two_gpu(engine: Path, tmp: Path):
-    """The four layers include fused gate/up and separate projections. Cross the 128-row copy boundary."""
+    """The four layers include fused gate/up and separate projections. Cross pipelined tile and MMA boundaries."""
     model, _, _ = build_mini_qwen4(tmp)
     lines = ["GEN 12 temperature=0 " + ",".join(str((i * 7 + 3) % 120) for i in range(n))
              for n in (6, 137, 6)]
-    settings = dict(TINTERO_QWEN4_FP32="1", TINTERO_QWEN4_NO_GRAPH="1", TINTERO_QWEN4_MTP="0",
-                    TINTERO_QWEN4_EXPERT_PROFILE="0", TINTERO_QWEN4_PREFIX="0",
-                    TINTERO_QWEN4_PREFILL_CHUNK="256", TINTERO_QWEN4_PREFILL_WINDOW="0",
-                    TINTERO_QWEN4_ELASTIC="0", TINTERO_QWEN4_DOORBELL="0",
-                    TINTERO_QWEN4_KEEP_BF16_KV_PROJ="1", TINTERO_QWEN4_KV="f16")
-    control, reference = serve_requests(engine, model, lines, tmp, settings)
-    if " gpus=1 " not in control:
-        raise RuntimeError(f"expected a one-GPU control, got {control}")
+    base_settings = dict(TINTERO_QWEN4_NO_GRAPH="1", TINTERO_QWEN4_MTP="0",
+                         TINTERO_QWEN4_EXPERT_PROFILE="0", TINTERO_QWEN4_PREFIX="0",
+                         TINTERO_QWEN4_PREFILL_CHUNK="256", TINTERO_QWEN4_PREFILL_WINDOW="0",
+                         TINTERO_QWEN4_ELASTIC="0", TINTERO_QWEN4_DOORBELL="0",
+                         TINTERO_QWEN4_KEEP_BF16_KV_PROJ="1", TINTERO_QWEN4_KV="f16")
     # 3 MiB holds the one Q5_K gate/up layer. 4 MiB on the primary forces cache misses.
-    for label, budget, host, layers in (("partial", 3, 0, 1), ("all", 16, 0, 4), ("host", 16, 1, 4)):
-        env = dict(settings, TINTERO_QWEN4_GPU1_MIB=str(budget), TINTERO_QWEN4_GPU1_HOST=str(host),
+    # Tile 64 forces the 137-token prompt across three pipelined double-buffered tiles.
+    cases = (
+        ("partial", 3, 0, 1, "1", "64"),
+        ("all", 16, 0, 4, "1", "64"),
+        ("host", 16, 1, 4, "1", "64"),
+        ("mma-host", 16, 1, 4, "0", "64"),
+    )
+    references = {}
+    for fp32 in ("1", "0"):
+        ref_settings = dict(base_settings, TINTERO_QWEN4_FP32=fp32)
+        control, ref_rows = serve_requests(engine, model, lines, tmp, ref_settings)
+        if " gpus=1 " not in control:
+            raise RuntimeError(f"expected a one-GPU control (FP32={fp32}), got {control}")
+        references[fp32] = ref_rows
+    for label, budget, host, layers, fp32, tile in cases:
+        reference = references[fp32]
+        env = dict(base_settings, TINTERO_QWEN4_FP32=fp32, TINTERO_QWEN4_GPU1_MIB=str(budget),
+                   TINTERO_QWEN4_GPU1_HOST=str(host), TINTERO_QWEN4_GPU1_TILE=tile,
                    TINTERO_QWEN4_EXPERT_CACHE_MIB="4")
         info, rows = serve_requests(engine, model, lines, tmp, env, gpus=2)
         log = (tmp / "serve.err").read_text()
