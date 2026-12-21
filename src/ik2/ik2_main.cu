@@ -27,6 +27,7 @@
 #include "ik2_loop_q8.hpp"
 #include "ik2_memory_plan.hpp"
 #include "ik2_slot_rows.hpp"
+#include "../hip_wmma_probe.cuh"
 #include "../persistent_prefix.hpp"
 #include <cerrno>
 #include <list>
@@ -1708,7 +1709,7 @@ int main(int argc, char** argv) {
 
     std::string model, toks, dump, draft_path;
     std::vector<std::string> lora_args;
-    bool explicit_ctx = false, explicit_chunk = false;
+    bool explicit_ctx = false, explicit_chunk = false, wmma_probe_only = false;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     int cache_slots = getenv("IK2_CACHE_SLOTS") ? std::atoi(getenv("IK2_CACHE_SLOTS")) : 1;
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
@@ -1775,8 +1776,10 @@ int main(int argc, char** argv) {
         }
         else if (a == "--image-token") image_token = std::atoi(next().c_str());
         else if (a == "--dump") dump = next();
+        else if (a == "--wmma-probe") wmma_probe_only = true;
         else die("unknown argument " + a);
     }
+    if (wmma_probe_only) return tintero::hip_wmma::run_cli_probe(0);
     if (vram_limit != SIZE_MAX && n_gpu != 1) die("--vram-gb requires one GPU");
     g_prof = getenv("IK2_PROF") && std::atoi(getenv("IK2_PROF"));
 #ifdef STRATA_USE_HIP
@@ -1789,6 +1792,17 @@ int main(int argc, char** argv) {
     g_flash = getenv("IK2_FLASH") && std::atoi(getenv("IK2_FLASH"));
     cudaDeviceProp hip_props{};
     CU(cudaGetDeviceProperties(&hip_props, 0));
+    if (tintero::hip_wmma::is_rdna4_arch(hip_props.gcnArchName)) {
+        const auto probe = tintero::hip_wmma::run_probe(0, /*honor_skip_env=*/true);
+        if (probe.status == tintero::hip_wmma::ProbeStatus::Pass) {
+            std::fprintf(stderr, "%s\n", tintero::hip_wmma::format_startup_diagnostic(probe).c_str());
+        } else if (probe.status == tintero::hip_wmma::ProbeStatus::SkippedByEnv) {
+            std::fprintf(stderr, "tintero: RDNA 4 WMMA probe skipped by TINTERO_SKIP_WMMA_PROBE=1 (%s)\n",
+                         probe.arch.c_str());
+        } else if (!probe.ok()) {
+            die(tintero::hip_wmma::format_startup_diagnostic(probe));
+        }
+    }
     std::fprintf(stderr, "ik2 HIP %s: %s prefill attention\n", hip_props.gcnArchName, g_flash ? "Wave32 WMMA" : "hipBLAS");
 #else
     g_flash = !(getenv("IK2_FLASH") && !std::atoi(getenv("IK2_FLASH")));
