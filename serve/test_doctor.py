@@ -930,6 +930,20 @@ class DoctorEndToEndAndPrivacyTests(unittest.TestCase):
         self.assertEqual(gpu["pcie_width_max"], 16)
         self.assertTrue(any("x8 (card max x16)" in w for w in hw["pcie_warnings"]))
 
+    def test_nvidia_smi_probe_reports_compute_cap_as_arch(self):
+        # SM 8.9 (L4) vs 8.6 (RTX 3090) is not derivable from the GPU name or
+        # VRAM alone; a malformed cap must stay N/A, never be guessed.
+        out = ("0, NVIDIA L4, 580.82.07, 23034, 100, 22934, 0, 40, 30, 72, "
+               "4, 4, 16, 16, 8.9\n"
+               "1, NVIDIA GeForce RTX 3090, 580.82.07, 24576, 100, 24476, 0, 40, "
+               "30, 350, 4, 4, 16, 16, [N/A]\n")
+        fake = subprocess.CompletedProcess([], 0, stdout=out, stderr="")
+        with mock.patch.object(D.subprocess, "run", return_value=fake) as run_mock:
+            driver, gpus = D._nvidia_smi_probe()
+        self.assertIn("compute_cap", run_mock.call_args[0][0][1])
+        self.assertEqual(driver, "580.82.07")
+        self.assertEqual([g["arch"] for g in gpus], ["8.9", None])
+
     def test_schema_validator_rejects_extra_keys(self):
         report = D.run_doctor(no_bench=True, nvml_reader=_AbsentNvmlReader(), allow_nvidia_smi=False)
         D.validate_report_schema(report)
