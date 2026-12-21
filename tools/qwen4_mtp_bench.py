@@ -70,6 +70,19 @@ def first_mismatch(reference, tokens):
     return None
 
 
+def exact_verify_enabled(args, *, drafting=True):
+    """CLI and nonempty env settings override the draft mode's default."""
+    flag = args.exact_verify
+    if flag is not None:
+        return flag
+    value = os.environ.get("TINTERO_QWEN4_VERIFY_DECODE_MATH")
+    if value:
+        return value != "0"
+    # An ordinary reference has no draft head. A serial verification reference
+    # deliberately uses the old multi-row math, as do DFlash2 runs by default.
+    return drafting and not args.dflash and not args.serial_verify
+
+
 def storage_read_bytes(pid):
     """Linux storage reads charged to the engine process, including its worker threads."""
     if sys.platform == "linux":
@@ -130,12 +143,14 @@ def run(args, prompts, policy, reference, edit_checks=None, workspaces=None, *, 
         arm=None, records=None):
     steps, threshold, suffix_cap = policy
     env = {**os.environ, **args.preset_env}
+    exact_verify = exact_verify_enabled(args, drafting=bool(steps))
     env.update(TINTERO_QWEN4_MTP=str(int(steps != 0 or args.serial_verify)),
                TINTERO_QWEN4_SERIAL_VERIFY=str(int(not steps and args.serial_verify)),
                TINTERO_QWEN4_MTP_STEPS=str(max(1, steps)), TINTERO_QWEN4_MTP_MIN_P=str(threshold),
                TINTERO_QWEN4_PREFIX=str(int(args.prefix)), TINTERO_QWEN4_SUFFIX_DRAFT=str(int(args.suffix_first or args.suffix_after)),
                TINTERO_QWEN4_SUFFIX_FIRST=str(int(args.suffix_first)),
-               TINTERO_QWEN4_EXPERT_PROFILE="0", TINTERO_SPEC_METRICS="1")
+               TINTERO_QWEN4_EXPERT_PROFILE="0", TINTERO_SPEC_METRICS="1",
+               TINTERO_QWEN4_VERIFY_DECODE_MATH=str(int(exact_verify)))
     if workspaces and not steps:
         env["TINTERO_QWEN4_PREFIX_WINDOWS"] = "0"
         env["TINTERO_QWEN4_PREFIX_FORK"] = "0"
@@ -219,6 +234,7 @@ def run(args, prompts, policy, reference, edit_checks=None, workspaces=None, *, 
                                           expert_profile_supplied=args.expert_profile is not None,
                                           storage_read_bytes=reads,
                                           stop_tokens=args.stop_token, serial_verify=args.serial_verify,
+                                          verify_decode_math=exact_verify,
                                           sampled=args.sampled, seed=args.seed,
                                           suffix_first=args.suffix_first, suffix_after=args.suffix_after,
                                           suffix_cap=suffix_cap if args.suffix_first else None,
@@ -569,6 +585,12 @@ def main():
                         help="advance one token at a time using the multi-row verification arithmetic")
     parser.add_argument("--coding-ab", action="store_true",
                         help="compare one MTP depth, confidence or suffix cap change between two IQ3_XXS coding controls")
+    parser.add_argument("--exact-verify", action=argparse.BooleanOptionalAction, default=None,
+                        help="verify drafts with single-token decode arithmetic "
+                             "(TINTERO_QWEN4_VERIFY_DECODE_MATH) for greedy parity with the "
+                             "one-row reference; --no-exact-verify forces fast multi-row "
+                             "arithmetic. An unset or empty environment uses the draft mode default. Rows record "
+                             "the effective mode as verify_decode_math")
     args = parser.parse_args()
     args.preset_env = {}
     if args.coding_ab:
@@ -588,6 +610,10 @@ def main():
         parser.error("--edit-line-prefix requires --edit-tokens")
     if args.edit_tokens is not None and not 0 < args.edit_tokens <= args.context - args.length:
         parser.error("edit prompt and output must fit the context")
+    if args.serial_verify and exact_verify_enabled(args):
+        parser.error("--serial-verify measures fast multi-row arithmetic and cannot "
+                     "combine with exact verification; use --no-exact-verify or unset "
+                     "TINTERO_QWEN4_VERIFY_DECODE_MATH")
     if args.suffix_cap is not None and not args.suffix_first:
         parser.error("--suffix-cap requires --suffix-first")
     if (args.suffix_first or args.suffix_after) and args.dflash:
