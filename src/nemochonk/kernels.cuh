@@ -1,7 +1,14 @@
 #pragma once
 
 #include "projections.cuh"
+#include "sparse_w2.cuh"
+#ifndef STRATA_USE_HIP
 #include <math_constants.h>
+#else
+#ifndef CUDART_INF_F
+#define CUDART_INF_F (__builtin_huge_valf())
+#endif
+#endif
 
 namespace nemo {
 
