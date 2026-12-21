@@ -1,4 +1,5 @@
 #include "weights.hpp"
+#include "expert_placement.hpp"
 #include "device_arch.cuh"
 #include "draft_vocab.hpp"
 #include "hadamard.hpp"
@@ -315,7 +316,7 @@ struct Weights::Impl {
         for (const auto& [name, t] : tensors) {
             if (t.gpu_data) continue;
             const int blk = parse_block_index(name);
-            if (blk >= total_exp_layers) continue;
+            if (blk >= total_exp_layers || (size_t(blk) < remote.size() && remote[blk])) continue;
             if (is_routed_expert_tensor(name)) experts.push_back(&t);
         }
         if (experts.empty()) return;
@@ -347,6 +348,7 @@ struct Weights::Impl {
     };
     std::vector<Upload> uploads;
     size_t expert_cache = 0;
+    std::vector<bool> remote;
     Arch arch;
     HadamardPlan hadamard;
     int draft_blocks = 0;
@@ -490,7 +492,7 @@ struct Weights::Impl {
     }
 
     int prepare_gpu(std::span<const size_t> reserve, std::span<const size_t> borrow, size_t resident_extra,
-                    bool skip_mtp) {
+                    bool skip_mtp, size_t secondary_budget) {
         if (gpu_prepared) return reserve_step;
         if (reserve.empty() || reserve.size() != borrow.size())
             throw std::invalid_argument("Qwen4: prepare_gpu needs one borrow size per reserve candidate");
@@ -558,6 +560,22 @@ struct Weights::Impl {
                 if (drop_mtp && (name.find("nextn.") != std::string::npos || name.rfind("mtp.", 0) == 0)) continue;
                 dense_names.push_back(name);
                 total_dense_bytes += kv.second.total_bytes;
+            }
+        }
+
+        if (secondary_budget) {
+            if (trunk_blocks <= 0 || trunk_blocks != active_blocks)
+                throw std::invalid_argument("Qwen4 secondary experts require a trunk without a draft head");
+            std::vector<size_t> bytes(trunk_blocks);
+            for (int l = 0; l < trunk_blocks; ++l)
+                for (const auto& name : expert_by_layer[l]) bytes[l] += get(name).total_bytes;
+            remote = place_remote_experts(bytes, secondary_budget);
+            if (std::none_of(remote.begin(), remote.end(), [](bool b) { return b; }))
+                throw std::runtime_error("Qwen4 GPU 1: not enough memory for one layer of routed experts");
+            for (int l = 0; l < trunk_blocks; ++l) {
+                if (!remote[l]) continue;
+                total_trunk_exp_bytes -= bytes[l];
+                expert_by_layer[l].clear();
             }
         }
 
@@ -816,6 +834,24 @@ void Weights::check_draft_tokenizer() const {
         throw std::invalid_argument("draft vocabulary token ID mapping does not match the model");
 }
 
+Weights::TokenizerMetadata Weights::tokenizer_metadata() const {
+    TokenizerMetadata out;
+    if (const auto* m = impl_->files[0]->get("tokenizer.ggml.model")) {
+        out.model = m->s;
+    }
+    strata::MetaValue entries;
+    if (impl_->files[0]->get_full("tokenizer.ggml.tokens", entries)) {
+        out.tokens.reserve(entries.items.size());
+        for (const auto& item : entries.items) out.tokens.push_back(item.s);
+    }
+    strata::MetaValue types;
+    if (impl_->files[0]->get_full("tokenizer.ggml.token_type", types)) {
+        out.token_types.reserve(types.items.size());
+        for (const auto& item : types.items) out.token_types.push_back(static_cast<int32_t>(item.u));
+    }
+    return out;
+}
+
 bool Weights::has_dflash() const {
     return impl_->dflash_file != nullptr;
 }
@@ -910,8 +946,12 @@ Vec Weights::mul(const std::string& name, const Vec& input, int expert) {
 }
 
 int Weights::prepare_gpu(std::span<const size_t> reserve, std::span<const size_t> borrow, size_t resident_extra,
-                         bool skip_mtp) {
-    return impl_->prepare_gpu(reserve, borrow, resident_extra, skip_mtp);
+                         bool skip_mtp, size_t secondary_budget) {
+    return impl_->prepare_gpu(reserve, borrow, resident_extra, skip_mtp, secondary_budget);
+}
+
+bool Weights::secondary_experts(int layer) const {
+    return size_t(layer) < impl_->remote.size() && impl_->remote[layer];
 }
 
 TensorView Weights::view(const std::string& name) const {

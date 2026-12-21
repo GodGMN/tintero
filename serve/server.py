@@ -70,7 +70,7 @@ from serve.live_lora import Adapter, LiveLora  # noqa: E402
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
-from serve.response_schema import with_system_note  # noqa: E402
+from serve.response_schema import extract_chat_json_schema, with_system_note  # noqa: E402
 from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env  # noqa: E402
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
@@ -192,12 +192,14 @@ class MockEngine:
                                                                                  else script)]
         self.script, self.turns, self._runs = self.scripts[0], 0, 0
         self.last_prompt: list[int] = []
+        self.last_sampling: dict = {}
         # it samples nothing, so every request's bias is as good as applied; and a scripted token is certain: logprob 0,
         # the only token its row has (logprobs)
-        self.info = {"logit_bias": 1, "logprobs": TOP_LOGPROBS_MAX}
+        self.info = {"logit_bias": 1, "logprobs": TOP_LOGPROBS_MAX, "json_grammar": 1}
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         self.last_prompt = list(ids)
+        self.last_sampling = dict(sampling or {})
         self.last_embeddings = embeddings
         if len(self.scripts) > 1:
             self.script = self.scripts[min(self.turns, len(self.scripts) - 1)]
@@ -731,6 +733,11 @@ class Qwen4SystemPrefix:
 def has_request_ablation(engine) -> bool:
     info = getattr(engine, "info", None) or {}
     return info.get("ablate") == 1 and info.get("ablate_per_request") == 1
+
+
+def has_json_grammar(engine) -> bool:
+    info = getattr(engine, "info", None) or {}
+    return info.get("json_grammar") == 1
 
 
 def check_request_sampling(req: dict) -> None:
@@ -1355,6 +1362,22 @@ class StrataEngine:
                 self._lora_command(f"LORA_LOAD {adapter.generation} {spec.encode('utf-8').hex()}")
                 self._loaded_loras.add(adapter.generation)
 
+    @staticmethod
+    def grammar_keys(sampling: dict) -> str:
+        schema_json = sampling.get("_json_schema")
+        if not isinstance(schema_json, str) or not schema_json:
+            return ""
+        keys = " json_schema=" + schema_json.encode("utf-8").hex()
+        if sampling.get("_grammar_in_think"):
+            keys += " grammar_in_think=1"
+        ts = sampling.get("_grammar_think_start")
+        if isinstance(ts, int) and ts >= 0:
+            keys += f" grammar_think_start={ts}"
+        te = sampling.get("_grammar_think_end")
+        if isinstance(te, int) and te >= 0:
+            keys += f" grammar_think_end={te}"
+        return keys
+
     def release_lora(self, generation):
         with self._lora_lock:
             if generation in self._loaded_loras and self.alive():
@@ -1380,6 +1403,8 @@ class StrataEngine:
         ablate = (sampling or {}).get("ablate")
         if isinstance(ablate, bool) and has_request_ablation(self):
             keys += f" ablate={int(ablate)}"
+        if has_json_grammar(self):
+            keys += self.grammar_keys(sampling or {})
         system = (sampling or {}).get("_qwen4_system")
         if not embeddings and isinstance(system, Qwen4SystemPrefix) and self.info.get("system_prefix"):
             keys += f" system_prefix={system.tokens}:{system.template_id}"
@@ -1554,6 +1579,8 @@ class StrataEngine:
         ablate = (sampling or {}).get("ablate")
         if isinstance(ablate, bool) and has_request_ablation(self):
             keys += f" ablate={int(ablate)}"
+        if has_json_grammar(self):
+            keys += self.grammar_keys(sampling or {})
         keys += f" rid={rid}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
@@ -2791,6 +2818,8 @@ class Service:
         self.think_budget = 0
         if getattr(template, "nemochonk", False):
             self.stop_ids.update(_special_ids("</s>"))
+        start = _special_ids("[THINK]" if getattr(template, "nemochonk", False) else "<think>")
+        self.think_start_id = start[0] if start and not getattr(template, "inkling", False) else None
         end = _special_ids("[/THINK]" if getattr(template, "nemochonk", False) else "</think>")
         self.think_end_id = end[0] if end and not getattr(template, "inkling", False) else None
         self.inkling_marks = {}
@@ -2875,6 +2904,10 @@ class Service:
             raise ValueError("logprobs: this parameter is not supported by Tintero")
         if n is not None and not (isinstance(top, int) and top >= n):
             raise ValueError("logprobs: this model's engine does not report token log-probabilities")
+        if not req.get("_responses") and req.get("response_format") is not None:
+            schema_wire = extract_chat_json_schema(req)
+            if schema_wire is not None:
+                req["_json_schema"] = schema_wire
 
     def supports_video(self):
         return isinstance(self.vision, Vision) and not getattr(self.template, "qwen4", False)
@@ -3744,7 +3777,7 @@ class Service:
     def chat_prompt(self, req: dict):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
         level included), for measuring its prompt without running it."""
-        messages, tools, kw = openai_to_messages(req)
+        messages, tools, kw = openai_to_messages(req, tool_links=getattr(self.template, "tool_links", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if mcp_requested(req) and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -4365,7 +4398,7 @@ class Service:
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         def new_parser(in_thinking=None):
             if hasattr(self.template, "output_parser"):
-                return self.template.output_parser()
+                return self.template.output_parser(tools=tools)
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's)
             if getattr(self.template, "nemochonk", False):
@@ -4504,6 +4537,14 @@ class Service:
                     sampling = {**(sampling or {}), "_think_budget": think_budget, "_think_end": self.think_end_id}
                     if soft is not None:
                         sampling["_think_soft"] = soft
+                if (sampling or {}).get("_json_schema"):
+                    sampling = {**(sampling or {}), "_grammar_in_think": bool(in_think)}
+                    g_start = self.inkling_marks.get(INK_THINK) if self.native_inkling_guard else self.think_start_id
+                    g_end = self.inkling_marks.get(INK_TEXT) if self.native_inkling_guard else self.think_end_id
+                    if isinstance(g_start, int) and g_start >= 0:
+                        sampling["_grammar_think_start"] = g_start
+                    if isinstance(g_end, int) and g_end >= 0:
+                        sampling["_grammar_think_end"] = g_end
 
                 def generate_segment(prompt, left):
                     guard = None
@@ -4582,7 +4623,8 @@ class Service:
                                       f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
                                       ": closed, answering", flush=True)
                         text, stopped = detok.push(t), False
-                        if t in self.stop_ids and parser.state == "reasoning" and not answered and not called \
+                        native_stop = t in self.stop_ids and getattr(parser, "consume_stop_token", False)
+                        if t in self.stop_ids and not native_stop and parser.state == "reasoning" and not answered and not called \
                                 and not pending:
                             # a marker inside the thinking is the model's own text - it quotes the server's own markers
                             # while it works on them - not the turn's end: skip its token and go on.  At the engine's own
@@ -4607,7 +4649,7 @@ class Service:
                         # not the turn's end (the stream's own parser has the same rule for calls)
                         quoted = t in self.stop_ids and t not in self.eos_ids and (
                             parser.call_opened or CALL_START in held + text or parser.in_code_after(held + text))
-                        if t in self.stop_ids and not quoted:
+                        if t in self.stop_ids and not quoted and not native_stop:
                             finish = "stop"
                             key = blocked_call() if blocked else None
                             if key is None and keep is not None and not called and kept < loop_guard.KEEP_MAX and \
@@ -4657,7 +4699,9 @@ class Service:
                             if e is not None:
                                 lp_wait.append(e)
                         stops = (self.stop_texts + client_stops) if parser.state != "reasoning" else []
-                        if quoted:
+                        if native_stop:
+                            text, held, stopped = held + text, "", True
+                        elif quoted:
                             held = ""           # (its own token is a marker's whole text: not a marker's start)
                         elif stops:
                             held += text
@@ -4707,7 +4751,7 @@ class Service:
                             else:
                                 answered = answered or ev.kind != "reasoning"
                                 yield "event", ev
-                            if single_tool and ev.kind == "tool_call" and ev.complete:
+                            if (single_tool or parser.finished) and ev.kind == "tool_call" and ev.complete:
                                 stopped = True
                                 break
                         if stopped:
@@ -6049,6 +6093,8 @@ def make_handler(svc: Service):
                                                      guard=svc._loop_guard_on(sampling))
                 if kw.get("_prefill"):
                     sampling["_prefill"] = kw["_prefill"]
+                if validation.grammar_schema() is not None and (not tools or sampling.get("tool_choice") == "none"):
+                    sampling["_json_schema"] = validation.grammar_schema()
                 sampling["_blocked"] = kw.get("_blocked")
                 sampling["_think_resume"] = kw.get("_think_resume")
                 sampling["_qwen4_system"] = kw.get("_qwen4_system")
@@ -6069,7 +6115,7 @@ def make_handler(svc: Service):
                 req["_live_lora"] = self._resolve_lora(req)
             req["_api"] = "openai"
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
-            messages, tools, kw = openai_to_messages(req)
+            messages, tools, kw = openai_to_messages(req, tool_links=getattr(svc.template, "tool_links", False))
             max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = mcp_requested(req) and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -6138,6 +6184,8 @@ def make_handler(svc: Service):
                     req = {**req, "_prefill": kw["_prefill"]}
                 req = {**req, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume"),
                        "_qwen4_system": kw.get("_qwen4_system")}
+                if tools and req.get("tool_choice") != "none":
+                    req.pop("_json_schema", None)
                 _debug_req(req["_api"], req, messages, tools, max_new, thinking, len(ids))
                 if anthropic:
                     items = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel)
