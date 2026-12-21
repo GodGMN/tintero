@@ -8112,6 +8112,8 @@ template <Quant Q, bool WANT_HIT>
 __global__ void moe_down_parts_filtered_kernel(const uint8_t* __restrict__ down_exps,
                                                size_t row_bytes, size_t expert_bytes,
                                                const float* __restrict__ moe_mid,
+                                               const int8_t* __restrict__ mid_q,
+                                               const __half2* __restrict__ mid_ds,
                                                const int* __restrict__ exp_ids,
                                                const float* __restrict__ exp_w,
                                                const int* __restrict__ hit_rows,
@@ -8137,6 +8139,15 @@ __global__ void moe_down_parts_filtered_kernel(const uint8_t* __restrict__ down_
         return;
     }
     const uint8_t* w_row = down_exps + size_t(slot_row) * expert_bytes + size_t(row) * row_bytes;
+    if constexpr (is_iq_dp4a_type(Q) || Q == QUANT_Q4_K) {
+        if (mid_q) {
+            if constexpr (Q == QUANT_Q4_K)
+                moe_grouped_down_q4k_q8_exec<1>(w_row, mid_q, mid_ds, &slot, 1, down_parts, row, ff_dim, width, threadIdx.x);
+            else
+                moe_grouped_down_iq_q8_exec<Q, 1>(w_row, mid_q, mid_ds, &slot, 1, down_parts, row, ff_dim, width, threadIdx.x);
+            return;
+        }
+    }
     const float v = dot_quant_row_warp<Q>(w_row, moe_mid + size_t(slot) * ff_dim, ff_dim, threadIdx.x);
     if (threadIdx.x == 0) down_parts[size_t(slot) * width + row] = v;
 }
@@ -13400,7 +13411,8 @@ struct GpuModel::Impl {
         for (const GpuLayer& L : layers) {
             if (L.down_exps.experts <= 1 || !L.down_exps.expert_bytes) continue;
             r.total += n_experts;
-            if (L.down_exps.on_gpu) {
+            // Cached views also point into VRAM, but only mapped slots are resident.
+            if (L.down_exps.on_gpu && !L.slot_of()) {
                 r.vram += n_experts;
                 continue;
             }
@@ -18397,7 +18409,6 @@ struct GpuModel::Impl {
         const TensorView& up_tv = L.moe_fused ? L.gate_up_exps : L.up_exps;
         const uint8_t* up_exps_data = L.moe_fused ? (gate_tv.data + size_t(ff_dim) * gate_tv.row_bytes) : up_tv.data;
         // Gate/up read RMSNorm'd hidden (well-conditioned for Q8_1 __dp4a, already quantized for Q8_0 shexp).
-        // Down stays in exact FP32 to avoid quantizing outlier-heavy post-SwiGLU activations.
         // Single-row resident decode uses the unquantized hidden vector.
         const bool allow_moe_q8 = !exact_rows && !env_flag("TINTERO_QWEN4_MOE_FP16");
         const bool iq_dp4a_gate_up = !batch_decode && M >= 2 && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
@@ -18408,23 +18419,28 @@ struct GpuModel::Impl {
                                       (width % 256 == 0) && gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K &&
                                       (L.down_exps.type == QUANT_Q4_K || use_dense_q8(width));
 
+        // Before graph capture a grouped hit can be followed by a filtered miss.
+        // Match the doorbell replay for both, independent of cache placement.
+        const bool split_down_q8 = (use_doorbell || (use_overlap && use_grouped_overlap)) &&
+                                   doorbell_down_q8_opt && !batch_decode && M >= 2 && tensor_cores &&
+                                   cc_major >= 8 && allow_moe_q8 && ff_dim % 256 == 0;
+        const bool down_iq_q8 = split_down_q8 && is_iq_dp4a_type(L.down_exps.type);
+        const bool down_q4k_q8 = split_down_q8 && L.down_exps.type == QUANT_Q4_K;
+        const bool fuse_mid_q8 = fused_swiglu_q8_opt && (down_iq_q8 || down_q4k_q8) &&
+                                 (iq_dp4a_gate_up || q4k_dp4a_gate_up);
+        if ((down_iq_q8 || down_q4k_q8) && !doorbell_active_pass) {
+            d_moe_mid_q8.alloc(size_t(kMaxVerifyTokens) * k_used * ff_dim * sizeof(int8_t));
+            d_moe_mid_ds.alloc(size_t(kMaxVerifyTokens) * k_used * (ff_dim >> 5) * sizeof(__half2));
+        }
+        auto quantize_mid = [&]() {
+            const int m_blks = (k_used * M) * (ff_dim >> 5);
+            quantize_to_q8_1_kernel<float><<<(m_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
+                d_moe_mid.as<float>(), d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(), m_blks);
+        };
+
         auto launch_grouped_hit = [&](int slots) {
             if (iq_dp4a_gate_up || q4k_dp4a_gate_up) ensure_hidden_q8(M);
             auto run_for = [&](auto max_nt_tag) {
-                const bool down_iq_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                        allow_moe_q8 && (ff_dim % 256 == 0) &&
-                                        is_iq_dp4a_type(L.down_exps.type);
-                const bool down_q4k_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                         allow_moe_q8 && (ff_dim % 256 == 0) &&
-                                         L.down_exps.type == QUANT_Q4_K;
-                const bool fuse_mid_q8 = fused_swiglu_q8_opt && (down_iq_q8 || down_q4k_q8) &&
-                                         (iq_dp4a_gate_up || q4k_dp4a_gate_up) && (ff_dim % 32 == 0);
-                if (down_iq_q8 || down_q4k_q8) {
-                    if (!doorbell_active_pass) {
-                        d_moe_mid_q8.alloc(size_t(kMaxVerifyTokens) * k_used * ff_dim * sizeof(int8_t));
-                        d_moe_mid_ds.alloc(size_t(kMaxVerifyTokens) * k_used * (ff_dim >> 5) * sizeof(__half2));
-                    }
-                }
                 if (fuse_mid_q8 && iq_dp4a_gate_up) {
                     dispatch_quant(gate_tv.type, [&](auto tag) {
                         using Q = decltype(tag);
@@ -18486,11 +18502,7 @@ struct GpuModel::Impl {
                     });
                 }
                 if (down_iq_q8 || down_q4k_q8) {
-                    if (!fuse_mid_q8) {
-                        const int m_blks = slots * (ff_dim >> 5);
-                        quantize_to_q8_1_kernel<float><<<(m_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
-                            d_moe_mid.as<float>(), d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(), m_blks);
-                    }
+                    if (!fuse_mid_q8) quantize_mid();
                     if (down_iq_q8) {
                         dispatch_quant(L.down_exps.type, [&](auto tag) {
                             using Q = decltype(tag);
@@ -18526,20 +18538,6 @@ struct GpuModel::Impl {
         auto launch_grouped_miss = [&]() {
             if (iq_dp4a_gate_up || q4k_dp4a_gate_up) ensure_hidden_q8(M);
             auto run_for = [&](auto max_nt_tag) {
-                const bool down_iq_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                        allow_moe_q8 && (ff_dim % 256 == 0) &&
-                                        is_iq_dp4a_type(L.down_exps.type);
-                const bool down_q4k_q8 = doorbell_down_q8_opt && !batch_decode && tensor_cores && (cc_major >= 8) &&
-                                         allow_moe_q8 && (ff_dim % 256 == 0) &&
-                                         L.down_exps.type == QUANT_Q4_K;
-                const bool fuse_mid_q8 = fused_swiglu_q8_opt && (down_iq_q8 || down_q4k_q8) &&
-                                         (iq_dp4a_gate_up || q4k_dp4a_gate_up) && (ff_dim % 32 == 0);
-                if (down_iq_q8 || down_q4k_q8) {
-                    if (!doorbell_active_pass) {
-                        d_moe_mid_q8.alloc(size_t(kMaxVerifyTokens) * k_used * ff_dim * sizeof(int8_t));
-                        d_moe_mid_ds.alloc(size_t(kMaxVerifyTokens) * k_used * (ff_dim >> 5) * sizeof(__half2));
-                    }
-                }
                 if (fuse_mid_q8 && iq_dp4a_gate_up) {
                     dispatch_quant(gate_tv.type, [&](auto tag) {
                         using Q = decltype(tag);
@@ -18606,11 +18604,7 @@ struct GpuModel::Impl {
                     });
                 }
                 if (down_iq_q8 || down_q4k_q8) {
-                    if (!fuse_mid_q8) {
-                        const int m_blks = (k_used * M) * (ff_dim >> 5);
-                        quantize_to_q8_1_kernel<float><<<(m_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
-                            d_moe_mid.as<float>(), d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(), m_blks);
-                    }
+                    if (!fuse_mid_q8) quantize_mid();
                     if (down_iq_q8) {
                         dispatch_quant(L.down_exps.type, [&](auto tag) {
                             using Q = decltype(tag);
@@ -18688,11 +18682,14 @@ struct GpuModel::Impl {
                             d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used, share_gate_up_input);
                 });
             }
+            const bool q8 = down_iq_q8 || down_q4k_q8;
+            if (q8) quantize_mid();
             dispatch_quant(L.down_exps.type, [&](auto tag) {
                 moe_down_parts_filtered_kernel<decltype(tag)::value, decltype(want_hit_tag)::value>
                     <<<dim3((width + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
                         L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
-                        d_moe_mid.as<float>(), d_exp_ids.as<int>(), w_filter,
+                        d_moe_mid.as<float>(), q8 ? d_moe_mid_q8.as<int8_t>() : nullptr,
+                        q8 ? d_moe_mid_ds.as<__half2>() : nullptr, d_exp_ids.as<int>(), w_filter,
                         d_hit_rows.as<int>(), L.slot_of(), d_moe_down_parts.as<float>(), ff_dim, width);
             });
         };
