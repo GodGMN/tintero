@@ -56,6 +56,27 @@ If no server is running, pass `--config` (and optionally `--model` and `--max-co
   --out tintero-doctor-env
 ```
 
+On AMD HIP builds, `--no-bench` also runs `tintero --wmma-probe` without loading model weights and records the result under `build.wmma_probe`.
+
+## RDNA 4 WMMA startup probe
+
+HIP builds of `tintero` and `tintero-glimmer` verify the Wave32 WMMA lane mapping on `gfx12*` GPUs before loading weights. The probe runs 6 single-1 basis products `A[r][k] * B[c][k]` on both `wmma_f32_16x16x16_f16_w32_gfx12` and `wmma_i32_16x16x16_iu8_w32_gfx12` and confirms each 1 lands at the expected `(lane, component)` slot. If a ROCm toolchain or target mismatch alters the layout, startup stops immediately with the expected and observed coordinates.
+
+Run the probe standalone without a model:
+
+```sh
+./build/tintero --wmma-probe
+./build/tintero-glimmer --wmma-probe
+```
+
+A passing RDNA 4 run prints a single structured line and exits 0:
+
+```text
+WMMA_PROBE status=pass backend=hip arch=gfx1201 f16=6/6 iu8=6/6 elapsed_ms=0.180
+```
+
+Non-RDNA 4 GPUs and CUDA builds report `status=skip` and exit 0. Set `TINTERO_SKIP_WMMA_PROBE=1` only if you need to bypass the automatic startup check during debugging; `--wmma-probe` always runs the check. When you pass `--log` to `tintero doctor`, the log parser also extracts the startup `RDNA 4 WMMA probe` line into `engine_diagnostics.wmma_probe`.
+
 ## Linux and Docker
 
 From a repository checkout or extracted Linux tarball:
