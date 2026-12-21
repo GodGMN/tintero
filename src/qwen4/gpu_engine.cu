@@ -10548,7 +10548,8 @@ __global__ void linear_sum_kernel(const float* __restrict__ parts, float* __rest
     y[i] = sum;
 }
 
-// Sum each token's routed experts in routing order, then the shared expert.
+// Sum each token's routed experts in routing order, then optionally add the shared expert.
+template <bool RoutedOnly = false>
 __global__ void moe_sum_slots_kernel(const float* __restrict__ slot_out, const int* __restrict__ bucket_pos,
                                      const float* __restrict__ exp_w, const float* __restrict__ sh_out,
                                      const float* __restrict__ sh_logit, float* __restrict__ out,
@@ -10569,10 +10570,14 @@ __global__ void moe_sum_slots_kernel(const float* __restrict__ slot_out, const i
             sum.z = fmaf(v.z, w, sum.z);
             sum.w = fmaf(v.w, w, sum.w);
         }
-        const float sw = d_sigmoid(sh_logit[m]);
-        const float4 sv = reinterpret_cast<const float4*>(sh_out)[idx];
-        reinterpret_cast<float4*>(out)[idx] = make_float4(
-            fmaf(sv.x, sw, sum.x), fmaf(sv.y, sw, sum.y), fmaf(sv.z, sw, sum.z), fmaf(sv.w, sw, sum.w));
+        if constexpr (RoutedOnly) {
+            reinterpret_cast<float4*>(out)[idx] = sum;
+        } else {
+            const float sw = d_sigmoid(sh_logit[m]);
+            const float4 sv = reinterpret_cast<const float4*>(sh_out)[idx];
+            reinterpret_cast<float4*>(out)[idx] = make_float4(
+                fmaf(sv.x, sw, sum.x), fmaf(sv.y, sw, sum.y), fmaf(sv.z, sw, sum.z), fmaf(sv.w, sw, sum.w));
+        }
         return;
     }
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -10583,7 +10588,8 @@ __global__ void moe_sum_slots_kernel(const float* __restrict__ slot_out, const i
         const int pair = m * k_used + slot;
         sum = fmaf(slot_out[size_t(bucket_pos[pair]) * width + column], exp_w[pair], sum);
     }
-    out[idx] = fmaf(sh_out[idx], d_sigmoid(sh_logit[m]), sum);
+    if constexpr (RoutedOnly) out[idx] = sum;
+    else out[idx] = fmaf(sh_out[idx], d_sigmoid(sh_logit[m]), sum);
 }
 
 // Deterministic expert-slice accumulator for window-wide MoE prefill (avoids atomicAdd and caps scratch).
@@ -13965,8 +13971,13 @@ struct GpuModel::Impl {
                 has_mtp || has_dflash || dense_lora_rank || expert_lora_rank)
                 throw std::invalid_argument("Qwen4 --gpus 2 requires a supported MoE on logical device 0 without drafts or LoRA");
             secondary = std::make_unique<ExpertDevice>();
-            secondary_budget = secondary->init(width, ff_dim, k_used, vram_headroom,
-                                               env_flag("TINTERO_QWEN4_GPU1_HOST"));
+            int tile_override = 0;
+            if (const char* v = std::getenv("TINTERO_QWEN4_GPU1_TILE"); v && *v) {
+                tile_override = std::atoi(v);
+                if (tile_override <= 0) throw std::invalid_argument("TINTERO_QWEN4_GPU1_TILE must be positive");
+            }
+            secondary_budget = secondary->init(width, ff_dim, k_used, n_experts, vram_headroom,
+                                               env_flag("TINTERO_QWEN4_GPU1_HOST"), tile_override);
             size_t cap = 0;
             if (parse_env_mib("TINTERO_QWEN4_GPU1_MIB", cap)) {
                 if (!cap) throw std::invalid_argument("TINTERO_QWEN4_GPU1_MIB must be positive");
@@ -18408,7 +18419,161 @@ struct GpuModel::Impl {
         };
 #ifndef STRATA_USE_HIP
         if (L.remote) {
+            const TensorView& gate = L.moe_fused ? L.gate_up_exps : L.gate_exps;
+            const TensorView& up = L.moe_fused ? L.gate_up_exps : L.up_exps;
+            const TensorView& down = L.down_exps;
+            const uint8_t* up_data = L.moe_fused ? (up.data + size_t(ff_dim) * up.row_bytes) : up.data;
+            bool remote_mma_ok = tensor_cores && !mixed_gate_up(L) &&
+                                 (width % kTileColumns == 0) && (ff_dim % kTileColumns == 0);
+            if (remote_mma_ok) {
+                dispatch_quant(gate.type, [&](auto tag) { remote_mma_ok &= mma_rows_supported<decltype(tag)::value>(); });
+                dispatch_quant(up.type, [&](auto tag) { remote_mma_ok &= mma_rows_supported<decltype(tag)::value>(); });
+                dispatch_quant(down.type, [&](auto tag) { remote_mma_ok &= mma_rows_supported<decltype(tag)::value>(); });
+            }
+            const int remote_cc_major = secondary->cc_major();
+            const bool remote_allow_i8 = (remote_cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
+                                         (width % 256 == 0) && (ff_dim % 256 == 0);
+            const bool q4k_pair_i8 = remote_allow_i8 && gate.type == QUANT_Q4_K && down.type == QUANT_Q4_K;
+            const bool iq_i8 = iq_i8_tiles_ported() || env_flag("TINTERO_QWEN4_IQ_I8");
+            const bool gate_i8 = remote_allow_i8 &&
+                (q4k_pair_i8 || (use_dense_q8(width) && (gate.type == QUANT_Q4_K || (iq_i8 && is_iq_mma_i8_type(gate.type)))));
+            const int mma_min_m = moe_mma_min_m(down.type);
+
             auto routed = [&](const ExpertDevice::Rows& rows, int n, cudaStream_t worker) {
+                if (remote_mma_ok && n >= mma_min_m) {
+                    const size_t pairs = size_t(n) * k_used;
+                    moe_bucket_tokens_kernel<<<1, 256, 0, worker>>>(
+                        rows.ids, rows.weights, n, k_used, n_experts,
+                        rows.exp_offsets, rows.bucket_tok, rows.bucket_w, rows.bucket_pos,
+                        rows.active_experts, rows.n_active);
+                    const bool short_iq3 = n < 32 && down.type == QUANT_IQ3_XXS;
+                    const bool down_i8 = remote_allow_i8 && !short_iq3 &&
+                        (q4k_pair_i8 || (use_dense_q8(ff_dim) &&
+                                         (down.type == QUANT_Q4_K || (iq_i8 && is_iq_mma_i8_type(down.type)))));
+                    const bool grouped_gate_i8 = gate_i8 && (n < moe_mma_gate_min_m(gate.type));
+                    const dim3 q8_block(256);
+                    const dim3 f16_block(kTileRows * 2);
+                    const int max_active = std::min(n_experts, n * k_used);
+                    const bool compact_active = (max_active < n_experts);
+                    const int grid_y = compact_active ? max_active : n_experts;
+                    const int* act_ptr = compact_active ? rows.active_experts : nullptr;
+                    const int* n_act_ptr = compact_active ? rows.n_active : nullptr;
+
+                    if (grouped_gate_i8 && rows.hidden_q8 && rows.hidden_ds) {
+                        const int h_blks = n * (width >> 5);
+                        quantize_to_q8_1_kernel<float><<<(h_blks + 3) / 4, dim3(32, 4), 0, worker>>>(
+                            rows.hidden, rows.hidden_q8, rows.hidden_ds, h_blks);
+                        if (gate.type == QUANT_Q4_K) {
+                            moe_grouped_gate_up_q4k_q8_kernel<4><<<dim3((ff_dim + 7) / 8, max_active), dim3(32, 8), 0, worker>>>(
+                                gate.data, gate.row_bytes, gate.expert_bytes,
+                                up_data, up.row_bytes, up.expert_bytes,
+                                rows.hidden_q8, rows.hidden_ds,
+                                rows.exp_offsets, rows.bucket_tok, rows.mid,
+                                width, ff_dim, nullptr, rows.active_experts, rows.n_active);
+                        } else {
+                            dispatch_quant(gate.type, [&](auto tag) {
+                                using Q = decltype(tag);
+                                if constexpr (is_iq_mma_i8_type(Q::value)) {
+                                    moe_grouped_gate_up_iq_q8_kernel<Q::value, 4><<<dim3((ff_dim + 7) / 8, max_active), dim3(32, 8), 0, worker>>>(
+                                        gate.data, gate.row_bytes, gate.expert_bytes,
+                                        up_data, up.row_bytes, up.expert_bytes,
+                                        rows.hidden_q8, rows.hidden_ds,
+                                        rows.exp_offsets, rows.bucket_tok, rows.mid,
+                                        width, ff_dim, nullptr, rows.active_experts, rows.n_active);
+                                }
+                            });
+                        }
+                    } else if (gate_i8 && rows.hidden_q8 && rows.hidden_ds) {
+                        const int h_blks = n * (width >> 5);
+                        quantize_to_q8_1_kernel<float><<<(h_blks + 3) / 4, dim3(32, 4), 0, worker>>>(
+                            rows.hidden, rows.hidden_q8, rows.hidden_ds, h_blks);
+                        if (gate.type == QUANT_Q4_K) {
+                            moe_tile_gate_up_q4k_q8_kernel<<<dim3((ff_dim + kQ8TileRows - 1) / kQ8TileRows, grid_y), q8_block, 0, worker>>>(
+                                gate.data, up_data, gate.row_bytes, gate.expert_bytes,
+                                rows.hidden_q8, rows.hidden_ds,
+                                rows.exp_offsets, rows.bucket_tok, rows.mid_half,
+                                width, ff_dim, nullptr, 0, 0, act_ptr, n_act_ptr);
+                        } else {
+                            dispatch_quant(gate.type, [&](auto tag) {
+                                using Q = decltype(tag);
+                                if constexpr (is_iq_mma_i8_type(Q::value)) {
+                                    moe_tile_gate_up_iq_q8_kernel<Q::value><<<dim3((ff_dim + kQ8IqGateRows - 1) / kQ8IqGateRows, 1, grid_y), q8_block, 0, worker>>>(
+                                        gate.data, up_data, gate.row_bytes, gate.expert_bytes, up.row_bytes, up.expert_bytes,
+                                        rows.hidden_q8, rows.hidden_ds,
+                                        rows.exp_offsets, rows.bucket_tok, rows.mid_half,
+                                        width, ff_dim, nullptr, 0, 0, act_ptr, n_act_ptr, 0);
+                                }
+                            });
+                        }
+                    } else {
+                        launch_float_to_half(rows.hidden, rows.hidden_half, size_t(n) * width, worker);
+                        dispatch_quant(gate.type, [&](auto tag) {
+                            using Q = decltype(tag);
+                            if constexpr (mma_rows_supported<Q::value>()) {
+                                moe_tile_gate_up_kernel<Q::value><<<dim3((ff_dim + kTileRows - 1) / kTileRows, grid_y), f16_block, 0, worker>>>(
+                                    gate.data, up_data, gate.row_bytes, gate.expert_bytes, rows.hidden_half,
+                                    rows.exp_offsets, rows.bucket_tok, rows.mid_half,
+                                    width, ff_dim, nullptr, 0, 0, act_ptr, n_act_ptr);
+                            }
+                        });
+                    }
+
+                    if (down_i8 && rows.mid_q8 && rows.mid_ds) {
+                        const int m_blks = static_cast<int>(pairs) * (ff_dim >> 5);
+                        if (grouped_gate_i8 && rows.hidden_q8 && rows.hidden_ds) {
+                            quantize_to_q8_1_kernel<float><<<(m_blks + 3) / 4, dim3(32, 4), 0, worker>>>(
+                                rows.mid, rows.mid_q8, rows.mid_ds, m_blks);
+                        } else {
+                            quantize_to_q8_1_kernel<__half><<<(m_blks + 3) / 4, dim3(32, 4), 0, worker>>>(
+                                rows.mid_half, rows.mid_q8, rows.mid_ds, m_blks);
+                        }
+                        if (down.type == QUANT_Q4_K) {
+                            if (n <= kQ8SmallTokens) {
+                                moe_tile_down_q4k_q8_small_kernel<<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, grid_y), q8_block, 0, worker>>>(
+                                    down.data, down.row_bytes, down.expert_bytes,
+                                    rows.mid_q8, rows.mid_ds,
+                                    rows.exp_offsets, rows.slot_out,
+                                    ff_dim, width, nullptr, 0, 0, act_ptr, n_act_ptr);
+                            } else {
+                                moe_tile_down_q4k_q8_kernel<<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, grid_y), q8_block, 0, worker>>>(
+                                    down.data, down.row_bytes, down.expert_bytes,
+                                    rows.mid_q8, rows.mid_ds,
+                                    rows.exp_offsets, rows.slot_out,
+                                    ff_dim, width, nullptr, 0, 0, act_ptr, n_act_ptr);
+                            }
+                        } else {
+                            dispatch_quant(down.type, [&](auto tag) {
+                                using Q = decltype(tag);
+                                if constexpr (is_iq_mma_i8_type(Q::value)) {
+                                    moe_tile_down_iq_q8_kernel<Q::value, false><<<dim3((width + kQ8DownRows - 1) / kQ8DownRows, 1, grid_y), q8_block, 0, worker>>>(
+                                        down.data, down.row_bytes, down.expert_bytes,
+                                        rows.mid_q8, rows.mid_ds,
+                                        rows.exp_offsets, rows.slot_out,
+                                        ff_dim, width, nullptr, 0, 0, act_ptr, n_act_ptr, 0, nullptr);
+                                }
+                            });
+                        }
+                    } else {
+                        if (grouped_gate_i8 && rows.hidden_q8 && rows.hidden_ds) {
+                            launch_float_to_half(rows.mid, rows.mid_half, pairs * ff_dim, worker);
+                        }
+                        dispatch_quant(down.type, [&](auto tag) {
+                            using Q = decltype(tag);
+                            if constexpr (mma_rows_supported<Q::value>()) {
+                                moe_tile_down_kernel<Q::value><<<dim3((width + kTileRows - 1) / kTileRows, grid_y), f16_block, 0, worker>>>(
+                                    down.data, down.row_bytes, down.expert_bytes, rows.mid_half,
+                                    rows.exp_offsets, rows.slot_out,
+                                    ff_dim, width, nullptr, 0, 0, act_ptr, n_act_ptr);
+                            }
+                        });
+                    }
+
+                    const int total = ((width & 3) == 0) ? (n * (width >> 2)) : (n * width);
+                    moe_sum_slots_kernel<true><<<(total + 255) / 256, 256, 0, worker>>>(
+                        rows.slot_out, rows.bucket_pos, rows.weights, nullptr, nullptr, rows.output, width, k_used, n);
+                    return;
+                }
+
                 const int slots = n * k_used;
                 auto gate_up = [&](const TensorView& t, int offset) {
                     const size_t blocks = ((size_t(t.rows) + 3) / 4) * slots;
@@ -18425,7 +18590,6 @@ struct GpuModel::Impl {
                 }
                 const size_t values = size_t(slots) * ff_dim;
                 lora_moe_swiglu_kernel<<<(values + 255) / 256, 256, 0, worker>>>(rows.gate_up, rows.mid, ff_dim, values);
-                const auto& down = L.down_exps;
                 dispatch_quant(down.type, [&](auto tag) {
                     moe_down_reduce_kernel<decltype(tag)::value, false, true>
                         <<<dim3((width + 3) / 4, n), dim3(32, 4), 0, worker>>>(

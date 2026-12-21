@@ -8,6 +8,14 @@
 
 namespace qwen4 {
 
+inline constexpr int kDefaultRemoteTile = 512;
+inline constexpr int kMaxRemoteTile = 1024;
+
+inline int clamp_remote_tile(int requested) {
+    if (requested <= 0) return kDefaultRemoteTile;
+    return std::min(requested, kMaxRemoteTile);
+}
+
 // A remote layer costs one round trip per step regardless of the size of its experts.
 // Prefer large layers, then try smaller ones with the remaining space.
 inline std::vector<bool> place_remote_experts(std::span<const size_t> bytes, size_t budget) {

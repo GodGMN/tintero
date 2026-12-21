@@ -369,6 +369,9 @@ CUDA_VISIBLE_DEVICES=0,1 ./build/tintero --model "$QWEN_GGUF" --gpus 2 --ctx 204
   sizing. If a whole layer cannot fit, startup fails. On unequal cards try both orders.
 - `TINTERO_QWEN4_GPU1_HOST=1` forces transfers through pinned host memory. This is also the fallback
   when either direction lacks peer access. Otherwise the engine uses `cudaMemcpyPeerAsync`.
+- `TINTERO_QWEN4_GPU1_TILE` overrides the token tile size sent to GPU 1 per pipelined batch
+  (default `512`, capped at `1024`). Prefill chunks at or above the MMA threshold run grouped
+  tensor-core MoE kernels on GPU 1 with double-buffered transfer/compute overlap.
 - Use a single text sequence without a draft model, LoRA, slot parking or CPU reference mode.
   The two-GPU path disables embedded MTP, CUDA graphs and persistent prefix storage.
   Qwen3.5 dense and HIP still require a single GPU.
