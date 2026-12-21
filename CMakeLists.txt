@@ -110,6 +110,7 @@ if(TINTERO_ENABLE_HIP)
     tests/qwen4_mma_wmma_parity_test.cu tests/qwen4_dense_wmma_parity_test.cu
     tests/qwen4_router_fp32_test.cu tests/qwen4_prefill_fp16_test.cu tests/qwen4_mixer_test.cu
     tests/qwen4_ple_prefill_test.cu tests/qwen4_recurrent_test.cu tests/qwen4_moe_down_test.cu tests/qwen4_splitkv_test.cu
+    tests/qwen4_q6_head_test.cu
     tests/qwen4_hadamard_gpu_test.cu tests/qwen4_tq1_0_test.cu
     src/glimmer/main.cu tests/glimmer_kernels_test.cu
     PROPERTIES LANGUAGE HIP)
@@ -243,6 +244,8 @@ endif()
 if(STRATA_BUILD_TESTS)
   add_executable(nemochonk_cache_test tests/nemochonk_cache_test.cpp)
   add_test(NAME nemochonk_cache_test COMMAND nemochonk_cache_test)
+  add_executable(nemochonk_sparse_w2_test tests/nemochonk_sparse_w2_test.cpp)
+  add_test(NAME nemochonk_sparse_w2_test COMMAND nemochonk_sparse_w2_test)
   add_executable(nemochonk_mxfp4_test tests/nemochonk_mxfp4_test.cpp)
   target_link_libraries(nemochonk_mxfp4_test PRIVATE nemochonk_cpu_experts)
   add_test(NAME nemochonk_mxfp4_test COMMAND nemochonk_mxfp4_test)
@@ -424,7 +427,7 @@ if(STRATA_BUILD_TESTS)
     foreach(test qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test qwen4_iq_lowbit_test
                  qwen4_qsa_topk_test qwen4_mma_wmma_parity_test qwen4_dense_wmma_parity_test
                  qwen4_router_fp32_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_ple_prefill_test qwen4_recurrent_test
-                 qwen4_moe_down_test qwen4_splitkv_test qwen4_tq1_0_test)
+                 qwen4_moe_down_test qwen4_q6_head_test qwen4_splitkv_test qwen4_tq1_0_test)
       add_executable(${test} tests/${test}.cu)
       target_link_libraries(${test} PRIVATE ik2_kernels)
       add_test(NAME ${test} COMMAND ${test})

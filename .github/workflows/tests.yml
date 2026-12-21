@@ -57,6 +57,12 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -Isrc tests/head_bitplane_test.cpp -o build-check/head_bitplane_test
           build-check/head_bitplane_test
+      - name: NemoChonk sparse W2 repacking and parity tests
+        run: |
+          c++ -std=c++20 -O2 tests/nemochonk_cache_test.cpp -o build-check/nemochonk_cache_test
+          build-check/nemochonk_cache_test
+          c++ -std=c++20 -O2 tests/nemochonk_sparse_w2_test.cpp -o build-check/nemochonk_sparse_w2_test
+          build-check/nemochonk_sparse_w2_test
       - name: Memory pre-check planner and GGUF page release
         run: |
           c++ -std=c++20 -pthread -Isrc/ik2 tests/ik2_memory_plan_test.cpp -o build-check/ik2_memory_plan_test
@@ -144,9 +150,11 @@ jobs:
             ik2_served_policy_test ik2_host_store_test ik2_memory_plan_test ik2_coda_transcode_test ik2_loop_q8_test ik2_sampler_test \
             ik2_spec_policy_test spec_pace_test \
             head_bitplane_test qwen4_lora_test qwen4_ple_file_rows_test qwen4_cpu_experts_test \
-            qwen4_doorbell_guard_test nemochonk_cache_test nemochonk_mxfp4_test nemochonk_doorbell_test nemochonk_cuda_test
+            qwen4_doorbell_guard_test nemochonk_cache_test nemochonk_sparse_w2_test \
+            nemochonk_mxfp4_test nemochonk_doorbell_test nemochonk_cuda_test
           build-cuda/qwen4_doorbell_guard_test
           build-cuda/nemochonk_cache_test
+          build-cuda/nemochonk_sparse_w2_test
           build-cuda/nemochonk_mxfp4_test
           build-cuda/nemochonk_doorbell_test
           build-cuda/ik2_sampler_test
@@ -189,6 +197,8 @@ jobs:
           ik2_memory_plan_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc tests\head_bitplane_test.cpp /Fe:head_bitplane_test.exe || exit /b 1
           head_bitplane_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\nemochonk_sparse_w2_test.cpp /Fe:nemochonk_sparse_w2_test.exe || exit /b 1
+          nemochonk_sparse_w2_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_coda_transcode_test.cpp /Fe:ik2_coda_transcode_test.exe || exit /b 1
           ik2_coda_transcode_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_loop_q8_test.cpp /Fe:ik2_loop_q8_test.exe || exit /b 1

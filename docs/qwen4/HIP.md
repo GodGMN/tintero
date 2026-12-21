@@ -1,5 +1,8 @@
 # Native Qwen4 on AMD (HIP)
 
+See [selective KV on gfx1201](SELECTIVE_KV.md) for the experimental Q8 history, FP16 window and checkpoint tests.
+See [four simultaneous coding requests](FOUR_SESSIONS.md) for the experimental Q8 MTP verification path and its 256K benchmark.
+
 The native Qwen4 engine builds for RDNA 2 (`gfx1030`–`gfx1036`), RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`, `gfx1151`), and RDNA 4 (`gfx1200`, `gfx1201`) from the same sources as the CUDA engine, through the HIP shim in `include/strata/hip_compat`. Support is experimental. The mixed-quant port was built with ROCm 7.2 and run on an RX 7900 XT (`gfx1100`). Other AMD targets were not covered by this run.
 
 On the R9700, eligible resident Qwen4-35B-A3B IQ3_XXS runs with FP16 KV

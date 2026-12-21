@@ -69,7 +69,7 @@ struct Workspace {
     uint8_t* embeddings;
     float *x, *routed, *compressed, *q, *k, *v, *mixed, *out, *gate, *alpha, *beta, *ff, *extra;
     float *scores, *up, *down, *cpu_down, *weights, *logits;
-    int *ids, *indices, *cpu_slots, *row_map;
+    int *ids, *indices, *cpu_slots, *sparse_slots, *row_map;
     const uint8_t** pointers;
     mxfp4::GroupedTile *up_tiles, *down_tiles;
     MoeLayerPlan* plan;
@@ -93,6 +93,7 @@ struct Workspace {
         ids = a.take<int>(batch*selected);
         indices = a.take<int>(batch*index_limit);
         cpu_slots = a.take<int>(batch*selected);
+        sparse_slots = a.take<int>(batch*selected);
         row_map = a.take<int>(layers*experts);
         pointers = a.take<const uint8_t*>(batch*selected*2);
         up_tiles = a.take<mxfp4::GroupedTile>(batch*selected);
@@ -133,6 +134,8 @@ struct HybridHost {
     int cpu_threads = 0;
     std::vector<int> routed_layers;
     std::vector<int> row_map_host;
+    std::vector<int> sparse_slots_host;
+    std::vector<const uint8_t*> sparse_ptrs_host;
     std::vector<mxfp4::GroupedTile> up_tiles_host, down_tiles_host;
     std::vector<cpu::ExpertJob> prefill_jobs_host;
 
@@ -140,6 +143,8 @@ struct HybridHost {
         row_map_host.assign(layers * experts, -1);
         up_tiles_host.reserve(size_t(batch) * selected);
         down_tiles_host.reserve(size_t(batch) * selected);
+        sparse_slots_host.reserve(size_t(batch) * selected);
+        sparse_ptrs_host.reserve(size_t(batch) * selected);
         prefill_jobs_host.reserve(experts);
         if (want_doorbell) {
             check(cudaHostAlloc(&db_host, sizeof(HostDoorbell), cudaHostAllocMapped));
@@ -198,7 +203,7 @@ struct Engine::Impl {
     strata::GgufFile file;
     Model model;
     int context, batch, pos = 0, saved = -1;
-    Device dense, workspace, rec, checkpoint, kv, slots, scratch;
+    Device dense, workspace, rec, checkpoint, kv, slots, scratch, repack_stage;
     Device verify_rec, verify_gdp, verify_logits;
     bool verify_ready = false;
     int verify_pos0 = -1, verify_len = 0;
@@ -222,6 +227,9 @@ struct Engine::Impl {
         rows.resize(batch*selected);
         pointers.resize(rows.size()*2);
         copy.init(batch*selected);
+        size_t max_down_raw = 0;
+        for (const auto& b : model.block)
+            if (b.down_col_stride) max_down_raw = std::max(max_down_raw, b.down_exps.stride);
         const size_t kv_bytes = size_t(ctx)*8*640*sizeof(half);
         const size_t work_bytes = w.layout(nullptr, batch, ctx);
         // The output projection is read once per sampled token, never for intermediate prompt rows.
@@ -241,9 +249,9 @@ struct Engine::Impl {
             if (layout.off < requested) layout.take<uint8_t>(weight.bytes());
         });
         const size_t host_bytes = layout.off, dense_bytes = model.fixed_bytes - host_bytes;
-        const size_t required = dense_bytes + 2*recurrent_bytes + kv_bytes + work_bytes;
+        const size_t required = dense_bytes + 2*recurrent_bytes + kv_bytes + work_bytes + max_down_raw;
         if (required > limits.vram) throw std::runtime_error("NemoChonk fixed weights and state exceed --vram-gb");
-        host_rows = int(std::min<size_t>(experts, limits.ram / model.expert_set_bytes));
+        host_rows = int(std::min<size_t>(experts, limits.ram / model.host_expert_set_bytes));
         dense.allocate(dense_bytes);
         Arena a{dense.as<uint8_t>()};
         Arena cpu{nullptr}, mapped_gpu{nullptr};
@@ -272,6 +280,7 @@ struct Engine::Impl {
         checkpoint.allocate(recurrent_bytes);
         kv.allocate(kv_bytes);
         workspace.allocate(work_bytes);
+        repack_stage.allocate(max_down_raw);
         w.layout(workspace.as<uint8_t>(), batch, ctx);
 
         size_t max_pair = 0, free = 0, total = 0;
@@ -349,8 +358,9 @@ struct Engine::Impl {
         }
         std::fprintf(stderr,
                      "NemoChonk Nano: ctx=%d batch=%d experts/layer=%d cache=%.1f MiB scratch_rows=%d"
-                     " spec_verify=%s doorbell=%s prefill_split=%s pcie=%.1fGB/s cpu=%.1fGB/s\n",
+                     " sparse_w2=%s spec_verify=%s doorbell=%s prefill_split=%s pcie=%.1fGB/s cpu=%.1fGB/s\n",
                      ctx, batch, capacity, double(slot_bytes)/MiB, scratch_rows,
+                     model.sparse_w2 ? "on" : "off",
                      verify_ready ? "on" : "off",
                      hybrid.doorbell_enabled ? "on" : "off",
                      hybrid.prefill_split_enabled ? "on" : "off",
@@ -455,9 +465,10 @@ struct Engine::Impl {
         choose<<<n,experts>>>(w.scores, b.bias.f32(), model.route_scale, w.ids, w.weights);
         w.mv(b.compress, w.routed, w.compressed, n);
         if (use_doorbell) {
+            const size_t down_slot = b.down_col_stride ? b.down_col_stride : b.down_exps.stride;
             doorbell_plan_and_ring_kernel<<<1, 256>>>(
                 w.ids, w.row_map + static_cast<size_t>(l) * experts, s.slots,
-                b.up_exps.stride, b.down_exps.stride, w.compressed, w.plan,
+                b.up_exps.stride, down_slot, w.compressed, w.plan,
                 &hybrid.db_dev->layers[l], hybrid.round_seq);
             return;
         }
@@ -471,9 +482,10 @@ struct Engine::Impl {
 
     void stage(const Layer& b, State& s, std::span<const int> ids) {
         const int count = int(ids.size()), cap = s.cache.capacity();
-        const size_t up = b.up_exps.stride, down = b.down_exps.stride;
+        const size_t up = b.up_exps.stride, down_raw = b.down_exps.stride;
+        const size_t down_slot = b.down_col_stride ? b.down_col_stride : down_raw;
         auto address = [&](int row) {
-            return row < cap ? s.slots + row*(up+down) : scratch.as<uint8_t>() + (row-cap)*(up+down);
+            return row < cap ? s.slots + row*(up+down_slot) : scratch.as<uint8_t>() + (row-cap)*(up+down_slot);
         };
         std::array<int, experts> misses;
         int nmiss = 0;
@@ -481,10 +493,18 @@ struct Engine::Impl {
                         [&](int id, int row) {
             auto* p = address(row);
             check(cudaMemcpyAsync(p, b.up_exps.data + up*id, up, cudaMemcpyHostToDevice, copy.stream));
-            check(cudaMemcpyAsync(p + up, b.down_exps.data + down*id, down, cudaMemcpyHostToDevice, copy.stream));
+            if (b.down_col_stride) {
+                check(cudaMemcpyAsync(repack_stage.ptr, b.down_exps.data + down_raw*id, down_raw,
+                                      cudaMemcpyHostToDevice, copy.stream));
+                repack_w2_col_major_gpu(b.down_exps.type, repack_stage.as<uint8_t>(), p + up,
+                                        b.down_exps.rows, b.down_exps.cols, copy.stream);
+            } else {
+                check(cudaMemcpyAsync(p + up, b.down_exps.data + down_raw*id, down_raw,
+                                      cudaMemcpyHostToDevice, copy.stream));
+            }
             misses[nmiss++] = id;
             ++stats.uploads;
-            stats.bytes += up + down;
+            stats.bytes += up + down_raw;
         });
         if (nmiss) {
             hybrid.row_map_dirty = true;
@@ -496,7 +516,7 @@ struct Engine::Impl {
                     const int id = misses[i];
                     auto discard = [&](int old) {
                         file.release_pages(b.up_exps.file_offset + old*up, up);
-                        file.release_pages(b.down_exps.file_offset + old*down, down);
+                        file.release_pages(b.down_exps.file_offset + old*down_raw, down_raw);
                     };
                     if (!host_rows) discard(id);
                     else s.host.touch(id, discard);
@@ -515,8 +535,13 @@ struct Engine::Impl {
         quantize<<<latent / 256, 256>>>(w.compressed, w.mv.q, w.mv.scales, latent);
         launch_project_hits<false>(b.up_exps, w.plan, w.mv.q, w.mv.scales, w.up);
         relu_squared_hits_kernel<<<dim3(hidden / 256, selected), 256>>>(w.up, w.plan);
-        quantize_hits_kernel<<<dim3(hidden / 256, selected), 256>>>(w.up, w.mv.q, w.mv.scales, w.plan);
-        launch_project_hits<true>(b.down_exps, w.plan, w.mv.q, w.mv.scales, w.down);
+        if (b.down_col_stride) {
+            sparse_w2_project(b.down_exps, w.up, w.down, selected,
+                              w.plan->hit_down_ptrs, &w.plan->n_hits, w.plan->hit_slots);
+        } else {
+            quantize_hits_kernel<<<dim3(hidden / 256, selected), 256>>>(w.up, w.mv.q, w.mv.scales, w.plan);
+            launch_project_hits<true>(b.down_exps, w.plan, w.mv.q, w.mv.scales, w.down);
+        }
         doorbell_wait_kernel<<<1, 32>>>(w.plan, &hybrid.db_dev->layers[l], hybrid.round_seq);
         doorbell_scatter_kernel<<<dim3((latent / 4 + 255) / 256, selected), 256>>>(
             w.plan, &hybrid.db_dev->layers[l], w.down);
@@ -528,8 +553,9 @@ struct Engine::Impl {
         const int count = n * selected;
         const int cap = s.cache.capacity();
         const size_t up = b.up_exps.stride, down = b.down_exps.stride;
+        const size_t down_slot = b.down_col_stride ? b.down_col_stride : down;
         auto address = [&](int row) {
-            return row < cap ? s.slots + row * (up + down) : scratch.as<uint8_t>() + (row - cap) * (up + down);
+            return row < cap ? s.slots + row * (up + down_slot) : scratch.as<uint8_t>() + (row - cap) * (up + down_slot);
         };
         check(cudaEventSynchronize(copy.routed));
 
@@ -551,7 +577,7 @@ struct Engine::Impl {
                 cold_misses.push_back({e, counts[e]});
             }
         }
-        const PrefillSplitDecision decision = plan_prefill_split(cold_misses, b.pair_size(), hybrid.split_cfg);
+        const PrefillSplitDecision decision = plan_prefill_split(cold_misses, b.host_pair_size(), hybrid.split_cfg);
         std::array<uint8_t, experts> on_cpu{};
         for (int e : decision.cpu_experts) on_cpu[e] = 1;
 
@@ -576,7 +602,15 @@ struct Engine::Impl {
                 s.cache.prepare(sub_ids, sub_rows, scratch_rows, [&](int id, int row) {
                     auto* p = address(row);
                     check(cudaMemcpyAsync(p, b.up_exps.data + up * id, up, cudaMemcpyHostToDevice, copy.stream));
-                    check(cudaMemcpyAsync(p + up, b.down_exps.data + down * id, down, cudaMemcpyHostToDevice, copy.stream));
+                    if (b.down_col_stride) {
+                        check(cudaMemcpyAsync(repack_stage.ptr, b.down_exps.data + down * id, down,
+                                              cudaMemcpyHostToDevice, copy.stream));
+                        repack_w2_col_major_gpu(b.down_exps.type, repack_stage.as<uint8_t>(), p + up,
+                                                b.down_exps.rows, b.down_exps.cols, copy.stream);
+                    } else {
+                        check(cudaMemcpyAsync(p + up, b.down_exps.data + down * id, down,
+                                              cudaMemcpyHostToDevice, copy.stream));
+                    }
                     pcie_misses[nmiss++] = id;
                     ++stats.uploads;
                     stats.bytes += up + down;
@@ -602,6 +636,8 @@ struct Engine::Impl {
                 // Group GPU slots by expert into tiles of up to 8 tokens sharing one weight matrix.
                 hybrid.up_tiles_host.clear();
                 hybrid.down_tiles_host.clear();
+                hybrid.sparse_ptrs_host.clear();
+                hybrid.sparse_slots_host.clear();
                 int compact = 0;
                 for (size_t k = 0; k < sub_ids.size(); ++k) {
                     const int e = sub_ids[k];
@@ -618,6 +654,10 @@ struct Engine::Impl {
                             ut.out_slot[ut.count] = cidx;
                             dt.in_idx[dt.count] = cidx;
                             dt.out_slot[dt.count] = slot;
+                            if (b.down_col_stride) {
+                                hybrid.sparse_ptrs_host.push_back(w_base + up);
+                                hybrid.sparse_slots_host.push_back(slot);
+                            }
                             ++ut.count;
                             ++dt.count;
                             slot = next_slot[slot];
@@ -628,12 +668,18 @@ struct Engine::Impl {
                 }
                 const int n_tiles = static_cast<int>(hybrid.up_tiles_host.size());
                 upload(w.up_tiles, hybrid.up_tiles_host.data(), static_cast<size_t>(n_tiles) * sizeof(mxfp4::GroupedTile));
-                upload(w.down_tiles, hybrid.down_tiles_host.data(), static_cast<size_t>(n_tiles) * sizeof(mxfp4::GroupedTile));
                 quantize<<<(n * latent) / 256, 256>>>(w.compressed, w.mv.q, w.mv.scales, n * latent);
                 launch_project_grouped(b.up_exps, w.up_tiles, n_tiles, w.mv.q, w.mv.scales, w.up);
                 relu_squared<<<(compact * hidden) / 256, 256>>>(w.up);
-                quantize<<<(compact * hidden) / 256, 256>>>(w.up, w.mv.q, w.mv.scales, compact * hidden);
-                launch_project_grouped(b.down_exps, w.down_tiles, n_tiles, w.mv.q, w.mv.scales, w.down);
+                if (b.down_col_stride) {
+                    upload(w.pointers, hybrid.sparse_ptrs_host.data(), static_cast<size_t>(compact) * sizeof(const uint8_t*));
+                    upload(w.sparse_slots, hybrid.sparse_slots_host.data(), static_cast<size_t>(compact) * sizeof(int));
+                    sparse_w2_project(b.down_exps, w.up, w.down, compact, w.pointers, nullptr, w.sparse_slots);
+                } else {
+                    upload(w.down_tiles, hybrid.down_tiles_host.data(), static_cast<size_t>(n_tiles) * sizeof(mxfp4::GroupedTile));
+                    quantize<<<(compact * hidden) / 256, 256>>>(w.up, w.mv.q, w.mv.scales, compact * hidden);
+                    launch_project_grouped(b.down_exps, w.down_tiles, n_tiles, w.mv.q, w.mv.scales, w.down);
+                }
             }
         }
 
@@ -699,7 +745,10 @@ struct Engine::Impl {
             stage(b, s, ids.first(count));
             w.mv(b.up_exps, w.compressed + first*latent, w.up, count, w.pointers, selected);
             relu_squared<<<count*hidden/256,256>>>(w.up);
-            w.mv(b.down_exps, w.up, w.down + first*selected*latent, count, w.pointers+count);
+            if (b.down_col_stride)
+                sparse_w2_project(b.down_exps, w.up, w.down + first*selected*latent, count, w.pointers+count);
+            else
+                w.mv(b.down_exps, w.up, w.down + first*selected*latent, count, w.pointers+count);
             first += group;
             ids = ids.subspan(count);
         }

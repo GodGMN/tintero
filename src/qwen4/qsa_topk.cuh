@@ -207,6 +207,9 @@ __global__ void qsa_score_pools_chunk_kernel(const float* __restrict__ iq, const
 
 // Single-read M=2 QSA pool scorer + 12-bit (4096-bin) packed-16bit SMEM histograms (16 KB SMEM -> high occupancy).
 // Reads pooled_keys ONCE for both tokens; exact same fmaf order as qsa_score_pools_chunk_kernel (bit-exact).
+// Each score sums nonnegative ReLU outputs. Its ordered key has bit 31
+// set, so the 12-bit bins 0..2047 are empty. Pack only the high half in
+// shared memory, keeping the global histogram layout used by top-k.
 __global__ void qsa_score_pools_multi2_hist_kernel(const float* __restrict__ iq,
                                                    const __half* __restrict__ pooled_keys,
                                                    float* __restrict__ scores,
@@ -227,12 +230,12 @@ __global__ void qsa_score_pools_multi2_hist_kernel(const float* __restrict__ iq,
     const int warp_id = blockIdx.x * blockDim.y + threadIdx.y;
     const int total_warps = gridDim.x * blockDim.y;
 
-    __shared__ uint32_t s_hist[2][2048];
+    __shared__ uint32_t s_hist[2][1024];
     if (act0) {
-        for (int b = tid; b < 2048; b += nthreads) s_hist[0][b] = 0u;
+        for (int b = tid; b < 1024; b += nthreads) s_hist[0][b] = 0u;
     }
     if (act1) {
-        for (int b = tid; b < 2048; b += nthreads) s_hist[1][b] = 0u;
+        for (int b = tid; b < 1024; b += nthreads) s_hist[1][b] = 0u;
     }
     __syncthreads();
 
@@ -264,7 +267,7 @@ __global__ void qsa_score_pools_multi2_hist_kernel(const float* __restrict__ iq,
                 if (lane == 0) {
                     sc0[p] = tot0;
                     const uint32_t bin = qsa_detail::float_to_ordered_u32(tot0) >> 20;
-                    atomicAdd(&s_hist[0][bin >> 1], (bin & 1u) ? 0x10000u : 1u);
+                    atomicAdd(&s_hist[0][(bin >> 1) & 1023u], (bin & 1u) ? 0x10000u : 1u);
                 }
             }
             if (act1) {
@@ -276,7 +279,7 @@ __global__ void qsa_score_pools_multi2_hist_kernel(const float* __restrict__ iq,
                 if (lane == 0) {
                     sc1[p] = tot1;
                     const uint32_t bin = qsa_detail::float_to_ordered_u32(tot1) >> 20;
-                    atomicAdd(&s_hist[1][bin >> 1], (bin & 1u) ? 0x10000u : 1u);
+                    atomicAdd(&s_hist[1][(bin >> 1) & 1023u], (bin & 1u) ? 0x10000u : 1u);
                 }
             }
         }
@@ -295,7 +298,7 @@ __global__ void qsa_score_pools_multi2_hist_kernel(const float* __restrict__ iq,
                 if (lane == 0) {
                     sc0[p] = total;
                     const uint32_t bin = qsa_detail::float_to_ordered_u32(total) >> 20;
-                    atomicAdd(&s_hist[0][bin >> 1], (bin & 1u) ? 0x10000u : 1u);
+                    atomicAdd(&s_hist[0][(bin >> 1) & 1023u], (bin & 1u) ? 0x10000u : 1u);
                 }
             }
             if (act1) {
@@ -310,7 +313,7 @@ __global__ void qsa_score_pools_multi2_hist_kernel(const float* __restrict__ iq,
                 if (lane == 0) {
                     sc1[p] = total;
                     const uint32_t bin = qsa_detail::float_to_ordered_u32(total) >> 20;
-                    atomicAdd(&s_hist[1][bin >> 1], (bin & 1u) ? 0x10000u : 1u);
+                    atomicAdd(&s_hist[1][(bin >> 1) & 1023u], (bin & 1u) ? 0x10000u : 1u);
                 }
             }
         }
@@ -318,24 +321,24 @@ __global__ void qsa_score_pools_multi2_hist_kernel(const float* __restrict__ iq,
 
     __syncthreads();
     if (act0) {
-        for (int b = tid; b < 2048; b += nthreads) {
+        for (int b = tid; b < 1024; b += nthreads) {
             const uint32_t v = s_hist[0][b];
             if (v) {
                 const uint32_t lo = v & 0xffffu;
                 const uint32_t hi = v >> 16;
-                if (lo) atomicAdd(&d_hist[2 * b], lo);
-                if (hi) atomicAdd(&d_hist[2 * b + 1], hi);
+                if (lo) atomicAdd(&d_hist[2048 + 2 * b], lo);
+                if (hi) atomicAdd(&d_hist[2048 + 2 * b + 1], hi);
             }
         }
     }
     if (act1) {
-        for (int b = tid; b < 2048; b += nthreads) {
+        for (int b = tid; b < 1024; b += nthreads) {
             const uint32_t v = s_hist[1][b];
             if (v) {
                 const uint32_t lo = v & 0xffffu;
                 const uint32_t hi = v >> 16;
-                if (lo) atomicAdd(&d_hist[4096 + 2 * b], lo);
-                if (hi) atomicAdd(&d_hist[4096 + 2 * b + 1], hi);
+                if (lo) atomicAdd(&d_hist[4096 + 2048 + 2 * b], lo);
+                if (hi) atomicAdd(&d_hist[4096 + 2048 + 2 * b + 1], hi);
             }
         }
     }
@@ -344,7 +347,7 @@ __global__ void qsa_score_pools_multi2_hist_kernel(const float* __restrict__ iq,
 // Register-resident multi-query QSA pool scorer + 12-bit packed histogram for NQ in {3, 4}
 // with dim == 128, index_heads == 4. Reads pooled_keys ONCE across all NQ tokens (NQ-fold BW cut)
 // and uses 8-shuffle 4-head warp reduction.
-template <int NQ>
+template <int NQ, bool Direct = false>
 __global__ void qsa_score_pools_multi_reg_hist_kernel(const float* __restrict__ iq,
                                                       const __half* __restrict__ pooled_keys,
                                                       float* __restrict__ scores,
@@ -371,14 +374,16 @@ __global__ void qsa_score_pools_multi_reg_hist_kernel(const float* __restrict__ 
     const int warp_id = blockIdx.x * blockDim.y + threadIdx.y;
     const int total_warps = gridDim.x * blockDim.y;
 
-    __shared__ uint32_t s_hist[NQ][2048];
-    #pragma unroll
-    for (int m = 0; m < NQ; ++m) {
-        if (act[m]) {
-            for (int b = tid; b < 2048; b += nthreads) s_hist[m][b] = 0u;
+    __shared__ uint32_t s_hist[NQ][Direct ? 1 : 1024];
+    if constexpr (!Direct) {
+        #pragma unroll
+        for (int m = 0; m < NQ; ++m) {
+            if (act[m]) {
+                for (int b = tid; b < 1024; b += nthreads) s_hist[m][b] = 0u;
+            }
         }
+        __syncthreads();
     }
-    __syncthreads();
 
     float4 q0[NQ], q1[NQ], q2[NQ], q3[NQ];
     #pragma unroll
@@ -405,18 +410,23 @@ __global__ void qsa_score_pools_multi_reg_hist_kernel(const float* __restrict__ 
                 if (lane == 0) {
                     scores[size_t(m) * score_stride + p] = tot;
                     const uint32_t bin = qsa_detail::float_to_ordered_u32(tot) >> 20;
-                    atomicAdd(&s_hist[m][bin >> 1], (bin & 1u) ? 0x10000u : 1u);
+                    if constexpr (Direct) {
+                        atomicAdd(&d_hist[size_t(m) * 4096 + bin], 1u);
+                    } else {
+                        atomicAdd(&s_hist[m][(bin >> 1) & 1023u], (bin & 1u) ? 0x10000u : 1u);
+                    }
                 }
             }
         }
     }
 
+    if constexpr (Direct) return;
     __syncthreads();
     #pragma unroll
     for (int m = 0; m < NQ; ++m) {
         if (act[m]) {
-            uint32_t* dh = d_hist + size_t(m) * 4096;
-            for (int b = tid; b < 2048; b += nthreads) {
+            uint32_t* dh = d_hist + size_t(m) * 4096 + 2048;
+            for (int b = tid; b < 1024; b += nthreads) {
                 const uint32_t v = s_hist[m][b];
                 if (v) {
                     const uint32_t lo = v & 0xffffu;
