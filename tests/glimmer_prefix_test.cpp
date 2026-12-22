@@ -62,6 +62,18 @@ int main() try {
     // The local rings of a longer conversation no longer hold an early prefix.
     require(PromptKey{a, 5, 100}.match(b, chunk) == 0, "reused rows evicted from the local window");
 
+    // Slot choice: keep growing or edited prompts, not short shared starts.
+    const std::vector<int> start(256, 7);
+    auto grown = start, other = start;
+    grown.insert(grown.end(), 900, 1);
+    other.insert(other.end(), 900, 2);
+    auto edited = grown;
+    edited[1000] = 3;
+    const PromptKey resident{grown, 5, 0};
+    require(resident.gain(grown, chunk) == int(grown.size()), "exact repeat gain");
+    require(resident.gain(edited, chunk) == 2 * 896 - int(grown.size()), "edit gain");
+    require(resident.gain(other, chunk) == 0 && PromptKey{}.gain(other, chunk) == 0, "shared start gain");
+
     // Two pictures swap places.
     const std::vector<int> two = {1, patch, patch, 2, patch, patch, 3};
     file.write({{2, 1.f}, {2, 2.f}});

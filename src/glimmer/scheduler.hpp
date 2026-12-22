@@ -66,14 +66,14 @@ class Scheduler {
     void admit(long long rid, int limit, std::vector<int> prompt, ImageRows images) {
         auto key = images.key(prompt);
         Slot* best = nullptr;
-        int longest = -1;
+        int highest = -1;
         for (auto& slot : slots) {
             if (slot.state.rid == rid) throw std::runtime_error("duplicate request id");
             if (slot.state.rid) continue;
-            const int n = slot.saved.match(key, chunk);
-            if (n > longest || (n == longest && slot.idle < best->idle)) {
+            const int gain = slot.saved.gain(key, chunk);
+            if (gain > highest || (gain == highest && slot.idle < best->idle)) {
                 best = &slot;
-                longest = n;
+                highest = gain;
             }
         }
         if (!best) {

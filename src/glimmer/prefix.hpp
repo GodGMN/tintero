@@ -79,6 +79,14 @@ struct PromptKey {
         const int aligned = std::min(common, int(prompt.size()) - 1) / chunk * chunk;
         return earliest <= std::max(0, aligned + 1 - window) ? aligned : 0;
     }
+
+    // Tokens a slot saves by taking this prompt, less those it would discard.
+    // Zero leaves the choice to recency, so a short shared start does not
+    // replace a resident conversation while another slot is free.
+    int gain(const std::vector<int>& prompt, int chunk) const {
+        const int reused = match(prompt, chunk);
+        return std::max(0, 2 * reused - int(ids.size()));
+    }
 };
 
 } // namespace glimmer

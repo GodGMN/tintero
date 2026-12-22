@@ -287,8 +287,36 @@ void test_images() {
     engine.quit();
 }
 
+// Two short conversations share a system prompt. The second must take the
+// empty slot instead of replacing the first.
+void test_shared_start() {
+    const auto system = tokens(300, 5);
+    auto a = system, b = system;
+    const auto first = tokens(1500, 6), second = tokens(1500, 7);
+    a.insert(a.end(), first.begin(), first.end());
+    b.insert(b.end(), second.begin(), second.end());
+    Client engine(2);
+    engine.ask(1, a, 3);
+    engine.ask(2, b, 3);
+    for (int rid : {3, 4, 5, 6}) {
+        const auto& prompt = rid % 2 ? a : b;
+        const auto reply = engine.ask(rid, prompt, 3);
+        require(reply.tokens == expect(prompt, 3), "shared start changed the answer");
+        require(reply.reused == int(prompt.size()), "conversations with a shared start evicted each other");
+    }
+    // An edit near the end stays in its slot. A third conversation takes the
+    // least recently used slot, and the other one survives.
+    a[1700] += 1;
+    require(engine.ask(7, a, 3).reused == 1664, "an edited prompt left its slot");
+    engine.ask(8, b, 3);
+    engine.ask(9, tokens(400, 8), 3);
+    require(engine.ask(10, b, 3).reused == int(b.size()), "evicted the most recent conversation");
+    engine.quit();
+}
+
 int main() try {
     test_images();
+    test_shared_start();
     std::cout << "Glimmer slot scheduling passed\n";
     return 0;
 } catch (const std::exception& e) {
