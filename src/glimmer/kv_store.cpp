@@ -718,7 +718,7 @@ struct CheckpointStore::Impl {
                 auto [n, p] = list[next];
                 const auto& s = n->part[p];
                 if (skip(n, p) || s.ram || s.pending) continue;
-                ahead.emplace_back(next, std::async(std::launch::async, [this, key = n->key, p] { return read(key, p); }));
+                ahead.emplace_back(next, std::async(std::launch::async, [this, key = n->key, part = p] { return read(key, part); }));
             }
             auto [n, p] = list[i];
             if (skip(n, p)) continue;
