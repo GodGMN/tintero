@@ -13806,10 +13806,7 @@ struct GpuModel::Impl {
         has_mtp = enable_mtp && !has_dflash && w.has(mtp_prefix + "nextn.eh_proj.weight");
         const char* verify_setting = std::getenv("TINTERO_QWEN4_VERIFY_DECODE_MATH");
         verify_decode_math = strict_draft_verification(has_mtp, requested_slots, verify_setting);
-        if (has_mtp && requested_slots > kMaxFastMtpSlots && !strict_draft_verification(true, 1, verify_setting)) {
-            std::fprintf(stderr, "qwen4: experimental fast MTP verification is limited to %d requested slots; "
-                                 "using exact verification per slot\n", kMaxFastMtpSlots);
-        }
+        fast_verify_limited = has_mtp && verify_decode_math && !strict_draft_verification(true, 1, verify_setting);
         int mtp_snap_slots = 0;
         if (has_mtp) {
             ++n_attn;
@@ -14806,6 +14803,8 @@ struct GpuModel::Impl {
             init_ple_device_rows(elastic_kv_extra + prefix_bytes + vram_headroom, req_batch, live_lora_reserve != 0);
         layer_lora_gen.assign(layers.size(), 0);
         reset();
+        // With more slots, configure_slots() decides once it knows how many fit.
+        if (requested_slots <= 1) choose_verification(1);
     }
 
     void alloc_startup_scratch(int min_pool_size, int max_sel_pos) {
@@ -15913,6 +15912,39 @@ struct GpuModel::Impl {
         d_pos_dirty = true;
     }
 
+    // What this engine lacks for the grouped gfx1201 kernels, or null.
+    const char* grouped_verify_unsupported() const {
+#ifdef STRATA_USE_HIP
+        if (!gfx1201 || !tensor_cores) return "it needs gfx1201 with matrix cores";
+        if (!arch.moe || width != 2048 || streams != 4) return "it needs a Qwen4 MoE model with width 2048";
+        if (kv_mode != KvMode::Q8 || recent_kv) return "it needs plain Q8 KV";
+        if (dense_lora_rank || expert_lora_rank || per_tensor_moe()) return "it does not support LoRA or mixed expert types";
+        if (cache.total_rows || !output_w.on_gpu) return "it needs all experts and the output head in VRAM";
+        return nullptr;
+#else
+        return "it needs an AMD build on gfx1201";
+#endif
+    }
+
+    // Settle MTP verification once the number of active slots is known. Without the
+    // explicit grouped mode, the constructor's choice stands.
+    void choose_verification(int active_slots) {
+        if (env_flag("TINTERO_QWEN4_RDNA4_BATCH_VERIFY")) {
+            const char* blocker = grouped_verification_blocker(
+                has_mtp, active_slots, std::getenv("TINTERO_QWEN4_VERIFY_DECODE_MATH"), grouped_verify_unsupported());
+            grouped_verify = !blocker;
+            if (grouped_verify) {
+                verify_decode_math = false;
+                std::fprintf(stderr, "qwen4: grouped fast MTP verification on for %d slots\n", active_slots);
+                return;
+            }
+            std::fprintf(stderr, "qwen4: ignoring TINTERO_QWEN4_RDNA4_BATCH_VERIFY: %s\n", blocker);
+        }
+        if (fast_verify_limited)
+            std::fprintf(stderr, "qwen4: experimental fast MTP verification is limited to %d requested slots; "
+                                 "using exact verification per slot\n", kMaxFastMtpSlots);
+    }
+
     int configure_slots(int requested) {
         multi_session = true;
         if (requested <= 1) return 1;
@@ -16650,6 +16682,8 @@ struct GpuModel::Impl {
     // (each row bit-identical to its own M = 1 product), reading each weight once for all rows.
     const bool suffix_state_only = env_flag("TINTERO_QWEN4_SUFFIX_STATE_ONLY");
     bool verify_decode_math = false;
+    bool fast_verify_limited = false;  // fast MTP was requested with too many slots
+    bool grouped_verify = false;       // TINTERO_QWEN4_RDNA4_BATCH_VERIFY is in effect
     bool exact_rows = false;
 
     void run_mixer_read(const GpuMixer& mx, int M, bool sum_slots = false) {
@@ -25533,6 +25567,17 @@ struct GpuModel::Impl {
             verify_from_batch = true;
             total_M += m_r;
         }
+        const bool grouped_kernels = grouped_verify && !any_live_lora && !any_ablate && !layers_lora_mixed &&
+            S <= kMaxGroupedMtpSlots && total_M <= kMaxVerifyTokens &&
+            std::all_of(rows.begin(), rows.end(), [](const auto& r) {
+                return !r.lora_generation && r.candidates && r.count >= 2 && r.count <= 4;
+            });
+        if (split_fast_group(has_mtp, S, grouped_kernels)) {
+            for (const auto& row : rows) verify_one_slot(row);
+            if (env_flag("TINTERO_QWEN4_BATCH_TRACE"))
+                std::fprintf(stderr, "qwen4 verify: scheduled_width=%d mode=fast-per-slot\n", S);
+            return;
+        }
         const size_t hidden_stride = size_t(width) * sizeof(float);
         const size_t scatter_stride = size_t(streams) * sizeof(float);
         const size_t stride = size_t(streams) * hidden_stride;
@@ -25571,15 +25616,7 @@ struct GpuModel::Impl {
         }
 
 #ifdef STRATA_USE_HIP
-        static const bool batch_verify = env_flag("TINTERO_QWEN4_RDNA4_BATCH_VERIFY");
-        if (batch_verify && gfx1201 && has_mtp && !has_dflash && !any_live_lora && !any_ablate &&
-            !dense_lora_rank && !expert_lora_rank && arch.moe && kv_mode == KvMode::Q8 && !recent_kv &&
-            S <= 4 && tensor_cores && !verify_decode_math &&
-            !layers_lora_mixed && !cache.total_rows && !per_tensor_moe() && output_w.on_gpu &&
-            width == 2048 && streams == 4 && total_M <= kMaxVerifyTokens &&
-            std::all_of(rows.begin(), rows.end(), [](const auto& r) {
-                return !r.lora_generation && r.candidates && r.count >= 2 && r.count <= 4;
-            })) {
+        if (grouped_kernels) {
             batch_positions.alloc(size_t(S) * sizeof(int));
             verify_rdna4(rows, row_offs.data(), positions.data(), total_M);
             if (env_flag("TINTERO_QWEN4_BATCH_TRACE"))
@@ -27469,7 +27506,11 @@ GpuModel::GpuModel(Weights& weights, int max_context, bool enable_mtp, int gpus,
     : impl_(std::make_unique<Impl>(weights, max_context, enable_mtp, gpus, requested_slots)) {}
 bool GpuModel::strict_draft_verify() const { return impl_->verify_decode_math; }
 int GpuModel::mtp_verify_snapshots() const { return impl_->has_mtp ? impl_->verify_snap_slots : 0; }
-int GpuModel::configure_slots(int requested) { return impl_->configure_slots(requested); }
+int GpuModel::configure_slots(int requested) {
+    const int active = impl_->configure_slots(requested);
+    if (requested > 1) impl_->choose_verification(active);
+    return active;
+}
 void GpuModel::select_slot(int slot) { impl_->select_slot(slot); }
 void GpuModel::decode_batch(const std::vector<DecodeRow>& rows) { impl_->decode_batch(rows); }
 void GpuModel::verify_batch(const std::vector<VerifyRow>& rows) { impl_->verify_batch(rows); }
