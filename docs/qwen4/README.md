@@ -640,6 +640,8 @@ env -u TINTERO_QWEN4_VERIFY_DECODE_MATH \
     --expect-mtp-verify exact --logs /tmp/qwen4-mtp-exact
 ```
 
+Add `--compare-drafts` to also require each client to offer and accept as many drafts as the same request run alone. A lost MTP residual lowers acceptance without changing exact tokens.
+
 Repeat at width four with `TINTERO_QWEN4_VERIFY_DECODE_MATH=0` instead of unsetting it to check the guard; still require `--expect-mtp-verify exact`. The prefill chunk selection is unchanged: do not force 2,048 in the 1,024-token L4 reproduction because long-prompt logits and tokens can change when the chunk size changes.
 
 To test two long prefixes, keep the Q8_0 and window settings above and add `--long-lines 4650 --park-mib 6144`. Add `--long-width 1` to exercise host parking even if the device can admit two active contexts. Adjust `--long-lines` if the tokenizer puts either history outside the benchmark's 110K–131K range. Native runs save the engine's actual batch-width and parking traces. VRAM is sampled across the selected NVIDIA device. Keep other GPU processes idle for comparable memory readings.

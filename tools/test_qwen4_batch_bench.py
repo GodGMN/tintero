@@ -34,6 +34,14 @@ class VerifyCoverageTest(unittest.TestCase):
             bench.parity(dict(serial, finish='stop'), serial)
         bench.parity(serial, serial)
 
+    def test_reports_changed_draft_counts(self):
+        alone = {'accepted': 121, 'offered': 199}
+        bench.draft_parity(dict(alone), alone)
+        with self.assertRaisesRegex(RuntimeError, r'client 2.*90/199 vs 121/199'):
+            bench.draft_parity(dict(alone, accepted=90), alone, 'client 2')
+        with self.assertRaisesRegex(RuntimeError, 'drafts differ'):
+            bench.draft_parity(dict(alone, offered=210), alone)
+
 
 if __name__ == '__main__':
     unittest.main()
