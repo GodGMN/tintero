@@ -185,6 +185,16 @@ void edits_and_stop() {
     CHECK(cache.source() == PrefixCache::Source::Live);
     CHECK(request(d, cache, follow(8), 5, 64).reused == other.size() + 99);
     CHECK(cache.source() == PrefixCache::Source::Mark);
+    // Long versions of that turn. Each displaces the previous one, but not the state before them.
+    for (int seed = 9; seed < 12; ++seed)
+        CHECK(request(d, cache, join({other, answer, {turn}, text(900, seed)}), 5, 64).reused == other.size() + 99);
+    // The end of the system prompt is not on a block of the tree. It outlives an edit too.
+    Device e(8192, state_bytes);
+    PrefixCache small({MiB, true, 1024}, 64);
+    const auto head = text(400, 20);
+    const auto chat = [&](int seed) { return join({head, {turn}, text(900, seed)}); };
+    request(e, small, chat(21), 5, 64);
+    for (int seed = 22; seed < 25; ++seed) CHECK(request(e, small, chat(seed), 5, 64).reused == 384);
     // STOP while reading keeps what was read.
     const auto longer = join({system, {turn}, text(3000, 6)});
     request(d, cache, longer, 5, 64, 1920);

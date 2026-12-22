@@ -48,7 +48,7 @@ When the budget fills up, the engine evicts the state that saves the fewest toke
 
 Each request logs `NemoChonk prefix: source=... reused=...`. The source is `none`, `live`, `prompt`, `mark`, `ram` or `disk`. A follow-up can only use `live` if it repeats the answer token for token. Reasoning that the client or the template leaves out ends the match at the previous prompt.
 
-Host tests check the policy with a simulated device. The figures below come from the HIP port of the same cache, which has no suffix drafts. CUDA has not been tested yet.
+Host tests check the policy with a simulated device. The figures below come from the HIP port of the same cache, which has no suffix drafts. With drafts on, 35 shorter requests on this engine built for the same card were also bit-identical to a full read. CUDA has not been tested yet.
 
 Measured on 2026-12-22 on an R9700 with DMix-Q2_K, 32,768 context, 512-token chunks and the default 512 MiB. Median time to first token in ms, over two processes for this cache and one for the previous engine:
 

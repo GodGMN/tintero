@@ -141,9 +141,11 @@ public:
     }
 
     // Keep a conversation up to its deepest stop that fits. `stops` ascend. read(from, to, dst)
-    // copies rows from the device, and happens only for blocks the tree lacks.
+    // copies rows from the device, and happens only for blocks the tree lacks. `outside` bytes of
+    // the budget are in use elsewhere.
     template<class Read>
-    size_t insert(std::span<const int> tokens, std::vector<Stop> stops, size_t row_bytes, Read&& read) {
+    size_t insert(std::span<const int> tokens, std::vector<Stop> stops, size_t row_bytes, size_t outside,
+                  Read&& read) {
         for (; !stops.empty(); stops.pop_back()) {
             const Stop& last = stops.back();
             if (!last.position || last.position > tokens.size()) throw std::logic_error("invalid prefix stop");
@@ -157,9 +159,9 @@ public:
             const size_t missing = path.size() - at->end();
             const size_t incoming = missing * (row_bytes + sizeof(int)) + (at->end() == path.size() && at->snapshot
                                     ? 0 : last.snapshot->bytes());
-            if (kept + incoming > budget_) continue;
+            if (outside > budget_ || kept + incoming > budget_ - outside) continue;
             Pin pin(at);
-            if (!make_room(incoming, 0)) continue;
+            if (!make_room(incoming, outside)) continue;
             Node* end = missing ? append(*at, path, row_bytes, read, last) : at;
             if (!missing) attach(*at, last);
             stops.pop_back();
@@ -170,7 +172,7 @@ public:
                 while (node->parent && node->from >= it->position) node = node->parent;
                 if (node->end() != it->position || node->snapshot) continue;
                 const size_t bytes = it->snapshot->bytes();
-                if (make_room(bytes, 0, value(it->uses, gain(*node), bytes) + age_)) attach(*node, *it);
+                if (make_room(bytes, outside, value(it->uses, gain(*node), bytes) + age_)) attach(*node, *it);
             }
             return path.size();
         }
@@ -356,7 +358,8 @@ public:
         if (shared < live_.size()) branch = std::max(branch, shared);
 
         PrefixTree::Pin pin(match.node);
-        if (options_.budget && saved_ > shared && saved_ - shared >= std::max(grid_, saved_ / 8)) park(device);
+        if (options_.budget && saved_ > shared && saved_ - shared >= std::max(grid_, saved_ / 8))
+            park(device, std::min(shared, reuse));
 
         // Nothing on the device counts until the copies below have succeeded.
         const size_t saved = saved_ <= std::min(shared, reuse) ? saved_ : 0;
@@ -525,9 +528,10 @@ private:
         }
     }
 
-    // Copy the conversation on the device to the store before another one overwrites it.
+    // Copy the conversation on the device to the store before another one overwrites it. The next
+    // prompt starts with the same `common` tokens.
     template<class Device>
-    void park(Device& device) {
+    void park(Device& device, size_t common) {
         try {
             auto capture = [&](bool checkpoint) {
                 auto s = std::make_shared<Snapshot>();
@@ -536,14 +540,19 @@ private:
                 if (checkpoint) s->logits = logits_;
                 return s;
             };
-            auto stops = std::move(marks_);
-            marks_.clear();
+            // The tree holds states at the end of a block only. The others stay as marks while
+            // their rows stay on the device.
+            std::vector<Stop> stops, kept;
+            for (auto& m : marks_) {
+                if (m.position <= common && m.position % tree_.block()) kept.push_back(std::move(m));
+                else if (m.position < saved_) stops.push_back(std::move(m));
+            }
+            marks_ = std::move(kept);
             count_marks();
-            std::erase_if(stops, [&](const Stop& s) { return s.position >= saved_; });
             stops.push_back({saved_, capture(true), 1});
             // The end of a long answer, for the turn that follows it.
             if (options_.turns && live_.size() >= saved_ + grid_) stops.push_back({live_.size(), capture(false), 1});
-            tree_.insert(live_, std::move(stops), device.row_bytes(),
+            tree_.insert(live_, std::move(stops), device.row_bytes(), mark_bytes_,
                          [&](size_t from, size_t to, uint8_t* dst) { device.read_rows(from, to, dst); });
         } catch (const std::bad_alloc&) {
             std::fprintf(stderr, "NemoChonk prefix: not enough host memory to keep %zu tokens\n", saved_);
