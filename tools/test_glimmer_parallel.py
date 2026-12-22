@@ -86,11 +86,46 @@ class GlimmerParallel(unittest.TestCase):
                     for field in ("drafts_offered", "drafts_accepted"):
                         self.assertEqual(stats[field], control[field])
 
+    def prompt_mib(self):
+        """RAM for one checkpoint at self.prefix, rounded up."""
+        blocks = self.prefix // 128
+        local = 16 * (7.375 if os.getenv("GLIMMER_TEST_DRAFT") else 4.875)
+        if self.q8:
+            return int(local + 32 * 1.625 + (blocks - 32) * 0.915) + 1
+        return int(local + blocks * 1.625) + 1
+
+    def test_edits_and_shared_starts(self):
+        def text(seed, count):
+            return [1000 + (seed * 7919 + i * i * 31) % 90000 for i in range(count)]
+
+        base = text(1, 6145)
+        edited = base[:5000] + text(2, 1145)
+        fork = base[:3200] + text(3, 1000)
+        again = base[:3200] + text(4, 1300)
+        self.env.update(TINTERO_GLIMMER_PARALLEL="1", TINTERO_GLIMMER_CHECKPOINT_STEP="2048")
+        fifo = FairLock()
+        cold = []
+        with resident(self.exe, self.cmd, self.env) as engine:
+            for ids in (base, edited, fork, again):
+                generate(engine, fifo, [7], 1)  # evict the resident prompt
+                tokens, stats = generate(engine, fifo, ids, 32)
+                self.assertEqual(stats["reused"], 0)
+                cold.append(tokens)
+        self.env["TINTERO_GLIMMER_ARCHIVE_MIB"] = "2048"
+        with resident(self.exe, self.cmd, self.env) as engine:
+            # `again` finds the checkpoint that `fork` left where it departed from `base`.
+            for ids, expected, reused in zip((base, edited, fork, again, base), (*cold, cold[0]),
+                                             (0, 4096, 2048, 3200, 6144)):
+                tokens, stats = generate(engine, fifo, ids, 32)
+                self.assertEqual((stats["reused"], tokens), (reused, expected))
+                self.assertEqual(stats["cache_tier"], "ram" if reused else "none")
+
     @unittest.skipIf(os.name == "nt", "parallel mode needs POSIX pipes")
     def test_fall_back_through_all_three_tiers(self):
-        # Two resident slots and room for two displaced snapshots in RAM.
+        # Two resident slots. RAM also holds their prompts, so make room for three.
         with tempfile.TemporaryDirectory() as directory:
-            self.env.update(TINTERO_GLIMMER_ARCHIVE_MIB="400" if self.q8 else "350", TINTERO_PREFIX_PERSIST_DIR=directory,
+            self.env.update(TINTERO_GLIMMER_ARCHIVE_MIB=str(3 * self.prompt_mib() + 10),
+                            TINTERO_PREFIX_PERSIST_DIR=directory,
                             TINTERO_PREFIX_PERSIST_MIB="1536", TINTERO_PREFIX_PERSIST_STEP="1024")
             with resident(self.exe, self.cmd, self.env) as engine:
                 fifo = FairLock(2)
@@ -104,7 +139,7 @@ class GlimmerParallel(unittest.TestCase):
                 self.assertEqual(request(10, "gpu", self.prefix + 1), reference)
                 request(20, "none", 0)
                 request(30, "none", 0)
-                self.assertEqual(request(10, "ram", self.prefix + 1), reference)
+                self.assertEqual(request(10, "ram", self.prefix), reference)
                 for token in (40, 50, 60, 70):
                     request(token, "none", 0)
                 self.assertEqual(request(10, "disk", self.prefix), reference)
@@ -161,16 +196,16 @@ class GlimmerParallel(unittest.TestCase):
             with resident(self.exe, self.cmd, self.env) as engine:
                 reference, stats = generate(engine, fifo, ids, 32)
                 self.assertEqual(stats["reused"], 0)
-            path, = Path(directory).glob("*.bin")
-            first_size = path.stat().st_size
+            def size():
+                return sum(path.stat().st_size for path in Path(directory).iterdir())
+            first_size = size()
             with resident(self.exe, self.cmd, self.env) as engine:
                 restored, stats = generate(engine, fifo, ids, 32)
                 self.assertEqual(stats["reused"], self.prefix)
                 self.assertEqual(stats["cache_tier"], "disk")
                 self.assertEqual(reference, restored)
                 expected, _ = generate(engine, fifo, extended, 32)
-            self.assertEqual(list(Path(directory).glob("*.bin")), [path])
-            self.assertTrue(first_size < path.stat().st_size < 2 * first_size)
+            self.assertTrue(first_size < size() < 2 * first_size)
             self.env["TINTERO_GLIMMER_MAX_PREFILL"] = "1"
             with resident(self.exe, self.cmd, self.env) as engine:
                 actual, stats = generate(engine, fifo, extended, 32)

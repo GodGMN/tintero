@@ -96,11 +96,27 @@ On the R9700 with DFlash width 15, global and local WMMA enabled and HIP graphs 
 
 On an L4 (sm_89, 23034 MiB, driver 580.82.07, CUDA 13.0) with DFlash width 15, `--length 4231 --tokens 96` measured 11984.90 ms to the first token cold and 3.66 / 3.57 ms on two exact repeats. Both repeats, the append, edit, truncate and unrelated cases matched their cold controls token for token. Appending 47 tokens reused 4224 IDs and took 196.83 ms.
 
-### Alternating conversations
+### Checkpoints in RAM and on disk
 
-Set `TINTERO_GLIMMER_ARCHIVE_MIB` to a host RAM budget in MiB to keep inactive prompts between requests. The default is zero. This requires resident reuse. The server selects the longest usable token prefix and evicts the least recently used snapshots first. A growing prompt continues on the GPU. Switching conversations copies the outgoing checkpoint to RAM and restores a matching one when available. The copies are synchronous and included in prompt time. This shares the same cache and timing exposure across clients as resident reuse. Enable it only for trusted clients.
+The resident checkpoint covers one prompt per GPU slot. Set `TINTERO_GLIMMER_ARCHIVE_MIB` to a host RAM budget in MiB to keep checkpoints of other prompts as well, and `TINTERO_PREFIX_PERSIST_DIR` to [keep them on disk](#persistent-glimmer-prefixes). Both are off by default, work separately or together, and require resident reuse.
 
-With FP16, each snapshot holds the local rings plus 13,312 bytes of global KV and four bytes of token IDs per prompt token. With DFlash, allow about 1.61 GiB per 120,000-token prompt. Both incoming and outgoing snapshots must fit during a switch to preserve both, so use at least 4 GiB for two such prompts. The budget covers snapshot data, excluding allocator and container overhead. Insufficient space can cause cold prefills.
+The store follows the model's two kinds of attention. It splits each prompt into blocks of 128 tokens, one full prefill chunk, and links them in a tree.
+
+| KV | Layers | Kept for | Size per block |
+| --- | --- | --- | ---: |
+| Global | 13 target layers | Every block, once, shared by all prompts that start with it | 1.625 MiB (0.91 MiB in Q8) |
+| Local window | 39 target layers, 5 DFlash layers | The 16 blocks before a checkpoint | 4.875 MiB, 7.375 MiB with DFlash |
+| Recent FP16 tail, Q8 only | 13 target layers | The 32 blocks before a checkpoint | 1.625 MiB |
+
+Going back to a point in a prompt therefore costs at most 118 MiB with DFlash on top of global KV that is stored anyway. Nearby checkpoints share window blocks too. The engine takes checkpoints in three places.
+
+- **At the end of each prompt**, at the last block boundary before its final token. This happens after the first token is sent.
+- **Every `TINTERO_GLIMMER_CHECKPOINT_STEP` tokens** (default 16384, a multiple of 128, zero for none). An edit inside a long history resumes from the last one before it.
+- **Where a prompt leaves a stored one**, if reading up to that point takes 1,024 tokens or more. The second agent with the same system prompt reads it again and leaves a checkpoint there. Later agents start from it.
+
+The engine compares the resident checkpoint with the longest stored one and uses whichever covers more, preferring the GPU on a tie. A restored prompt continues at a block boundary, so its remaining chunks have the same shapes and positions as in a cold run. Global rows that the slot already holds are not copied again. Editing the conversation in a slot usually copies only the local windows.
+
+When RAM runs out, the store gives up the checkpoint that saves the least reading time per byte it alone occupies, divided by its age in requests. Later positions count for more because global attention reads the whole history. Checkpoints inside a conversation go before the one its next turn needs. RAM also holds the prompts resident on the GPU, so budget for them. With FP16 and DFlash, allow 1.6 GiB per 120,000-token conversation plus 118 MiB per extra checkpoint. The budget covers KV data, excluding allocator overhead. A checkpoint that does not fit is skipped. The feature also takes 16 MiB of VRAM and 32 MiB of pinned RAM for transfers. It shares cache contents and timing across clients like resident reuse. Enable it only for trusted clients.
 
 `TINTERO_GLIMMER_MAX_PREFILL` optionally caps the number of tokens the engine may actually read per request after reuse. Zero or unset leaves it unlimited within the context. A partial block that needs replay counts against this limit, as do previous answers added to the next prompt. The native server returns an error before prefill if the remaining input exceeds the limit, including on cache eviction. Context still covers the entire history and requested output.
 
@@ -120,7 +136,7 @@ The native protocol reports `READY ... stop multi=N`. Use a positive `rid=N` on 
 
 ### Persistent Glimmer prefixes
 
-Resident GPU reuse is the first level. Host RAM and disk persistence are independently optional. The engine first checks idle GPU slots, then RAM, then looks for a longer checkpoint on disk using the incremental archive from [#246](https://github.com/GodGMN/tintero/pull/246). A tie favors the faster tier. The file format identifies the Glimmer layout, model and optional draft, executable, device name, attention settings and context. Use a separate private local directory and budget for each running server. These files contain token IDs, image digests and model state in plaintext. `TINTERO_GLIMMER_HOST_MIB` moves weights without changing the saved state, so the same files stay valid when you change it. They persist after shutdown.
+With `TINTERO_PREFIX_PERSIST_DIR` set, checkpoints also survive eviction from RAM and restarts. Use a separate private local directory for each running server. The files contain token IDs, image digests and model state in plaintext and remain after shutdown. `TINTERO_GLIMMER_HOST_MIB` moves weights without changing the saved state, so the same files stay valid when you change it.
 
 ```sh
 mkdir -m 700 glimmer-prefixes
@@ -129,7 +145,31 @@ export TINTERO_PREFIX_PERSIST_MIB=16384 TINTERO_PREFIX_PERSIST_STEP=16384
 export TINTERO_GLIMMER_ARCHIVE_MIB=4096
 ```
 
-Set these variables before starting the server. Unset `TINTERO_PREFIX_PERSIST_DIR` to disable disk persistence. At a turn's final full-block boundary **before the last prompt block**, the engine saves global K and V rows and a snapshot of the local rings. Restoring replays the final block to predict the first output. Appends require the same retained checkpoint and at least the configured step in new tokens. A changed or evicted prefix can require a fresh file. The disk budget is separate from the RAM archive. Disk reads temporarily assemble a full checkpoint in host memory. Transfers and most disk I/O can delay other slots. See [Persistent text prefixes](../SETTINGS.md#persistent-text-prefixes) for file lifecycle and failure handling.
+Set these variables before starting the server. Each stored block is one file with a checksum, so conversations share files as they share RAM. A background thread writes them, and a checkpoint's own file goes last. A checkpoint is written right away if it is at least `TINTERO_PREFIX_PERSIST_STEP` tokens past the previous one on disk (1,024 where prompts part). To limit wear, the end of a shorter turn is written only if it leaves RAM or the server stops, and only if it is the last of its conversation. A crash can lose those turns.
+
+Restoring reads four blocks at a time and checks each one. A damaged or missing block discards the checkpoints that need it, and the engine tries an earlier one. A failed write turns off further writes and leaves the RAM tier working. When the budget is full, files from other builds or settings go first, then checkpoints in the same order as in RAM. Checkpoints unused for seven days are removed at startup. Archives written by earlier Glimmer builds (`tintero-archive-v1-*`) are neither read nor removed.
+
+`tools/glimmer_checkpoints.py` measures the time to first token when returning to a prompt, sharing a system prompt, editing and restarting. It also runs against older builds.
+
+```sh
+python3 tools/glimmer_checkpoints.py "models/$model" --exe build-hip/tintero-glimmer --draft "models/$draft"
+```
+
+On the R9700 with DFlash width 15, both WMMA attention paths and 4 GiB of RAM budget, `--length 49152 --system 20480` with `TINTERO_GLIMMER_CHECKPOINT_STEP=16384` measured the following times to the first token. "Before" is `1631520c`, which kept whole-prompt snapshots.
+
+| Case | Prompt tokens | Reused before | Reused now | Before (ms) | Now (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold | 49,152 | 0 | 0 | 44,826 | 44,236 |
+| Second agent, same system prompt | 49,152 | 0 | 16,384 | 45,214 | 30,836 |
+| Back to the first conversation (RAM) | 49,152 | 49,152 | 49,024 | 175 | 178 |
+| Third agent, same system prompt | 22,528 | 0 | 20,480 | 19,592 | 1,836 |
+| Edit at 3/4 of the history | 49,152 | 0 | 32,768 | 45,267 | 16,199 |
+| Restart, first conversation (disk) | 49,152 | 49,024 | 49,024 | 1,095 | 455 |
+| Restart, second conversation (disk) | 49,152 | 49,024 | 49,024 | 802 | 256 |
+
+Each case ran once, and the tool asked the kernel to drop the files from its page cache before the restart. Prompts that ran twice gave the same 16 tokens each time. Returning from RAM now reads the last 128 tokens again. With the tool's default 16,384-token prompts and a 4,096-token step this took 135 ms, against 84 ms before.
+
+The following measurement predates the checkpoint tree. It used one whole-prompt snapshot per conversation in RAM and one file per conversation on disk.
 
 On the R9700 with DFlash, `test_fall_back_through_all_three_tiers` used two 8,192-position slots, 350 MiB of RAM archive and 1,536 MiB of disk budget. The same 3,073-token prompt produced identical 32-token replies after eviction from each faster tier.
 

@@ -79,6 +79,8 @@ jobs:
           build-check/persistent_prefix_test
           c++ -std=c++20 -O2 -pthread tests/prefix_archive_test.cpp src/prefix_archive.cpp -o build-check/prefix_archive_test
           build-check/prefix_archive_test
+          c++ -std=c++20 -O2 -pthread tests/glimmer_kv_store_test.cpp src/glimmer/kv_store.cpp -o build-check/glimmer_kv_store_test
+          build-check/glimmer_kv_store_test
       - name: Q8_ROW loop-controller quantization and memory plan tests
         run: |
           c++ -std=c++20 -O2 -Isrc/ik2 tests/ik2_loop_q8_test.cpp -o build-check/ik2_loop_q8_test
@@ -193,6 +195,8 @@ jobs:
           prefix_store_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\prefix_archive_test.cpp src\prefix_archive.cpp /Fe:prefix_archive_test.exe || exit /b 1
           prefix_archive_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\glimmer_kv_store_test.cpp src\glimmer\kv_store.cpp /Fe:glimmer_kv_store_test.exe || exit /b 1
+          glimmer_kv_store_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_memory_plan_test.cpp /Fe:ik2_memory_plan_test.exe || exit /b 1
           ik2_memory_plan_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc tests\head_bitplane_test.cpp /Fe:head_bitplane_test.exe || exit /b 1
