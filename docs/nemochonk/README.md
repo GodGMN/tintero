@@ -7,7 +7,7 @@ Experimental text support for Mistral 5 Nano 95B-A7B. Build from this checkout. 
 | Preset | GGUF | Bytes | SHA-256 |
 | --- | --- | ---: | --- |
 | [DMix](dmix.json) | [Me-Daniel, DMix-Q2_K](https://huggingface.co/Me-Daniel/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/dfe5881b8782dc3def8bcf25883be0b5891286f0/NemoChonk-Nano-95B-A7B-Preview-30.7G-DMix-Q2_K.gguf) | 30,691,576,064 | `36835681435f94ff1dc879b1078487678ce806b7394929ab64fad53eda565bc0` |
-| [IQ2_XXS](iq2-xxs.json) | [AtomicChat, IQ2_XXS](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/resolve/bba6846a4e3ac82f21905d03d70607fab2810fda/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf) | 28,946,523,744 | `732e39afe86a93aadc70bb652716581f37943d619f45cb8ce36b851aeb47bd2d` |
+| [IQ2_XXS](iq2-xxs.json) | [AtomicChat, IQ2_XXS](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/resolve/main/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf) | 28,946,523,744 | `732e39afe86a93aadc70bb652716581f37943d619f45cb8ce36b851aeb47bd2d` |
 
 Start with DMix. IQ2_XXS saves about 1.63 GiB on disk and reduces the size of the routed experts when other applications need RAM. Put one GGUF in `models/` or supply its path with `--model`.
 
