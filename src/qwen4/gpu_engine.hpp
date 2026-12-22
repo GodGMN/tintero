@@ -86,6 +86,9 @@ public:
     // per-sequence speculative verification window (16 tokens).
     static constexpr int kMaxActiveSlots = 64;
     int configure_slots(int requested);
+    bool adaptive_rdna4() const;
+    // Called before resuming any request in a scheduler turn.
+    void set_batch_load(int jobs);
     void select_slot(int slot);
     void decode_batch(const std::vector<DecodeRow>& rows);
     void verify_batch(const std::vector<VerifyRow>& rows);

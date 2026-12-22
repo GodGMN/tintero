@@ -167,7 +167,7 @@ def launch(args, width, context, park=0, draft=None, mtp=False):
     return StrataEngine(str(args.engine.resolve()), config, log=str(log), env=env), log
 
 
-def generate(engine, ids, limit, first=None, cancel_at=None):
+def generate(engine, ids, limit, first=None, cancel_at=None, *, signal_at=1):
     cancel = threading.Event()
     start = time.perf_counter()
     out, events = [], []
@@ -175,7 +175,7 @@ def generate(engine, ids, limit, first=None, cancel_at=None):
         if token is not None:
             out.append(int(token))
             events.append(time.perf_counter())
-            if first:
+            if first and len(out) == signal_at:
                 first.set()
             if cancel_at is not None and len(out) == cancel_at:
                 cancel.set()

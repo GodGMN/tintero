@@ -13239,7 +13239,7 @@ struct GpuModel::Impl {
     PleDeviceRows ple_device;
     GpuBuf d_ple_rows;
     std::vector<int64_t> ple_misses;
-    bool batch_ple = env_flag("TINTERO_QWEN4_RDNA4_BATCH_PLE");
+    bool batch_ple = false;
     bool defer_ple_cache = false;
     cudaEvent_t ple_indices_ready = nullptr;
     bool ple_stats = env_flag("TINTERO_QWEN4_PLE_STATS");
@@ -13371,15 +13371,19 @@ struct GpuModel::Impl {
     bool rdna4_recurrent_decode = false;
     bool rdna4_verify_conv = false;
     bool rdna4_batch_rows = false;
-    bool batch_mixer = env_flag("TINTERO_QWEN4_RDNA4_BATCH_MIXER");
-    bool batch_iq = env_flag("TINTERO_QWEN4_RDNA4_BATCH_IQ");
-    bool batch_router = env_flag("TINTERO_QWEN4_RDNA4_BATCH_ROUTER");
-    bool packed_q5 = env_flag("TINTERO_QWEN4_RDNA4_PACKED_Q5");
-    bool direct_qsa = env_flag("TINTERO_QWEN4_RDNA4_DIRECT_QSA");
-    bool group_proxy = env_flag("TINTERO_QWEN4_RDNA4_GROUP_PROXY");
-    bool batch_draft = env_flag("TINTERO_QWEN4_RDNA4_BATCH_DRAFT");
-    bool batch_rollback = env_flag("TINTERO_QWEN4_RDNA4_BATCH_ROLLBACK");
-    bool batch_recurrent = env_flag("TINTERO_QWEN4_RDNA4_BATCH_RECURRENT");
+    bool adaptive_rdna4 = false;
+    int graph_slot = 0;
+    int solo_turns = 0;
+    bool batch_shared_head = false;
+    bool batch_mixer = false;
+    bool batch_iq = false;
+    bool batch_router = false;
+    bool packed_q5 = false;
+    bool direct_qsa = false;
+    bool group_proxy = false;
+    bool batch_draft = false;
+    bool batch_rollback = false;
+    bool batch_recurrent = false;
     bool rdna4_recurrent_q8 = false;
     bool rdna4_moe_down = false;
     bool rdna4_moe_route = false;
@@ -14798,6 +14802,31 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpy(d_iota.ptr, iota.data(), size_t(kMaxVerifyTokens) * sizeof(int), cudaMemcpyHostToDevice), "init d_iota");
             iota_cap = kMaxVerifyTokens;
         }
+        // Use the same Q8 layout for the lifetime of every prefix. Explicit
+        // kernel overrides still take priority over the profile defaults.
+        adaptive_rdna4 = env_flag("TINTERO_QWEN4_RDNA4_ADAPTIVE") &&
+            env_flag("TINTERO_QWEN4_RDNA4_BATCH_VERIFY") && requested_slots == req_batch &&
+            !grouped_verify_blocker(requested_slots) &&
+            split_compatible && iq3_experts && resident_graph && can_use_verify_graph &&
+            !has_dflash && !live_lora_reserve;
+        // The resident path never allocates the doorbell pick buffer. The
+        // solo graph and the batched reader share it on the same stream.
+        if (adaptive_rdna4 && cudaMallocHost(&h_draft_pick_pinned, 4 * sizeof(DraftPick)) != cudaSuccess) {
+            h_draft_pick_pinned = nullptr;
+            (void)cudaGetLastError();
+        }
+        const auto batch_flag = adaptive_rdna4 ? env_flag_default_on : env_flag;
+        batch_shared_head = batch_flag("TINTERO_QWEN4_RDNA4_SHARED_HEAD");
+        batch_ple = batch_flag("TINTERO_QWEN4_RDNA4_BATCH_PLE");
+        batch_mixer = batch_flag("TINTERO_QWEN4_RDNA4_BATCH_MIXER");
+        batch_iq = batch_flag("TINTERO_QWEN4_RDNA4_BATCH_IQ");
+        batch_router = batch_flag("TINTERO_QWEN4_RDNA4_BATCH_ROUTER");
+        packed_q5 = batch_flag("TINTERO_QWEN4_RDNA4_PACKED_Q5");
+        direct_qsa = batch_flag("TINTERO_QWEN4_RDNA4_DIRECT_QSA");
+        group_proxy = batch_flag("TINTERO_QWEN4_RDNA4_GROUP_PROXY");
+        batch_draft = batch_flag("TINTERO_QWEN4_RDNA4_BATCH_DRAFT");
+        batch_rollback = batch_flag("TINTERO_QWEN4_RDNA4_BATCH_ROLLBACK");
+        batch_recurrent = batch_flag("TINTERO_QWEN4_RDNA4_BATCH_RECURRENT");
         defer_ple_cache = batch_ple && gfx1201 && req_batch > 1 && req_batch <= 4 && !live_lora_reserve;
         if (!defer_ple_cache)
             init_ple_device_rows(elastic_kv_extra + prefix_bytes + vram_headroom, req_batch, live_lora_reserve != 0);
@@ -15926,12 +15955,16 @@ struct GpuModel::Impl {
 #endif
     }
 
+    const char* grouped_verify_blocker(int slots) const {
+        return grouped_verification_blocker(
+            has_mtp, slots, std::getenv("TINTERO_QWEN4_VERIFY_DECODE_MATH"), grouped_verify_unsupported());
+    }
+
     // Settle MTP verification once the number of active slots is known. Without the
     // explicit grouped mode, the constructor's choice stands.
     void choose_verification(int active_slots) {
         if (env_flag("TINTERO_QWEN4_RDNA4_BATCH_VERIFY")) {
-            const char* blocker = grouped_verification_blocker(
-                has_mtp, active_slots, std::getenv("TINTERO_QWEN4_VERIFY_DECODE_MATH"), grouped_verify_unsupported());
+            const char* blocker = grouped_verify_blocker(active_slots);
             grouped_verify = !blocker;
             if (grouped_verify) {
                 verify_decode_math = false;
@@ -15940,9 +15973,23 @@ struct GpuModel::Impl {
             }
             std::fprintf(stderr, "qwen4: ignoring TINTERO_QWEN4_RDNA4_BATCH_VERIFY: %s\n", blocker);
         }
+        adaptive_rdna4 = false;
         if (fast_verify_limited)
             std::fprintf(stderr, "qwen4: experimental fast MTP verification is limited to %d requested slots; "
                                  "using exact verification per slot\n", kMaxFastMtpSlots);
+    }
+
+    void set_batch_load(int jobs) {
+        if (!adaptive_rdna4 || sequences.size() < 2) return;
+        // Avoid paying graph capture for the last few tokens of a batch.
+        // Once enabled stay in solo mode until the next admission.
+        constexpr int settle = 16;
+        solo_turns = jobs == 1 ? std::min(solo_turns + 1, settle) : 0;
+        const bool solo = solo_turns == settle;
+        if (can_use_graph == solo) return;
+        can_use_graph = can_use_verify_graph = solo;
+        if (env_flag("TINTERO_QWEN4_BATCH_TRACE"))
+            std::fprintf(stderr, "qwen4 adaptive: jobs=%d solo_graph=%d\n", jobs, int(solo));
     }
 
     int configure_slots(int requested) {
@@ -17699,6 +17746,19 @@ struct GpuModel::Impl {
         const bool use_hist_topk = dense_opt_qsa_m2() && M >= 2 && M <= kMaxVerifyTokens &&
                                    L.top_pools <= 2048 && L.top_pools <= qsa_gt_stride &&
                                    ((max_ctx + L.pool_size - 1) / L.pool_size) < 65535 * 48;
+        // A graph fixes the score stride at capture, but the kernel reads
+        // the live pool count from d_pos on every launch.
+        auto score_direct = [&](int stride) {
+            const int blocks = std::clamp(stride / 16, 2048, 4096);
+            auto score = [&](auto n) {
+                qsa_score_pools_multi_reg_hist_kernel<decltype(n)::value, true>
+                    <<<blocks, dim3(32, 4), 0, qs>>>(
+                        d_idx_q.as<float>(), L.d_pooled_keys.as<__half>(), pscores_buf.as<float>(),
+                        d_pos.as<int>(), L.pool_size, L.top_pools, stride, d_qsa_hist.as<uint32_t>());
+            };
+            if (M == 3) score(std::integral_constant<int, 3>{});
+            else score(std::integral_constant<int, 4>{});
+        };
         if (graph_mode) {
             const int N = L.idx_q_proj.rows;
             const int K = L.idx_q_proj.width;
@@ -17728,7 +17788,10 @@ struct GpuModel::Impl {
             if (use_hist_topk) {
                 const bool qsa_rows_opt = !exact_rows && (L.index_dim == 128 && L.index_heads == 4) &&
                                           env_flag_default_on("TINTERO_QWEN4_QSA_ROWS");
-                if (M == 2) {
+                if (adaptive_rdna4 && direct_qsa && qsa_rows_opt && verify2_score_stride >= 8192 &&
+                    (M == 3 || M == 4)) {
+                    score_direct(verify2_score_stride);
+                } else if (M == 2) {
                     qsa_score_pools_multi2_hist_kernel<<<96, dim3(32, 8), 0, qs>>>(
                         d_idx_q.as<float>(), L.d_pooled_keys.as<__half>(), pscores_buf.as<float>(),
                         d_pos.as<int>(), L.pool_size, L.top_pools, L.index_heads, L.index_dim,
@@ -17791,16 +17854,7 @@ struct GpuModel::Impl {
                     // local histogram, even at 65k pools. Keep its original grid.
                     const bool group_score = rdna4_batch_rows || (L.id == n_layers && can_group_drafts());
                     if (direct_qsa && group_score && qsa_rows_opt && pools >= 8192 && (M == 3 || M == 4)) {
-                        // Four waves per block, about four pools per wave at long context.
-                        const int blocks = std::clamp(pools / 16, 2048, 4096);
-                        auto score = [&](auto n) {
-                            qsa_score_pools_multi_reg_hist_kernel<decltype(n)::value, true>
-                                <<<blocks, dim3(32, 4), 0, qs>>>(
-                                    d_idx_q.as<float>(), L.d_pooled_keys.as<__half>(), pscores_buf.as<float>(),
-                                    d_pos.as<int>(), L.pool_size, L.top_pools, pools, d_qsa_hist.as<uint32_t>());
-                        };
-                        if (M == 3) score(std::integral_constant<int, 3>{});
-                        else score(std::integral_constant<int, 4>{});
+                        score_direct(pools);
                     } else if (M == 2) {
                         qsa_score_pools_multi2_hist_kernel<<<sgrid, dim3(32, 8), 0, qs>>>(
                             d_idx_q.as<float>(), L.d_pooled_keys.as<__half>(), pscores_buf.as<float>(),
@@ -25474,9 +25528,8 @@ struct GpuModel::Impl {
         }
         // batch_hidden is unused by this grouped path. Pack each mixer's
         // activations here while its Q8_1 cache still belongs to that group.
-        static const bool share = env_flag("TINTERO_QWEN4_RDNA4_SHARED_HEAD");
         const int stride = count <= 12 ? 12 : 16;
-        const bool shared_head = share && (count == 12 || count == 15 || count == 16) &&
+        const bool shared_head = batch_shared_head && (count == 12 || count == 15 || count == 16) &&
             !exact_rows && rdna4_k_gemv && use_dense_q8(width) && cc_major >= 8 &&
             output_w.type == QUANT_Q6_K && !output_w.lora && output_w.width == 2048 &&
             output_w.row_bytes == 8 * 210 && (reinterpret_cast<uintptr_t>(output_w.data) & 1) == 0 &&
@@ -25687,10 +25740,13 @@ struct GpuModel::Impl {
     template <class Body>
     void launch_graph(cudaGraphExec_t& exec, Body body, bool doorbell = false, cudaEvent_t begin = nullptr) {
         const int* cur_img_pos = image_positions();
-        if (graph_generation != GpuBuf::generation ||
+        // Graphs embed sequence pointers. A batch can visit every slot
+        // without using the graphs. Recheck ownership only at replay.
+        if (graph_slot != selected_slot || graph_generation != GpuBuf::generation ||
             (doorbell && doorbell_generation != GpuBuf::generation) ||
             graph_image_positions_ptr != cur_img_pos) {
             destroy_graphs();
+            graph_slot = selected_slot;
             graph_generation = GpuBuf::generation;
             doorbell_generation = GpuBuf::generation;
             graph_image_positions_ptr = cur_img_pos;
@@ -26211,15 +26267,18 @@ struct GpuModel::Impl {
         const bool advance = pass == MtpPass::DirectSuffix;
         const int ch = streams * width;
         const bool mtp_is_resident = (layers[n_layers].slot_of() == nullptr);
+        const bool solo_graph = adaptive_rdna4 && can_use_graph && mtp_is_resident && !group_hidden &&
+                                !group_chain && !chain_input && !limit && !draft_vocab.fifo;
         const bool can_mtp_graph = want_draft && (M >= 1 && M <= kGemvMaxTokens) &&
                                    use_mtp_graph_opt &&
-                                   (can_use_cached_verify_graph || (can_use_slab_verify_graph && mtp_is_resident)) &&
+                                   (solo_graph || can_use_cached_verify_graph || (can_use_slab_verify_graph && mtp_is_resident)) &&
                                    (mtp_is_resident || doorbell_round_ok_cached()) &&
                                    (mtp_warm_gen[M] == GpuBuf::generation + 1) &&
                                    (h_draft_pick_pinned != nullptr) &&
                                    active_draft_proxy && active_draft_proxy->ready() && mtp_output.on_gpu &&
                                    (layers[n_layers].id < kMaxDoorbellLayers) &&
-                                   !range_has_images(start_pos, M) && !ablate && !active_lora_generation && sequences.size() <= 1 &&
+                                   !range_has_images(start_pos, M) && !ablate && !active_lora_generation &&
+                                   (solo_graph || sequences.size() <= 1) &&
                                    !per_tensor_moe() &&
                                    (cold_min == 0 && cold_cap == 0 && cold_mass <= 0.0f);
         if (can_mtp_graph) {
@@ -26595,9 +26654,9 @@ struct GpuModel::Impl {
                         hints.tail.push_back(prev);
                         ple_draft_hints += hints.issue(ple_prefetch, ple_pages, ple_table.row_bytes, ple_device, ple_rows);
                     }
-                    // The multi-slot path never captures the single-sequence graph.
-                    // Read the previous chain row before this stream saves its successor.
-                    const bool direct = batch_draft && gfx1201 && sequences.size() > 1 && sequences.size() <= 4;
+                    // Graphs always read d_mtp_h, including steps after the first.
+                    const bool direct = batch_draft && gfx1201 && sequences.size() > 1 && sequences.size() <= 4 &&
+                                        !(adaptive_rdna4 && can_use_graph && use_mtp_graph_opt && h_draft_pick_pinned);
                     if (!direct) {
                         check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, d_mtp_chain_h.ptr,
                                                    size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream),
@@ -26739,7 +26798,8 @@ struct GpuModel::Impl {
                 active[n++] = i;
             }
             if (!n) break;
-            DraftPick picks[4];
+            DraftPick scratch[4];
+            auto* picks = adaptive_rdna4 && h_draft_pick_pinned ? h_draft_pick_pinned : scratch;
             pick_group(n, picks);
             for (int j = 0; j < n; ++j) {
                 const int i = active[j];
@@ -27511,6 +27571,8 @@ int GpuModel::configure_slots(int requested) {
     if (requested > 1) impl_->choose_verification(active);
     return active;
 }
+bool GpuModel::adaptive_rdna4() const { return impl_->adaptive_rdna4 && impl_->sequences.size() >= 2; }
+void GpuModel::set_batch_load(int jobs) { impl_->set_batch_load(jobs); }
 void GpuModel::select_slot(int slot) { impl_->select_slot(slot); }
 void GpuModel::decode_batch(const std::vector<DecodeRow>& rows) { impl_->decode_batch(rows); }
 void GpuModel::verify_batch(const std::vector<VerifyRow>& rows) { impl_->verify_batch(rows); }
