@@ -5,6 +5,10 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+- Fix `start_unloaded` rejecting a first request with `ablate`, `logit_bias`, `ignore_eos` or `logprobs`: the model loads first, then the request is checked against what the engine supports (#269).
+
+- Glimmer resident prompt reuse is now on by default in CUDA builds too (verified on an L4, sm_89), matching HIP. Set `TINTERO_GLIMMER_NO_REUSE=1` before starting the server to disable it. [Glimmer](docs/glimmer/README.md#resident-prompt-reuse).
+
 - `start_unloaded` (`--start-unloaded`): the server listens without loading the model, and the first generation request loads it. With `idle_unload_s`, one always-running server can replace socket activation, and polling `/health`, `/metrics` or the web app never loads the model. Idle unload now also ends the vision encoder. [Settings](docs/SETTINGS.md#loading-the-model-on-demand).
 - Try suffix speculation on single-stream Qwen4 text without draft weights. Set `TINTERO_QWEN4_MTP=0` and `TINTERO_QWEN4_SUFFIX_ONLY=1` and omit `--draft`.
 - Reuse Inkling text prefixes from host RAM and switch live LoRA adapters with continuous batching. CUDA also supports paged global FP8 and FP4 KV.

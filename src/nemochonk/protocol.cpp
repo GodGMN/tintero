@@ -1,12 +1,14 @@
 #include "protocol.hpp"
 #include "engine.hpp"
 #include "model.hpp"
-#include "mtp_client.hpp"
+#include "suffix_draft.hpp"
+#include "../spec_metrics.hpp"
 #include "../ik2/ik2_metal_dispatch.h"
 #include "../ik2/ik2_sampler.hpp"
 
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -76,16 +78,14 @@ struct Session {
     std::vector<int> eos;
     std::vector<int> prefix;
     std::vector<float> prefix_logits;
-
-    MtpClient* mtp;
-    int steps;
-    std::vector<float> prefix_state;
+    SpecController spec{};
 
     void ready() {
-        std::printf("INFO engine=nemochonk-native engine_kind=nemochonk model=NemoChonk gpus=%d "
-                    "cache_slots=1 active_slots=1 image_input=off dflash=0 mtp=%d logit_bias=1 "
+        const int lookup = gpu.verify_supported() && spec.config().enabled ? 1 : 0;
+        std::printf("INFO engine=nemochonk-native engine_kind=nemochonk model=NemoChonk gpus=1 "
+                    "cache_slots=1 active_slots=1 image_input=off dflash=0 mtp=0 lookup=%d logit_bias=1 "
                     "experts_total=14336 expert_cache_mib=%zu ctx=%d\n"
-                    "READY %d stop\n", mtp ? 2 : 1, steps, gpu.cache_bytes() >> 20, gpu.capacity(), gpu.capacity());
+                    "READY %d stop\n", lookup, gpu.cache_bytes() >> 20, gpu.capacity(), gpu.capacity());
         std::fflush(stdout);
     }
 
@@ -102,30 +102,15 @@ struct Session {
         else gpu.reset();
         prefix.clear();
         size_t pos = reuse;
-        if (mtp && !reuse) prefix_state.assign(width, 0.f);
-        auto progress = [&](size_t count) {
+        while (pos < req.prompt.size() && !stop) {
+            const size_t count = std::min(size_t(gpu.batch_size()), req.prompt.size()-pos);
+            prefix_logits = gpu.forward(std::span(req.prompt).subspan(pos,count), pos+count == req.prompt.size());
             pos += count;
             if (stream) {
                 double elapsed = std::max(.001, ms(start, Clock::now()));
                 std::printf("PP %zu %zu %.3f %.1f %zu\n", pos, req.prompt.size(), elapsed,
                             (pos-reuse)*1000.0/elapsed, reuse);
                 std::fflush(stdout);
-            }
-        };
-        if (mtp && pos < req.prompt.size()) {
-            prefix_logits = gpu.prefill_mtp(std::span(req.prompt).subspan(pos), prefix_state, stop,
-                [&](std::span<const int> ids, std::span<const float> rows) {
-                    mtp->update(pos, ids, rows, 0);
-                    progress(ids.size());
-                });
-            // Include the last KV update in prefill time and drain even on STOP.
-            mtp->finish_prefill();
-        } else {
-            while (pos < req.prompt.size() && !stop) {
-                const size_t count = std::min(size_t(gpu.batch_size()), req.prompt.size()-pos);
-                auto ids = std::span(req.prompt).subspan(pos,count);
-                prefix_logits = gpu.forward(ids, pos+count == req.prompt.size());
-                progress(count);
             }
         }
         if (!stop && stream) {
@@ -138,143 +123,122 @@ struct Session {
         std::mt19937_64 rng(req.seed < 0 ? std::random_device{}() : uint64_t(req.seed));
         ik2::engine::PenaltyHistory history;
         history.reset(req.sampling, req.prompt);
+        const bool spec_on = gpu.verify_supported() && spec.config().enabled;
+        const bool spec_metrics_on = std::getenv("TINTERO_SPEC_METRICS") && std::atoi(std::getenv("TINTERO_SPEC_METRICS")) != 0;
+        const bool stats_on = (std::getenv("TINTERO_NEMOCHONK_STATS") && std::atoi(std::getenv("TINTERO_NEMOCHONK_STATS")) != 0) ||
+                              (std::getenv("IK2_STATS") && std::atoi(std::getenv("IK2_STATS")) != 0);
+        if (spec_on) spec.start_request(req.prompt);
+        tintero::SpecMetrics suffix_metrics;
         std::vector<int> output;
         const char* reason = "length";
         bool thinking = false;
         int thought = 0;
-        auto previous = prefix_state;
-        std::vector<float> states;
-        int accepted = 0, proposed = 0;
-        const bool greedy = req.sampling.temp == 0 && !req.sampling.penalizes() && req.bias.empty();
-        std::array<int,4> window{}, winners{}, next{};
-        MtpOverlap overlap(mtp ? mtp->overlap : OverlapMode::off);
-        MtpSelection selection(mtp ? mtp->policy : DraftPolicy::always);
-        bool ahead = false, aligned = false, reuse_window = false;
-        int launched = 0, reused = 0, skipped = 0;
-        int row = 0, drafts = 0;
-        for (int i = 0; i < req.limit && !stop; ++i) {
-            if (i && !drafts) {
-                const auto action = mtp && i+1 < req.limit ? selection.next(req.limit-i)
-                                                           : MtpSelection::Action::target;
-                if (action == MtpSelection::Action::draft) {
-                    // Rebuild speculative KV entries from the accepted target
-                    // states and append the new anchor in the same update.
-                    drafts = std::min(steps, req.limit-i-1);
-                    // A one-step window leaves time for a fresh three-token
-                    // chain during verification, even on a lookahead hit.
-                    bool eligible = (!reuse_window || steps == 1) && req.limit-i >= 2*(steps+1);
-                    ahead = eligible && overlap.launch(gpu.position()+1+drafts, req.limit-i, steps);
-                    if (eligible && !ahead) ++skipped;
-                    aligned = true;
-                    if (reuse_window) {
-                        window = next;
-                        ++reused;
-                    }
-                    if (!reuse_window || ahead) {
-                        int count = int(previous.size()/width);
-                        window[0] = output.back();
-                        mtp->update(gpu.position()+1-count, std::span(output).last(count), previous,
-                                    ahead ? -drafts : drafts);
-                        previous.clear();
-                        if (!reuse_window) mtp->read_drafts(std::span(window).subspan(1,drafts));
-                    }
-                    proposed += drafts;
-                    states.resize((1+drafts)*width);
-                    auto input = std::span(window).first(1+drafts);
-                    if (greedy) gpu.verify_greedy(input, states, std::span(winners).first(input.size()));
-                    else logits = gpu.verify(input, states);
-                    // Drain before a stop, cancellation or prefix replay can
-                    // leave the second reply on the socket.
-                    if (ahead) {
-                        if (reuse_window) {
-                            int fresh;
-                            mtp->read_drafts(std::span(&fresh, 1));
-                            aligned = fresh == window[1];
-                        }
-                        mtp->read_drafts(std::span(next).first(input.size()));
-                        ++launched;
-                    }
-                } else {
-                    // While paused, collect exactly the shifted target states
-                    // needed to rebuild the missing B50 KV range in one update.
-                    std::span<float> state;
-                    if (action == MtpSelection::Action::retain_state) {
-                        previous.resize(previous.size()+width);
-                        state = std::span(previous).last(width);
-                    }
-                    if (greedy) winners[0] = gpu.decode_greedy(output.back(), state);
-                    else logits = gpu.forward(std::span(output).last(1), true, state);
-                }
+
+        std::vector<float> biased_row;
+        auto pick_from_row = [&](const float* row) -> int {
+            const float* src = row;
+            if (!req.bias.empty()) {
+                biased_row.assign(row, row + vocab);
+                for (auto [token, bias] : req.bias) biased_row[token] += bias;
+                src = biased_row.data();
             }
-            // Only target rows are sampled. The row after the last accepted
-            // draft also supplies the next anchor without another GPU pass.
-            int id;
-            if (thinking && req.think_budget > 0 && thought >= req.think_budget) {
-                id = req.think_end;
-            } else if (i && greedy) {
-                id = winners[row];
-            } else {
-                auto scores = std::span(logits).subspan(row*vocab, vocab);
-                for (auto [token, bias] : req.bias) scores[token] += bias;
-                if (req.sampling.temp == 0 && !req.sampling.penalizes()) {
-                    id = int(std::max_element(scores.begin(), scores.end()) - scores.begin());
-                } else {
-                    auto candidates = ik2::engine::logit_candidates(scores.data(), vocab, req.sampling, history);
-                    id = ik2::engine::pick_weighted(candidates, req.sampling, rng);
-                }
-            }
-            if (drafts) {
-                if (row < drafts && id == window[row+1]) {
-                    ++accepted;
-                    ++row;
-                } else {
-                    if (row < drafts) gpu.reject_draft(row);
-                    // Reuse only if the entire window and predicted anchor
-                    // agree with the target. Retain all states since the
-                    // last worker update for the next KV repair.
-                    reuse_window = ahead && aligned && row == drafts && id == next[0];
-                    overlap.observe(ahead, reuse_window, row == drafts);
-                    if (selection.observe(row, drafts, gpu.position())) {
-                        reuse_window = false;
-                        overlap = MtpOverlap(mtp->overlap);
-                    }
-                    previous.insert(previous.end(), states.begin(), states.begin()+(row+1)*width);
-                    row = drafts = 0;
-                }
-            }
+            if (thinking && req.think_budget > 0 && thought >= req.think_budget)
+                return req.think_end;
+            if (req.sampling.temp == 0 && !req.sampling.penalizes())
+                return int(std::max_element(src, src + vocab) - src);
+            auto candidates = ik2::engine::logit_candidates(src, vocab, req.sampling, history);
+            return ik2::engine::pick_weighted(candidates, req.sampling, rng);
+        };
+
+        auto emit_token = [&](int id) -> bool {
             if (id == 34) thinking = true;
             else if (id == req.think_end) thinking = false;
             else if (thinking) ++thought;
             output.push_back(id);
+            if (spec_on) spec.commit_token(id);
             if (stream) {
                 std::printf("T %d\n", id);
                 std::fflush(stdout);
             }
             if (std::find(req.stops.begin(), req.stops.end(), id) != req.stops.end()) {
                 reason = "stop";
-                break;
+                return false;
             }
             history.push(id);
+            return int(output.size()) < req.limit && !stop;
+        };
+
+        if (req.limit > 0 && !stop) {
+            const int first_id = pick_from_row(logits.data());
+            bool keep_going = emit_token(first_id);
+            while (keep_going && int(output.size()) < req.limit && !stop) {
+                const int anchor = output.back();
+                const int rem = req.limit - int(output.size());
+                const int ctx_room = gpu.capacity() - gpu.position();
+                const int max_draft_room = std::min({rem - 1, ctx_room - 1, gpu.verify_max_tokens() - 1});
+                if (spec_on && max_draft_room > 0) {
+                    auto res = spec.run_verify_step(
+                        anchor, max_draft_room, vocab,
+                        [&](std::span<const int> window) { return gpu.verify(window); },
+                        [&](int keep) { gpu.rollback_verify(keep); },
+                        [&](int /*j*/, const float* row) { return pick_from_row(row); },
+                        emit_token);
+                    if (res.proposed > 0) {
+                        if (spec_metrics_on) {
+                            const tintero::SpecWindow win{res.proposed, res.accepted, res.rejected,
+                                                          res.draft_ms, res.verify_ms};
+                            suffix_metrics.record(win);
+                            suffix_metrics.emit_prefix(win, res.keep);
+                        }
+                        if (res.stopped) break;
+                        continue;
+                    }
+                }
+                const auto ts0 = Clock::now();
+                logits = gpu.forward(std::span(output).last(1));
+                const double serial_ms = ms(ts0, Clock::now());
+                if (spec_on) spec.record_serial(serial_ms);
+                keep_going = emit_token(pick_from_row(logits.data()));
+            }
         }
         if (stop) reason = "cancel";
         double prompt_ms = ms(start,prefilled), decode_ms = ms(prefilled,Clock::now());
-        if (mtp && mtp->overlap != OverlapMode::off && std::getenv("NEMO_MTP_STATS"))
-            std::fprintf(stderr, "MTP lookahead reused=%d launched=%d skipped=%d\n", reused, launched, skipped);
-        if (mtp && mtp->policy == DraftPolicy::adaptive && std::getenv("NEMO_MTP_STATS"))
-            std::fprintf(stderr, "MTP policy pauses=%d skipped=%d retries=%d accepted=%d proposed=%d\n",
-                         selection.pauses, selection.skipped, selection.retries, accepted, proposed);
         auto after = gpu.traffic();
         size_t lookup = after.lookups - pp.lookups, hits = lookup - (after.uploads - pp.uploads);
+        const auto& pst = spec.stats();
+        if (spec_on && stats_on) {
+            std::fprintf(stderr, "nemochonk spec: %llu verify (%llu/%llu suffix accepted), %llu serial; "
+                         "pauses %llu (%llu tok, probes %llu/%llu); pace %.2f vs %.2f ms/tok\n",
+                         (unsigned long long) pst.spec_passes,
+                         (unsigned long long) pst.accepted, (unsigned long long) pst.drafted,
+                         (unsigned long long) pst.serial_passes,
+                         (unsigned long long) pst.pauses_triggered, (unsigned long long) pst.paused_tokens,
+                         (unsigned long long) pst.probes_succeeded, (unsigned long long) pst.probes_started,
+                         spec.pace().spec_ms_per_tok(), spec.pace().serial_ms_per_tok());
+        }
+        if (spec_metrics_on) {
+            tintero::write_spec_metrics(stderr, "nemochonk", stream ? "serve" : "cli", output.size(),
+                                        {{"suffix", &suffix_metrics}});
+            if (spec_on) tintero::write_spec_pace_metrics(stderr, "nemochonk", stream ? "serve" : "cli", spec.pace());
+        }
         if (stream) {
             auto disk = read_bytes();
-            std::printf("DONE %zu %zu %.3f %.3f %s %d %d %zu %zu %zu %.1f %.1f\n", output.size(),
-                        req.prompt.size(), prompt_ms, decode_ms, reason, accepted, proposed, reuse, hits, lookup,
+            std::printf("DONE %zu %zu %.3f %.3f %s %llu %llu %zu %zu %zu %.1f %.1f\n", output.size(),
+                        req.prompt.size(), prompt_ms, decode_ms, reason,
+                        (unsigned long long) (spec_on ? pst.accepted : 0),
+                        (unsigned long long) (spec_on ? pst.drafted : 0),
+                        reuse, hits, lookup,
                         double(after.bytes-before.bytes)/(1<<20), double(disk > io ? disk-io : 0)/(1<<20));
         } else {
             std::printf("prompt: %zu tokens in %.3f s (%.1f tok/s)\n", req.prompt.size(), prompt_ms/1000,
                         req.prompt.size()*1000/prompt_ms);
             if (output.size()>1) std::printf("decode: %zu tokens in %.3f s (%.1f tok/s)\n",
                     output.size()-1, decode_ms/1000, (output.size()-1)*1000/decode_ms);
+            if (spec_on && pst.spec_passes)
+                std::printf("spec: %llu verify, %llu/%llu suffix accepted, %llu pauses (%llu tok)\n",
+                            (unsigned long long) pst.spec_passes,
+                            (unsigned long long) pst.accepted, (unsigned long long) pst.drafted,
+                            (unsigned long long) pst.pauses_triggered, (unsigned long long) pst.paused_tokens);
             std::printf("generated:");
             for (int id : output) std::printf(" %d",id);
             std::putchar('\n');
@@ -320,22 +284,9 @@ struct Session {
 int run(const std::string& path, const std::string& tokens, int generate, int context, bool serve,
         std::vector<int> eos, Limits limits) {
     try {
-        MtpClient worker;
-        const char* head = std::getenv("NEMO_MTP_B50");
-        if (head && *head) {
-            auto depth = std::getenv("NEMO_MTP_STEPS");
-            limits.mtp_steps = depth ? number(depth) : 1;
-            if (limits.mtp_steps < 1 || limits.mtp_steps > 3)
-                throw std::invalid_argument("NEMO_MTP_STEPS must be 1, 2 or 3");
-            if (std::min(limits.batch, context) <= limits.mtp_steps)
-                throw std::invalid_argument("MTP needs chunk and context larger than draft depth");
-            if (auto flag = std::getenv("NEMO_MTP_OVERLAP")) worker.overlap = parse_overlap(flag);
-            if (auto flag = std::getenv("NEMO_MTP_POLICY")) worker.policy = parse_draft_policy(flag);
-            worker.start(head, context, limits.mtp_steps);
-        }
         Engine gpu(path, context, limits);
         if (eos.empty()) eos.push_back(2);
-        Session session{gpu, std::move(eos), {}, {}, limits.mtp_steps ? &worker : nullptr, limits.mtp_steps, {}};
+        Session session{gpu, std::move(eos), {}, {}, SpecController{}};
         if (serve) ik2_metal::serve(session, std::cin);
         else session.generate({generate, parse_ids(tokens),session.eos}, std::atomic_bool{false},false);
         return 0;

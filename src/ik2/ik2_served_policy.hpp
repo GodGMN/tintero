@@ -327,17 +327,34 @@ inline std::vector<int> allocate_served_hot_slots(const std::vector<std::size_t>
     return hot;
 }
 
+// End-of-prompt exponential recency configuration for prefill score warming.
+// With decay lambda = (1 - tail_heat_share)^(1 / window_tokens), the last `window_tokens`
+// (~2,000) tokens receive `tail_heat_share` (~50%) of the total heat weight.
+struct PrefillRecencyConfig {
+    bool enabled = true;
+    int window_tokens = 2000;
+    float tail_heat_share = 0.50f;
+};
+
+inline double prefill_recency_decay_rate(int window_tokens, float tail_heat_share = 0.50f) {
+    const int win = std::max(1, window_tokens);
+    const double share = std::clamp(static_cast<double>(tail_heat_share), 0.05, 0.95);
+    return std::exp(std::log(1.0 - share) / static_cast<double>(win));
+}
+
 // Decayed LFU scores for the GPU-served hot sets: each pick adds 1 (capped), every token multiplies by `decay`.
 // The saved profile seeds the scores, so a fresh session starts from the usual experts and then follows the
 // conversation.
 struct ServedScores {
     std::vector<float> score;
+    std::vector<uint8_t> final_had_prior;
     int experts = 0;
     float decay = 0.96f, cap = 4.0f;
 
     void init(int layers, int n_experts, const uint64_t* counts) {
         experts = n_experts;
         score.assign(std::size_t(layers) * n_experts, 0.0f);
+        final_had_prior.assign(std::size_t(layers), 0);
         if (!counts) return;
         for (int l = 0; l < layers; ++l) {
             uint64_t top = 0;
@@ -386,6 +403,67 @@ struct ServedScores {
                 if (e >= 0 && e < experts) s[e] = std::min(cap, s[e] + w);
             }
             w *= decay;
+        }
+    }
+
+    // Final-chunk-aware prefill score update: on non-final chunks (or when recency is disabled),
+    // behaves identically to `observe_prefill`. On the final prefill chunk (`is_final_chunk == true`),
+    // applies exponential recency weighting over the last ~`cfg.window_tokens` (~2,000) tokens
+    // giving the recent tail ~`cfg.tail_heat_share` (~50%) heat share so decode starts warm for the
+    // end of the prompt. `visits` is the layer's pass count (1 for outer layers, n_pass for looped core).
+    void observe_prefill_with_recency(int layer, const int* top, int T, int K, bool decay_layer,
+                                      bool is_final_chunk, int visits = 1,
+                                      const PrefillRecencyConfig& cfg = {}) {
+        if (!is_final_chunk || !cfg.enabled) {
+            observe_prefill(layer, top, T, K, decay_layer);
+            return;
+        }
+        if (!top || T <= 0 || K <= 0 || experts <= 0 || layer < 0) return;
+        const std::size_t base = std::size_t(layer) * std::size_t(experts);
+        if (base + std::size_t(experts) > score.size()) return;
+        float* s = score.data() + base;
+        if (final_had_prior.size() <= std::size_t(layer)) {
+            final_had_prior.resize(std::size_t(layer) + 1, 0);
+        }
+
+        const float share = std::clamp(cfg.tail_heat_share, 0.05f, 0.95f);
+        const int n_visits = std::max(1, visits);
+        const double lambda = prefill_recency_decay_rate(cfg.window_tokens, share);
+
+        std::vector<double> rec(std::size_t(experts), 0.0);
+        double w = 1.0;
+        for (int t = T - 1; t >= 0; --t) {
+            const int* picks = top + std::size_t(t) * std::size_t(K);
+            for (int k = 0; k < K; ++k) {
+                const int e = picks[k];
+                if (e >= 0 && e < experts) rec[std::size_t(e)] += w;
+            }
+            w *= lambda;
+            if (w < 1e-9) break;
+        }
+        double max_rec = 0.0;
+        for (double v : rec) max_rec = std::max(max_rec, v);
+
+        if (decay_layer) {
+            float prev_max = 0.0f;
+            for (int e = 0; e < experts; ++e) prev_max = std::max(prev_max, s[e]);
+            const bool had_prior = (prev_max > 0.0f);
+            final_had_prior[std::size_t(layer)] = had_prior ? 1 : 0;
+            const float chunk_decay = static_cast<float>(std::pow(lambda, static_cast<double>(T)));
+            const float prior_scale = had_prior ? ((1.0f - share) * chunk_decay) : 0.0f;
+            const float rec_scale = (max_rec > 0.0)
+                ? static_cast<float>((had_prior ? share : 1.0f) * cap / (double(n_visits) * max_rec))
+                : 0.0f;
+            for (int e = 0; e < experts; ++e) {
+                const float v = s[e] * prior_scale + static_cast<float>(rec[std::size_t(e)]) * rec_scale;
+                s[e] = std::min(cap, v);
+            }
+        } else if (max_rec > 0.0) {
+            const bool had_prior = final_had_prior[std::size_t(layer)] != 0;
+            const float rec_scale = static_cast<float>((had_prior ? share : 1.0f) * cap / (double(n_visits) * max_rec));
+            for (int e = 0; e < experts; ++e) {
+                s[e] = std::min(cap, s[e] + static_cast<float>(rec[std::size_t(e)]) * rec_scale);
+            }
         }
     }
     const float* layer(int l) const { return score.data() + std::size_t(l) * experts; }
@@ -994,5 +1072,306 @@ inline ServedShortPlan plan_served_short_groups(
         ++gn[g];
     }
     return plan;
+}
+
+// Configuration for GPU-served dynamic prefill staging ring and zero-copy pointer-swap promotion.
+struct DynamicPrefillStageConfig {
+    bool dynamic_ring = true;       // temporarily borrow coldest non-hit hot slots to widen staging ring
+    bool zero_copy_promote = true;  // swap slot ownership in-place when a staged miss beats a resident
+    float max_borrow_frac = 0.25f;  // safe upper bound on fraction of active hot slots borrowed
+    int min_resident_keep = 4;      // minimum active hot slots kept untouched
+    float promote_margin = 0.25f;   // hysteresis advantage over coldest resident to swap ownership
+};
+
+struct ServedPrefillStageSlot {
+    bool from_pool = false;    // false: served.stage[index]; true: borrowed sl.cache[index]
+    int index = -1;
+    int orig_expert = -1;      // for from_pool==true: resident expert occupying this slot before borrow (-1 if empty)
+    int final_expert = -1;     // last missed expert written into this slot during the layer call (-1 if unused)
+    bool promote = false;      // true iff final_expert wins zero-copy ownership swap into sl.pool
+    bool need_restore = false; // true iff from_pool && !promote && final_expert >= 0 && orig_expert >= 0
+};
+
+struct ServedPrefillRingPlan {
+    struct D2dPromotion {
+        int expert = -1;
+        int dst_slot = -1;
+        int evicted = -1;
+    };
+
+    int ring_depth = 1;
+    int batch_size = 1;
+    int base_stage_used = 0;
+    int borrowed_slots = 0;
+    int zero_copy_promos = 0;
+    int restore_count = 0;
+    std::vector<int> miss_order;                    // exact permutation of miss_exps
+    std::vector<ServedPrefillStageSlot> ring_slots; // [ring_depth * batch_size] physical slot descriptors
+    std::vector<int> miss_ring_slot;                // [miss_order.size()] -> index in ring_slots
+    std::vector<D2dPromotion> d2d_promotions;       // overflow promotable misses targeting disjoint unborrowed slots
+};
+
+// Compute how many coldest non-hit hot slots to temporarily borrow during prefill.
+// Strictly bounded by `max_borrow_frac` of `active_hot_slots`, `min_resident_keep`, and `available_non_hit`.
+inline int compute_served_prefill_borrow(int base_stage_slots, int active_hot_slots, int available_non_hit,
+                                         int chunk_tokens, int n_miss, int n_promotable,
+                                         const DynamicPrefillStageConfig& cfg = {}) {
+    if (!cfg.dynamic_ring || active_hot_slots <= 0 || available_non_hit <= 0 ||
+        chunk_tokens <= 1 || n_miss <= 0) {
+        return 0;
+    }
+    const float clamped_frac = std::clamp(cfg.max_borrow_frac, 0.0f, 0.50f);
+    const int frac_cap = static_cast<int>(std::floor(static_cast<float>(active_hot_slots) * clamped_frac));
+    const int keep_cap = std::max(0, active_hot_slots - std::max(0, cfg.min_resident_keep));
+    const int hard_cap = std::min({frac_cap, keep_cap, available_non_hit, n_miss});
+    if (hard_cap <= 0) return 0;
+
+    const float chunk_scale = std::clamp(static_cast<float>(chunk_tokens) / 256.0f, 0.25f, 1.0f);
+    const int scaled_cap = std::max(1, static_cast<int>(std::floor(static_cast<float>(hard_cap) * chunk_scale)));
+
+    const int base = std::max(0, base_stage_slots);
+    const int deficit = std::max(0, n_miss - base);
+    int borrow = std::min(deficit, scaled_cap);
+    if (cfg.zero_copy_promote && n_promotable > 0) {
+        borrow = std::max(borrow, std::min(n_promotable, hard_cap));
+    }
+    return std::min(borrow, hard_cap);
+}
+
+// Plan a dynamic prefill staging ring for one GPU-served layer visit.
+// - Never borrows any slot holding an expert in `hit_exps`.
+// - Borrows up to `compute_served_prefill_borrow(...)` coldest non-hit hot slots from `pool`.
+// - Places top hysteresis-qualified misses on the final wave of borrowed slots so they promote
+//   via zero-copy pointer/ownership swap (`apply_served_prefill_staging`) with zero D2D/H2D re-copy.
+// - Marks any overwritten non-promoted borrowed slot with `need_restore = true` so its original
+//   resident weights are restored cleanly after the chunk.
+template <class Score>
+inline ServedPrefillRingPlan plan_served_prefill_staging(
+    const ServedHotPool& pool, const Score* scores,
+    const std::vector<int>& hit_exps, const std::vector<int>& miss_exps,
+    int base_stage_slots, int stage_ring, int chunk_tokens, bool allow_promote,
+    const DynamicPrefillStageConfig& cfg = {}) {
+    ServedPrefillRingPlan plan;
+    plan.ring_depth = std::max(1, stage_ring);
+    const int n_miss = int(miss_exps.size());
+    const int base = std::max(0, base_stage_slots);
+    if (n_miss <= 0 || base <= 0) {
+        plan.batch_size = std::max(1, base / plan.ring_depth);
+        return plan;
+    }
+
+    const int E = int(pool.slot_of.size());
+    std::vector<uint8_t> is_hit(std::size_t(std::max(0, E)), 0);
+    for (int e : hit_exps) {
+        if (e >= 0 && e < E) is_hit[std::size_t(e)] = 1;
+    }
+
+    // Collect non-hit active hot slots sorted coldest-first (empty slots first).
+    std::vector<int> cold_slots;
+    cold_slots.reserve(std::size_t(std::max(0, pool.active)));
+    for (int s = 0; s < pool.active; ++s) {
+        const int oe = pool.owner[std::size_t(s)];
+        if (oe >= 0 && oe < E && is_hit[std::size_t(oe)]) continue;
+        cold_slots.push_back(s);
+    }
+    auto beats = [&](int cand_e, int vic_e) -> bool {
+        if (vic_e < 0) return true;
+        if (!scores) return false;
+        const float cs = static_cast<float>(scores[cand_e]);
+        const float vs = static_cast<float>(scores[vic_e]);
+        if (cfg.promote_margin > 0.0f) return cs >= vs + cfg.promote_margin;
+        return (cs > vs) || (cs == vs && cand_e < vic_e);
+    };
+    std::sort(cold_slots.begin(), cold_slots.end(), [&](int a, int b) {
+        const int ea = pool.owner[std::size_t(a)];
+        const int eb = pool.owner[std::size_t(b)];
+        if ((ea < 0) != (eb < 0)) return ea < 0;
+        if (ea < 0) return a < b;
+        if (scores) {
+            const float sa = static_cast<float>(scores[ea]);
+            const float sb = static_cast<float>(scores[eb]);
+            if (sa != sb) return sa < sb;
+        }
+        return ea > eb;
+    });
+
+    // Rank misses descending by score (tie-break by smaller expert id).
+    std::vector<int> ranked_miss = miss_exps;
+    std::sort(ranked_miss.begin(), ranked_miss.end(), [&](int a, int b) {
+        if (scores && scores[a] != scores[b]) return scores[a] > scores[b];
+        return a < b;
+    });
+
+    int n_promotable = 0;
+    if (allow_promote && scores) {
+        const int lim = std::min(int(ranked_miss.size()), int(cold_slots.size()));
+        for (int i = 0; i < lim; ++i) {
+            const int ce = ranked_miss[std::size_t(i)];
+            const int ve = pool.owner[std::size_t(cold_slots[std::size_t(i)])];
+            if (beats(ce, ve)) ++n_promotable;
+            else break;
+        }
+    }
+
+    const int want_borrow = compute_served_prefill_borrow(
+        base, pool.active, int(cold_slots.size()), chunk_tokens, n_miss,
+        allow_promote ? n_promotable : 0, cfg);
+
+    // Every ring entry has identical batch_size so plan_prefill_moe batches align cleanly.
+    const int capped_want = std::min(want_borrow, n_miss);
+    int total_avail = base + capped_want;
+    plan.batch_size = std::max(1, total_avail / plan.ring_depth);
+    int ring_cap = plan.ring_depth * plan.batch_size;
+
+    // If n_miss < ring_cap, cap batch_size so unused tail slots never exceed base_stage_slots.
+    int visited_count = std::min(n_miss, ring_cap);
+    int actual_borrow = std::min(capped_want, visited_count);
+    while (ring_cap - actual_borrow > base && plan.batch_size > 1) {
+        --plan.batch_size;
+        ring_cap = plan.ring_depth * plan.batch_size;
+        visited_count = std::min(n_miss, ring_cap);
+        actual_borrow = std::min(capped_want, visited_count);
+    }
+    if (ring_cap - actual_borrow > base) {
+        // Degenerate tiny base (< stage_ring): shrink ring_depth to fit available physical slots.
+        plan.ring_depth = std::max(1, std::min(plan.ring_depth, base + actual_borrow));
+        plan.batch_size = 1;
+        ring_cap = plan.ring_depth;
+        visited_count = std::min(n_miss, ring_cap);
+        actual_borrow = std::min(capped_want, visited_count);
+    }
+
+    // Determine which ring slot indices are visited at least once by misses 0..n_miss-1
+    // and track the last miss position `last_m[rs]` that uses each ring slot.
+    std::vector<int> last_m(std::size_t(ring_cap), -1);
+    for (int m = 0; m < n_miss; ++m) {
+        const int r = (m / plan.batch_size) % plan.ring_depth;
+        const int c = m % plan.batch_size;
+        last_m[std::size_t(r * plan.batch_size + c)] = m;
+    }
+
+    // Order visited ring slots round-robin across ring entries so borrowed slots spread evenly
+    // across waves while never allocating a borrowed slot that goes unused.
+    std::vector<int> visited_slots;
+    visited_slots.reserve(std::size_t(visited_count));
+    for (int c = 0; c < plan.batch_size; ++c) {
+        for (int r = 0; r < plan.ring_depth; ++r) {
+            const int rs = r * plan.batch_size + c;
+            if (last_m[std::size_t(rs)] >= 0) visited_slots.push_back(rs);
+        }
+    }
+
+    actual_borrow = std::min(actual_borrow, int(visited_slots.size()));
+    plan.ring_slots.resize(std::size_t(ring_cap));
+    std::vector<uint8_t> is_borrowed_rs(std::size_t(ring_cap), 0);
+    std::vector<int> borrowed_rs_list;
+    borrowed_rs_list.reserve(std::size_t(actual_borrow));
+    for (int i = 0; i < actual_borrow; ++i) {
+        const int rs = visited_slots[std::size_t(i)];
+        const int pslot = cold_slots[std::size_t(i)];
+        auto& slot = plan.ring_slots[std::size_t(rs)];
+        slot.from_pool = true;
+        slot.index = pslot;
+        slot.orig_expert = pool.owner[std::size_t(pslot)];
+        is_borrowed_rs[std::size_t(rs)] = 1;
+        borrowed_rs_list.push_back(rs);
+    }
+    int base_idx = 0;
+    for (int rs = 0; rs < ring_cap; ++rs) {
+        if (is_borrowed_rs[std::size_t(rs)]) continue;
+        auto& slot = plan.ring_slots[std::size_t(rs)];
+        slot.from_pool = false;
+        slot.index = base_idx++;
+    }
+    plan.base_stage_used = base_idx;
+    plan.borrowed_slots = actual_borrow;
+
+    // Place top zero-copy-promotable misses onto the final wave position `last_m[rs]` of the
+    // coldest borrowed slots so they survive intact in sl.cache with zero D2D/H2D re-copy.
+    plan.miss_order.assign(std::size_t(n_miss), -1);
+    std::vector<uint8_t> miss_placed(std::size_t(n_miss), 0);
+    if (allow_promote && cfg.zero_copy_promote && scores && actual_borrow > 0) {
+        const int zc_lim = std::min(n_promotable, actual_borrow);
+        for (int i = 0; i < zc_lim; ++i) {
+            const int rs = borrowed_rs_list[std::size_t(i)];
+            const int cand_e = ranked_miss[std::size_t(i)];
+            auto& slot = plan.ring_slots[std::size_t(rs)];
+            if (!beats(cand_e, slot.orig_expert)) break;
+            const int pos = last_m[std::size_t(rs)];
+            if (pos < 0 || plan.miss_order[std::size_t(pos)] >= 0) continue;
+            plan.miss_order[std::size_t(pos)] = cand_e;
+            miss_placed[std::size_t(i)] = 1;
+            slot.final_expert = cand_e;
+            slot.promote = true;
+            slot.need_restore = false;
+            ++plan.zero_copy_promos;
+        }
+    }
+
+    // Fill all remaining positions in `miss_order` with the remaining misses.
+    int fill_pos = 0;
+    for (int i = 0; i < n_miss; ++i) {
+        if (miss_placed[std::size_t(i)]) continue;
+        while (fill_pos < n_miss && plan.miss_order[std::size_t(fill_pos)] >= 0) ++fill_pos;
+        if (fill_pos < n_miss) {
+            plan.miss_order[std::size_t(fill_pos++)] = ranked_miss[std::size_t(i)];
+        }
+    }
+
+    // Populate `miss_ring_slot` and finalize `final_expert` / `need_restore` for every ring slot.
+    plan.miss_ring_slot.resize(std::size_t(n_miss));
+    for (int m = 0; m < n_miss; ++m) {
+        const int r = (m / plan.batch_size) % plan.ring_depth;
+        const int c = m % plan.batch_size;
+        const int rs = r * plan.batch_size + c;
+        plan.miss_ring_slot[std::size_t(m)] = rs;
+        plan.ring_slots[std::size_t(rs)].final_expert = plan.miss_order[std::size_t(m)];
+    }
+    for (int rs : borrowed_rs_list) {
+        auto& slot = plan.ring_slots[std::size_t(rs)];
+        if (!slot.promote && slot.final_expert >= 0 && slot.orig_expert >= 0) {
+            slot.need_restore = true;
+            ++plan.restore_count;
+        }
+    }
+
+    // Any extra promotable misses beyond `zero_copy_promos` can promote via D2D (zero PCIe copy)
+    // strictly into disjoint unborrowed cold slots `cold_slots[actual_borrow ..)` so D2D copies
+    // never race with active borrowed staging slots or hit slots.
+    if (allow_promote && scores) {
+        int dst_ci = actual_borrow;
+        for (int i = 0; i < n_miss && dst_ci < int(cold_slots.size()); ++i) {
+            if (miss_placed[std::size_t(i)]) continue;
+            const int cand_e = ranked_miss[std::size_t(i)];
+            const int dst_slot = cold_slots[std::size_t(dst_ci)];
+            const int ve = pool.owner[std::size_t(dst_slot)];
+            if (!beats(cand_e, ve)) break;
+            plan.d2d_promotions.push_back({cand_e, dst_slot, ve});
+            ++dst_ci;
+        }
+    }
+    return plan;
+}
+
+// Commit zero-copy pointer-swap promotions (and any disjoint D2D promotions) from a completed
+// `ServedPrefillRingPlan` into `pool`.
+// Borrowed slots marked `promote` swap ownership to `final_expert` with zero weight copies;
+// non-promoted borrowed slots keep their original `owner` mapping (and caller restores weights
+// for any slot with `need_restore == true`).
+inline int apply_served_prefill_staging(ServedHotPool& pool, const ServedPrefillRingPlan& plan,
+                                        bool apply_d2d = true) {
+    int swapped = 0;
+    for (const auto& slot : plan.ring_slots) {
+        if (!slot.from_pool || !slot.promote || slot.final_expert < 0) continue;
+        if (pool.apply_direct_admission(slot.final_expert, slot.index)) {
+            ++swapped;
+        }
+    }
+    if (apply_d2d) {
+        for (const auto& dp : plan.d2d_promotions) {
+            pool.apply_direct_admission(dp.expert, dp.dst_slot);
+        }
+    }
+    return swapped;
 }
 }

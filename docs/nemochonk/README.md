@@ -18,7 +18,8 @@ Use ROCm with hipBLAS and select the dedicated GPU before running the tests or t
 ```sh
 cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_HIP=ON \
   -DCMAKE_HIP_ARCHITECTURES=gfx1201 -DCMAKE_PREFIX_PATH=/opt/rocm -DTINTERO_BUILD_TESTS=ON
-cmake --build build-hip --target tintero nemochonk_cache_test nemochonk_overlap_test nemochonk_hip_test
+cmake --build build-hip --target tintero nemochonk_cache_test nemochonk_overlap_test nemochonk_sparse_w2_test \
+  nemochonk_mxfp4_test nemochonk_doorbell_test nemochonk_hip_test
 ctest --test-dir build-hip -R nemochonk --output-on-failure
 python3 -m serve.server --engine tintero --config docs/nemochonk/dmix-hip.json --model "$GGUF"
 ```
@@ -91,7 +92,8 @@ Arithmetic, JSON and record retrieval returned the expected answers. The benchma
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_CUDA=ON -DTINTERO_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=native
-cmake --build build --target tintero nemochonk_cache_test nemochonk_overlap_test nemochonk_cuda_test
+cmake --build build --target tintero nemochonk_cache_test nemochonk_overlap_test nemochonk_sparse_w2_test \
+  nemochonk_mxfp4_test nemochonk_doorbell_test nemochonk_cuda_test
 ctest --test-dir build -R nemochonk --output-on-failure
 python3 serve/server.py --engine tintero --config docs/nemochonk/dmix.json --model "$GGUF"
 ```
@@ -100,8 +102,10 @@ With the server running, use `python3 tools/nemochonk/smoke.py` to check chat, t
 
 ## Memory and features
 
-- A single GPU stores dense projections, recurrent state, a prompt checkpoint, KV and index keys. When all 512 experts per routed layer fit within the available VRAM and configured limits, startup reports `mode=resident`. The GPU resolves expert addresses directly, skipping CPU routing transfers and LRU updates. HIP stages weights through a reusable 64 MiB pinned buffer, reading full blocks in four parallel 16 MiB stripes.
+- On HIP, a single GPU stores dense projections, recurrent state, a prompt checkpoint, KV and index keys. When all 512 experts per routed layer fit within the available VRAM and configured limits, startup reports `mode=resident`. The GPU resolves expert addresses directly, skipping CPU routing transfers and LRU updates. HIP stages weights through a reusable 64 MiB pinned buffer, reading full blocks in four parallel 16 MiB stripes.
 - With less space, `mode=on-demand` retains an LRU cache of paired expert projections per layer and a shared overflow area. A smaller `--cache-gb` can select this path for shorter startup at the cost of transfers during inference.
+- On CUDA, a single GPU stores dense projections, recurrent state, a prompt checkpoint, KV and index keys, and an LRU cache of paired expert projections per routed layer. A shared buffer holds experts that overflow the cache. If a batch needs more distinct experts than fit in both, the engine processes the routed projections in smaller groups of whole tokens. Each token still uses all ten of its selected experts. Expert selection can overlap attention and the shared FFN.
+- On CUDA, set `TINTERO_NANO_HOST_OUTPUT=1` to put the output projection in pinned host RAM. This saves 630 MiB of VRAM with the DMix Q2_K file. The GPU reads the projection over PCIe for each prediction, which can slow generation. The default keeps it in VRAM. To offload more, set `TINTERO_NANO_HOST_MIB` to a minimum number of MiB. This overrides `TINTERO_NANO_HOST_OUTPUT` and rounds up to whole matrices, starting with the output projection. Pinned memory is additional to the expert budget in `--ram-gb`.
 - The model file is mapped read-only. Input embeddings still come from the mapping in both modes. The OS caches file pages in RAM and reads evicted pages from storage. Use a local SSD. On Linux the disk figure in `DONE` is the change in the process's physical read counter during the request, including embeddings. Other platforms currently report zero.
 - Set `--vram-gb`, `--cache-gb` or `--ram-gb` in the preset's `args`. These respectively cap engine allocations on the GPU, persistent GPU expert slots, and the model's target working set of mapped expert pairs. The RAM setting excludes the file header, embeddings, staging buffers, page boundaries and unrelated OS cache. Without a RAM limit the OS manages eviction. Reserve memory for the driver, desktop and other applications.
 - `--chunk` sets the prefill batch (up to 512). Increasing it uses more workspace. Context length also consumes memory. The GGUF's training context is not a guarantee of available memory or tested accuracy.

@@ -68,7 +68,7 @@ Across the two extremes, attention and indexing account for 4.79 ms of the 4.98 
 
 ## Experiments in priority order at the baseline
 
-1. **Reuse input quantization and target Q6_K decode.** In [engine.cu](../../src/nemochonk/engine.cu), Q, K, V, gate, alpha and beta consume the same input in 32 recurrent layers. Q, K, V and index K do so in eight attention layers. Sharing one quantization within each group could remove 32 × 5 + 8 × 3 = 184 of 441 quantize launches per short decode step. All 441 together cost 0.670 ms in the trace. Measure reuse independently from changes to [project](../../src/nemochonk/projections.cuh). Start Q6_K microbenchmarks with 3,072 → 9,216 (32 calls, 1.338 ms per step) and 3,072 → 262,144 (one call, 1.077 ms). Compare weight access patterns and instruction counts before changing packing.
+1. **Reuse input quantization and target Q6_K decode.** In [engine.cu](../../src/nemochonk/engine_hip.cu), Q, K, V, gate, alpha and beta consume the same input in 32 recurrent layers. Q, K, V and index K do so in eight attention layers. Sharing one quantization within each group could remove 32 × 5 + 8 × 3 = 184 of 441 quantize launches per short decode step. All 441 together cost 0.670 ms in the trace. Measure reuse independently from changes to [project](../../src/nemochonk/projections.cuh). Start Q6_K microbenchmarks with 3,072 → 9,216 (32 calls, 1.338 ms per step) and 3,072 → 262,144 (one call, 1.077 ms). Compare weight access patterns and instruction counts before changing packing.
 2. **Reduce the cost of attention at longer contexts.** The [attention kernel](../../src/nemochonk/kernels.cuh) assigns one block per head and token. Test splitting the key dimension during decode. Benchmark at 2,047, 2,048, 2,049 and near 4,096 positions with the same continuation. Keep selection tie breaks and check logits for changes in reduction order. At 2,713 tokens the attention kernel alone costs 4.265 ms versus 0.607 ms for index selection.
 3. **Batch expert projections for prefill.** At 870 tokens the routed IQ2_XS up projection accounts for 17.3% and IQ2_XXS down for 12.6% of all prefill kernel time. Group repeated expert IDs within a chunk, measure the sorting cost and preserve the original order in the final combine. Test separately from dense Q6_K tiling.
 4. **Evaluate HIP Graphs after reducing launch count.** Compare uninstrumented latency with eager execution using the same inputs. Trace gaps include profiler overhead. A graph must handle changing KV positions and the transition to sparse attention.
@@ -694,7 +694,7 @@ Follow the [long profile procedure](#reproduce-the-long-profile) with a fresh di
 
 ## HIP graphs through 250 Ki positions
 
-On resident gfx1201 targets, [decode and full verification windows](../../src/nemochonk/engine.cu) capture graphs on first use for each row count. The ranges start at 32 visible positions and end at 256, 2,048, 4,096, 8,192, 16,384, 32,768 and 256,000. The [parallel index selector](#sparse-index-scoring-and-selection-in-decode) introduced the 32,768 boundary after the original measurements below. Each capture uses a score stride bounded by the configured context. Windows crossing from dense to sparse attention, partial verification windows and steps beyond 256,000 positions use direct launches.
+On resident gfx1201 targets, [decode and full verification windows](../../src/nemochonk/engine_hip.cu) capture graphs on first use for each row count. The ranges start at 32 visible positions and end at 256, 2,048, 4,096, 8,192, 16,384, 32,768 and 256,000. The [parallel index selector](#sparse-index-scoring-and-selection-in-decode) introduced the 32,768 boundary after the original measurements below. Each capture uses a score stride bounded by the configured context. Windows crossing from dense to sparse attention, partial verification windows and steps beyond 256,000 positions use direct launches.
 
 The [index scorer](../../src/nemochonk/kernels.cuh) launches at most 2,048 blocks of eight waves per query during replay. Each wave advances by the grid width until the live causal limit. Long key selection reads that same limit on device, including the starting offset of each slice of a verification window. The captured stride determines which selector can handle every replay. The order of dot products and the position order of tied keys are unchanged.
 
@@ -789,7 +789,7 @@ We repeated the [forced-input check](#reproduce-long-graph-verification) with th
 
 ## Sparse index scoring and selection in decode
 
-The [gfx1201 single-token path](../../src/nemochonk/engine.cu) switches to eight lanes per index key above 16,384 visible positions. Each lane loads 16 FP16 elements once and reuses them across the four index heads. Four accumulators per lane reproduce the original 32 FP32 partial dots. The first two XOR reduction steps use registers and the remaining three use lane shuffles. Batched prefill and multi-row verification keep their previous paths.
+The [gfx1201 single-token path](../../src/nemochonk/engine_hip.cu) switches to eight lanes per index key above 16,384 visible positions. Each lane loads 16 FP16 elements once and reuses them across the four index heads. Four accumulators per lane reproduce the original 32 FP32 partial dots. The first two XOR reduction steps use registers and the remaining three use lane shuffles. Batched prefill and multi-row verification keep their previous paths.
 
 From 32,769 through 256,000 visible positions the [selector](../../src/nemochonk/kernels.cuh) distributes each radix pass across blocks of 4,096 keys. Three passes over 11, 11 and 10 bits find the exact ordered FP32 cutoff. A count and a scatter pass use groups of 1,024 positions. Counts of greater and equal keys in earlier groups determine each output offset, so ties favor earlier positions and the 2,048 selected indices remain in causal order. Every stage reads the live position during graph replay. The histogram and counts reuse 518,104 bytes of the idle logits buffer before split-KV uses it. The previous selector still handles longer contexts.
 
@@ -818,7 +818,7 @@ The [full-context check](#reproduce-long-graph-verification) now includes an eig
 
 ## Expert routing during decode
 
-On gfx1201 with all experts resident and Q6_K weights for the shared FFN and latent compression, the [engine](../../src/nemochonk/engine.cu) defers single-token routing until after attention. This keeps the original normalized router input live and reuses the score buffer once sparse attention has finished. On-demand layers retain early routing for overlap with host transfers. Multi-row verification and prefill keep their previous routing paths.
+On gfx1201 with all experts resident and Q6_K weights for the shared FFN and latent compression, the [engine](../../src/nemochonk/engine_hip.cu) defers single-token routing until after attention. This keeps the original normalized router input live and reuses the score buffer once sparse attention has finished. On-demand layers retain early routing for overlap with host transfers. Multi-row verification and prefill keep their previous routing paths.
 
 - The [paired Q6_K projection](../../src/nemochonk/projections.cuh) adds 512 waves to compute the router logits from the original FP32 inputs and weights. Each lane keeps its original sequence of 96 FP32 FMAs, followed by the same five XOR reductions.
 - The [shared down projection](../../src/nemochonk/kernels.cuh) adds one block of four waves to select ten experts and write both sets of resident pointers. Each lane owns four consecutive experts. The first matching wave, lane and slot resolve ties in ascending expert ID order. Bias affects selection only. Normalization sums the unbiased sigmoid probabilities in selection order.
@@ -887,7 +887,7 @@ The [forced-input test](#reproduce-long-graph-verification) used generic two-row
 
 ## Combined Q6_K and Q8_0 decode
 
-The [mixed projection](../../src/nemochonk/projections.cuh) keeps one output row per Wave32 and the original dot products and FP32 reduction order. Trials with two and four rows per wave showed no consistent improvement on the R9700. The updated [decode path](../../src/nemochonk/engine.cu) instead combines work around the projection.
+The [mixed projection](../../src/nemochonk/projections.cuh) keeps one output row per Wave32 and the original dot products and FP32 reduction order. Trials with two and four rows per wave showed no consistent improvement on the R9700. The updated [decode path](../../src/nemochonk/engine_hip.cu) instead combines work around the projection.
 
 - The normalized stream read quantizes the first input directly. The second stream read for the router stays in FP32.
 - In sparse attention the same block also computes the index query input from the normalized FP32 values in registers. It repeats the original 256-thread mean and variance reductions and writes a second 3,072-byte vector with independent FP16 scales. The mixed kernel uses this vector only for the 512 Q8_0 index query rows. The Q6_K rows and other Q8_0 rows use the first vector.
@@ -924,9 +924,9 @@ The [forced-input test](#reproduce-long-graph-verification) compared single-toke
 
 ## Q6_K vocabulary projection and greedy selection
 
-On gfx1201 with a Q6_K output matrix, the [protocol](../../src/nemochonk/protocol.cpp) uses `decode_greedy` for single-token steps at zero temperature with no active penalties or logit bias. The first output still uses the saved prompt logits, which permits prefix reuse with different sampling options. Requests that need modified logits or sampling probabilities keep full FP32 outputs. MTP verification keeps its multi-row implementation.
+On gfx1201 with a Q6_K output matrix, the [protocol](../../src/nemochonk/protocol_hip.cpp) uses `decode_greedy` for single-token steps at zero temperature with no active penalties or logit bias. The first output still uses the saved prompt logits, which permits prefix reuse with different sampling options. Requests that need modified logits or sampling probabilities keep full FP32 outputs. MTP verification keeps its multi-row implementation.
 
-The [greedy HIP graph](../../src/nemochonk/engine.cu) has a separate cache entry from ordinary single-row execution. Its last two dispatches perform the following work.
+The [greedy HIP graph](../../src/nemochonk/engine_hip.cu) has a separate cache entry from ordinary single-row execution. Its last two dispatches perform the following work.
 
 1. The final stream read normalizes and quantizes 3,072 values while clearing an eight-byte result in the idle logits workspace. The clear runs on every replay.
 2. The [vocabulary kernel](../../src/nemochonk/kernels.cuh) evaluates all 262,144 rows in the original Q6_K layout with the same dot products and FP32 addition order. One lane per wave submits a 64-bit unsigned atomic maximum. The high bits encode the ordered logit and the low bits encode the complemented token ID. Equal scores select the lowest ID, with both signed zeros treated as equal.
@@ -967,7 +967,7 @@ We also replayed the same 41-token JSON prompt with a 48-token cap in six succes
 
 During single-token decode on gfx1201, the [Q6_K output kernel](../../src/nemochonk/kernels.cuh) assigns each output row to one Wave32. The first lane mixes that row directly into its three residual streams. The 768-column expansion adds the shared FFN output before mixing. The recurrent, attention and dense FFN outputs use the projected value alone. All four variants retain the original ordered dot products, reduction tree and stream mixing expression.
 
-The 28 routed layers combine ten expert outputs each. Every thread accumulates three independent coordinates in registers, keeping the expert order within each coordinate and the original order of the three squares. The 256-thread RMS reduction and per-wave quantization keep their previous grouping. This eliminates the intermediate FP32 store and reload. The four dense FFNs also quantize the normalized input during the stream read. The [engine](../../src/nemochonk/engine.cu) reuses the existing workspace. Multi-row prefill and verification continue to use separate operations.
+The 28 routed layers combine ten expert outputs each. Every thread accumulates three independent coordinates in registers, keeping the expert order within each coordinate and the original order of the three squares. The 256-thread RMS reduction and per-wave quantization keep their previous grouping. This eliminates the intermediate FP32 store and reload. The four dense FFNs also quantize the normalized input during the stream read. The [engine](../../src/nemochonk/engine_hip.cu) reuses the existing workspace. Multi-row prefill and verification continue to use separate operations.
 
 ### Single-token results
 

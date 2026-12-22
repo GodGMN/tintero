@@ -1166,5 +1166,395 @@ int main() {
         }
     }
 
-    std::puts("served expert table, profile warming, visit-weighted and pinned allocation, LFU, arena pool, elastic shrink, prefill hits-first batch, short-prompt, block staging and direct fetch-admission passed");
+    // Dynamic prefill staging ring: borrowing bounds, scaling, and opt-out.
+    {
+        ik2::DynamicPrefillStageConfig cfg{};
+        ik2::DynamicPrefillStageConfig off = cfg;
+        off.dynamic_ring = false;
+        if (ik2::compute_served_prefill_borrow(24, 64, 40, 512, 80, 12, off) != 0) {
+            std::fprintf(stderr, "dynamic prefill staging opt-out must borrow 0\n");
+            return 42;
+        }
+        if (ik2::compute_served_prefill_borrow(24, 64, 40, 1, 80, 12, cfg) != 0) {
+            std::fprintf(stderr, "single-token decode must borrow 0\n");
+            return 43;
+        }
+        const int b_full = ik2::compute_served_prefill_borrow(24, 64, 40, 512, 80, 4, cfg);
+        if (b_full != 16) { // 25% of 64 = 16
+            std::fprintf(stderr, "expected 25%% cap (16), got %d\n", b_full);
+            return 44;
+        }
+        const int b_avail = ik2::compute_served_prefill_borrow(24, 64, 5, 512, 80, 12, cfg);
+        if (b_avail != 5) {
+            std::fprintf(stderr, "borrow must not exceed available non-hit slots\n");
+            return 45;
+        }
+        const int b_keep = ik2::compute_served_prefill_borrow(24, 6, 6, 512, 80, 6, cfg);
+        if (b_keep > 2) {
+            std::fprintf(stderr, "borrow must respect min_resident_keep=4\n");
+            return 46;
+        }
+        // Small chunk with few misses still borrows up to promotable count for zero-copy promotion.
+        const int b_zc = ik2::compute_served_prefill_borrow(24, 64, 40, 64, 6, 3, cfg);
+        if (b_zc != 3) {
+            std::fprintf(stderr, "expected zero-copy promotion borrow=3, got %d\n", b_zc);
+            return 47;
+        }
+        ik2::DynamicPrefillStageConfig no_zc = cfg;
+        no_zc.zero_copy_promote = false;
+        if (ik2::compute_served_prefill_borrow(24, 64, 40, 64, 6, 3, no_zc) != 0) {
+            std::fprintf(stderr, "with zero_copy_promote=false and misses <= base, borrow must be 0\n");
+            return 48;
+        }
+    }
+
+    // Dynamic prefill staging ring + zero-copy promotion + hysteresis + weight-integrity simulation.
+    {
+        constexpr int kE = 128;
+        constexpr int kHot = 48;
+        constexpr int kBaseStage = 24;
+        constexpr int kRing = 3;
+
+        std::vector<int> init_hot(kHot);
+        std::iota(init_hot.begin(), init_hot.end(), 0);
+        ik2::ServedHotPool pool(kHot, kE, init_hot);
+        std::vector<float> sc(kE, 0.0f);
+        for (int e = 0; e < kHot; ++e) sc[e] = 1.0f + 0.02f * float(e); // 1.00 .. 1.94
+        // Hits: experts 0..15 (MUST NEVER be borrowed even though 0..15 have the lowest scores!).
+        std::vector<int> hits(16);
+        std::iota(hits.begin(), hits.end(), 0);
+        // Misses: 50 experts (48..97):
+        // - 48..53: hot (score 2.50 -> easily beat coldest non-hit residents 16..27 with score 1.32..1.54 + 0.25)
+        // - 54..57: borderline (score 1.45 -> fail hysteresis against residents >= 1.32 + 0.25 = 1.57)
+        // - 58..97: cold (score 0.20)
+        std::vector<int> misses;
+        for (int e = 48; e < 98; ++e) misses.push_back(e);
+        for (int e = 48; e < 54; ++e) sc[e] = 2.50f;
+        for (int e = 54; e < 58; ++e) sc[e] = 1.45f;
+        for (int e = 58; e < 98; ++e) sc[e] = 0.20f;
+
+        ik2::DynamicPrefillStageConfig cfg{};
+        cfg.max_borrow_frac = 0.25f; // 12 borrowed slots out of 48
+        cfg.promote_margin = 0.25f;
+
+        const auto plan = ik2::plan_served_prefill_staging(
+            pool, sc.data(), hits, misses, kBaseStage, kRing, 512, /*allow_promote=*/true, cfg);
+
+        if (plan.borrowed_slots != 12) {
+            std::fprintf(stderr, "expected 12 borrowed slots, got %d\n", plan.borrowed_slots);
+            return 49;
+        }
+        // Expanded staging ring batch_size: (24 + 12) / 3 = 12 (up from 8!).
+        if (plan.batch_size != 12 || plan.ring_depth != 3) {
+            std::fprintf(stderr, "expected expanded 3x12 staging ring, got %dx%d\n", plan.ring_depth, plan.batch_size);
+            return 50;
+        }
+        if (plan.zero_copy_promos != 6) {
+            std::fprintf(stderr, "expected 6 zero-copy promotions (experts 48..53), got %d\n", plan.zero_copy_promos);
+            return 51;
+        }
+        if (plan.restore_count != 6) {
+            std::fprintf(stderr, "expected 6 unpromoted borrowed slots marked for restore, got %d\n", plan.restore_count);
+            return 52;
+        }
+        // Check miss_order is an exact permutation of misses.
+        std::vector<int> sorted_in = misses, sorted_out = plan.miss_order;
+        std::sort(sorted_in.begin(), sorted_in.end());
+        std::sort(sorted_out.begin(), sorted_out.end());
+        if (sorted_in != sorted_out) {
+            std::fprintf(stderr, "miss_order is not an exact permutation of miss_exps\n");
+            return 53;
+        }
+        // Check no hit slot was borrowed and no base slot index overflows kBaseStage.
+        for (const auto& rs : plan.ring_slots) {
+            if (rs.from_pool) {
+                if (rs.index < 0 || rs.index >= pool.active) {
+                    std::fprintf(stderr, "borrowed pool slot out of range\n");
+                    return 54;
+                }
+                if (rs.orig_expert >= 0 && rs.orig_expert < 16) {
+                    std::fprintf(stderr, "hit expert %d was erroneously borrowed!\n", rs.orig_expert);
+                    return 55;
+                }
+            } else {
+                if (rs.index < 0 || rs.index >= kBaseStage) {
+                    std::fprintf(stderr, "base stage slot index %d out of [0, %d)\n", rs.index, kBaseStage);
+                    return 56;
+                }
+            }
+        }
+        // Check d2d_promotions are disjoint from borrowed slots and hits.
+        for (const auto& dp : plan.d2d_promotions) {
+            for (const auto& rs : plan.ring_slots) {
+                if (rs.from_pool && rs.index == dp.dst_slot) {
+                    std::fprintf(stderr, "d2d promotion slot %d aliases borrowed staging slot\n", dp.dst_slot);
+                    return 57;
+                }
+            }
+        }
+
+        // Full simulated VRAM execution verifying ZERO weight corruption across waves and after commit.
+        std::vector<int> vram_hot(kHot);
+        for (int s = 0; s < kHot; ++s) vram_hot[s] = pool.owner[s];
+        std::vector<int> vram_stage(kBaseStage, -1);
+
+        const int n_miss = int(plan.miss_order.size());
+        const int n_waves = (n_miss + plan.batch_size - 1) / plan.batch_size;
+        for (int b = 0; b < n_waves; ++b) {
+            const int m0 = b * plan.batch_size;
+            const int m1 = std::min(n_miss, m0 + plan.batch_size);
+            // Stage wave b into ring slots.
+            for (int m = m0; m < m1; ++m) {
+                const int e = plan.miss_order[m];
+                const auto& rs = plan.ring_slots[plan.miss_ring_slot[m]];
+                if (rs.from_pool) vram_hot[rs.index] = e;
+                else vram_stage[rs.index] = e;
+            }
+            // Verify compute reads exact weights for all misses in wave b AND all hits remain intact.
+            for (int m = m0; m < m1; ++m) {
+                const int e = plan.miss_order[m];
+                const auto& rs = plan.ring_slots[plan.miss_ring_slot[m]];
+                const int got = rs.from_pool ? vram_hot[rs.index] : vram_stage[rs.index];
+                if (got != e) {
+                    std::fprintf(stderr, "wave %d: staged weight mismatch (got %d expected %d)\n", b, got, e);
+                    return 58;
+                }
+            }
+            for (int h : hits) {
+                const int hs = pool.slot_of[h];
+                if (hs < 0 || vram_hot[hs] != h) {
+                    std::fprintf(stderr, "wave %d: hit expert %d corrupted in VRAM\n", b, h);
+                    return 59;
+                }
+            }
+            // Execute any disjoint D2D promotions for wave b.
+            for (int m = m0; m < m1; ++m) {
+                const int e = plan.miss_order[m];
+                const auto& rs = plan.ring_slots[plan.miss_ring_slot[m]];
+                for (const auto& dp : plan.d2d_promotions) {
+                    if (dp.expert == e) {
+                        vram_hot[dp.dst_slot] = rs.from_pool ? vram_hot[rs.index] : vram_stage[rs.index];
+                    }
+                }
+            }
+        }
+
+        // Commit zero-copy swaps + restore unpromoted borrowed slots.
+        const int zc_swapped = ik2::apply_served_prefill_staging(pool, plan, true);
+        if (zc_swapped != 6) {
+            std::fprintf(stderr, "expected 6 applied zero-copy swaps, got %d\n", zc_swapped);
+            return 60;
+        }
+        for (const auto& rs : plan.ring_slots) {
+            if (rs.need_restore) vram_hot[rs.index] = rs.orig_expert;
+        }
+        // Verify exact pool bijection AND exact VRAM weight match for every single hot slot!
+        for (int s = 0; s < pool.active; ++s) {
+            const int oe = pool.owner[s];
+            if (oe < 0 || pool.slot_of[oe] != s || vram_hot[s] != oe) {
+                std::fprintf(stderr, "post-commit corruption at slot %d (owner=%d vram=%d)\n", s, oe, vram_hot[s]);
+                return 61;
+            }
+        }
+        for (int e = 48; e < 54; ++e) {
+            if (pool.slot_of[e] < 0) {
+                std::fprintf(stderr, "promoted expert %d missing from hot pool\n", e);
+                return 62;
+            }
+        }
+        for (int e = 54; e < 58; ++e) {
+            if (pool.slot_of[e] >= 0) {
+                std::fprintf(stderr, "borderline expert %d bypassed hysteresis!\n", e);
+                return 63;
+            }
+        }
+    }
+
+    // Multi-chunk randomized stress test for dynamic prefill staging ring (zero leaks, zero corruption).
+    {
+        constexpr int kE = 128;
+        constexpr int kHot = 40;
+        constexpr int kBaseStage = 24;
+        constexpr int kRing = 3;
+        std::vector<int> init_hot(kHot);
+        std::iota(init_hot.begin(), init_hot.end(), 0);
+        ik2::ServedHotPool pool(kHot, kE, init_hot);
+        std::vector<int> vram_hot(kHot);
+        for (int s = 0; s < kHot; ++s) vram_hot[s] = pool.owner[s];
+        std::vector<int> vram_stage(kBaseStage, -1);
+
+        std::mt19937 rng(424242u);
+        uint64_t total_zc = 0, total_d2d = 0, total_restores = 0;
+        ik2::DynamicPrefillStageConfig cfg{};
+
+        for (int step = 0; step < 40; ++step) {
+            std::vector<float> sc(kE, 0.0f);
+            for (int e = 0; e < kE; ++e) sc[e] = float(rng() % 400) / 100.0f;
+            std::vector<int> hits, misses;
+            const int n_active = 2 + int(rng() % 90);
+            std::vector<uint8_t> chosen(kE, 0);
+            for (int j = 0; j < n_active; ++j) {
+                const int e = int(rng() % kE);
+                if (chosen[e]) continue;
+                chosen[e] = 1;
+                if (pool.slot_of[e] >= 0) hits.push_back(e);
+                else misses.push_back(e);
+            }
+            const int chunk_t = 32 * (1 + (step % 16));
+            const bool allow_promo = (step % 3) != 0;
+            const auto plan = ik2::plan_served_prefill_staging(
+                pool, sc.data(), hits, misses, kBaseStage, kRing, chunk_t, allow_promo, cfg);
+
+            const int nm = int(plan.miss_order.size());
+            const int nw = nm > 0 ? (nm + plan.batch_size - 1) / plan.batch_size : 0;
+            for (int b = 0; b < nw; ++b) {
+                const int m0 = b * plan.batch_size;
+                const int m1 = std::min(nm, m0 + plan.batch_size);
+                for (int m = m0; m < m1; ++m) {
+                    const int e = plan.miss_order[m];
+                    const auto& rs = plan.ring_slots[plan.miss_ring_slot[m]];
+                    if (rs.from_pool) vram_hot[rs.index] = e;
+                    else vram_stage[rs.index] = e;
+                }
+                for (int m = m0; m < m1; ++m) {
+                    const int e = plan.miss_order[m];
+                    const auto& rs = plan.ring_slots[plan.miss_ring_slot[m]];
+                    const int got = rs.from_pool ? vram_hot[rs.index] : vram_stage[rs.index];
+                    if (got != e) {
+                        std::fprintf(stderr, "stress step %d: staged weight corrupted\n", step);
+                        return 64;
+                    }
+                    for (const auto& dp : plan.d2d_promotions) {
+                        if (dp.expert == e) vram_hot[dp.dst_slot] = got;
+                    }
+                }
+            }
+            total_zc += uint64_t(ik2::apply_served_prefill_staging(pool, plan, true));
+            total_d2d += uint64_t(plan.d2d_promotions.size());
+            for (const auto& rs : plan.ring_slots) {
+                if (rs.need_restore) {
+                    vram_hot[rs.index] = rs.orig_expert;
+                    ++total_restores;
+                }
+            }
+            // Strict bijection + VRAM weight integrity check after every chunk.
+            int occ = 0;
+            for (int s = 0; s < pool.active; ++s) {
+                if (pool.owner[s] >= 0) {
+                    ++occ;
+                    if (pool.slot_of[pool.owner[s]] != s || vram_hot[s] != pool.owner[s]) {
+                        std::fprintf(stderr, "stress step %d: pool/VRAM mismatch at slot %d\n", step, s);
+                        return 65;
+                    }
+                }
+            }
+            int mapped = 0;
+            for (int e = 0; e < kE; ++e) {
+                if (pool.slot_of[e] >= 0) {
+                    ++mapped;
+                    if (pool.slot_of[e] >= pool.active || pool.owner[pool.slot_of[e]] != e) {
+                        std::fprintf(stderr, "stress step %d: slot_of->owner mismatch for expert %d\n", step, e);
+                        return 66;
+                    }
+                }
+            }
+            if (occ != mapped || occ > pool.active) {
+                std::fprintf(stderr, "stress step %d: slot count leak\n", step);
+                return 67;
+            }
+        }
+        if (total_zc == 0 || total_restores == 0 || total_zc + total_d2d == 0) {
+            std::fprintf(stderr, "stress expected zero-copy swaps (%llu), d2d (%llu), and restores (%llu)\n",
+                         (unsigned long long)total_zc, (unsigned long long)total_d2d, (unsigned long long)total_restores);
+            return 68;
+        }
+    }
+
+    // End-of-prompt exponential recency boost in ServedScores::observe_prefill_with_recency.
+    {
+        ik2::PrefillRecencyConfig rec{};
+        const double lam = ik2::prefill_recency_decay_rate(rec.window_tokens, rec.tail_heat_share);
+        if (std::fabs(std::pow(lam, 2000.0) - 0.5) > 1e-5) {
+            std::fprintf(stderr, "ik2 recency decay half-life mismatch\n");
+            return 69;
+        }
+
+        // 1) Opt-out (enabled = false) matches legacy observe_prefill exactly.
+        ik2::ServedScores s_legacy, s_optout;
+        s_legacy.init(1, 16, nullptr);
+        s_optout.init(1, 16, nullptr);
+        std::vector<int> chunk(512 * 2, 0);
+        for (int t = 0; t < 512; ++t) {
+            chunk[size_t(t) * 2] = t % 8;
+            chunk[size_t(t) * 2 + 1] = 8 + (t % 8);
+        }
+        ik2::PrefillRecencyConfig off{};
+        off.enabled = false;
+        s_legacy.observe_prefill(0, chunk.data(), 512, 2, true);
+        s_optout.observe_prefill_with_recency(0, chunk.data(), 512, 2, true, /*is_final_chunk=*/true, 1, off);
+        for (int e = 0; e < 16; ++e) {
+            if (std::fabs(s_legacy.layer(0)[e] - s_optout.layer(0)[e]) > 1e-6f) {
+                std::fprintf(stderr, "recency opt-out diverged from legacy observe_prefill\n");
+                return 70;
+            }
+        }
+
+        // 2) Multi-chunk prompt with topic shift: early chunks saturate expert 0 (and shared expert 2);
+        // final 2,000-token chunk shifts to expert 1 (and shared expert 2).
+        ik2::ServedScores sc;
+        sc.init(1, 16, nullptr);
+        std::vector<int> early_tok(1024 * 2);
+        for (int t = 0; t < 1024; ++t) {
+            early_tok[size_t(t) * 2] = 0;
+            early_tok[size_t(t) * 2 + 1] = 2;
+        }
+        for (int c = 0; c < 6; ++c) {
+            sc.observe_prefill_with_recency(0, early_tok.data(), 1024, 2, true, /*is_final_chunk=*/false, 1, rec);
+        }
+        std::vector<int> final_tok(2000 * 2);
+        for (int t = 0; t < 2000; ++t) {
+            final_tok[size_t(t) * 2] = 1;
+            final_tok[size_t(t) * 2 + 1] = 2;
+        }
+        sc.observe_prefill_with_recency(0, final_tok.data(), 2000, 2, true, /*is_final_chunk=*/true, 1, rec);
+        const float* ls = sc.layer(0);
+        // Shared expert 2 > recent topic expert 1 > stale early expert 0, with clean hysteresis (>= 0.25).
+        if (!(ls[2] > ls[1] && ls[1] >= ls[0] + 0.25f)) {
+            std::fprintf(stderr, "final-chunk recency ordering failed: e0=%.3f e1=%.3f e2=%.3f\n",
+                         ls[0], ls[1], ls[2]);
+            return 71;
+        }
+
+        // 3) Single 4,000-token final chunk: first 2,000 tokens route to expert 3, last 2,000 to expert 4.
+        // Without flat cap saturation, expert 4 must beat expert 3 by ~2x.
+        ik2::ServedScores sc_single;
+        sc_single.init(1, 16, nullptr);
+        std::vector<int> long_tok(4000, 3);
+        for (int t = 2000; t < 4000; ++t) long_tok[size_t(t)] = 4;
+        sc_single.observe_prefill_with_recency(0, long_tok.data(), 4000, 1, true, true, 1, rec);
+        const float* lss = sc_single.layer(0);
+        const float ratio = lss[4] / std::max(1e-6f, lss[3]);
+        if (ratio < 1.9f || ratio > 2.1f) {
+            std::fprintf(stderr, "expected ~2.0x recency ratio over 2,000-token half-life, got %.3f (e3=%.3f e4=%.3f)\n",
+                         ratio, lss[3], lss[4]);
+            return 72;
+        }
+
+        // 4) Looped core multi-pass (visits = 3) accumulates cleanly without exceeding cap or re-decaying.
+        ik2::ServedScores sc_loop;
+        sc_loop.init(1, 16, nullptr);
+        std::vector<int> p0(512, 5), p1(512, 6), p2(512, 7);
+        sc_loop.observe_prefill_with_recency(0, p0.data(), 512, 1, true, true, 3, rec);
+        sc_loop.observe_prefill_with_recency(0, p1.data(), 512, 1, false, true, 3, rec);
+        sc_loop.observe_prefill_with_recency(0, p2.data(), 512, 1, false, true, 3, rec);
+        const float* lsl = sc_loop.layer(0);
+        if (std::fabs(lsl[5] - lsl[6]) > 1e-4f || std::fabs(lsl[6] - lsl[7]) > 1e-4f ||
+            lsl[5] <= 0.0f || lsl[5] > sc_loop.cap + 1e-5f) {
+            std::fprintf(stderr, "looped core multi-pass recency mismatch: %.3f %.3f %.3f\n",
+                         lsl[5], lsl[6], lsl[7]);
+            return 73;
+        }
+    }
+
+    std::puts("served expert table, profile warming, visit-weighted and pinned allocation, LFU, arena pool, elastic shrink, prefill hits-first batch, short-prompt, block staging, direct fetch-admission, dynamic prefill staging ring, zero-copy promotion and final-chunk recency passed");
 }

@@ -105,7 +105,7 @@ The native handshake reports `gpus=2` and the requested depth in `mtp`. The two 
 
 ## Asynchronous prefill
 
-When MTP is enabled, the [HIP engine](../../src/nemochonk/engine.cu) queues a copy of each chunk's normalized FP32 states into pinned host memory and records an event. It submits the next chunk before waiting for that event. The CPU can then send the completed states to the B50 while the R9700 computes the next chunk. The same HIP stream orders all reads and writes of the device workspace.
+When MTP is enabled, the [HIP engine](../../src/nemochonk/engine_hip.cu) queues a copy of each chunk's normalized FP32 states into pinned host memory and records an event. It submits the next chunk before waiting for that event. The CPU can then send the completed states to the B50 while the R9700 computes the next chunk. The same HIP stream orders all reads and writes of the device workspace.
 
 The host slot holds one chunk plus one carry row, about 6 MiB at 512 tokens. Row zero supplies the state preceding the first token. The last row becomes the carry for the next chunk, prefix extension or decode. The socket takes a copy before the slot is reused. The [client](../../src/nemochonk/mtp_client.hpp) allows one outstanding KV update and drains the final acknowledgment before timing decode, including on cancellation. A single-chunk prompt still pays for the final update. The SYCL worker, wire format and decode overlap settings are unchanged.
 
@@ -126,7 +126,7 @@ The [target check](../../tools/nemochonk/check_mtp.cpp) compared the shifted sta
 
 ## Two-row verification on gfx1201
 
-The [target](../../src/nemochonk/engine.cu) verifies the anchor and one proposal together. Both rows share unpacked Q6_K and Q8_0 weights and FP32 router reads. They keep separate accumulators, expert lists, normalization factors and causal attention bounds. IQ kernels use the input belonging to each group of ten routes. The two index selectors reuse the idle vocabulary workspace. The convolution still consumes one sample at a time and saves the anchor history before processing the draft. Ordinary two-token prefill keeps its original path.
+The [target](../../src/nemochonk/engine_hip.cu) verifies the anchor and one proposal together. Both rows share unpacked Q6_K and Q8_0 weights and FP32 router reads. They keep separate accumulators, expert lists, normalization factors and causal attention bounds. IQ kernels use the input belonging to each group of ten routes. The two index selectors reuse the idle vocabulary workspace. The convolution still consumes one sample at a time and saves the anchor history before processing the draft. Ordinary two-token prefill keeps its original path.
 
 On 2026-12-20 we compared against `d1306cc8` with resident DMix-Q2_K weights, 512-token chunks and HIP graphs. For an isolated measurement, we saved a 512-token prefix in a 4,096-position context and passed the next 512 forced IDs to `verify_greedy` in 256 pairs. We restored the prefix for each pass, excluded the first pass and averaged three timed passes. This includes returning both normalized states and winners to the host. The B50 was idle. Mean latency fell from **16.59 to 11.49 ms per pair** (30.8%). All 512 winners matched across builds and repetitions.
 

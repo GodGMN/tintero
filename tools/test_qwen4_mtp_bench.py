@@ -1,5 +1,6 @@
 import argparse
 import io
+import json
 import pathlib
 import struct
 import sys
@@ -42,8 +43,6 @@ class DraftWarmup(unittest.TestCase):
                     bench.read_expert_profile(profile)
 
     def test_prime_starts_fresh_processes_and_keeps_measured_repeats(self):
-        import json
-
         def process(*args, env, **kwargs):
             self.assertEqual(env["TINTERO_QWEN4_EXPERT_PROFILE"], "0")
             proc = MagicMock(pid=123)
@@ -57,7 +56,7 @@ class DraftWarmup(unittest.TestCase):
 
         def generate(proc, prompt, *args, **kwargs):
             proc.requests.append(prompt)
-            return dict(tokens=[1, 2, 3], generated=3, offered=int(proc.requests[0] > 0),
+            return dict(tokens=[1, 2, 3], generated=3, finish="length", offered=int(proc.requests[0] > 0),
                         prompt_ms=2, decode_ms=3)
 
         processes = []
@@ -80,12 +79,125 @@ class DraftWarmup(unittest.TestCase):
         self.assertTrue(all(x["storage_read_bytes"] == 4096 for x in rows))
 
 
+class CodingComparison(unittest.TestCase):
+    def compare(self, *options, times=(5, 3, 4), change="", prime=False):
+        self.launches = []
+        self.requests = []
+
+        def process(*args, env, **kwargs):
+            proc = MagicMock(pid=123)
+            proc.__enter__.return_value = proc
+            proc.wait.return_value = 0
+            serial = env["TINTERO_QWEN4_SERIAL_VERIFY"] == "1"
+            index = len(self.launches) - (3 if prime else 1)
+            ms = times[index] if index >= 0 else 10
+            reply = f"T 10\nT 5\nT 20\nDONE 3 1 4 {ms} length 0 {int(not serial)} 0 15 16 1.5 0.0\n"
+            if index == 1 and change:
+                reply = reply.replace(*change)
+            proc.stdout = io.StringIO("INFO mtp=1 suffix_limit=15 experts_vram=7000 experts_ram=3240 experts_disk=0\nREADY\n" + reply * 4)
+            self.launches.append(env)
+            self.requests.append(proc.stdin.write)
+            return proc
+
+        output, log = io.StringIO(), io.StringIO()
+        argv = ["bench", "engine", "model", "--coding-ab", "--code-suite", "--length", "3",
+                "--seed", "307", *options]
+        if prime:
+            argv.append("--prime-drafts")
+        with patch.object(sys, "argv", argv), patch.object(sys, "stdout", output), patch.object(sys, "stderr", log), \
+             patch.object(bench.subprocess, "Popen", process), patch.object(bench, "storage_read_bytes", return_value=0), \
+             patch.object(bench, "code_prompts", return_value={"rust": [1], "cpp": [2]}):
+            status = bench.main()
+        self.rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.summaries = [json.loads(line.split(" ", 1)[1]) for line in log.getvalue().splitlines()
+                          if line.startswith("CODING_AB ")]
+        return status
+
+    def test_preset_order_isolated_warmups_and_expert_traffic(self):
+        self.assertEqual(self.compare("--steps", "4", prime=True), 0)
+        self.assertEqual([x["TINTERO_QWEN4_MTP_STEPS"] for x in self.launches], ["1", "5", "4", "5", "4", "5"])
+        self.assertEqual(self.launches[0]["TINTERO_QWEN4_SERIAL_VERIFY"], "1")
+        self.assertEqual(self.launches[-3], self.launches[-1])
+        for env, calls in zip(self.launches, self.requests):
+            self.assertEqual(env["TINTERO_QWEN4_PREFIX"], "1")
+            self.assertEqual(env["TINTERO_PREFIX_PERSIST_DIR"], "")
+            self.assertTrue(pathlib.Path(env["TINTERO_QWEN4_DRAFT_VOCAB_FILE"]).is_file())
+            self.assertEqual(calls.call_args_list[0].args[0], "GEN 3 temperature=1 top_k=20 top_p=0.95 seed=307 1\n")
+        self.assertEqual([row["arm"] for row in self.rows[::4]], ["serial", "before", "candidate", "after"])
+        self.assertEqual(self.rows[-1]["experts_vram"], 7000)
+        self.assertEqual(self.rows[-1]["experts_disk"], 0)
+        self.assertEqual(self.rows[-1]["hits"], 15)
+        self.assertEqual(self.rows[-1]["upload_mib"], 1.5)
+        self.assertEqual([s["repeat"] for s in self.summaries], [0, 1])
+        for s in self.summaries:
+            self.assertEqual(s["samples"], 2)
+            self.assertEqual(s["pooled_tok_s"], [400, 2000 / 3, 500])
+            self.assertTrue(s["faster_decode_than_both"])
+            self.assertAlmostEqual(s["control_drift_pct"], 25)
+            self.assertAlmostEqual(s["decode_vs_faster_control_pct"], 100 / 3)
+
+    def test_pooled_throughput_weights_time_and_excludes_first_tokens(self):
+        rows = [("rust", 0, dict(generated=3, decode_ms=5, tok_s=400, reused=0)),
+                ("cpp", 0, dict(generated=4, decode_ms=15, tok_s=200, reused=0))]
+        log = io.StringIO()
+        with patch.object(sys, "stderr", log):
+            self.assertTrue(bench.report_comparison([rows] * 3, {"rust", "cpp"}))
+        summary = json.loads(log.getvalue().split(" ", 1)[1])
+        self.assertEqual(summary["pooled_tok_s"], [250] * 3)
+        self.assertEqual(summary["median_tok_s"], [300] * 3)
+        self.assertFalse(summary["faster_decode_than_both"])
+
+    def test_only_candidate_uses_the_wider_suffix(self):
+        self.assertEqual(self.compare("--suffix-cap", "15"), 0)
+        self.assertEqual([row["suffix_cap"] for row in self.rows[::4]], [7, 7, 15, 7])
+        self.assertEqual([env["TINTERO_QWEN4_SUFFIX_MAX_EXTRA"] for env in self.launches], ["6", "6", "14", "6"])
+
+    def test_drift_is_not_a_win(self):
+        self.assertEqual(self.compare("--min-p", "0.8", times=(5, 4, 3)), 0)
+        self.assertEqual([e["TINTERO_QWEN4_MTP_MIN_P"] for e in self.launches[1:]], ["0.75", "0.8", "0.75"])
+        self.assertFalse(self.summaries[0]["faster_decode_than_both"])
+
+    def test_falling_controls_use_the_first_as_the_faster_baseline(self):
+        self.assertEqual(self.compare("--steps", "4", times=(3, 4, 5)), 0)
+        self.assertAlmostEqual(self.summaries[0]["control_drift_pct"], -40)
+        self.assertAlmostEqual(self.summaries[0]["decode_vs_faster_control_pct"], -25)
+
+    def test_invalid_comparisons_have_no_summary(self):
+        for change in (("T 5", "T 6"), ("length", "stop"), ("0 15 16", "1 15 16"), ("4 3 length", "4 0 length")):
+            with self.subTest(change=change):
+                self.assertEqual(self.compare("--steps", "3", change=change), 1)
+                self.assertFalse(self.summaries)
+
+    def test_invalid_engine_timings_are_never_written_as_json(self):
+        for value in ("nan", "inf", "-1"):
+            with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "invalid timing"):
+                self.compare("--steps", "4", change=("4 3 length", f"4 {value} length"))
+
+    def test_faster_decode_can_still_deliver_an_edit_later(self):
+        runs = [[("edit", 0, dict(generated=3, decode_ms=ms, tok_s=2000 / ms, reused=0,
+                                  edit_file_ms=delivery, edit_file_present=True))]
+                for ms, delivery in ((5, 10), (4, 12), (6, 11))]
+        log = io.StringIO()
+        with patch.object(sys, "stderr", log):
+            self.assertTrue(bench.report_comparison(runs, set()))
+            summary = json.loads(log.getvalue().split(" ", 1)[1])
+            self.assertTrue(summary["faster_decode_than_both"])
+            self.assertFalse(summary["faster_edit_than_both"])
+            runs[1][0][2]["edit_file_present"] = False
+            self.assertFalse(bench.report_comparison(runs, set()))
+
+    def test_one_change_only(self):
+        for options in ([], ["--steps", "5"], ["--steps", "2", "3"], ["--steps", "3", "--min-p", "0.6"],
+                        ["--dflash", "external"]):
+            with self.subTest(options=options), self.assertRaises(SystemExit):
+                self.compare(*options)
+            self.assertFalse(self.launches)
+
+
 class ChatDelivery(unittest.TestCase):
     tokenizer = SimpleNamespace(encode=lambda text, parse_special: [10 if text == "</think>" else 20])
 
     def test_code_suite_reports_delivery_only_for_chat(self):
-        import json
-
         def process(*args, env, **kwargs):
             proc = MagicMock(pid=123)
             proc.__enter__.return_value = proc
@@ -205,6 +317,7 @@ class WorkspaceChecks(unittest.TestCase):
         answer = '{"MAX_RETRIES": 731, "PAGE_LIMIT": 482, "FLUSH_MS": 147}'
         self.assertTrue(bench.workspace_correct("</think>" + answer + "<|im_end|>", expected))
         for text in (answer, answer + "</think>Done", "</think>" + answer.replace("147", "963"),
+                     "</think>" + answer.replace("147", '963, "FLUSH_MS": 147'),
                      "</think>" + answer.replace("147", "147.0")):
             self.assertFalse(bench.workspace_correct(text, expected))
 
@@ -238,6 +351,62 @@ class WorkspaceChecks(unittest.TestCase):
             first = bench.first_mismatch(old, new) - 1
             self.assertLessEqual(32768 * depth // 100, first)
             self.assertLess(first, 32768 * depth // 100 + 100)
+
+
+class ExactVerify(unittest.TestCase):
+    def test_flag_wins_over_env_and_env_matches_engine_semantics(self):
+        import os
+        for flag, env, expected in [(True, "0", True), (False, "1", False),
+                                    (None, "1", True), (None, "0", False),
+                                    (None, "", False), (None, None, False)]:
+            environ = {} if env is None else {"TINTERO_QWEN4_VERIFY_DECODE_MATH": env}
+            with patch.dict(os.environ, environ, clear=True):
+                args = SimpleNamespace(exact_verify=flag)
+                self.assertEqual(bench.exact_verify_enabled(args), expected)
+
+    def test_exact_verify_reaches_engine_env_and_rows(self):
+        import json
+        envs = []
+
+        def process(*args, env, **kwargs):
+            envs.append(env["TINTERO_QWEN4_VERIFY_DECODE_MATH"])
+            proc = MagicMock(pid=123)
+            proc.__enter__.return_value = proc
+            proc.wait.return_value = 0
+            proc.stdout = io.StringIO("INFO mtp=1\nREADY\n")
+            return proc
+
+        calls = []
+
+        def generate(proc, prompt, *args, **kwargs):
+            calls.append(1)
+            return dict(tokens=[1, 2, 3], generated=3, finish="stop", offered=int(len(calls) > 1),
+                        prompt_ms=2, decode_ms=3)
+
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            prompt = pathlib.Path(tmp) / "prompt"
+            prompt.write_text("6,7")
+            argv = ["bench", "engine", "model", str(prompt), "--steps", "3",
+                    "--repeat", "1", "--exact-verify"]
+            with patch.object(sys, "argv", argv), patch.object(sys, "stdout", output), \
+                 patch.object(bench.subprocess, "Popen", process), \
+                 patch.object(bench, "generate", generate), \
+                 patch.object(bench, "storage_read_bytes", return_value=0):
+                self.assertEqual(bench.main(), 0)
+        self.assertEqual(envs, ["1", "1"])  # reference and MTP processes alike
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertTrue(all(row["verify_decode_math"] for row in rows))
+
+    def test_serial_verify_rejects_exact_arithmetic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prompt = pathlib.Path(tmp) / "prompt"
+            prompt.write_text("6,7")
+            argv = ["bench", "engine", "model", str(prompt), "--steps", "3",
+                    "--serial-verify", "--exact-verify"]
+            with patch.object(sys, "argv", argv), patch.object(sys, "stderr", io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    bench.main()
 
 
 if __name__ == "__main__":

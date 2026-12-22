@@ -1362,9 +1362,51 @@ ik2::draft::Draws draft_draws(double temperature, int count, std::mt19937_64& rn
 // ctl directly.  next: the tokens chosen after the anchor - the accepted drafts and the target's own next token (the
 // last: not run yet, the next step's anchor), cut after a stop token.  The anchor and next but its last are then in
 // the cache, the convs' histories taken back to them and the drafter's context written for them.
+void download_last_logits_row(Model& M, int row, int T, bool was_argmax, std::vector<float>& out) {
+    const Config& c = M.c;
+    Work& W = dev_work(0);
+    if (T <= 1) {
+        const bool used_bp =
+#ifndef STRATA_USE_HIP
+            (was_argmax && g_head_bitplane.ready());
+#else
+            false;
+#endif
+        const bool used_proxy =
+#ifndef STRATA_USE_HIP
+            (!used_bp && g_head_proxy.ready());
+#else
+            false;
+#endif
+        if (used_bp || used_proxy) {
+            mv1(M.out_w, W.xq, W.logits);
+            k::softcap(W.logits, (size_t) c.n_rows, c.logit_cap, g_s);
+        } else if (was_argmax) {
+            k::softcap(W.logits, (size_t) c.n_rows, c.logit_cap, g_s);
+        }
+    } else {
+        const bool used_bp =
+#ifndef STRATA_USE_HIP
+            (was_argmax && g_head_bitplane.ready());
+#else
+            false;
+#endif
+        if (used_bp) {
+            tile_rows(M.out_w, 0, c.n_rows, W.x16, T, W.logits, c.n_rows);
+            k::softcap(W.logits + (size_t) row * c.n_rows, (size_t) c.n_rows, c.logit_cap, g_s);
+        } else if (was_argmax) {
+            k::softcap(W.logits + (size_t) row * c.n_rows, (size_t) c.n_rows, c.logit_cap, g_s);
+        }
+    }
+    out.resize((size_t) c.n_vocab);
+    CU(cudaMemcpyAsync(out.data(), W.logits + (size_t) row * c.n_rows, (size_t) c.n_vocab * sizeof(float),
+                       cudaMemcpyDeviceToHost, g_s));
+    CU(cudaStreamSynchronize(g_s));
+}
+
 void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B, const SampleCfg& sc,
                const std::vector<int>& stops, std::vector<int>& next, PenaltyHistory& penalties, SpecCtl* ctl,
-               const std::vector<int>* hist, int room, SpecStepMetrics* metrics) {
+               const std::vector<int>* hist, int room, SpecStepMetrics* metrics, const GrammarHook* grammar) {
     const double t0 = ctl || metrics ? now() : 0.0;
     const Config& c = M.c;
     static float *raw = nullptr, *anchor_h = nullptr;
@@ -1376,8 +1418,8 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
     float conf[kBlockMax] = {};
     int suf_k = 0, suf_match = 0;
     if (ctl && ctl->suffix_on && hist && bmax >= 2) {
-        ctl->suffix.sync(hist->data(), hist->size());
-        suf_k = ctl->suffix.propose_after(anchor, bmax - 1, dr_suf, suf_match);
+        ctl->sync_suffix(hist->data(), hist->size());
+        suf_k = ctl->propose_suffix(anchor, bmax - 1, dr_suf, suf_match);
     }
 
     const bool use_conf = ctl && ctl->adapt && ik2::draft::is_dflash2(drafter);
@@ -1453,13 +1495,52 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
     const double verify_start = metrics ? now() : 0.0;
     fast_block(M, tk, used_B, P, mode, lo, greedy ? &g : nullptr);
     const double verify_end = metrics ? now() : 0.0;
+    const bool has_grammar = grammar && grammar->session;
+    const auto g_snap = has_grammar ? grammar->session->snapshot() : tintero::json_grammar::GrammarSession::Snapshot{};
+    auto constrain_row = [&](int proposed, int j) -> int {
+        if (!has_grammar) return proposed;
+        std::vector<float> lazy_buf;
+        return tintero::json_grammar::lazy_check_and_redraw(
+            *grammar->session, proposed, grammar->base_seed, grammar->pos_offset + static_cast<uint64_t>(j),
+            [&]() -> const float* {
+                if (lo.size() >= size_t(j + 1) * size_t(c.n_vocab)) {
+                    return lo.data() + size_t(j) * size_t(c.n_vocab);
+                }
+                download_last_logits_row(M, j, used_B, greedy, lazy_buf);
+                return lazy_buf.data();
+            },
+            [&](const float* masked, int vocab_size, std::mt19937_64& redraw_rng) -> int {
+                auto all_cands = logit_candidates(masked, vocab_size, sc, penalties);
+                std::vector<std::pair<float, int>> valid;
+                valid.reserve(all_cands.size());
+                for (const auto& entry : all_cands) {
+                    if (std::isfinite(entry.first)) valid.push_back(entry);
+                }
+                if (valid.empty()) return proposed;
+                return pick_weighted(valid, sc, redraw_rng);
+            });
+    };
     if (greedy) {
-        int n = 0;
-        while (n < used_B - 1 && dr[n] == g[n]) ++n;
-        for (int j = 0; j < n; ++j) next.push_back(dr[j]);
-        next.push_back(g[n]);
+        if (!has_grammar) {
+            int n = 0;
+            while (n < used_B - 1 && dr[n] == g[n]) ++n;
+            for (int j = 0; j < n; ++j) next.push_back(dr[j]);
+            next.push_back(g[n]);
+        } else {
+            for (int j = 0; j < used_B; ++j) {
+                const int chosen = constrain_row(g[j], j);
+                next.push_back(chosen);
+                if (j == used_B - 1 || chosen != dr[j]) break;
+                grammar->session->accept_token(chosen);
+            }
+        }
     } else {
         for (int j = 0; j < used_B; ++j) {
+            if (has_grammar && j < used_B - 1 && !grammar->session->is_token_allowed(dr[j])) {
+                if (sc.penalizes()) penalties.push(tk[j]);
+                next.push_back(constrain_row(dr[j], j));
+                break;
+            }
             std::vector<std::pair<float, int>> cd;
             if (sc.penalizes()) {
                 penalties.push(tk[j]);
@@ -1471,27 +1552,31 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
                 cd = logit_candidates(row.data(), c.n_vocab, sc, penalties);
             }
             auto dist = sample_dist(cd, sc);
+            int picked = -1;
             if (sc.temp <= 0) {
-                next.push_back(dist.front().first);
+                picked = dist.front().first;
             } else if (j == used_B - 1) {
-                next.push_back(sample_from(dist, *sc.rng));
+                picked = sample_from(dist, *sc.rng);
             } else if (sample && !used_lookup) {
-                next.push_back(verify_draft(dist, dr[j], mass[j], *sc.rng));
+                picked = verify_draft(dist, dr[j], mass[j], *sc.rng);
             } else {
                 double pd = 0;
                 for (const auto& e : dist)
                     if (e.first == dr[j]) pd = e.second;
                 if (std::uniform_real_distribution<double>(0, 1)(*sc.rng) < pd) {
-                    next.push_back(dr[j]);
+                    picked = dr[j];
                 } else {
-                    next.push_back(sample_from(dist, *sc.rng, dr[j]));
-                    break;
+                    picked = sample_from(dist, *sc.rng, dr[j]);
                 }
             }
-            if (j == used_B - 1 || next.back() != dr[j] || (sc.penalizes() &&
-                std::find(stops.begin(), stops.end(), next.back()) != stops.end())) break;
+            picked = constrain_row(picked, j);
+            next.push_back(picked);
+            if (j == used_B - 1 || picked != dr[j] || (sc.penalizes() &&
+                std::find(stops.begin(), stops.end(), picked) != stops.end())) break;
+            if (has_grammar) grammar->session->accept_token(picked);
         }
     }
+    if (has_grammar) grammar->session->restore(g_snap);
     for (size_t j = 0; j + 1 < next.size(); ++j)   // (a stop among the accepted: it is the last)
         if (std::find(stops.begin(), stops.end(), next[j]) != stops.end()) {
             next.resize(j + 1);
@@ -1681,7 +1766,7 @@ void place_decode(Model& M, int depth) {
 int suffix_window = 0;
 int verify_suffix(Model& M, const std::vector<int>& hist, int anchor, int remaining, const std::vector<int>& stops,
                   std::vector<int>& next, double& t_exp, SuffixStats& stats, const RowSampler& sample,
-                  tintero::SpecWindow* metrics) {
+                  tintero::SpecWindow* metrics, const GrammarHook* grammar) {
     constexpr int match = 12;
     const int end = (int)hist.size();
     if (!g_fast || !suffix_window || remaining < match || end < 2 * match) return 0;
@@ -1708,7 +1793,8 @@ int verify_suffix(Model& M, const std::vector<int>& hist, int anchor, int remain
     std::vector<int> predicted;
     ++stats.forwards;
     stats.offered += n - 1;
-    const auto mode = sample ? OutMode::kLogits : OutMode::kArgmax;
+    const bool has_grammar = grammar && grammar->session;
+    const auto mode = (sample || (has_grammar && !use_block)) ? OutMode::kLogits : OutMode::kArgmax;
     const double verify_start = metrics ? now() : 0.0;
     if (use_block) fast_block(M, hist.data() + src, n, end, mode, logits, &predicted);
     else {
@@ -1719,19 +1805,56 @@ int verify_suffix(Model& M, const std::vector<int>& hist, int anchor, int remain
     const double verify_end = metrics ? now() : 0.0;
     const int accepted_before = stats.accepted;
     bool rejected = false;
+    const auto g_snap = has_grammar ? grammar->session->snapshot() : tintero::json_grammar::GrammarSession::Snapshot{};
     // Sample from the target once per committed next token. No random numbers
     // are consumed for positions beyond a rejected proposal.
     for (int i = 0; i < n; ++i) {
-        const int picked = sample ? sample(logits.data() + (size_t)i * M.c.n_vocab, hist[src + i]) : predicted[i];
+        int picked = sample ? sample(logits.data() + (size_t)i * M.c.n_vocab, hist[src + i])
+                            : (mode == OutMode::kLogits
+                                   ? (int)(std::max_element(logits.data() + (size_t)i * M.c.n_vocab,
+                                                            logits.data() + (size_t)(i + 1) * M.c.n_vocab) -
+                                           (logits.data() + (size_t)i * M.c.n_vocab))
+                                   : predicted[i]);
+        if (has_grammar) {
+            std::vector<float> lazy_buf;
+            picked = tintero::json_grammar::lazy_check_and_redraw(
+                *grammar->session, picked, grammar->base_seed, grammar->pos_offset + static_cast<uint64_t>(i),
+                [&]() -> const float* {
+                    if (logits.size() >= size_t(i + 1) * size_t(M.c.n_vocab)) {
+                        return logits.data() + size_t(i) * size_t(M.c.n_vocab);
+                    }
+                    download_last_logits_row(M, i, n, true, lazy_buf);
+                    return lazy_buf.data();
+                },
+                [&](const float* masked, int vocab_size, std::mt19937_64& redraw_rng) -> int {
+                    if (grammar->sampling && grammar->penalties) {
+                        auto all_cands = logit_candidates(masked, vocab_size, *grammar->sampling, *grammar->penalties);
+                        std::vector<std::pair<float, int>> valid;
+                        valid.reserve(all_cands.size());
+                        for (const auto& entry : all_cands) {
+                            if (std::isfinite(entry.first)) valid.push_back(entry);
+                        }
+                        if (!valid.empty()) return pick_weighted(valid, *grammar->sampling, redraw_rng);
+                    }
+                    int best = -1;
+                    float best_v = -std::numeric_limits<float>::infinity();
+                    for (int t = 0; t < vocab_size; ++t) {
+                        if (masked[t] > best_v) { best_v = masked[t]; best = t; }
+                    }
+                    return best >= 0 ? best : picked;
+                });
+        }
         next.push_back(picked);
         if (g_cancel || i + 1 == n) break;
         if (picked != hist[src + i + 1]) {
             rejected = true;
             break;
         }
+        if (has_grammar) grammar->session->accept_token(picked);
         ++stats.accepted;
         if (std::find(stops.begin(), stops.end(), picked) != stops.end()) break;
     }
+    if (has_grammar) grammar->session->restore(g_snap);
     const int used = (int)next.size();
     stats.inputs += used;
     if (used < n) {

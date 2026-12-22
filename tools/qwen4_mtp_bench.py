@@ -7,13 +7,22 @@ import argparse
 from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 import json
+import math
 import os
 from pathlib import Path
+import statistics
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
+
+
+class Policy(NamedTuple):
+    steps: int
+    threshold: float
+    suffix_cap: int
 
 
 def generate(proc, prompt, length, sampled, seed, prefix=False, stop_tokens=(), *, arrivals=None):
@@ -36,10 +45,16 @@ def generate(proc, prompt, length, sampled, seed, prefix=False, stop_tokens=(), 
                 raise RuntimeError(f"incomplete request: {line}")
             if not prefix and int(fields[8]):
                 raise RuntimeError("unexpected prefix reuse")
-            elapsed = float(fields[4])
+            prompt_ms, elapsed = map(float, fields[3:5])
+            if not all(math.isfinite(ms) and ms >= 0 for ms in (prompt_ms, elapsed)):
+                raise RuntimeError(f"invalid timing: {line}")
             accepted, offered = map(int, fields[6:8])
-            return dict(tokens=tokens, generated=len(tokens), finish=fields[5], reused=int(fields[8]),
-                        prompt_ms=float(fields[3]), decode_ms=elapsed,
+            traffic = {}
+            if len(fields) >= 13:
+                traffic = dict(hits=int(fields[9]), lookups=int(fields[10]),
+                               upload_mib=float(fields[11]), disk_mib=float(fields[12]))
+            return dict(**traffic, tokens=tokens, generated=len(tokens), finish=fields[5], reused=int(fields[8]),
+                        prompt_ms=prompt_ms, decode_ms=elapsed,
                         tok_s=(len(tokens) - 1) * 1000 / elapsed if elapsed > 0 else None,
                         accepted=accepted, offered=offered,
                         accepted_per_ms=accepted / elapsed if elapsed > 0 else None)
@@ -53,6 +68,19 @@ def first_mismatch(reference, tokens):
     if len(reference) != len(tokens):
         return min(len(reference), len(tokens)) + 1
     return None
+
+
+def exact_verify_enabled(args):
+    """Effective VERIFY_DECODE_MATH: --exact-verify/--no-exact-verify win over the env.
+
+    Mirrors the engine env_flag semantics (set and not "0") so rows can record
+    which arithmetic produced them instead of inheriting it silently.
+    """
+    flag = getattr(args, "exact_verify", None)
+    if flag is not None:
+        return bool(flag)
+    value = os.environ.get("TINTERO_QWEN4_VERIFY_DECODE_MATH")
+    return bool(value) and value != "0"
 
 
 def storage_read_bytes(pid):
@@ -111,17 +139,20 @@ def chat_delivery(tokenizer, tokens, arrivals, finish):
                 answer_complete=bool(count and stop < len(tokens) and finish == "stop"))
 
 
-def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces=None, *, prime=False, chats=()):
-    env = dict(os.environ, TINTERO_QWEN4_MTP=str(int(steps != 0 or args.serial_verify)),
+def run(args, prompts, policy, reference, edit_checks=None, workspaces=None, *, prime=False, chats=(),
+        arm=None, records=None):
+    steps, threshold, suffix_cap = policy
+    env = {**os.environ, **args.preset_env}
+    env.update(TINTERO_QWEN4_MTP=str(int(steps != 0 or args.serial_verify)),
                TINTERO_QWEN4_SERIAL_VERIFY=str(int(not steps and args.serial_verify)),
                TINTERO_QWEN4_MTP_STEPS=str(max(1, steps)), TINTERO_QWEN4_MTP_MIN_P=str(threshold),
                TINTERO_QWEN4_PREFIX=str(int(args.prefix)), TINTERO_QWEN4_SUFFIX_DRAFT=str(int(args.suffix_first or args.suffix_after)),
                TINTERO_QWEN4_SUFFIX_FIRST=str(int(args.suffix_first)),
-               TINTERO_QWEN4_EXPERT_PROFILE="0", TINTERO_SPEC_METRICS="1")
+               TINTERO_QWEN4_EXPERT_PROFILE="0", TINTERO_SPEC_METRICS="1",
+               TINTERO_QWEN4_VERIFY_DECODE_MATH=str(int(exact_verify_enabled(args))))
     if workspaces and not steps:
         env["TINTERO_QWEN4_PREFIX_WINDOWS"] = "0"
         env["TINTERO_QWEN4_PREFIX_FORK"] = "0"
-    suffix_cap = getattr(args, "suffix_cap", None) or 7
     if args.suffix_first:
         env["TINTERO_QWEN4_SUFFIX_MAX_EXTRA"] = str(suffix_cap - 1)
     elif args.suffix_after:
@@ -143,6 +174,9 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
             else:
                 raise RuntimeError("engine exited before READY")
             startup_ms = (time.perf_counter_ns() - start) / 1e6
+            residency = {key: int(info[key]) for key in ("experts_total", "experts_vram", "experts_ram",
+                                                          "experts_disk", "expert_cache_mib", "host_pool_mib")
+                         if key in info}
             if steps and info.get(mode) != "1":
                 raise RuntimeError(f"requested {mode} head is inactive")
             limit = int(info.get("suffix_limit", 7))
@@ -162,8 +196,14 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
                         raise RuntimeError("invalid generation or unexpected drafts in the reference")
                     if steps and result["generated"] > 2 and not result["offered"]:
                         raise RuntimeError("no drafts offered")
-                    mismatch = first_mismatch(reference.setdefault(name, result["tokens"]), result["tokens"])
-                    ok &= mismatch is None
+                    if args.coding_ab and (
+                            result["finish"] not in ("stop", "length") or result["generated"] > args.length or
+                            (result["finish"] == "length" and result["generated"] != args.length)):
+                        raise RuntimeError(f"incomplete generation for {name}")
+                    expected, finish = reference.setdefault(name, (result["tokens"], result["finish"]))
+                    mismatch = first_mismatch(expected, result["tokens"])
+                    finish_matches = finish == result["finish"]
+                    ok &= mismatch is None and finish_matches
                     if name in chats:
                         result.update(chat_delivery(bench_frontend(args.model)[0], result["tokens"],
                                                     arrivals, result["finish"]))
@@ -177,16 +217,23 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
                     if prime:
                         if mismatch is not None:
                             raise RuntimeError(f"draft warmup failed for {name}, first mismatch {mismatch}")
+                        if not finish_matches:
+                            raise RuntimeError(f"draft warmup stop reason changed for {name}")
                         if not ok:
                             raise RuntimeError(f"incorrect workspace answer during draft warmup for {name}")
                         print(f"primed {mode} steps={steps} min_p={threshold} prompt={name} "
                               f"storage_read_bytes={reads}", file=sys.stderr, flush=True)
                         continue
+                    if args.coding_ab:
+                        result["arm"] = arm or "serial"
+                    if arm:
+                        records.append((name, rep, result))
                     print(json.dumps(dict(prompt=name, repeat=rep, mode=mode, steps=steps,
-                                          startup_ms=startup_ms, process_elapsed_ms=process_elapsed_ms,
+                                          startup_ms=startup_ms, process_elapsed_ms=process_elapsed_ms, **residency,
                                           expert_profile_supplied=args.expert_profile is not None,
                                           storage_read_bytes=reads,
                                           stop_tokens=args.stop_token, serial_verify=args.serial_verify,
+                                          verify_decode_math=exact_verify_enabled(args),
                                           sampled=args.sampled, seed=args.seed,
                                           suffix_first=args.suffix_first, suffix_after=args.suffix_after,
                                           suffix_cap=suffix_cap if args.suffix_first else None,
@@ -194,7 +241,7 @@ def run(args, prompts, steps, threshold, reference, edit_checks=None, workspaces
                                           prompt_tokens=prompt.count(",") + 1,
                                           total_ms=result["prompt_ms"] + result["decode_ms"],
                                           min_p=threshold if mode == "mtp" else None,
-                                          first_mismatch=mismatch, **result)), flush=True)
+                                          first_mismatch=mismatch, finish_matches=finish_matches, **result)), flush=True)
             proc.stdin.write("QUIT\n")
             proc.stdin.flush()
             if proc.wait(timeout=60):
@@ -419,10 +466,10 @@ def rust_workspace(model, length, *, revisit=False):
 def workspace_correct(text, expected):
     answer = text.partition("</think>")[2].removesuffix("<|im_end|>").strip()
     try:
-        actual = json.loads(answer)
+        actual = json.loads(answer, object_pairs_hook=list)
     except ValueError:
         return False
-    return actual == expected and list(actual) == list(expected) and all(type(v) is int for v in actual.values())
+    return actual == list(expected.items()) and all(type(v) is int for _, v in actual)
 
 
 def edit_prompt(model, length, *, prefix=EDIT_SOURCE[:80], edits=SINGLE_EDIT):
@@ -443,15 +490,70 @@ def edit_prompt(model, length, *, prefix=EDIT_SOURCE[:80], edits=SINGLE_EDIT):
     return context[:length - len(edit)] + edit
 
 
+def coding_policies(args, parser):
+    """Bracket one MTP change with fresh copies of the shipped coding preset."""
+    if args.dflash or args.suffix_after:
+        parser.error("--coding-ab uses the coding preset's embedded MTP and suffix policy")
+    if len(args.steps or []) + len(args.min_p or []) + int(args.suffix_cap is not None) != 1:
+        parser.error("--coding-ab requires one candidate: --steps N, --min-p P or --suffix-cap N")
+    root = Path(__file__).resolve().parents[1]
+    preset = json.loads((root / "docs/qwen4/native-iq3-xxs-code.json").read_text())
+    env = preset["env"]
+    env["TINTERO_PREFIX_PERSIST_DIR"] = ""
+    env["TINTERO_QWEN4_DUMP_LOGITS"] = ""
+    args.preset_env = env
+    table = "TINTERO_QWEN4_DRAFT_VOCAB_FILE"
+    env[table] = str(root / env[table])
+    args.sampled = args.serial_verify = args.prefix = args.suffix_first = True
+    control = Policy(int(env["TINTERO_QWEN4_MTP_STEPS"]), float(env["TINTERO_QWEN4_MTP_MIN_P"]),
+                     int(env["TINTERO_QWEN4_SUFFIX_MAX_EXTRA"]) + 1)
+    candidate = Policy(args.steps[0] if args.steps else control.steps,
+                       args.min_p[0] if args.min_p else control.threshold,
+                       args.suffix_cap or control.suffix_cap)
+    if candidate == control:
+        parser.error("candidate matches the coding preset")
+    return [control, candidate, control]
+
+
+def report_comparison(runs, code_names):
+    """Compare matching requests only. Keep cold and repeated turns separate."""
+    groups = {}
+    for triplet in zip(*runs, strict=True):
+        name, rep, _ = triplet[0]
+        rows = [row for _, _, row in triplet]
+        if (any((n, r) != (name, rep) for n, r, _ in triplet) or
+                len({row["reused"] for row in rows}) != 1 or
+                any(row["generated"] < 2 or row["decode_ms"] <= 0 or not row.get("edit_file_present", True)
+                    for row in rows)):
+            print(f"invalid comparison: {name} repeat={rep}", file=sys.stderr)
+            return False
+        group = "code-suite" if name in code_names else name
+        groups.setdefault((group, rep), []).append(rows)
+    for (name, rep), samples in groups.items():
+        rates, medians = [], []
+        for arm in zip(*samples):
+            rates.append(1000 * sum(row["generated"] - 1 for row in arm) / sum(row["decode_ms"] for row in arm))
+            medians.append(statistics.median(row["tok_s"] for row in arm))
+        summary = dict(prompt=name, repeat=rep, samples=len(samples), pooled_tok_s=rates, median_tok_s=medians,
+                       control_drift_pct=100 * (rates[2] / rates[0] - 1),
+                       decode_vs_faster_control_pct=100 * (rates[1] / max(rates[0], rates[2]) - 1),
+                       faster_decode_than_both=rates[1] > max(rates[0], rates[2]))
+        if "edit_file_ms" in samples[0][0]:
+            times = [row["edit_file_ms"] for row in samples[0]]
+            summary.update(edit_file_ms=times, faster_edit_than_both=times[1] < min(times[0], times[2]))
+        print("CODING_AB", json.dumps(summary), file=sys.stderr)
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("engine", type=Path)
     parser.add_argument("model", type=Path)
     parser.add_argument("prompts", type=Path, nargs="*")
-    parser.add_argument("--steps", type=int, nargs="+", choices=range(1, 8), default=[3, 5, 7])
-    policy = parser.add_mutually_exclusive_group()
-    policy.add_argument("--min-p", type=float, nargs="+", default=[0.55])
-    policy.add_argument("--dflash", type=Path, help="DFlash2 GGUF to sweep instead of embedded MTP")
+    parser.add_argument("--steps", type=int, nargs="+", choices=range(1, 8))
+    drafting = parser.add_mutually_exclusive_group()
+    drafting.add_argument("--min-p", type=float, nargs="+")
+    drafting.add_argument("--dflash", type=Path, help="DFlash2 GGUF to sweep instead of embedded MTP")
     parser.add_argument("--length", type=int, default=256)
     parser.add_argument("--repeat", type=int, default=2)
     parser.add_argument("--expert-profile", type=read_expert_profile, metavar="FILE",
@@ -480,7 +582,21 @@ def main():
                         help="end the edit prompt before the first function instead of inside its name")
     parser.add_argument("--serial-verify", action="store_true",
                         help="advance one token at a time using the multi-row verification arithmetic")
+    parser.add_argument("--coding-ab", action="store_true",
+                        help="compare one MTP depth, confidence or suffix cap change between two IQ3_XXS coding controls")
+    parser.add_argument("--exact-verify", action=argparse.BooleanOptionalAction, default=None,
+                        help="verify drafts with single-token decode arithmetic "
+                             "(TINTERO_QWEN4_VERIFY_DECODE_MATH) for greedy parity with the "
+                             "one-row reference; --no-exact-verify forces fast multi-row "
+                             "arithmetic. Default inherits the environment. Rows record "
+                             "the effective mode as verify_decode_math")
     args = parser.parse_args()
+    args.preset_env = {}
+    if args.coding_ab:
+        policies = coding_policies(args, parser)
+    else:
+        policies = [Policy(s, p, args.suffix_cap or 7)
+                    for s in args.steps or [3, 5, 7] for p in args.min_p or [0.55]]
     if any(token < 0 for token in args.stop_token):
         parser.error("stop token IDs must be nonnegative")
     if args.workspace_revisit and args.workspace_tokens is None:
@@ -493,11 +609,15 @@ def main():
         parser.error("--edit-line-prefix requires --edit-tokens")
     if args.edit_tokens is not None and not 0 < args.edit_tokens <= args.context - args.length:
         parser.error("edit prompt and output must fit the context")
+    if args.serial_verify and exact_verify_enabled(args):
+        parser.error("--serial-verify measures fast multi-row arithmetic and cannot "
+                     "combine with exact verification; drop --exact-verify or unset "
+                     "TINTERO_QWEN4_VERIFY_DECODE_MATH")
     if args.suffix_cap is not None and not args.suffix_first:
         parser.error("--suffix-cap requires --suffix-first")
     if (args.suffix_first or args.suffix_after) and args.dflash:
         parser.error("suffix drafting requires embedded MTP")
-    if args.length < 3 or args.repeat < 1 or any(not 0 <= p <= 1 for p in args.min_p):
+    if args.length < 3 or args.repeat < 1 or any(not 0 <= p.threshold <= 1 for p in policies):
         parser.error("length must be >=3, repeat >=1 and thresholds in [0,1]")
     prompts = {}
     for path in args.prompts:
@@ -506,11 +626,13 @@ def main():
             parser.error(f"invalid token or context exceeded in {path}")
         prompts[str(path)] = ",".join(map(str, ids))
     chats = set()
+    code_names = set()
     if args.code_suite:
         chats.update(("code-go", "code-pychat"))
         for name, ids in code_prompts(args.model).items():
             if len(ids) + args.length > args.context:
                 parser.error(f"code prompt {name} and output must fit the context")
+            code_names.add(f"code-{name}")
             prompts[f"code-{name}"] = ",".join(map(str, ids))
     edit_checks = {}
     if args.edit_tokens is not None:
@@ -547,15 +669,22 @@ def main():
         except ValueError as exc:
             parser.error(str(exc))
     reference = {}
-    ok = run(args, prompts, 0, 0, reference, edit_checks, workspaces, chats=chats)
-    policies = [(steps, threshold) for steps in args.steps for threshold in args.min_p]
+    serial = Policy(0, 0, policies[0].suffix_cap)
+    ok = run(args, prompts, serial, reference, edit_checks, workspaces, chats=chats)
     if args.prime_drafts:
         # Rejected drafts can touch PLE rows the serial reference never reads.
         # Restart before measuring so the warmup cannot seed expert or prefix caches.
-        for steps, threshold in policies:
-            run(args, prompts, steps, threshold, reference, edit_checks, workspaces, prime=True, chats=chats)
-    for steps, threshold in policies:
-        ok &= run(args, prompts, steps, threshold, reference, edit_checks, workspaces, chats=chats)
+        for policy in dict.fromkeys(policies):
+            run(args, prompts, policy, reference, edit_checks, workspaces, prime=True, chats=chats)
+    runs = []
+    for index, policy in enumerate(policies):
+        arm = ("before", "candidate", "after")[index] if args.coding_ab else None
+        rows = []
+        ok &= run(args, prompts, policy, reference, edit_checks, workspaces, chats=chats,
+                  arm=arm, records=rows)
+        runs.append(rows)
+    if args.coding_ab and ok:
+        ok = report_comparison(runs, code_names)
     return 0 if ok else 1
 
 

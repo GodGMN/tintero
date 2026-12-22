@@ -100,6 +100,11 @@ Checks that need a running engine (Qwen4 image input, live LoRA support) run aft
 start. A failed load or check returns 503 with the reason, `/health` shows it in `load_error`, and the next
 request tries again. Stopping the server during a load ends the half-started engine.
 
+A request that asks for `ablate`, `logit_bias`, `ignore_eos` or `logprobs` before the first load waits for the load,
+even with a saved file, and then runs or gets the usual 400 from what the loaded engine supports. A streamed one
+sends no headers or keep-alives until then. Until the first load, `ablate.why` in `/health` and `/props` says that
+the model is not loaded yet, unless the saved facts list a refusal direction.
+
 ## Persistent image projections
 
 Add this `cache` object to the existing `vision` section of the run config to
@@ -353,6 +358,37 @@ against the last saved boundary. Inkling restores the entire original prompt.
 python3 tools/prefix_disk_bench.py --restart --engine build/tintero --model /path/to/model.gguf --directory /path/to/ssd --depth 32768 --context 36864
 ```
 
+## Qwen4 on two CUDA GPUs (experimental)
+
+Use `"gpu": [0, 1]` in a single-sequence Qwen4 MoE configuration or pass `--gpus 2` to the native engine.
+The first visible GPU holds attention, KV and recurrent state, the router, shared experts and output.
+The second holds all routed experts of selected layers. At startup the loader measures free VRAM on
+GPU 1 after allocating scratch, leaves the configured VRAM reserve and places larger expert layers first.
+The remaining layers use the usual GPU 0 memory plan. Placement stays fixed for the life of the engine.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 ./build/tintero --model "$QWEN_GGUF" --gpus 2 --ctx 2048 --tokens 1,5,17,42,99,3 --gen 32
+```
+
+- `TINTERO_QWEN4_GPU1_MIB` caps the space for expert weights on GPU 1. Leave it unset for automatic
+  sizing. If a whole layer cannot fit, startup fails. On unequal cards try both orders.
+- `TINTERO_QWEN4_GPU1_HOST=1` forces transfers through pinned host memory. This is also the fallback
+  when either direction lacks peer access. Otherwise the engine uses `cudaMemcpyPeerAsync`.
+- `TINTERO_QWEN4_GPU1_TILE` overrides the token tile size sent to GPU 1 per pipelined batch
+  (default `512`, capped at `1024`). Prefill chunks at or above the MMA threshold run grouped
+  tensor-core MoE kernels on GPU 1 with double-buffered transfer/compute overlap.
+- `TINTERO_QWEN4_GPU1_PROFILE=1` measures copies, GPU 1 compute and GPU 0 stream waits with CUDA events.
+  It defaults to off. See [Doctor](DOCTOR.md#qwen4-remote-experts-on-gpu-1) for the phase counters and timing limits.
+- Use a single text sequence without a draft model, LoRA, slot parking or CPU reference mode.
+  The two-GPU path disables embedded MTP, CUDA graphs and persistent prefix storage.
+  Qwen3.5 dense and HIP still require a single GPU.
+
+For a small synthetic check, run `python3 tools/qwen4_gpu_parity.py build/tintero --two-gpu` with
+NumPy and two visible CUDA devices. It compares greedy tokens and prompt logits with a one-GPU
+control for partial placement, full placement and pinned host transfers. The engine logs the layers on
+GPU 1 and prints the number of prompt and decode rows sent there on normal shutdown. Check throughput
+separately. The transfer and compute streams can overlap across tiles within a remote layer.
+
 ## Qwen4 concurrent batching
 
 By default the native Qwen4 engine serves one active request at a time. Set `TINTERO_QWEN4_BATCH` to serve multiple concurrent conversations on one GPU; admission is independent of the 16-token speculative verification window and scales down automatically when VRAM is tight.
@@ -360,6 +396,19 @@ By default the native Qwen4 engine serves one active request at a time. Set `TIN
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `TINTERO_QWEN4_BATCH` | `1` | Requested concurrent active slots on one GPU (`1` to `32`, with or without MTP / DFlash2 drafters, block projection, or live LoRA). Actual `active_slots` is clamped to what fits in free VRAM plus shrinkable expert cache after reserving per-slot state and batch workspace scratch. |
+| `TINTERO_QWEN4_RDNA4_BATCH_VERIFY` | off | Experimental [grouped MTP verification](qwen4/FOUR_SESSIONS.md) on gfx1201 for two to four resident Qwen4 MoE requests with Q8 KV and compact candidates. Does not change admission or context limits. |
+| `TINTERO_QWEN4_RDNA4_SHARED_HEAD` | off | Experimental [shared Q6_K output projection](qwen4/FOUR_SESSIONS.md#sharing-decoded-q6_k-weights) on gfx1201. Requires grouped verification and the K-quant GEMV path. Uses four Wave32s per pair of vocabulary rows for 12, 15 or 16 verified tokens. |
+| `TINTERO_QWEN4_RDNA4_BATCH_PLE` | off | On gfx1201, queue grouped MTP indices before the first block for a host PLE table in block 1. Also allow the optional packed PLE cache with two to four slots after budgeting for all contexts. See [measurements](qwen4/FOUR_SESSIONS.md#ple-and-recurrent-launches). |
+| `TINTERO_QWEN4_RDNA4_BATCH_RECURRENT` | off | For grouped verification on gfx1201, run one convolution and one DeltaNet update per supported recurrent layer across all requests. |
+| `TINTERO_QWEN4_RDNA4_BATCH_ROLLBACK` | off | For batched MTP on gfx1201, replay DeltaNet across layers and restore aligned snapshots in two launches per rejected sequence. Requires 128-wide state and at most 48 layers. |
+| `TINTERO_QWEN4_RDNA4_BATCH_IQ` | off | Specialize packed 2048 × 512 IQ experts in [grouped verification](qwen4/FOUR_SESSIONS.md#iq-experts-router-and-mtp-inputs). Two routed slots share decoded down weights. |
+| `TINTERO_QWEN4_RDNA4_BATCH_ROUTER` | off | Fuse the 256 FP32 router outputs and the shared expert gate into one grouped GEMV on gfx1201. Requires grouped verification and width 2048. |
+| `TINTERO_QWEN4_RDNA4_BATCH_DRAFT` | off | For two to four resident slots on gfx1201, pass up to four MTP input IDs and the position in the embedding launch when the table is on the GPU. Read chained residuals directly. |
+| `TINTERO_QWEN4_RDNA4_BATCH_MIXER` | off | In grouped gfx1201 verification, use a wave per token to combine the four residual streams of the fused Q8 mixer on five to eight rows. |
+| `TINTERO_QWEN4_RDNA4_GROUP_PROXY` | off | On gfx1201 with `TINTERO_QWEN4_RDNA4_BATCH_DRAFT`, share the 1-bit MTP vocabulary screen across two to four resident text requests at width 2048. Each request keeps its own candidate set, chain and pool state. |
+| `TINTERO_QWEN4_RDNA4_PACKED_Q5` | off | During grouped gfx1201 verification, specialize Q5_K reads at width 4096 for five to eight rows and load adjacent Q8_1 scale and sum pairs at width 2048 for seven or eight rows. |
+| `TINTERO_QWEN4_RDNA4_DIRECT_QSA` | off | In grouped gfx1201 verification and eligible MTP drafts, accumulate directly into each query's histogram for three or four queries and at least 8192 pools when QSA row scoring is enabled. |
+| `TINTERO_QWEN4_MAX_PREFILL` | `0` | Reject a prompt when the tokens remaining after checkpoint restoration exceed this limit. Replayed partial chunks count toward the limit. Zero disables the check. |
 | `TINTERO_QWEN4_CACHE_SLOTS` | `TINTERO_QWEN4_BATCH` | Total reusable prefix slots (`TINTERO_QWEN4_BATCH` to `64`). With `TINTERO_QWEN4_PREFIX=1`, slots beyond `active_slots` use the RAM and disk budgets below. |
 | `TINTERO_QWEN4_SLOT_PARK_MIB` | `0` | Host RAM budget in MiB (`0` to `65536`) for parked conversation prefixes beyond `active_slots`. |
 | `TINTERO_QWEN4_SLOT_DISK_MIB` | `0` | Additional disk budget in MiB for [inactive conversations](#parking-inactive-conversations-on-disk). Zero disables disk writes. |

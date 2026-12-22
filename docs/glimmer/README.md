@@ -1,8 +1,8 @@
 # Muse Glimmer 1.5 30B
 
-This experimental engine runs greedy text chat on one GPU with CUDA or HIP. It uses [Meta's INT4 GGUF and optional DFlash-2 companion](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). The two downloads total 17.57 GB. The model stays in VRAM and needs additional space for the KV cache and working buffers.
+This experimental engine runs greedy chat on one GPU with CUDA or HIP. It uses [Meta's INT4 GGUF and optional DFlash-2 companion](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). The two downloads total 17.57 GB. By default the model stays in VRAM. You can move part of the target weights to pinned host RAM. The draft, KV cache and working buffers still need VRAM.
 
-The source build has its own target. The guided installer does not install Glimmer. Only the Meta Q4_K layout is supported. Mixed Q4_K_M weights, tools, images, video, sampling and concurrent decode are outside this first implementation.
+The source build has its own target. The guided installer does not install Glimmer. Only the Meta Q4_K layout is supported. Mixed Q4_K_M weights, video, sampling and concurrent decode are not supported.
 
 ## Build and run
 
@@ -32,27 +32,73 @@ curl -sS http://127.0.0.1:8085/v1/chat/completions \
   -d '{"model":"glimmer","messages":[{"role":"user","content":"Name the capital of France."}],"temperature":0,"max_tokens":512,"stream":true}'
 ```
 
+## Images
+
+To accept images in OpenAI chat messages, build the optional CPU encoder against a llama.cpp checkout with Muse Glimmer support. The following example uses the model variables above and a checkout at `third_party/llama.cpp` (tested at `80d05b1e6341d6b2c40833417e9b9ce9ea82d3b7`).
+
+```sh
+cmake -S tools/vision -B build-vision -DCMAKE_BUILD_TYPE=Release
+cmake --build build-vision --target tintero-vision -j4
+projector=mmproj-Muse-Glimmer-1.5-30B-INT4.gguf
+curl -fL --retry 3 "$base/$projector" -o "models/$projector"
+python3 tintero.py glimmer "models/$model" --serve --draft "models/$draft" \
+  --mmproj "models/$projector" --vision-exe build-vision/bin/tintero-vision
+```
+
+The first `image_url` starts the encoder. It uses six CPU threads and requests up to 512 image tokens per picture. Image rows and their delimiters count toward the context. Changing the image embeddings invalidates the prompt checkpoint even if the image dimensions stay the same. Without `--mmproj` the server accepts text only.
+
+## Function tools
+
+`/v1/chat/completions` supports ordinary function tools with `tool_choice: "auto"` (default) or `"none"`.
+The server returns at most one call per turn, with `finish_reason: "tool_calls"`, in both JSON and SSE.
+It delivers the whole call at once, never partial arguments. The client runs the function and sends the original
+assistant message followed by a `role: "tool"` message with the matching `tool_call_id`.
+
+Use a GGUF with Meta's ATEM chat template (including the model pinned above). This is greedy, best-effort tool
+selection, with no constrained decoding or full JSON Schema validation. Validate arguments in the client before
+running the tool. Forced calls, strict schemas, namespaces, server-side MCP, and tool use in `/v1/responses` or
+`/v1/messages` are not supported. Keep `temperature` at zero. Set `parallel_tool_calls: false` to express the
+server's actual one-call limit. A malformed, unknown or truncated call is not returned as a callable event.
+
+Run the CPU tests with `python3 -m unittest serve.test_glimmer`. To also use the pinned model's actual tokenizer
+and template with the scripted engine, set `TINTERO_GLIMMER_GGUF_HEADER` to the GGUF or its first 32 MiB.
+
+## Running on a 12 GB GPU
+
+On a Linux RTX 4070 with 32 GiB of system RAM and about 9,600 MiB of free VRAM, use the same files and build as above.
+
+```sh
+TINTERO_GLIMMER_HOST_MIB=8448 python3 tintero.py glimmer "models/$model" \
+  --serve --context 4096 --draft "models/$draft" --width 15
+```
+
+`TINTERO_GLIMMER_HOST_MIB` specifies the minimum amount of target weights to keep in mapped host memory, rounded up to a tensor boundary. Unset it or use 0 for fully resident weights. The GPU reads these weights over PCIe on each target pass. With the Meta file, this setting puts the input embedding and late layers in RAM. The output matrix stays in VRAM when it fits. If the remaining VRAM budget cannot hold that matrix, the engine maps the entire target in RAM, including the output matrix used by both models. The draft stays in VRAM. Check the actual split on stderr. Pinned memory cannot swap out. Leave RAM for the OS and VRAM for the desktop, context and runtime. For target-only generation on the same machine, omit `--draft` and use 6,656 MiB as a starting point.
+
+On this RTX 4070 (PCIe 4.0 ×16, CUDA 13.5), 8,466 MiB of target weights were in RAM and 6,480 MiB were in VRAM. With DFlash width 15 the four code prompts at 96 tokens each reached 11.54 decode tokens/s in aggregate after warmup. A first version that also mapped the output matrix reached 10.65 tokens/s with 8,454 MiB in RAM. All 384 generated IDs matched. These are single runs. To reproduce the final configuration, use the command above with `--bench --tokens 96` in place of `--serve`.
+
 ## Resident prompt reuse
 
 The server keeps one in-memory checkpoint of the most recent prompt. It compares token IDs after chat formatting. A repeat restores the checkpoint and the first prediction, then generates the rest of the answer normally. A continuation or edit reuses complete prefill blocks from the common prefix. The engine reprocesses a partial block so its attention shape matches a cold run. Generated tokens are not part of this checkpoint.
 
 Global attention keeps its prefix in place. The engine saves the target and optional draft sliding-window rings before decoding can overwrite them. This costs about 83 MiB of extra VRAM without DFlash or 125 MiB with it, independent of prompt length. If the checkpoint allocation fails or an edit needs evicted history, the server runs a cold prefill. Cancelling during prefill preserves the completed blocks for a retry.
 
-The checkpoint belongs to the engine process and is shared across its requests. Restarting clears it. Reuse is on by default in HIP builds, where it was verified. CUDA builds have not run it yet, so there it starts only with `TINTERO_GLIMMER_REUSE=1`. Set `TINTERO_GLIMMER_NO_REUSE=1` before starting the server to disable reuse, for example on a shared endpoint where matching-prefix timing could reveal information. One-shot prompts, logit dumps and the regular benchmarks keep their cold behavior.
+The checkpoint belongs to the engine process and is shared across its requests. Restarting clears it. Reuse is on by default in HIP and CUDA builds. It was verified on HIP (R9700) and on CUDA (L4, sm_89; see below). Set `TINTERO_GLIMMER_NO_REUSE=1` before starting the server to disable reuse, for example on a shared endpoint where matching-prefix timing could reveal information. One-shot prompts, logit dumps and the regular benchmarks keep their cold behavior.
 
 The chat API reports `usage.prompt_tokens_details.cached_tokens` and `timings.cache_n`. Start the native verification tool with the same model variables as above. It compares responses with cold controls and tests repeated prompts, extensions, edits, truncation and unrelated inputs.
 
 ```sh
-python3 tools/glimmer_reuse.py "models/$model" --exe build-hip/tintero-glimmer --draft "models/$draft"
+python3 tools/glimmer_reuse.py "models/$model" --exe build/tintero-glimmer --draft "models/$draft"
 ```
 
 Omit `--draft` to test target-only generation. To test cancellation, use `--cancel-after 1` with a prompt long enough to interrupt during prefill. For long prompts, `--quick` still checks the exact repeats but skips cold controls for the edited prompts. Times include token ID serialization and the engine pipe round trip up to the first token. They exclude tokenization and HTTP.
 
 On the R9700 with DFlash width 15, global and local WMMA enabled and HIP graphs off, `--length 250000 --tokens 96 --quick` measured 468.86 s to the first token cold and 63.49 / 63.38 ms on two exact repeats. Both repeats matched the cold output. Appending 47 tokens reused 249,984 IDs and took 227.92 ms. The remaining 63 inputs include 16 replayed tokens from the previous partial block.
 
+On an L4 (sm_89, 23034 MiB, driver 580.82.07, CUDA 13.0) with DFlash width 15, `--length 4231 --tokens 96` measured 11984.90 ms to the first token cold and 3.66 / 3.57 ms on two exact repeats. Both repeats, the append, edit, truncate and unrelated cases matched their cold controls token for token. Appending 47 tokens reused 4224 IDs and took 196.83 ms.
+
 ## AMD RDNA (HIP)
 
-Use `gfx1100` for the RX 7900 XTX or `gfx1201` for the Radeon AI PRO R9700. The 17.57 GB of weights need a 24 GB card, which also leaves room for the KV cache at the default context.
+Use `gfx1100` for the RX 7900 XTX or `gfx1201` for the Radeon AI PRO R9700. For fully resident weights, a 24 GB card also leaves room for the KV cache at the default context. Host mapping has only been tested on CUDA.
 
 On `gfx1201`, packed projections use native INT8 WMMA for batches and integer dot products for single-token decode. Each wave reuses its Q4_K weights for up to 64 tokens. Other HIP targets use Qwen4's Wave32 MMA emulation. Both paths keep the same four K splits and FP32 reduction order. Floating-point functions in the HIP runtime can differ from those in CUDA, so greedy sequences can differ from the L4 results. `TINTERO_GLIMMER_DP4A=1` selects the alternative Q4_K kernels on HIP as well.
 

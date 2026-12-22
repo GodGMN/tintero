@@ -31,6 +31,7 @@ public:
     int batch_size() const;
     size_t cache_bytes() const;
     Traffic traffic() const;
+#ifdef STRATA_USE_HIP
     std::vector<float> forward(std::span<const int> tokens, bool logits = true,
                                std::span<float> states = {});
     // The sink borrows one chunk of IDs and their preceding target states
@@ -45,6 +46,13 @@ public:
     std::vector<float> verify(std::span<const int> window, std::span<float> states);
     void verify_greedy(std::span<const int> window, std::span<float> states, std::span<int> winners);
     void reject_draft(int accepted);
+#else
+    std::vector<float> forward(std::span<const int> tokens, bool logits = true);
+    bool verify_supported() const;
+    int verify_max_tokens() const;
+    std::vector<float> verify(std::span<const int> tokens);
+    void rollback_verify(int keep);
+#endif
     void save_prefix();
     void restore_prefix();
 

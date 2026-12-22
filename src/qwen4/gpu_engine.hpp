@@ -4,6 +4,7 @@
 #include "vision.hpp"
 
 #include <memory>
+#include <string_view>
 #include <vector>
 
 namespace qwen4 {
@@ -12,6 +13,13 @@ struct DraftVocab;
 class DraftFifo;
 
 using CandidateRows = std::vector<std::vector<std::pair<float, int>>>;
+
+// The conditional WHILE graph can crash at the start of decode on WDDM (#245).
+// Require an explicit opt-in there. The per-step MTP graphs remain independent.
+constexpr bool mtp_cond_graph_enabled(bool windows_wddm, const char* setting) {
+    const std::string_view value = setting ? setting : "";
+    return windows_wddm ? value == "1" : value != "0";
+}
 
 struct DraftStep {
     static constexpr int kMaxCandidates = 16;
@@ -43,7 +51,7 @@ struct DraftBatch {
 
 class GpuModel {
 public:
-    explicit GpuModel(Weights& weights, int max_context = 0, bool enable_mtp = true);
+    explicit GpuModel(Weights& weights, int max_context = 0, bool enable_mtp = true, int gpus = 1);
     ~GpuModel();
     GpuModel(const GpuModel&) = delete;
     GpuModel& operator=(const GpuModel&) = delete;
@@ -56,6 +64,13 @@ public:
         uint64_t lora_generation = 0;
         bool greedy = false;
     };
+    struct DraftRow {
+        int slot, token, count;
+        const std::vector<int>* output;
+        std::vector<int>* proposals;
+    };
+    bool can_group_drafts() const;
+    void draft_batch(const std::vector<DraftRow>& rows);
     struct VerifyRow {
         int slot;
         const int* tokens;
@@ -67,7 +82,7 @@ public:
     };
     // Maximum concurrent active sequences admitted on one GPU, independent of the
     // per-sequence speculative verification window (16 tokens).
-    static constexpr int kMaxActiveSlots = 32;
+    static constexpr int kMaxActiveSlots = 64;
     int configure_slots(int requested);
     void select_slot(int slot);
     void decode_batch(const std::vector<DecodeRow>& rows);
@@ -140,6 +155,10 @@ public:
     DraftBatch draft_block(int token, int max_draft, double temperature = 0.0, const double* uniforms = nullptr);
     Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr, bool greedy = false);
     void keep(int kept);
+    // Cold-path lazy D2H sync for a single row of logits from the most recent
+    // step()/verify()/prefill_chunk() call. Re-projects from d_hidden if a fast
+    // head path (bitplane or head proxy) bypassed full d_logits.
+    Vec download_last_logits_row(int row = 0);
 
     // Where the routed experts are, counted once per (layer, expert): VRAM (a resident layer or a
     // cache row), else pinned host RAM, else only in the model file. host_pool_bytes is 0 without
