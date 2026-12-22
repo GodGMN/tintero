@@ -1,6 +1,7 @@
 #include "../prefix_archive.hpp"
 #include "kernels.cuh"
 #include "mma.cuh"
+#include "prefix.hpp"
 #include "rdna4_attention.cuh"
 #include "../hip_wmma_probe.cuh"
 
@@ -140,42 +141,6 @@ struct Model {
     }
 
     template <class T = float> const T* get(Matrix m) const { return reinterpret_cast<const T*>(address(m.offset)); }
-};
-
-struct ImageRows {
-    static constexpr int patch = 200092;
-    struct Span { int pos, count; size_t offset; };
-    std::vector<Span> spans;
-    std::vector<float> data;
-
-    bool read(const std::string& path, const std::vector<int>& prompt) {
-        std::ifstream file(path, std::ios::binary);
-        if (!file) return false;
-        for (int i = 0; i < int(prompt.size()); ++i) {
-            if (prompt[i] != patch) continue;
-            int32_t h[5];
-            if (!file.read(reinterpret_cast<char*>(h), sizeof(h)) || h[0] != 0x31455653 ||
-                h[1] <= 0 || h[1] > int(prompt.size()) - i || h[4] != width ||
-                h[2] <= 0 || h[3] <= 0 || int64_t(h[2]) * h[3] != h[1]) return false;
-            const int n = h[1];
-            for (int j = 0; j < n; ++j) if (prompt[i + j] != patch) return false;
-            const size_t offset = data.size(), count = size_t(n) * width;
-            spans.push_back({i, n, offset});
-            data.resize(offset + count);
-            if (!file.read(reinterpret_cast<char*>(data.data() + offset), count * sizeof(float))) return false;
-            i += n - 1;
-        }
-        return !spans.empty() && file.peek() == EOF;
-    }
-
-    void apply(float* x, int pos, int n, cudaStream_t stream) const {
-        for (const auto& span : spans) {
-            const int start = std::max(pos, span.pos), end = std::min(pos + n, span.pos + span.count);
-            if (end <= start) continue;
-            check(cudaMemcpyAsync(x + (start - pos) * width, data.data() + span.offset + (start - span.pos) * width,
-                                  size_t(end - start) * width * sizeof(float), cudaMemcpyHostToDevice, stream));
-        }
-    }
 };
 
 struct Engine {
@@ -479,12 +444,22 @@ struct Engine {
         forward_groups(model, n, outputs, {&group, 1}, images);
     }
 
+    void overlay(const ImageRows& images, int pos, int n) {
+        for (const auto& span : images.spans) {
+            const int start = std::max(pos, span.pos), end = std::min(pos + n, span.pos + span.count);
+            if (end <= start) continue;
+            check(cudaMemcpyAsync(x.p + (start - pos) * width,
+                                  images.data.data() + span.offset + (start - span.pos) * width,
+                                  size_t(end - start) * width * sizeof(float), cudaMemcpyHostToDevice, stream));
+        }
+    }
+
     // Image rows replace embeddings only while reading a single prompt.
     void forward_groups(Model& model, int n, int outputs, std::span<const Group> groups,
                         const ImageRows* images = nullptr) {
         const bool proposing = &model != &target;
         embed<<<dim3(width / 256, n), 256, 0, stream>>>(target.get<uint8_t>(target.layout.embedding), ids.p, x.p);
-        if (images) images->apply(x.p, groups.front().pos, n, stream);
+        if (images) overlay(*images, groups.front().pos, n);
         if (!proposing) rms<<<n, 256, 0, stream>>>(x.p, nullptr, x.p, epsilon);
         int tap = 0, i = 0;
         for (const Layer& l : model.layout.blocks) {
@@ -602,21 +577,8 @@ struct Engine {
     // Append-only planes stay in place. Snapshot every ring that decode can overwrite.
     using Disk = tintero::PrefixArchive;
     Disk disk;
-    struct Prefix {
+    struct Prefix : PromptKey {
         Disk::Source source;
-        std::vector<int> ids;
-        int first = -1;
-        int earliest = 0;
-
-        int match(const std::vector<int>& prompt, int chunk) const {
-            auto mismatch = std::mismatch(ids.begin(), ids.end(), prompt.begin(), prompt.end());
-            const int common = int(mismatch.first - ids.begin());
-            if (first >= 0 && common == int(prompt.size()) && common == int(ids.size())) return common;
-            // Keep the same prefill shapes and absolute positions as a cold run.
-            // A shorter prompt needs its final block to produce a new prediction.
-            const int aligned = std::min(common, int(prompt.size()) - 1) / chunk * chunk;
-            return earliest <= std::max(0, aligned + 1 - window) ? aligned : 0;
-        }
     };
 
     struct PromptCache : Prefix {
@@ -1011,7 +973,7 @@ struct Engine {
     }
 
     void request(const std::vector<int>& prompt, int limit, bool benchmark, int proposals, std::ostream* dump,
-                 int prefix, ImageRows& images) {
+                 int prefix, const ImageRows& images) {
         using Clock = std::chrono::steady_clock;
         // Benchmark mode only. Measure a tail at a given position without
         // counting initialization or pretending the prefix was inferred.
@@ -1021,15 +983,10 @@ struct Engine {
             check(cudaDeviceSynchronize());
         }
         const auto begin = Clock::now();
-        bool cache = serving && !dump && reuse_enabled() && saved.prepare(target, draft.get());
+        const bool cache = serving && !dump && reuse_enabled() && saved.prepare(target, draft.get());
         const int chunk = tensor_cores ? prefill : batch;
-        // Prefix tiers compare token IDs only, and different pictures share
-        // the same patch IDs. Read image prompts cold.
-        if (cache && !images.spans.empty()) {
-            static_cast<Prefix&>(saved) = Prefix{};
-            cache = false;
-        }
-        const auto [reused, tier] = cache ? select_prompt(prompt, chunk) : Reuse{};
+        const auto key = images.key(prompt);
+        const auto [reused, tier] = cache ? select_prompt(key, chunk) : Reuse{};
         if (serving && max_prefill && prompt.size() - reused > max_prefill) {
             std::cout << "ERR Glimmer prefill limit exceeded" << std::endl;
             return;
@@ -1045,21 +1002,21 @@ struct Engine {
             if (stopped()) {
                 // All earlier chunks are complete on the default stream.
                 // Save them before the next request can overwrite global KV.
-                if (cache && pos > reused) checkpoint(prompt, pos, reused);
+                if (cache && pos > reused) checkpoint(key, pos, reused);
                 std::cout << "DONE 0 " << prompt.size() << " 0 0 cancel 0 0 " << reused << " tier=" << tier << std::endl;
                 return;
             }
             int n = std::min(chunk, end_prompt - pos);
             check(cudaMemcpy(ids.p, prompt.data() + (pos - prefix), n * sizeof(int), cudaMemcpyHostToDevice));
             const bool last = pos + n == end_prompt;
-            if (cache && last) persist(prompt, pos);
+            if (cache && last) persist(key, pos);
             if (images.spans.empty()) run_target(pos, n, last, nullptr, !last);
             else forward(target, pos, n, last, nullptr, nullptr, &images);
             advance_kv(target.cache.p, pos, n);
             if (draft) inject(pos, n);
             pos += n;
         }
-        if (cache && !repeat) checkpoint(prompt, pos, reused);
+        if (cache && !repeat) checkpoint(key, pos, reused);
         Decode state;
         auto& tokens = state.tokens;
         tokens = repeat ? std::vector<int>{saved.first} : predict(1);
