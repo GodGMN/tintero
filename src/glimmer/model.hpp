@@ -39,13 +39,27 @@ struct Layer {
     size_t cache;
 };
 
+// Keep a contiguous range in VRAM. In Meta's file the embedding comes first,
+// followed by the output matrix used by both the draft and the target.
+struct WeightPlacement {
+    size_t begin = 0, end = 0;
+
+    size_t device_bytes() const { return end - begin; }
+    bool resident(size_t offset) const { return begin <= offset && offset < end; }
+    size_t host_offset(size_t offset) const { return offset < begin ? offset : offset - device_bytes(); }
+
+    bool crosses(size_t offset, size_t size) const {
+        return (offset < begin && size > begin - offset) || (offset < end && size > end - offset);
+    }
+};
+
 struct Layout {
     std::vector<Layer> blocks;
     Matrix embedding, output, norm, fc, enc_norm, selector, predecessor, successor;
     size_t cache_size = 0;
     float scale = 1, cap = 0;
 
-    Layout(const strata::GgufFile& file, bool draft, int context, bool q8 = false) {
+    Layout(const strata::GgufFile& file, bool draft, int context, WeightPlacement placement = {}, bool q8 = false) {
         const std::string arch = draft ? "dflash" : "muse-glimmer";
         auto meta = [&](const std::string& name) -> const strata::MetaValue& {
             auto* value = file.get(name);
@@ -88,6 +102,8 @@ struct Layout {
             const size_t bytes = file.file_size() - file.data_start();
             if ((file.data_start() + t->offset) % 4 || t->offset > bytes || size > bytes - t->offset)
                 throw std::runtime_error("invalid tensor extent " + name);
+            if (placement.crosses(t->offset, size))
+                throw std::runtime_error("tensor crosses host/device split: " + name);
             return Matrix{t->offset, cols, rows};
         };
         norm = tensor("output_norm.weight", width);

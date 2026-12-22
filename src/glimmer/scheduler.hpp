@@ -112,8 +112,9 @@ class Scheduler {
             return true;
         }
         int limit;
-        if (op != "GEN" || !(in >> limit)) throw std::runtime_error("expected GEN");
-        bool valid = limit > 0 && limit < engine.capacity;
+        if ((op != "GEN" && op != "GENI") || !(in >> limit)) throw std::runtime_error("expected GEN");
+        // Image prompts are only supported with one slot.
+        bool valid = op == "GEN" && limit > 0 && limit < engine.capacity;
         while (in >> field) {
             if (field == "temperature=0") continue;
             if (field.starts_with("rid=")) {

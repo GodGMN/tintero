@@ -104,7 +104,7 @@ def main(argv=None, prog=None):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--bench", action="store_true")
     mode.add_argument("--prompt")
-    mode.add_argument("--serve", action="store_true", help="serve local greedy text chat")
+    mode.add_argument("--serve", action="store_true", help="serve local greedy chat")
     parser.add_argument("--effort", choices=["low", "medium", "high", "xhigh"], default="low")
     parser.add_argument("--tokens", type=int, default=192)
     parser.add_argument("--context", type=int, default=8192)
@@ -112,6 +112,8 @@ def main(argv=None, prog=None):
     parser.add_argument("--width", type=int, choices=range(1, 16), default=15)
     backend = parser.add_mutually_exclusive_group()
     backend.add_argument("--server", help="llama-server binary for reference benchmarks")
+    parser.add_argument("--mmproj", help="Glimmer vision projector GGUF for --serve")
+    parser.add_argument("--vision-exe", default="build-vision/bin/tintero-vision")
     backend.add_argument("--exe", default="build/tintero-glimmer")
     parser.add_argument("--parallel", type=int, choices=range(1, 5), help="resident conversation slots (serve only)")
     parser.add_argument("--port", type=int)
@@ -125,6 +127,8 @@ def main(argv=None, prog=None):
         parser.error("context must be between 1 and 1048576")
     if args.tokens < (2 if args.bench else 1):
         parser.error("use a positive generation length and at least two tokens for benchmarks")
+    if args.mmproj and not args.serve:
+        parser.error("--mmproj requires --serve")
     if (args.server or args.save) and not args.bench:
         parser.error("--server and --save require --bench")
     metadata = GGUFFile(args.model).metadata

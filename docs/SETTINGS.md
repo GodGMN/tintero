@@ -100,6 +100,11 @@ Checks that need a running engine (Qwen4 image input, live LoRA support) run aft
 start. A failed load or check returns 503 with the reason, `/health` shows it in `load_error`, and the next
 request tries again. Stopping the server during a load ends the half-started engine.
 
+A request that asks for `ablate`, `logit_bias`, `ignore_eos` or `logprobs` before the first load waits for the load,
+even with a saved file, and then runs or gets the usual 400 from what the loaded engine supports. A streamed one
+sends no headers or keep-alives until then. Until the first load, `ablate.why` in `/health` and `/props` says that
+the model is not loaded yet, unless the saved facts list a refusal direction.
+
 ## Persistent image projections
 
 Add this `cache` object to the existing `vision` section of the run config to

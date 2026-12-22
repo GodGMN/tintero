@@ -1,4 +1,4 @@
-"""Text-only Muse Glimmer 1.5 support for the resident Tintero engine."""
+"""Muse Glimmer 1.5 support for the resident Tintero engine."""
 from __future__ import annotations
 
 import html
@@ -8,7 +8,7 @@ import re
 import threading
 
 from serve.frontend import ChatTemplate, Event, OutputParser, ToolCall
-from serve.server import Service, StrataEngine, mcp_requested, serve
+from serve.server import Service, StrataEngine, Vision, mcp_requested, serve
 
 
 _NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -109,8 +109,8 @@ class GlimmerTemplate(ChatTemplate):
                 raise ValueError("Glimmer tools require a GGUF with the ATEM chat template")
             _tools(tools)
         for m in messages:
-            if isinstance(m.get("content"), list) and any(p.get("type") != "text" for p in m["content"]):
-                raise ValueError("Glimmer supports text messages only")
+            if isinstance(m.get("content"), list) and any(p.get("type") not in ("text", "image") for p in m["content"]):
+                raise ValueError("Glimmer accepts text and images only")
             for c in m.get("tool_calls") or []:
                 fn = c["function"]
                 if not _valid_name(fn.get("name")) or not isinstance(fn.get("arguments"), dict):
@@ -210,6 +210,28 @@ class GlimmerParser(OutputParser):
 
 
 class GlimmerService(Service):
+    def supports_video(self):
+        return False
+
+    def _expand_media(self, ids, enc, inkling):
+        special = self.tok.special_tokens
+        patch = special["<|patch|>"]
+        if ids.count(patch) != len(enc):
+            raise ValueError("Glimmer image count does not match the chat template")
+        images = iter(enc)
+        expanded = []
+        for token in ids:
+            if token != patch:
+                expanded.append(token)
+                continue
+            kind, count = next(images)
+            if kind != "image" or not isinstance(count, int) or count <= 0:
+                raise ValueError("expected Glimmer image embeddings")
+            expanded.append(special["<|image_start|>"])
+            expanded.extend([patch] * count)
+            expanded.append(special["<|image_end|>"])
+        return expanded
+
     def check_request(self, req):
         super().check_request(req)
         if req.get("temperature") not in (0, None) or req.get("thinking_budget"):
@@ -240,14 +262,23 @@ def run_server(args, tokenizer, template):
     command = [args.model, str(args.context)]
     if args.draft:
         command.extend([args.draft, str(args.width)])
+    if args.mmproj:
+        required = {"<|patch|>": 200092, "<|image_start|>": 200080, "<|image_end|>": 200081}
+        if any(tokenizer.special_tokens.get(k) != v for k, v in required.items()):
+            raise ValueError("expected Muse Glimmer 1.5 image tokens")
     env = os.environ.copy()
     if args.parallel is not None:
         env["TINTERO_GLIMMER_PARALLEL"] = str(args.parallel)
     engine = StrataEngine(args.exe, command, env=env)
+    vision = None
     try:
         if args.parallel is not None and (engine.multi or 1) != args.parallel:
             raise RuntimeError("Glimmer did not enable the requested number of slots. Rebuild tintero-glimmer.")
-        service = GlimmerService(engine, tokenizer, template, "glimmer", sampling_defaults={"temperature": 0})
+        if args.mmproj:
+            vision = Vision({"exe": args.vision_exe, "mmproj": args.mmproj, "model": args.model,
+                             "threads": 6, "max_tokens": 512}, start=False)
+        service = GlimmerService(engine, tokenizer, template, "glimmer", vision=vision,
+                                 sampling_defaults={"temperature": 0})
         if engine.multi:
             service.fifo.set_capacity(engine.multi)
         service.stop_ids = service.eos_ids = {tokenizer.special_ids["tokenizer.ggml." + name + "_token_id"]
@@ -265,3 +296,5 @@ def run_server(args, tokenizer, template):
             server.server_close()
     finally:
         engine.shutdown()
+        if vision:
+            vision.close()
