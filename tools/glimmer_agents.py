@@ -25,13 +25,13 @@ def resident(exe, command, env):
             engine.shutdown()
 
 
-def generate(engine, fifo, prompt, limit):
+def generate(engine, fifo, prompt, limit, *embeddings):
     start = time.monotonic()
     fifo.acquire(units=1)
     try:
         acquired = time.monotonic()
         tokens = []
-        for token in engine.generate(prompt, limit, {}, threading.Event()):
+        for token in engine.generate(prompt, limit, {}, threading.Event(), *embeddings):
             if token is not None:
                 if not tokens:
                     first = time.monotonic()

@@ -352,11 +352,11 @@ older files as soon as the engine opens the cache.
   most 4096 tokens (about 50 MB for Qwen4 35B): host memory holds one segment at a time, and the reply waits
   for all but the last write. Loading needs host memory for the whole prefix.
 
-**[Muse Glimmer](glimmer/README.md#persistent-glimmer-prefixes)** uses the same incremental archive
-and checkpoint interval as Qwen4. It saves global KV rows and the target and optional DFlash local
-rings. Resident reuse must be enabled (the default, `TINTERO_GLIMMER_NO_REUSE=1` turns both off).
-The host archive (`TINTERO_GLIMMER_ARCHIVE_MIB`) is optional. Disk restores require enough temporary
-host memory for the entire checkpoint. The API reports the selected tier in `timings.cache_tier`.
+**[Muse Glimmer](glimmer/README.md#checkpoints-in-ram-and-on-disk)** (Linux and Windows) stores shared
+128-token blocks instead of one file per conversation. It can resume at the end of a prompt, at regular
+intervals inside it (`TINTERO_GLIMMER_CHECKPOINT_STEP`, default 16384) and where prompts part. Resident
+reuse must be enabled. The RAM tier (`TINTERO_GLIMMER_ARCHIVE_MIB`) is optional. The API reports the
+selected tier in `timings.cache_tier`.
 
 **Inkling** (Linux) saves each completed text prompt, including its KV, recurrent state and final logits,
 before generating the reply. An exact match can use the saved logits; for an extended prompt it resumes
@@ -375,8 +375,8 @@ All four engines share these rules.
   engine. One process holds the directory lock. A busy or unsafe directory disables persistence. To
   clear the cache, stop the engine and remove the dedicated directory. Unsetting the variables stops
   future use and leaves existing files on disk.
-- At most 64 files share the budget. The engine evicts the least recently used and removes files unused
-  for seven days. After an interruption Qwen4, Glimmer and NemoChonk discard unfinished appends back to the last complete
+- At most 64 files share the budget (Glimmer has no file limit). The engine evicts the least recently used and removes files unused
+  for seven days. After an interruption Qwen4, Glimmer and NemoChonk return to the last complete
   checkpoint. Inkling can lose the newest prompt.
 - Matching requires the same executable and GGUF files (file identity, size and timestamps), context size,
   compatible engine settings and matching token IDs. Changing builds or moving weights invalidates the

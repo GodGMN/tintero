@@ -70,6 +70,10 @@ struct Engine {
         bool prepare(Model&, Model*) { return true; }
         void transfer(Model&, Model*, bool) {}
     } saved;
+    struct Store {
+        enum class Kind { End };
+    };
+    const bool store = false;
     struct Reuse {
         int tokens = 0;
         const char* tier = "none";
@@ -96,7 +100,9 @@ struct Engine {
         saved.ids.assign(key.begin(), key.begin() + length);
         saved.first = -1;
     }
-    void persist(const std::vector<int>&, int) {}
+    void keep(const std::vector<int>&, int, int, Store::Kind) {}
+    void keep_stop(const std::vector<int>&, int, const Reuse&) {}
+    void keep_end(const std::vector<int>&) {}
     void advance_kv(half*, int, int) {}
     void inject(int, int) {}
     void forward(Model& model, int pos, int n, int last, const void*, half*, const ImageRows* images) {
