@@ -1996,7 +1996,8 @@ class Vision:
             check_cancel()
             if self.projections is not None:
                 self._ensure_encoder(cancel)
-            persistent = self.projection_id is not None and self._projection_assets_match()
+            persistent = (self.projections is not None and self.projection_id is not None
+                          and self._projection_assets_match())
             key = image_key(self.projection_id, original, data) if persistent else hashlib.sha256(data).hexdigest()
             if key in self.cache:
                 return self.cache[key]
@@ -2852,15 +2853,43 @@ class Service:
         if has_request_ablation(self.engine):
             default = self.sampling_defaults.get("ablate") is True
         return {"available": loaded, "default": default,
-                "why": "" if loaded else
+                "why": "" if loaded else "the model is not loaded yet" if not self.engine_facts_known() else
                 (getattr(self, "ablate_why", "") or "no refusal direction loaded for this model")}
+
+    def engine_facts_known(self) -> bool:
+        """Whether engine.info is the running engine's.  Before start_unloaded's first load it is empty or an earlier
+        run's (unloaded_engine_facts), and during any load it is being read."""
+        return not (self.loading or (self.start_unloaded and not self._loaded_once))
+
+    def check_after_load(self, req: dict) -> None:
+        """The engine's half of check_request, for a request it let through with the engine's facts unknown: the model
+        is loaded first, so an engine without the capability is still a 400 before any answer starts."""
+        if req.get("_engine_check") != "pending":
+            return
+        with self.status_lock:
+            self.status["queued"] += 1                  # (/v1/status shows it waiting for the load)
+        try:
+            with self._turn([False, False]):
+                if self.stopping:
+                    raise ValueError("the server is stopping: send the request again once the model is back")
+                with self._engine_start:                # (a load under way: its engine is alive before it is ready)
+                    pass
+                self.ensure_engine()
+                self.last_request_at = time.time()      # (the idle unload counts from here, not from the start)
+                req["_engine_check"] = "loaded"
+                self.check_request(req)
+        finally:
+            with self.status_lock:
+                self.status["queued"] -= 1
 
     def check_request(self, req: dict) -> None:
         """A request's sampling fields and logit_bias, checked (a ValueError is the 400) and kept in the form the engine
         line takes, before anything is sent.  A logit_bias needs an engine that applies it (INFO logit_bias=1): an
-        older one would answer as if it had none."""
+        older one would answer as if it had none.  With the engine's facts unknown (engine_facts_known) what depends on
+        them is left to check_after_load."""
+        known = req.pop("_engine_check", None) == "loaded" or self.engine_facts_known()
         check_request_sampling(req)
-        ik2 = is_ik2(self.engine)
+        ik2 = known and is_ik2(self.engine)
         for key, value in req.items():
             if key in LEGACY_SAMPLING_KEYS or key.startswith(("think_", "_think_")) or (ik2 and key == "logit_bias"):
                 if value not in (None, False, "", {}, []):
@@ -2869,15 +2898,15 @@ class Service:
         if budget is not None and (type(budget) is not int or budget < 0):
             raise ValueError("thinking_budget must be a non-negative integer")
         bias = logit_bias_of(req.get("logit_bias"), len(getattr(self.tok, "tokens", None) or ()) or None)
-        if bias and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
+        if known and bias and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
             raise ValueError("logit_bias: this engine does not apply token biases - update Tintero (git pull, then rebuild the engine)")
         ablate = req.get("ablate")
         if ablate is not None and not isinstance(ablate, bool):
             raise ValueError("ablate: true or false")
         ablate_available = self.ablate_state()["available"]
-        if ablate is False and ablate_available and not has_request_ablation(self.engine):
+        if known and ablate is False and ablate_available and not has_request_ablation(self.engine):
             raise ValueError("ablate: ablation is set at engine start. Restart with IK2_ABLATE_MODE=off to disable it.")
-        if ablate is True and not ablate_available:
+        if known and ablate is True and not ablate_available:
             raise ValueError("ablate: no refusal direction loaded for this model")
         # ignore_eos (vLLM's and llama.cpp's): the tokens that end an answer are banned, so it runs to max_tokens - as
         # llama.cpp does it, through the logit bias, so the text past the model's natural end stays text it would write
@@ -2893,10 +2922,10 @@ class Service:
                 limit = 0
             if limit <= 0:
                 raise ValueError("ignore_eos: needs max_tokens (the answer would run until the context is full)")
-            if (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
+            if known and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
                 raise ValueError("ignore_eos: this engine does not apply token biases - update Tintero (git pull, then rebuild the engine)")
             bias = {**bias, **{t: -100.0 for t in sorted(self.stop_ids | self.eos_ids)}}
-        if "logit_bias" in req or ignore:
+        if known and ("logit_bias" in req or ignore):
             req["logit_bias"] = bias
         # logprobs need an engine that writes them (INFO logprobs=<n>); another would answer
         # without them, which a client that asked could not tell from a bug
@@ -2906,8 +2935,10 @@ class Service:
         top = (getattr(self.engine, "info", None) or {}).get("logprobs")
         if n is not None and ik2:
             raise ValueError("logprobs: this parameter is not supported by Tintero")
-        if n is not None and not (isinstance(top, int) and top >= n):
+        if known and n is not None and not (isinstance(top, int) and top >= n):
             raise ValueError("logprobs: this model's engine does not report token log-probabilities")
+        if not known and (bias or ignore or ablate is not None or n is not None):
+            req["_engine_check"] = "pending"
         if not req.get("_responses") and req.get("response_format") is not None:
             schema_wire = extract_chat_json_schema(req)
             if schema_wire is not None:
@@ -6145,6 +6176,7 @@ def make_handler(svc: Service):
             sampling["_api"] = "openai"
             sampling["_responses"] = True
             svc.check_request(sampling)
+            svc.check_after_load(sampling)
             if req.get("background"):
                 initial = new_response(svc.response_model(sampling), req, status="queued")
                 work = lambda cancel, rid: self._response_work(req, sampling, history, validation, owner, cancel, rid, False)
@@ -6269,6 +6301,7 @@ def make_handler(svc: Service):
         def _chat(self, req, messages, tools, kw, max_req, mcp_names=None):
             anthropic = req["_api"] == "anthropic"
             stream = req.get("stream")
+            svc.check_after_load(req)
             cancel = threading.Event()
             watch_client(self, cancel)
             svc.embeddings.path = None

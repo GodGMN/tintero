@@ -18,6 +18,19 @@ template <typename T> struct Managed {
     ~Managed() { (void)cudaFree(p); }
 };
 
+void test_placement() {
+    const WeightPlacement layout{256, 1024};
+    if (layout.device_bytes() != 768 || layout.resident(255) || !layout.resident(256) ||
+        !layout.resident(1023) || layout.resident(1024) ||
+        layout.host_offset(255) != 255 || layout.host_offset(1024) != 256 ||
+        layout.crosses(0, 256) || layout.crosses(256, 768) || layout.crosses(1024, 256) ||
+        !layout.crosses(0, 257) || !layout.crosses(1023, 2))
+        throw std::runtime_error("invalid Glimmer weight placement");
+    const WeightPlacement host{};
+    if (host.device_bytes() || host.resident(0) || host.host_offset(512) != 512 || host.crosses(0, 512))
+        throw std::runtime_error("invalid all-host Glimmer placement");
+}
+
 void test_projection(int cols) {
     constexpr int rows = 32;
     const int blocks = cols / 256;
@@ -468,6 +481,7 @@ template <int N> void projection_resources() {
 }
 
 int main(int argc, char** argv) try {
+    test_placement();
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
 #ifndef STRATA_USE_HIP

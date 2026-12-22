@@ -3,7 +3,9 @@
 #include "rdna4_attention.cuh"
 #include "../hip_wmma_probe.cuh"
 
+#include <charconv>
 #include <chrono>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -33,6 +35,7 @@ bool packed_path_supported() {
 template <class T> struct Buffer {
     T* p = nullptr;
     explicit Buffer(size_t size, bool optional = false) {
+        if (!size) return;
         auto status = cudaMalloc(&p, size * sizeof(T));
         if (optional && status == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
@@ -44,17 +47,58 @@ template <class T> struct Buffer {
     ~Buffer() { (void)cudaFree(p); }
 };
 
+WeightPlacement placement_for(const strata::GgufFile& file, bool draft) {
+    const size_t bytes = file.file_size() - file.data_start();
+    const char* value = std::getenv("TINTERO_GLIMMER_HOST_MIB");
+    if (draft || !value || !*value) return {0, bytes};
+    size_t mib = 0;
+    const auto* end = value + std::strlen(value);
+    const auto result = std::from_chars(value, end, mib);
+    if (result.ec != std::errc{} || result.ptr != end || mib > bytes / (1 << 20))
+        throw std::runtime_error("invalid TINTERO_GLIMMER_HOST_MIB");
+    if (!mib) return {0, bytes};
+    const size_t host = mib << 20;
+    const auto* output = file.find("output.weight");
+    const size_t first = output && output->offset <= host ? output->offset : 0;
+    size_t last = first;
+    for (const auto& t : file.tensors())
+        if (t.offset <= bytes - host + first) last = std::max(last, size_t(t.offset));
+    // With less than one output matrix available, keep all target weights on the host.
+    if (last == first && first) return {};
+    if (last == first || first % alignof(PackedTile) || last % alignof(PackedTile))
+        throw std::runtime_error("no aligned tensor boundary for TINTERO_GLIMMER_HOST_MIB");
+    return {first, last};
+}
+
 struct Model {
+    const WeightPlacement placement;
     Layout layout;
+    std::unique_ptr<void, decltype(&cudaFreeHost)> host{nullptr, cudaFreeHost};
+    uint8_t* mapped = nullptr;
     Buffer<uint8_t> weights;
     Buffer<half> cache;
 
     Model(const strata::GgufFile& file, bool draft, int context)
-        : layout(file, draft, context), weights(file.file_size() - file.data_start()), cache(layout.cache_size) {
-        const size_t bytes = file.file_size() - file.data_start();
+        : placement(placement_for(file, draft)), layout(file, draft, context, placement),
+          weights(placement.device_bytes()), cache(layout.cache_size) {
         const auto& first = *file.find("output_norm.weight");
         const auto* start = file.tensor_data(first) - first.offset;
-        check(cudaMemcpy(weights.p, start, bytes, cudaMemcpyHostToDevice));
+        const size_t bytes = file.file_size() - file.data_start();
+        const size_t offload = bytes - placement.device_bytes();
+        if (placement.device_bytes())
+            check(cudaMemcpy(weights.p, start + placement.begin, placement.device_bytes(), cudaMemcpyHostToDevice));
+        if (offload) {
+            void* ptr;
+            check(cudaHostAlloc(&ptr, offload, cudaHostAllocMapped));
+            host.reset(ptr);
+            void* device;
+            check(cudaHostGetDevicePointer(&device, ptr, 0));
+            mapped = static_cast<uint8_t*>(device);
+            std::memcpy(ptr, start, placement.begin);
+            std::memcpy(static_cast<uint8_t*>(ptr) + placement.begin, start + placement.end, bytes - placement.end);
+            std::cerr << "glimmer: target weights " << (offload >> 20) << " MiB mapped host, "
+                      << (placement.device_bytes() >> 20) << " MiB device\n";
+        }
     }
 
     void pack(bool assistant) {
@@ -67,9 +111,16 @@ struct Model {
             const int per_chunk = int(scratch / (blocks * 144)) / 16 * 16;
             for (int i = 0; i < m.rows; i += per_chunk) {
                 const int rows = std::min(per_chunk, m.rows - i);
-                auto* data = weights.p + m.offset + size_t(i) * blocks * 144;
+                const size_t offset = m.offset + size_t(i) * blocks * 144;
+                auto* data = address(offset);
                 pack_weights<<<rows / 16 * blocks, 32>>>(reinterpret_cast<uint32_t*>(data), tmp.p, blocks);
-                check(cudaMemcpyAsync(data, tmp.p, size_t(rows) * blocks * 144, cudaMemcpyDeviceToDevice));
+                const size_t bytes = size_t(rows) * blocks * 144;
+                if (placement.resident(offset)) {
+                    check(cudaMemcpyAsync(data, tmp.p, bytes, cudaMemcpyDeviceToDevice));
+                } else {
+                    auto* dest = static_cast<uint8_t*>(host.get()) + placement.host_offset(offset);
+                    check(cudaMemcpyAsync(dest, tmp.p, bytes, cudaMemcpyDeviceToHost));
+                }
             }
         };
         convert(assistant ? layout.fc : layout.output);
@@ -80,7 +131,48 @@ struct Model {
         check(cudaDeviceSynchronize());
     }
 
-    template <class T = float> const T* get(Matrix m) const { return reinterpret_cast<const T*>(weights.p + m.offset); }
+    uint8_t* address(size_t offset) const {
+        return placement.resident(offset) ? weights.p + (offset - placement.begin)
+                                          : mapped + placement.host_offset(offset);
+    }
+
+    template <class T = float> const T* get(Matrix m) const { return reinterpret_cast<const T*>(address(m.offset)); }
+};
+
+struct ImageRows {
+    static constexpr int patch = 200092;
+    struct Span { int pos, count; size_t offset; };
+    std::vector<Span> spans;
+    std::vector<float> data;
+
+    bool read(const std::string& path, const std::vector<int>& prompt) {
+        std::ifstream file(path, std::ios::binary);
+        if (!file) return false;
+        for (int i = 0; i < int(prompt.size()); ++i) {
+            if (prompt[i] != patch) continue;
+            int32_t h[5];
+            if (!file.read(reinterpret_cast<char*>(h), sizeof(h)) || h[0] != 0x31455653 ||
+                h[1] <= 0 || h[1] > int(prompt.size()) - i || h[4] != width ||
+                h[2] <= 0 || h[3] <= 0 || int64_t(h[2]) * h[3] != h[1]) return false;
+            const int n = h[1];
+            for (int j = 0; j < n; ++j) if (prompt[i + j] != patch) return false;
+            const size_t offset = data.size(), count = size_t(n) * width;
+            spans.push_back({i, n, offset});
+            data.resize(offset + count);
+            if (!file.read(reinterpret_cast<char*>(data.data() + offset), count * sizeof(float))) return false;
+            i += n - 1;
+        }
+        return !spans.empty() && file.peek() == EOF;
+    }
+
+    void apply(float* x, int pos, int n, cudaStream_t stream) const {
+        for (const auto& span : spans) {
+            const int start = std::max(pos, span.pos), end = std::min(pos + n, span.pos + span.count);
+            if (end <= start) continue;
+            check(cudaMemcpyAsync(x + (start - pos) * width, data.data() + span.offset + (start - span.pos) * width,
+                                  size_t(end - start) * width * sizeof(float), cudaMemcpyHostToDevice, stream));
+        }
+    }
 };
 
 struct Engine {
@@ -299,9 +391,11 @@ struct Engine {
     }
 #endif
 
-    void forward(Model& model, int pos, int n, int outputs, const Paths* tree = nullptr) {
+    void forward(Model& model, int pos, int n, int outputs, const Paths* tree = nullptr,
+                 const ImageRows* images = nullptr) {
         const bool proposing = &model != &target;
         embed<<<dim3(width / 256, n), 256, 0, stream>>>(target.get<uint8_t>(target.layout.embedding), ids.p, x.p);
+        if (images) images->apply(x.p, pos, n, stream);
         if (!proposing) rms<<<n, 256, 0, stream>>>(x.p, nullptr, x.p, epsilon);
         int tap = 0, i = 0;
         for (const Layer& l : model.layout.blocks) {
@@ -441,6 +535,7 @@ struct Engine {
     // A single resident prompt. Decode appends to global KV, but overwrites
     // the local rings (including DFlash), so keep just those rings on device.
     struct PromptCache {
+        std::vector<float> image_data;
         std::vector<int> ids;
         int first = -1;
         int earliest = 0;
@@ -503,7 +598,7 @@ struct Engine {
     }
 
     void request(const std::vector<int>& prompt, int limit, bool benchmark, int proposals, std::ostream* dump,
-                 int prefix = 0) {
+                 int prefix, ImageRows& images) {
         using Clock = std::chrono::steady_clock;
         // Benchmark mode only. Measure a tail at a given position without
         // counting initialization or pretending the prefix was inferred.
@@ -515,6 +610,11 @@ struct Engine {
         const auto begin = Clock::now();
         const bool cache = serving && !dump && reuse_enabled() && saved.prepare(target, draft.get());
         const int chunk = tensor_cores ? prefill : batch;
+        // Identical patch IDs can refer to completely different pictures.
+        if (cache && saved.image_data != images.data) {
+            saved.ids.clear();
+            saved.first = -1;
+        }
         const int reused = cache ? saved.match(prompt, chunk) : 0;
         const bool repeat = reused == int(prompt.size());
         if (reused) {
@@ -528,6 +628,7 @@ struct Engine {
             saved.earliest = std::max(reused ? saved.earliest : 0, length - (window + prefill));
             saved.ids.assign(prompt.begin(), prompt.begin() + length);
             saved.first = -1;
+            saved.image_data = std::move(images.data);
         };
         int pos = prefix + reused;
         const int end_prompt = prefix + int(prompt.size());
@@ -542,7 +643,8 @@ struct Engine {
             int n = std::min(chunk, end_prompt - pos);
             check(cudaMemcpy(ids.p, prompt.data() + (pos - prefix), n * sizeof(int), cudaMemcpyHostToDevice));
             const bool last = pos + n == end_prompt;
-            run_target(pos, n, last, nullptr, !last);
+            if (images.spans.empty()) run_target(pos, n, last, nullptr, !last);
+            else forward(target, pos, n, last, nullptr, &images);
             if (draft) inject(pos, n);
             pos += n;
         }
@@ -698,20 +800,23 @@ int main(int argc, char** argv) try {
         if (!dump) throw std::runtime_error("cannot open logit dump");
     }
     for (std::string line; std::getline(std::cin, line);) {
+        std::string image_path;
         if (serving) {
             if (line == "QUIT") break;
             if (line == "STOP") continue;
             std::istringstream request(line);
             std::string op, field, tokens;
             int length;
-            if (!(request >> op >> length) || op != "GEN") throw std::runtime_error("expected GEN");
+            if (!(request >> op >> length) || (op != "GEN" && op != "GENI"))
+                throw std::runtime_error("expected GEN or GENI");
             while (request >> field) {
                 if (field == "temperature=0") continue;
                 if (field.find('=') != std::string::npos) {
                     tokens.clear();
                     break;
                 }
-                tokens = field;
+                if (op == "GENI" && image_path.empty()) image_path = field;
+                else tokens = field;
             }
             if (tokens.empty()) {
                 std::cout << "ERR unsupported Glimmer generation options" << std::endl;
@@ -736,7 +841,12 @@ int main(int argc, char** argv) try {
             ids.push_back(id);
         }
         if (!input.eof() || ids.empty()) throw std::runtime_error("expected token IDs");
-        engine.request(ids, limit, benchmark, proposals, dump.is_open() ? &dump : nullptr, prefix);
+        ImageRows images;
+        if (!image_path.empty() && !images.read(image_path, ids)) {
+            std::cout << "ERR invalid Glimmer image embeddings" << std::endl;
+            continue;
+        }
+        engine.request(ids, limit, benchmark, proposals, dump.is_open() ? &dump : nullptr, prefix, images);
     }
     return 0;
 } catch (const std::exception& e) {
