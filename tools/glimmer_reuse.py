@@ -49,8 +49,11 @@ def main():
     cmd = [args.exe, "--serve", args.model, str(min(1048576, args.length + args.tokens + 1024))]
     if args.draft:
         cmd.extend([args.draft, str(args.width)])
-    # Reuse is the default; drop the opt-out so this tests the shipped path.
-    env = {k: v for k, v in os.environ.items() if k != "TINTERO_GLIMMER_NO_REUSE"}
+    # Reuse is the default; drop the opt-out so this tests the shipped path. The cold
+    # controls also rely on a one-token request evicting every earlier prompt.
+    drop = {"TINTERO_GLIMMER_NO_REUSE", "TINTERO_GLIMMER_ARCHIVE_MIB", "TINTERO_GLIMMER_MAX_PREFILL",
+            "TINTERO_GLIMMER_PARALLEL", "TINTERO_PREFIX_PERSIST_DIR"}
+    env = {k: v for k, v in os.environ.items() if k not in drop}
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as engine:
         if not engine.stdout.readline().startswith("READY "):
             raise RuntimeError("startup failed")

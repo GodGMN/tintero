@@ -6,11 +6,20 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from serve.frontend import effort_kwargs, openai_to_messages
-from serve.glimmer import GlimmerParser, GlimmerService, GlimmerTemplate
+from serve.glimmer import GlimmerParser, GlimmerService, GlimmerTemplate, run_server
+from serve.server import (
+    ByteTokenizer,
+    MockEngine,
+    Service,
+    StrataEngine,
+    merge_calls,
+    request_timings,
+    serve,
+)
 from serve.test_media_preparation import FixtureVision, image
-from serve.server import ByteTokenizer, MockEngine, Service, serve
 
 
 class GlimmerText(unittest.TestCase):
@@ -19,6 +28,48 @@ class GlimmerText(unittest.TestCase):
             "tokenizer.chat_template": "{{ bos_token }}{{ reasoning_effort }}:{{ messages[-1].content }}",
             "tokenizer.ggml.bos_token_id": 0,
         }, SimpleNamespace(tokens=["<bos>"]))
+
+    def test_parallel_rejects_an_older_engine(self):
+        args = SimpleNamespace(exe="unused", model="model", context=4096, draft=None, parallel=2, mmproj=None)
+        with patch("serve.glimmer.StrataEngine") as start:
+            start.return_value.multi = 0
+            with self.assertRaisesRegex(RuntimeError, "number of slots"):
+                run_server(args, None, self.template)
+            self.assertEqual(start.call_args.kwargs["env"]["TINTERO_GLIMMER_PARALLEL"], "2")
+            start.return_value.shutdown.assert_called_once()
+
+    def test_slots_and_vision_reach_the_service(self):
+        args = SimpleNamespace(exe="unused", model="model", context=4096, draft=None, parallel=2, port=0,
+                               mmproj="projector", vision_exe="encoder")
+        tok = GlimmerWireTokenizer()
+        tok.special_tokens = {**tok.special_tokens, "<|patch|>": 200092, "<|image_start|>": 200080,
+                              "<|image_end|>": 200081}
+        engine = MockEngine(tok, [""])
+        engine.multi, engine.shutdown = 2, lambda: None
+        with (patch("serve.glimmer.StrataEngine", return_value=engine), patch("serve.glimmer.serve") as start,
+              patch("serve.glimmer.Vision") as vision, patch("serve.glimmer.threading.Event") as event,
+              patch("builtins.print")):
+            event.return_value.wait.side_effect = KeyboardInterrupt
+            run_server(args, tok, self.template)
+        service = start.call_args.args[0]
+        self.assertIsInstance(service, GlimmerService)
+        self.assertEqual(service.fifo.capacity, 2)
+        self.assertIs(service.vision, vision.return_value)
+        vision.return_value.close.assert_called_once()
+
+    def test_shared_pass_metrics(self):
+        engine = StrataEngine("unused", [], start=False)
+        engine._parse_done("DONE 7 128 9.5 2.5 length 2 4 64 shared=3 tier=disk")
+        first = engine.last
+        engine._parse_done("DONE 7 135 0.1 2.5 length 2 4 128 shared=1 tier=gpu")
+        timings = request_timings(128, 14, merge_calls([first, engine.last]))
+        self.assertEqual(timings["shared_rounds"], 4)
+        self.assertEqual(timings["cache_tier"], "disk")
+        engine._parse_done("DONE 7 128 9.5 2.5 length 2 4 64 tier=ram")
+        self.assertEqual(engine.last["cache_tier"], "ram")
+        engine._parse_done("DONE 7 128 9.5 2.5 length 2 4 0")
+        self.assertNotIn("cache_tier", request_timings(128, 7, engine.last))
+        self.assertNotIn("shared_rounds", request_timings(128, 7, engine.last))
 
     def test_effort(self):
         for level in ("low", "medium", "high", "xhigh"):
