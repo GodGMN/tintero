@@ -228,9 +228,11 @@ A separate ABBA run used the IQ3_XXS preset with its standard eviction and draft
 
 ### First edits inside a long prompt
 
+With `TINTERO_QWEN4_PREFIX=1` and `TINTERO_QWEN4_PREFIX_WINDOWS` unset, the engine keeps one previous chunk checkpoint in host RAM when the GPU checkpoint advances. For example, a temporary reminder can move the checkpoint from 10,240 to 11,264 tokens. If the next turn drops the reminder and still shares 11,160 tokens, reading resumes at 10,240. The first cold read saves no host checkpoint. This fallback applies to single-request text serving without live LoRA, DFlash2 or prefix fork. Set `TINTERO_QWEN4_PREFIX_WINDOWS=0` to disable it.
+
 Set `TINTERO_QWEN4_PREFIX_WINDOWS=4` with prefix caching to save the four most recent prefill window boundaries in host RAM. An edit can resume at the latest retained boundary whose tokens still match. The engine keeps only the state needed to continue reading, including recurrent layers and MTP. It reuses the live KV rows on the GPU. An exact repeat still uses the saved prompt logits.
 
-This option defaults to zero. It applies to single-request text inference without live LoRA or DFlash2. The limit is a count from 0 to 16. With the IQ3_XXS preset, each point needs about 64 MiB of RAM. A 130,048-token prompt with 8,192-token windows and a limit of 16 stores 15 points, about 962 MiB. Short prompts within one window need none. For edits before the earliest retained boundary, expect a full read. Saving the states can add time to that first read.
+An explicit count of 1 to 16 replaces the automatic fallback. It applies to single-request text inference without live LoRA or DFlash2. With the IQ3_XXS preset, each point needs about 64 MiB of RAM. A 130,048-token prompt with 8,192-token windows and a limit of 16 stores 15 points, about 962 MiB. Short prompts within one window need none. For edits before the earliest retained boundary, expect a full read. Saving the states can add time to that first read.
 
 To compare successive edits, `--workspace-tokens` renders a tool result with three Rust files at 10%, 50% and 90% depth. It changes one constant per request and checks the final JSON values as well as token parity. The serial reference disables window and fork checkpoints.
 
@@ -766,7 +768,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_PREFIX_TRIM=1` | When replacing a cached prompt, reclaim unused elastic KV pages for experts. Single request only, without live LoRA. Enabled by the IQ3_XXS preset, otherwise off. |
 | `TINTERO_QWEN4_APPEND_END` | Experimental, default 0. In single-request text serving, use fixed tiles for the incomplete final chunk on both cold and cached requests. Requires a chunk of at least 64 divisible by four. Excludes live LoRA, DFlash, system prefix caching and prefix fork. See below. |
 | `TINTERO_QWEN4_PREFIX_SPREAD=1` | With at least three host windows, cover the last two boundaries and spread the rest. Count the latest boundary only once if the GPU already holds it. Default off. |
-| `TINTERO_QWEN4_PREFIX_WINDOWS=N` | Keep the latest N prefill window states in RAM for edits to a cached text prompt. Single request only, without live LoRA or DFlash2. Range 0–16, default 0. |
+| `TINTERO_QWEN4_PREFIX_WINDOWS=N` | Unset keeps the previous chunk checkpoint when it advances unless prefix fork is enabled. Set 0 to disable or 1–16 to keep that many prefill windows instead. Single text request only, without live LoRA or DFlash2. |
 | `TINTERO_QWEN4_PREFIX_BRANCH=1` | Use a spare prefix window for the shared chunk before an edit. Requires host windows. Default off. |
 | `TINTERO_QWEN4_PREFIX_FORK=1` | With prefix caching enabled, save the last complete chunk shared by two prompts when their endings differ. Use this for repeated edits or questions about the same document. The first edit may still require a full read. Appending to an edited prompt can replay more of the tail. Default off. |
 | `TINTERO_QWEN4_TOP20=0` | Disable exact GPU top-20 logit reduction during decode (default on when `top_k <= 20` and no penalties are set). |

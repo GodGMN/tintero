@@ -1188,6 +1188,35 @@ def test_prefix_branch(engine, model, tmp, draft):
     return compare_prefix("edit and append", [(name, reuse, False) for name, _, reuse in steps], cold, warm)
 
 
+def test_prefix_tail_edit(engine, model, tmp, draft):
+    """Move the last checkpoint into a temporary suffix, then replace that suffix."""
+    tokens = [(7 * i + 3) % 120 for i in range(228)]
+    edited = tokens.copy()
+    edited[197] ^= 1
+    earlier = edited.copy()
+    earlier[159] ^= 1
+    steps = [
+        ("cold", tokens[:190], 0, 0),
+        ("cross into suffix", tokens[:203], 160, 160),
+        ("replace suffix", edited, 160, 0),
+        ("repeat", edited, len(edited), len(edited)),
+        ("edit before backup", earlier, 0, 0),
+    ]
+    lines = [request_line(prompt) for _, prompt, _, _ in steps]
+    env = dict(TINTERO_QWEN4_PREFILL_CHUNK="40", TINTERO_QWEN4_PREFILL_WINDOW="160",
+               TINTERO_QWEN4_PREFIX_FORK="0", TINTERO_QWEN4_PREFIX_TURN="0",
+               TINTERO_QWEN4_PREFIX_TRIM="1", TINTERO_QWEN4_ELASTIC="1")
+    _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"), draft)
+    ok = True
+    for windows in ("", "0"):
+        settings = dict(env, TINTERO_QWEN4_PREFIX="1", TINTERO_QWEN4_PREFIX_WINDOWS=windows)
+        _, warm = serve_requests(engine, model, lines, tmp, settings, draft)
+        expected = [(name, disabled if windows == "0" else auto, False)
+                    for name, _, auto, disabled in steps]
+        ok &= compare_prefix(f"tail edit, windows={windows or 'auto'}", expected, cold, warm)
+    return ok
+
+
 def test_prefix_windows(engine, model, tmp, draft):
     """Reuse the latest surviving whole window without replaying a stale edited suffix."""
     c = 40
@@ -2971,6 +3000,8 @@ def main():
         if not test_spread_windows(engine, split1, tmp, draft):
             all_ok = False
         if not test_append_end(engine, split1, tmp):
+            all_ok = False
+        if not test_prefix_tail_edit(engine, split1, tmp, draft):
             all_ok = False
         if not test_prefix_windows(engine, split1, tmp, draft):
             all_ok = False
