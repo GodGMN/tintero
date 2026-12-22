@@ -40,6 +40,7 @@ public:
     // another, and the recurrent state now or at the last save_prefix. Rows only move data: the
     // position changes with write_state, once the rows before it are in place.
     size_t state_bytes() const;
+    std::string arithmetic() const;    // the active code paths that can round differently
     size_t row_bytes() const;    // of one token, in all layers
     size_t row_layers() const;
     void read_state(std::span<uint8_t> dst, bool checkpoint) const;
