@@ -159,15 +159,15 @@ On the R9700 with DFlash width 15, both WMMA attention paths and 4 GiB of RAM bu
 
 | Case | Prompt tokens | Reused before | Reused now | Before (ms) | Now (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Cold | 49,152 | 0 | 0 | 44,826 | 44,236 |
-| Second agent, same system prompt | 49,152 | 0 | 16,384 | 45,214 | 30,836 |
-| Back to the first conversation (RAM) | 49,152 | 49,152 | 49,024 | 175 | 178 |
-| Third agent, same system prompt | 22,528 | 0 | 20,480 | 19,592 | 1,836 |
-| Edit at 3/4 of the history | 49,152 | 0 | 32,768 | 45,267 | 16,199 |
-| Restart, first conversation (disk) | 49,152 | 49,024 | 49,024 | 1,095 | 455 |
-| Restart, second conversation (disk) | 49,152 | 49,024 | 49,024 | 802 | 256 |
+| Cold | 49,152 | 0 | 0 | 44,826 | 44,566 |
+| Second agent, same system prompt | 49,152 | 0 | 16,384 | 45,214 | 31,006 |
+| Back to the first conversation (RAM) | 49,152 | 49,152 | 49,024 | 175 | 179 |
+| Third agent, same system prompt | 22,528 | 0 | 20,480 | 19,592 | 1,838 |
+| Edit at 3/4 of the history | 49,152 | 0 | 32,768 | 45,267 | 16,255 |
+| Restart, first conversation (disk) | 49,152 | 49,024 | 49,024 | 1,095 | 522 |
+| Restart, second conversation (disk) | 49,152 | 49,024 | 49,024 | 802 | 253 |
 
-Each case ran once, and the tool asked the kernel to drop the files from its page cache before the restart. Prompts that ran twice gave the same 16 tokens each time. Returning from RAM now reads the last 128 tokens again. With the tool's default 16,384-token prompts and a 4,096-token step this took 135 ms, against 84 ms before.
+Each case ran once, and the tool asked the kernel to drop the files from its page cache before the restart. Prompts that ran twice gave the same 16 tokens each time. Returning from RAM now reads the last 128 tokens again. With the tool's default 16,384-token prompts and a 4,096-token step this took 136 ms, against 84 ms before.
 
 The following measurement predates the checkpoint tree. It used one whole-prompt snapshot per conversation in RAM and one file per conversation on disk.
 

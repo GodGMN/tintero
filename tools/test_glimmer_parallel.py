@@ -1,9 +1,12 @@
 """Optional Glimmer GPU checks. Use GLIMMER_TEST_MODEL and optionally GLIMMER_TEST_DRAFT."""
 import os
+import random
+import struct
 import subprocess
 import tempfile
 import threading
 import unittest
+from array import array
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -119,6 +122,39 @@ class GlimmerParallel(unittest.TestCase):
                 tokens, stats = generate(engine, fifo, ids, 32)
                 self.assertEqual((stats["reused"], tokens), (reused, expected))
                 self.assertEqual(stats["cache_tier"], "ram" if reused else "none")
+
+    def test_pictures_keep_their_own_checkpoints(self):
+        """The same text around different pictures shares only what comes before them."""
+        width, count = 6656, 512
+        prompt = ([1000 + i * i * 31 % 90000 for i in range(2000)] + [200092] * count +
+                  [1000 + i * i * 37 % 90000 for i in range(1500)])
+        with tempfile.TemporaryDirectory() as pictures, tempfile.TemporaryDirectory() as directory:
+            paths = []
+            for seed in range(3):
+                rng = random.Random(seed)
+                row = array("f", (rng.gauss(0, 1) for _ in range(width + count)))
+                paths.append(str(Path(pictures) / str(seed)))
+                with open(paths[-1], "wb") as file:
+                    file.write(struct.pack("<5i", 0x31455653, count, count, 1, width))
+                    for i in range(count):
+                        row[i:i + width].tofile(file)
+            self.env.update(TINTERO_GLIMMER_PARALLEL="1", TINTERO_GLIMMER_CHECKPOINT_STEP="2048")
+            fifo = FairLock()
+            cold = []
+            with resident(self.exe, self.cmd, self.env) as engine:
+                for path in paths:
+                    generate(engine, fifo, [7], 1)  # evict the resident prompt
+                    tokens, stats = generate(engine, fifo, prompt, 32, path)
+                    self.assertEqual(stats["reused"], 0)
+                    cold.append(tokens)
+            self.env.update(TINTERO_GLIMMER_ARCHIVE_MIB="2048", TINTERO_PREFIX_PERSIST_DIR=directory,
+                            TINTERO_PREFIX_PERSIST_MIB="2048", TINTERO_PREFIX_PERSIST_STEP="1024")
+            for steps in ([(0, 0, "none"), (1, 0, "none"), (0, 3968, "ram"), (1, 3968, "ram"), (2, 1920, "ram")],
+                          [(1, 3968, "disk"), (0, 3968, "disk")]):
+                with resident(self.exe, self.cmd, self.env) as engine:
+                    for picture, reused, tier in steps:
+                        tokens, stats = generate(engine, fifo, prompt, 32, paths[picture])
+                        self.assertEqual((stats["reused"], stats["cache_tier"], tokens), (reused, tier, cold[picture]))
 
     @unittest.skipIf(os.name == "nt", "parallel mode needs POSIX pipes")
     def test_fall_back_through_all_three_tiers(self):
