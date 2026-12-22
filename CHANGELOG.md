@@ -5,6 +5,8 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+- NemoChonk Nano reuses prompts across edits, turns and alternating conversations. It keeps recurrent states at selected positions and displaced conversations in up to 512 MiB of host RAM, and supports persistent text prefixes on disk. `TINTERO_NANO_PREFIX_MIB=0` restores the single checkpoint. [Prompt cache](docs/nemochonk/README.md#prompt-cache).
+
 - Fix `start_unloaded` rejecting a first request with `ablate`, `logit_bias`, `ignore_eos` or `logprobs`: the model loads first, then the request is checked against what the engine supports (#269).
 
 - Glimmer resident prompt reuse is now on by default in CUDA builds too (verified on an L4, sm_89), matching HIP. Set `TINTERO_GLIMMER_NO_REUSE=1` before starting the server to disable it. [Glimmer](docs/glimmer/README.md#resident-prompt-reuse).

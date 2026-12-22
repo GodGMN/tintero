@@ -36,6 +36,17 @@ public:
     void save_prefix();
     void restore_prefix();
 
+    // Host copies of a prefix. Rows of all attention layers for tokens [from, to), one layer after
+    // another, and the recurrent state now or at the last save_prefix. Rows only move data: the
+    // position changes with write_state, once the rows before it are in place.
+    size_t state_bytes() const;
+    size_t row_bytes() const;    // of one token, in all layers
+    size_t row_layers() const;
+    void read_state(std::span<uint8_t> dst, bool checkpoint) const;
+    void write_state(std::span<const uint8_t> src, size_t position);
+    void read_rows(size_t from, size_t to, uint8_t* dst) const;
+    void write_rows(size_t from, size_t to, const uint8_t* src);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -1,6 +1,7 @@
 #include "protocol.hpp"
 #include "engine.hpp"
 #include "model.hpp"
+#include "prefix_cache.hpp"
 #include "suffix_draft.hpp"
 #include "../spec_metrics.hpp"
 #include "../ik2/ik2_metal_dispatch.h"
@@ -49,6 +50,23 @@ uint64_t read_bytes() {
     return 0;
 }
 
+PrefixOptions prefix_options() {
+    PrefixOptions options{size_t(512) << 20, true};
+    if (const char* value = std::getenv("TINTERO_NANO_PREFIX_MIB"); value && *value) {
+        const std::string_view text(value);
+        size_t mib = 0;
+        auto parsed = std::from_chars(text.data(), text.data() + text.size(), mib);
+        if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || mib > (SIZE_MAX >> 20))
+            throw std::invalid_argument("invalid TINTERO_NANO_PREFIX_MIB");
+        options.budget = mib << 20;
+        // 0 is the engine as it was: one checkpoint, at the end of the last prompt.
+        options.turns = mib > 0;
+    }
+    if (const char* value = std::getenv("TINTERO_NANO_PREFIX_TURN"); value && *value)
+        options.turns = std::string_view(value) != "0";
+    return options;
+}
+
 struct Request {
     int limit;
     std::vector<int> prompt, stops;
@@ -76,16 +94,16 @@ struct Request {
 struct Session {
     Engine& gpu;
     std::vector<int> eos;
-    std::vector<int> prefix;
-    std::vector<float> prefix_logits;
+    PrefixCache& prefix;
     SpecController spec{};
 
     void ready() {
         const int lookup = gpu.verify_supported() && spec.config().enabled ? 1 : 0;
         std::printf("INFO engine=nemochonk-native engine_kind=nemochonk model=NemoChonk gpus=1 "
                     "cache_slots=1 active_slots=1 image_input=off dflash=0 mtp=0 lookup=%d logit_bias=1 "
-                    "experts_total=14336 expert_cache_mib=%zu ctx=%d\n"
-                    "READY %d stop\n", lookup, gpu.cache_bytes() >> 20, gpu.capacity(), gpu.capacity());
+                    "experts_total=14336 expert_cache_mib=%zu prefix_ram_mib=%zu ctx=%d\n"
+                    "READY %d stop\n", lookup, gpu.cache_bytes() >> 20,
+                    prefix.budget() >> 20, gpu.capacity(), gpu.capacity());
         std::fflush(stdout);
     }
 
@@ -96,16 +114,16 @@ struct Session {
         auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b-a).count(); };
         const auto before = gpu.traffic();
         const auto io = read_bytes();
-        const size_t reuse = !prefix.empty() && req.prompt.size() >= prefix.size() &&
-            std::equal(prefix.begin(), prefix.end(), req.prompt.begin()) ? prefix.size() : 0;
-        if (reuse) gpu.restore_prefix();
-        else gpu.reset();
-        prefix.clear();
+        const size_t reuse = prefix.begin(gpu, req.prompt);
+        const double restore_ms = ms(start, Clock::now());
         size_t pos = reuse;
+        std::vector<float> logits;
+        if (pos == req.prompt.size()) logits = prefix.logits();
         while (pos < req.prompt.size() && !stop) {
-            const size_t count = std::min(size_t(gpu.batch_size()), req.prompt.size()-pos);
-            prefix_logits = gpu.forward(std::span(req.prompt).subspan(pos,count), pos+count == req.prompt.size());
-            pos += count;
+            const auto ids = std::span<const int>(req.prompt).subspan(pos, prefix.next(req.prompt.size()));
+            logits = gpu.forward(ids, pos+ids.size() == req.prompt.size());
+            prefix.advance(gpu, ids, req.prompt);
+            pos += ids.size();
             if (stream) {
                 double elapsed = std::max(.001, ms(start, Clock::now()));
                 std::printf("PP %zu %zu %.3f %.1f %zu\n", pos, req.prompt.size(), elapsed,
@@ -113,11 +131,10 @@ struct Session {
                 std::fflush(stdout);
             }
         }
-        if (!stop && stream) {
-            gpu.save_prefix();
-            prefix = req.prompt;
-        }
-        auto logits = prefix_logits;
+        if (stream && pos == req.prompt.size()) prefix.finish(gpu, logits);
+        if (stream && prefix.enabled())
+            std::fprintf(stderr, "NemoChonk prefix: source=%s reused=%zu/%zu restore_ms=%.1f marks=%zu ram_mib=%zu\n",
+                         name(prefix.source()), reuse, req.prompt.size(), restore_ms, prefix.marks(), prefix.bytes() >> 20);
         auto prefilled = Clock::now();
         const auto pp = gpu.traffic();
         std::mt19937_64 rng(req.seed < 0 ? std::random_device{}() : uint64_t(req.seed));
@@ -168,6 +185,12 @@ struct Session {
             return int(output.size()) < req.limit && !stop;
         };
 
+        // Tell the cache which generated tokens the device holds, after any rollback.
+        size_t read = 0;
+        auto sync_prefix = [&] {
+            while (req.prompt.size() + read < size_t(gpu.position())) prefix.decoded(output[read++]);
+        };
+
         if (req.limit > 0 && !stop) {
             const int first_id = pick_from_row(logits.data());
             bool keep_going = emit_token(first_id);
@@ -184,6 +207,7 @@ struct Session {
                         [&](int /*j*/, const float* row) { return pick_from_row(row); },
                         emit_token);
                     if (res.proposed > 0) {
+                        sync_prefix();
                         if (spec_metrics_on) {
                             const tintero::SpecWindow win{res.proposed, res.accepted, res.rejected,
                                                           res.draft_ms, res.verify_ms};
@@ -196,6 +220,7 @@ struct Session {
                 }
                 const auto ts0 = Clock::now();
                 logits = gpu.forward(std::span(output).last(1));
+                sync_prefix();
                 const double serial_ms = ms(ts0, Clock::now());
                 if (spec_on) spec.record_serial(serial_ms);
                 keep_going = emit_token(pick_from_row(logits.data()));
@@ -273,7 +298,7 @@ struct Session {
             }
             generate(std::move(req),stop,true);
         } catch (const std::exception& e) {
-            prefix.clear();
+            prefix.invalidate();
             std::printf("ERR %s\nDONE 0 0 0 0 cancel 0 0 0\n",e.what());
             std::fflush(stdout);
         }
@@ -286,7 +311,13 @@ int run(const std::string& path, const std::string& tokens, int generate, int co
     try {
         Engine gpu(path, context, limits);
         if (eos.empty()) eos.push_back(2);
-        Session session{gpu, std::move(eos), {}, {}, SpecController{}};
+        const PrefixOptions options = serve ? prefix_options() : PrefixOptions{};
+        tintero::PrefixArchive archive;
+        if (serve)
+            archive.open({path}, "nemochonk/1/" + std::to_string(gpu.batch_size()) + "/" +
+                         std::to_string(options.turns), gpu.capacity(), gpu.state_bytes(), true);
+        PrefixCache prefix(options, gpu.batch_size(), archive ? &archive : nullptr);
+        Session session{gpu, std::move(eos), prefix, SpecController{}};
         if (serve) ik2_metal::serve(session, std::cin);
         else session.generate({generate, parse_ids(tokens),session.eos}, std::atomic_bool{false},false);
         return 0;
