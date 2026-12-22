@@ -2,6 +2,7 @@
 
 #include "weights.hpp"
 #include "vision.hpp"
+#include "verify_policy.hpp"
 
 #include <memory>
 #include <string_view>
@@ -51,7 +52,8 @@ struct DraftBatch {
 
 class GpuModel {
 public:
-    explicit GpuModel(Weights& weights, int max_context = 0, bool enable_mtp = true, int gpus = 1);
+    explicit GpuModel(Weights& weights, int max_context = 0, bool enable_mtp = true, int gpus = 1,
+                      int requested_slots = 1);
     ~GpuModel();
     GpuModel(const GpuModel&) = delete;
     GpuModel& operator=(const GpuModel&) = delete;
@@ -140,6 +142,8 @@ public:
     // Each generated token goes through draft() / draft_multi() / draft_block() and then
     // verify() with the proposals appended. keep() says how many of the verified tokens stand.
     bool has_draft() const;
+    bool strict_draft_verify() const;
+    int mtp_verify_snapshots() const;
     bool has_dflash() const;
     int draft_max_tokens() const;
     int draft_steps() const;
