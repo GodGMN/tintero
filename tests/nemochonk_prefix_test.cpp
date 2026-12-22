@@ -28,6 +28,7 @@ struct Device {
     uint64_t state = 1, checkpoint = 0;
     size_t pos = 0, saved = SIZE_MAX, read = 0, copied = 0;
     int fail_reads = -1;
+    uint64_t rounding = 0, decode_rounding = 0;    // decode can round unlike a prompt read
 
     Device(size_t ctx, size_t bytes) : context(ctx), state_size(bytes), rows(layers * ctx * words) {}
     size_t state_bytes() const { return state_size; }
@@ -61,7 +62,7 @@ struct Device {
     std::vector<float> forward(std::span<const int> tokens) {
         for (int t : tokens) {
             CHECK(pos < context);
-            state = mix(state, uint64_t(t) + 7);
+            state = mix(state, uint64_t(t) + 7 + rounding);
             for (size_t l = 0; l < layers; ++l)
                 for (size_t w = 0; w < words; ++w) rows[(l * context + pos) * words + w] = mix(state, l * words + w);
             ++pos;
@@ -109,9 +110,11 @@ Result request(Device& device, PrefixCache& cache, const std::vector<int>& promp
     std::vector<int> answer;
     for (int i = 0; i < generate; ++i) {
         if (i) {
+            device.rounding = cold.rounding = device.decode_rounding;
             logits = device.forward(std::span(answer).last(1));
             cache.decoded(answer.back());
             CHECK(cold.forward(std::span(answer).last(1)) == logits);
+            device.rounding = 0;
         }
         answer.push_back(100 + int(logits[0]) % 1000);
     }
@@ -240,11 +243,76 @@ void failed_copy() {
     CHECK(request(d, cache, a, 5, 64).reused == a.size());
 }
 
+// Without `turns` nothing a prompt resumes from may come from decode, rows included.
+void regenerated_answer() {
+    Device d(8192, state_bytes);
+    PrefixCache cache({8 * MiB, false}, 64);
+    auto prefill = [&](const std::vector<int>& prompt) {
+        const size_t reused = cache.begin(d, prompt);
+        for (size_t pos = reused; pos < prompt.size();) {
+            const auto ids = std::span<const int>(prompt).subspan(pos, cache.next(prompt.size()));
+            d.forward(ids);
+            cache.advance(d, ids, prompt);
+            pos += ids.size();
+        }
+        cache.finish(d, {1});
+        Device cold(8192, state_bytes);
+        cold.forward(prompt);
+        CHECK(cold.digest() == d.digest());
+        return reused;
+    };
+    const auto a = join({text(100, 1), {turn}, text(200, 2)}), answer = text(700, 3);
+    auto decode = [&] {
+        d.rounding = 1;
+        for (int token : answer) {
+            d.forward({&token, 1});
+            cache.decoded(token);
+        }
+        d.rounding = 0;
+    };
+    const auto follow = join({a, answer, {turn}, text(300, 4)});
+    prefill(a);
+    decode();
+    CHECK(prefill(follow) == a.size());
+    prefill(text(1500, 5));
+    prefill(a);
+    decode();
+    CHECK(prefill(follow) == follow.size() && cache.source() == PrefixCache::Source::Store);
+}
+
+// An insertion can evict the last child of the node it extends and then still not fit, because
+// the conversation being restored is pinned. That node must not stay behind without a state.
+void abandoned_insert() {
+    constexpr size_t block = 64, row = 64;
+    auto state = [] { auto s = std::make_shared<Snapshot>(); s->state.resize(1024); return s; };
+    const auto read = [](size_t, size_t, uint8_t*) {};
+    const auto head = text(2 * block, 1);
+    const auto a = join({head, text(2 * block, 2)}), b = join({head, text(4 * block, 3)}), c = text(4 * block, 4);
+    const size_t token = row + sizeof(int);
+    PrefixTree tree((a.size() + c.size() + block) * token + 2 * 1024, block);
+    CHECK(tree.insert(a, {{a.size(), state(), 1}}, row, 0, read) == a.size());
+    CHECK(tree.insert(c, {{c.size(), state(), 1}}, row, 0, read) == c.size());
+    {
+        PrefixTree::Pin pin(tree.find(join({c, {1}})).node);
+        CHECK(tree.insert(b, {{b.size(), state(), 1}}, row, 0, read) == 0);
+    }
+    CHECK(tree.consistent() && tree.bytes() == c.size() * token + 1024);
+    // The same when copying the rows fails.
+    CHECK(tree.insert(a, {{a.size(), state(), 1}}, row, 0, read) == a.size());
+    bool threw = false;
+    try {
+        tree.insert(b, {{b.size(), state(), 1}}, row, 2 * block * token,
+                    [](size_t, size_t, uint8_t*) { throw std::bad_alloc(); });
+    } catch (const std::bad_alloc&) { threw = true; }
+    CHECK(threw && tree.consistent() && tree.bytes() == 0);
+}
+
 // Random conversations that grow, fork, get edited, stopped and repeated, under budgets from
 // nothing to ample. Every request checks its logits against a cold read.
 size_t fuzz(unsigned seed, size_t budget, bool live, size_t batch) {
     std::mt19937 rng(seed);
     Device d(6000, state_bytes);
+    d.decode_rounding = !live;
     PrefixCache cache({budget, live, 512}, batch);
     const auto system = text(200 + rng() % 600, int(seed));
     std::vector<std::vector<int>> chats;
@@ -309,6 +377,8 @@ int main() {
         edits_and_stop();
         conversations();
         failed_copy();
+        abandoned_insert();
+        regenerated_answer();
         size_t saved[3]{};
         for (unsigned seed = 0; seed < 40; ++seed) {
             const size_t batch = seed % 3 == 0 ? 1 + seed : seed % 3 == 1 ? 64 : 512;
