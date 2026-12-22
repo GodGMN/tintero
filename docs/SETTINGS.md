@@ -364,7 +364,11 @@ at the saved length. It requires a single GPU, `IK2_BATCH=1`, contiguous or VMM-
 (select `IK2_KV_SLABS=0` for the contiguous layout on HIP if needed). Allow RAM for one additional packed
 snapshot and disk bandwidth for each new prompt.
 
-All three engines share these rules.
+**NemoChonk** (Linux and Windows) uses the same files and checkpoint interval as Qwen4: rows and recurrent
+state at the last complete chunk before the prompt ends. It needs no other setting. See its
+[prompt cache](nemochonk/README.md#prompt-cache).
+
+All four engines share these rules.
 
 - The persistent budget is independent of temporary slot parking. A single slot works.
 - Files contain **unencrypted token IDs and model state**. Use a separate directory per trusted user and
@@ -372,7 +376,7 @@ All three engines share these rules.
   clear the cache, stop the engine and remove the dedicated directory. Unsetting the variables stops
   future use and leaves existing files on disk.
 - At most 64 files share the budget. The engine evicts the least recently used and removes files unused
-  for seven days. After an interruption Qwen4 and Glimmer discard unfinished appends back to the last complete
+  for seven days. After an interruption Qwen4, Glimmer and NemoChonk discard unfinished appends back to the last complete
   checkpoint. Inkling can lose the newest prompt.
 - Matching requires the same executable and GGUF files (file identity, size and timestamps), context size,
   compatible engine settings and matching token IDs. Changing builds or moving weights invalidates the

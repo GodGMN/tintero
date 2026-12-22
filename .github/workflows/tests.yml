@@ -61,6 +61,8 @@ jobs:
         run: |
           c++ -std=c++20 -O2 tests/nemochonk_cache_test.cpp -o build-check/nemochonk_cache_test
           build-check/nemochonk_cache_test
+          c++ -std=c++20 -O2 -pthread tests/nemochonk_prefix_test.cpp src/prefix_archive.cpp -o build-check/nemochonk_prefix_test
+          build-check/nemochonk_prefix_test
           c++ -std=c++20 -O2 tests/nemochonk_sparse_w2_test.cpp -o build-check/nemochonk_sparse_w2_test
           build-check/nemochonk_sparse_w2_test
       - name: Memory pre-check planner and GGUF page release
@@ -205,6 +207,8 @@ jobs:
           head_bitplane_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\nemochonk_sparse_w2_test.cpp /Fe:nemochonk_sparse_w2_test.exe || exit /b 1
           nemochonk_sparse_w2_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\nemochonk_prefix_test.cpp src\prefix_archive.cpp /Fe:nemochonk_prefix_test.exe || exit /b 1
+          nemochonk_prefix_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_coda_transcode_test.cpp /Fe:ik2_coda_transcode_test.exe || exit /b 1
           ik2_coda_transcode_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_loop_q8_test.cpp /Fe:ik2_loop_q8_test.exe || exit /b 1

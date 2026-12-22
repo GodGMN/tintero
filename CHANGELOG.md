@@ -5,6 +5,8 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+- NemoChonk Nano reuses prompts across edits, turns and alternating conversations. It keeps recurrent states at selected positions and displaced conversations in up to 512 MiB of host RAM, and supports persistent text prefixes on disk. `TINTERO_NANO_PREFIX_MIB=0` restores the single checkpoint. [Prompt cache](docs/nemochonk/README.md#prompt-cache).
+
 - NemoChonk suffix speculation is now off by default because it can change answers, including greedy ones, and make identical runs differ. Set `TINTERO_NEMOCHONK_SPEC=1` to opt in. [Settings](docs/SETTINGS.md#speculation-pacing-and-nemochonk-suffix-drafts).
 
 - The speculation auto-pause no longer gets stuck when plain decoding becomes lastingly slower, and a slow first plain step no longer disables it. Applies to Inkling and NemoChonk.

@@ -27,8 +27,42 @@ With the server running, use `python3 tools/nemochonk/smoke.py` to check chat, t
 - The model file is mapped read-only. Experts enter VRAM on demand. The OS caches file pages in RAM and reads evicted pages from storage. Use a local SSD. On Linux the disk figure in `DONE` is the change in the process's physical read counter during the request, including embeddings. Other platforms currently report zero.
 - Set `--vram-gb`, `--cache-gb` or `--ram-gb` in the preset's `args`. These respectively cap engine allocations on the GPU, persistent GPU expert slots, and the model's target working set of mapped expert pairs. The RAM setting excludes the file header, embeddings, staging buffers, page boundaries and unrelated OS cache. Without a RAM limit the OS manages eviction. Reserve memory for the driver, desktop and other applications.
 - `--chunk` sets the prefill batch (up to 512). Increasing it uses more workspace. Context length also consumes memory. The GGUF's training context is not a guarantee of available memory or tested accuracy.
-- One active conversation, streaming, STOP, exact prompt-prefix reuse, seeded sampling, penalties, logit bias, thinking budgets and tool calls. The model accepts low, high or max effort. A client asking to disable reasoning selects low effort. The server separates any generated reasoning. No vision, multi-GPU, simultaneous slots, adapters or draft model support.
+- One active conversation, streaming, STOP, [prompt reuse](#prompt-cache) across turns and conversations, seeded sampling, penalties, logit bias, thinking budgets and tool calls. The model accepts low, high or max effort. A client asking to disable reasoning selects low effort. The server separates any generated reasoning. No vision, multi-GPU, simultaneous slots, adapters or draft model support.
 - Suffix speculation is off by default. Set `TINTERO_NEMOCHONK_SPEC=1` to draft tokens that repeat text already in the conversation. It can change answers, including greedy ones, because a verification window and a single-token step can compute the same expert on different hardware (GPU or CPU). On an L4 with the default settings, 11 of 15 greedy answers differed from the run without speculation, while decoding rose from 30.5 to 36.9 tokens/s. With all experts computed on the GPU, all 32 test requests gave the same tokens with speculation on and off. Leave it off when answers must repeat. [Speculation settings](../SETTINGS.md#speculation-pacing-and-nemochonk-suffix-drafts).
+
+## Prompt cache
+
+Nano has 32 recurrent layers and 8 attention layers. Attention rows can be cut at any token. The recurrent state cannot, so a prompt can only resume where the engine saved that state (30.2 MiB, as much as about 3,100 tokens of rows). The engine keeps states at a few positions and resumes from the longest match among:
+
+1. The live conversation, including the answer it just generated, or the prompt it had read when a request was stopped.
+2. The end of the last prompt, in VRAM.
+3. Marks of the active conversation in host RAM: the end of the system prompt and tools, the start of the last user turn, the point where an earlier prompt diverged, and every 4,096 tokens. These positions round down to a whole prefill chunk. When a turn resumes from the live conversation or the last prompt, that exact position is marked too, so editing the turn reads only the turn.
+4. Conversations displaced by another one, in host RAM. Blocks of rows with the same start are stored once, and only blocks the device lacks are copied back.
+5. [Persistent text prefixes](../SETTINGS.md#persistent-text-prefixes) on disk, if enabled. They survive a restart.
+
+When the budget fills up, the engine evicts the state that saves the fewest tokens per byte, adjusted for age and use. A conversation is copied to RAM only when another prompt is about to overwrite a substantial part of it, so a single growing conversation copies marks only. Marks use at most half of the budget.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `TINTERO_NANO_PREFIX_MIB` | `512` | Host RAM for marks and displaced conversations, allocated as needed. A conversation takes about 10 MiB per 1,024 tokens plus its states. This is additional to `--ram-gb`. `0` keeps only the state at the end of the last prompt, as before. |
+| `TINTERO_NANO_PREFIX_TURN` | `1` (`0` without a RAM budget) | Resume after generated tokens. Decode and prefill can round differently, so set `0` to read answers again as prompt text. |
+
+Each request logs `NemoChonk prefix: source=... reused=...`. The source is `none`, `live`, `prompt`, `mark`, `ram` or `disk`. A follow-up can only use `live` if it repeats the answer token for token. Reasoning that the client or the template leaves out ends the match at the previous prompt.
+
+Host tests check the policy with a simulated device. The figures below come from the HIP port of the same cache, which has no suffix drafts. With drafts on, 35 shorter requests on this engine built for the same card were also bit-identical to a full read. On CUDA (RTX PRO 6000, IQ2_XXS) with every expert on the GPU, all 13 requests gave the same greedy tokens as a full read, including edits, a stopped prompt, RAM and disk restores and suffix drafts. Returning to a displaced conversation of about 3,200 tokens took 72 to 88 ms instead of about 2,900. When some experts run on the CPU, reused and full reads can round differently: 6 of 13 answers differed with this cache, and also with the previous engine.
+
+Measured on 2026-12-22 on an R9700 with DMix-Q2_K, 32,768 context, 512-token chunks and the default 512 MiB. Median time to first token in ms, over two processes for this cache and one for the previous engine:
+
+| Request | Prompt tokens (mean) | Previous | This cache |
+| --- | ---: | ---: | ---: |
+| Next turn, answer repeated in full | 6,008 | 472 | 359 |
+| Next turn, reasoning left out | 6,058 | 422 | 428 |
+| Last turn edited, long history | 7,605 | 6,078 | 380 |
+| Turn after an answer, edited | 7,465 | 5,989 | 294 |
+| New chat, same system prompt | 4,403 | 3,592 | 729 |
+| Two conversations in turns | 8,535 | 6,890 | 291 |
+
+Saving a mark takes about 10 ms. All 40 greedy answers per run matched the previous engine, and decode stayed at 97 tok/s. In a separate check, the first logits of 51 requests were bit-identical to a full read, including evictions with a 300 MiB budget, stopped prompts, RAM restores and a disk restore after a restart.
 
 ## Reproducing comparisons
 
