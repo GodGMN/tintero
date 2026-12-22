@@ -128,6 +128,8 @@ When testing `TINTERO_QWEN4_PREFILL_WINDOW=16384`, keep `TINTERO_QWEN4_WIN_MOE_B
 
 On an [RTX 3080 Ti with 12 GB on PCIe 3.0 x16](https://github.com/GodGMN/tintero/issues/174), joanproductivo kept `TINTERO_QWEN4_WIN_MOE_BM=8192` and raised `TINTERO_QWEN4_PREFILL_WINDOW` from 8,192 to 16,384. Cold prefill throughput rose 48–54% on prompts of 32,766 to 112,639 tokens. The longest prompt took 35.4 s instead of 54.7 s. On this Windows setup the first 8K prompt after warmup took longer with the larger window (6.4 s vs 2.5 s), though a separate test did not reproduce that slowdown. Check both short and long prompts on your system before changing the preset.
 
+On an [RTX 2070 with 8 GB in a Proxmox LXC](https://github.com/GodGMN/tintero/issues/268), mikebgdev used IQ3_XXS with 256-token chunks and `TINTERO_QWEN4_WIN_MOE_BM=4096`. Raising the window from 4,096 to 16,384 cut cold prefill of 31,741 tokens from 47.00 to 32.61 s (mean of two launches). Prompts of up to 8,192 tokens gained at most 0.8 s. The steps in between did not help at that length: 8,192 took 51.05 s and 12,288 took 56.89 s. The GPU was shared, and one exploratory run with the 8,192 window finished in 35.69 s.
+
 Keep `TINTERO_QWEN4_PREFILL_CHUNK` fixed when testing bitwise parity. On one L4 with 10,600 MiB free, an 8,192-token prompt produced the same 32 greedy IDs with 512, 1,024 and 2,048-token chunks. The final prompt logits differed, and each alternative shared 19 of its top 20 candidates with the 1,024-token run. Median warm prefill rates with CUDA timing events were 3,037, 3,209 and 3,075 tokens/s respectively, with prefix reuse disabled.
 
 On a separate 8,192-token code edit with 8,848 MiB free, the coding preset's original 1,024-token chunks, 8,192-token window and 8,192-token MoE batch reached a warm median of 3,037 tokens/s on an L4. Halving just the window gave 2,645 tokens/s. Halving just the MoE batch gave 2,936 tokens/s. Both kept the initial logits and all 32 greedy tokens identical. Doubling just the chunk gave 2,958 tokens/s and changed token three on all three runs. This test disabled prefix reuse and used serial Q8 verification.
@@ -333,22 +335,22 @@ To test DFlash2 on the same target, replace `--min-p 0.55` with `--dflash models
 
 By default, the benchmark starts a fresh process for the reference with MTP disabled and for each combination of draft length and threshold. It disables prefix reuse, suffix drafting and saved expert profiles. Each JSON line records one request, including the first after loading. Decode throughput excludes the first token. `accepted_per_ms` counts accepted drafts per millisecond of total decode time. A non-null `first_mismatch` gives the first differing token position, starting at 1, relative to the first reference run for that prompt. The sweep finishes all configurations and exits with status 1 on any mismatch.
 
-On an L4 with 10,600 MiB free, both draft lengths reproduced all 256 reference IDs on a code continuation. On a prose continuation they agreed with each other but diverged from the reference at token 13 in both repetitions. Agreement between draft lengths alone does not establish parity with single-token decoding.
+With fast verification (the default at the time), both draft lengths reproduced all 256 reference IDs on a code continuation. On a prose continuation they agreed with each other but diverged from the reference at token 13 in both repetitions. Agreement between draft lengths alone does not establish parity with single-token decoding.
 
-For a closer comparison, add `--exact-verify` to the same command (or set `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`; `--no-exact-verify` forces the fast path). This opt-in mode uses the single-token projection arithmetic and split-KV reduction order during single-request MTP and DFlash2 verification with up to seven draft tokens. It keeps expert grouping and CUDA graph replay. It does not change the preset. Every JSONL row records the effective mode as `verify_decode_math`, so a sweep cannot silently inherit it from the environment. Without it, multi-row verification quantizes activations to Q8_1 where single-token decoding does not, so greedy IDs can diverge from the one-row reference at near-tie logits even when verification is internally consistent; use `--serial-verify` to check that consistency and `--exact-verify` to check parity with single-token decoding. The two options cannot be combined.
+MTP now defaults to exact verification, using single-token projection arithmetic and split-KV reduction order with up to seven draft tokens. The benchmark follows this default for MTP; DFlash2 keeps its fast default. Use `--exact-verify` (or `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`) to request exact arithmetic explicitly, including single-request DFlash2, or `--no-exact-verify` to measure the fast path. Exact mode keeps the existing single-request CUDA graph paths where eligible. Each JSONL row reports its `verify_decode_math` setting. `--serial-verify` selects the fast multi-row reference when no override is supplied and cannot be combined with exact verification. Use it to check consistency of the fast path, not parity with the one-row decoder.
 
 On the same two short prompts, five-step MTP with this option matched all 256 IDs twice per prompt. For the first 64 steps of the prose example, a separate run with full logits instead of the top-20 shortlist matched all 248,320 logits per step bit for bit. Mean greedy decode rates in tokens/s over two runs on the L4 were
 
-| Prompt | Single token | MTP, default | MTP, decode arithmetic |
+| Prompt | Single token | MTP, fast (old default) | MTP, exact |
 |---|---:|---:|---:|
 | Prose | 56.4 | 121.9 | 91.3 |
 | Code | 54.9 | 134.3 | 108.0 |
 
-The default MTP prose run generated a different continuation. The opt-in mode also matched single-token decoding for 128 output IDs after an 8,192-token prompt and for 32 output IDs after 131,040 input tokens. These measurements cover the tested prompts and checkpoint only.
+The fast MTP prose run generated a different continuation. The exact mode also matched single-token decoding for 128 output IDs after an 8,192-token prompt and for 32 output IDs after 131,040 input tokens. These measurements cover the tested prompts and checkpoint only.
 
 #### Measuring the fast verification path
 
-The default `TINTERO_QWEN4_VERIFY_DECODE_MATH=0` dispatches several Q8 kernels only for multi-row verification. For a seeded comparison with those kernels, add `--serial-verify`. This reference loads the MTP block for snapshot storage, makes no proposals and advances one token per call. A second padding row selects multi-row arithmetic. The engine consumes only the first distribution and rolls back the padding row. Fast MTP and DFlash2 also use this padding when only one output token remains to be sampled. This keeps the final step on the same arithmetic path as earlier verification rounds. Use the serial reference to check token agreement only. Without this option the reference uses the ordinary one-row decoder. Keep `TINTERO_QWEN4_VERIFY_DECODE_MATH=1` for tests against that decoder.
+Set `TINTERO_QWEN4_VERIFY_DECODE_MATH=0` to opt in to experimental fast MTP with at most two requested slots. Its multi-row Q8 arithmetic can change output tokens compared with the serial target decoder. With more than two requested slots the engine uses exact MTP per slot even when fast was requested. For a seeded comparison with those kernels, add `--serial-verify`. This reference loads the MTP block for snapshot storage, makes no proposals and advances one token per call. A second padding row selects multi-row arithmetic. The engine consumes only the first distribution and rolls back the padding row. Fast MTP and DFlash2 also use this padding when only one output token remains to be sampled. This keeps the final step on the same arithmetic path as earlier verification rounds. Use the serial reference to check token agreement only. Without this option the reference uses the ordinary one-row decoder. Keep `TINTERO_QWEN4_VERIFY_DECODE_MATH=1` for tests against that decoder.
 
 Use `--sampled` for temperature 1, top-k 20 and top-p 0.95. The default seed is 42. For DFlash2, set `TINTERO_QWEN4_DFLASH_COUPLED=1` to preview a copy of the target RNG and accept only tokens matching the target draw. The default rejection sampler consumes different random draws and can return different sequences under the same seed.
 
@@ -357,8 +359,8 @@ With coupled sampling, try `TINTERO_QWEN4_DFLASH_MIN_P=0.25` to shorten verifica
 The following commands take an engine path and the first model shard in the shell variables `engine` and `model`. The edit benchmark generates a CSV processing script with a variable rename request, preceded by enough synthetic log entries to reach the requested input length. It uses the tokenizer embedded in the model. Omit `--suffix-first` to disable suffix drafting for the control.
 
 ```sh
-python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --edit-tokens 8192 --length 128 --suffix-first
-python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --edit-tokens 131040 --length 32 --suffix-first --repeat 1
+TINTERO_QWEN4_VERIFY_DECODE_MATH=0 python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --edit-tokens 8192 --length 128 --suffix-first
+TINTERO_QWEN4_VERIFY_DECODE_MATH=0 python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --edit-tokens 131040 --length 32 --suffix-first --repeat 1
 ```
 
 On an L4 starting with 10,600 MiB free, fast MTP5 matched the serial verification reference for 24 responses of 256 tokens each. The four sampled prompts covered Python, English prose, Spanish and Rust. The Python and English prompts also ran greedy. DFlash2 with three and five proposals matched on greedy requests. For sampling, coupling matched all 16 fast-mode responses tested, with a speed cost on prose. The uncoupled sampler matched none of 32 sampled responses. On the first 60 teacher-forced positions after the initial output of each of four prompts, verification widths 2, 4 and 6 gave identical full logits. Mean KL divergence from the original single-row distribution to the fast distribution was 0.00392 nats per position. Ten of 240 positions changed the top candidate.
@@ -480,7 +482,7 @@ Check `edit_file_present` alongside speed for synthetic edits. It reports whethe
 For a complete edit, `edit_file_tokens` counts generated tokens through the last character of the first correct file. It includes thinking and any introductory text. `edit_file_ms` measures wall time from sending the request until the benchmark receives that token, including prefill. `edit_tail_tokens` and `edit_tail_ms` cover the remaining output through the last token. These four fields are null if the requested file is missing or incomplete. The benchmark locates the file after generation so a later token that changes its final line cannot produce a false success. Full-response throughput and token comparisons still use every output token.
 
 ```sh
-python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --edit-tokens 8192 --edit-line-prefix --length 512 --suffix-first
+TINTERO_QWEN4_VERIFY_DECODE_MATH=0 python3 tools/qwen4_mtp_bench.py "$engine" "$model" --steps 5 --sampled --serial-verify --edit-tokens 8192 --edit-line-prefix --length 512 --suffix-first
 ```
 
 With suffix-first enabled, `TINTERO_QWEN4_SUFFIX_EDIT=1` lets the drafter remember up to four distinct substitutions during a request. Learning a new replacement for the same source tokens updates the existing entry and moves it to the front. When the list fills up, the next distinct substitution displaces the oldest one. The original and replacement may each span one to four tokens and can differ in length. It looks for seven matching tokens before the edit and three after it in the prompt. Subsequent copies can propose the replacement. If verification ends midway through a replacement, the drafter resumes at the next token. It abandons that position as soon as a committed token differs. The target model still verifies each proposal. Unset the variable or set it to `0` to restore ordinary suffix matching.
@@ -551,7 +553,7 @@ The eight processes ran in ABBA then BAAB order with Q8 KV, 1,024-token chunks, 
 
 #### Cumulative strict verification results
 
-The first strict implementation (`784acc62`) and `1e780075` ran on the same L4 with 10,600 MiB free, Q8 KV and a 131,072-token context limit. Both used five MTP steps, a 0.55 threshold and single-token verification arithmetic. The newer build used the IQ3_XXS preset's larger routed batch and lazy expert loading plus the optional 90,112-token draft vocabulary. These figures measure the combined changes since the first strict build. The default MTP path uses different arithmetic.
+The first strict implementation (`784acc62`) and `1e780075` ran on the same L4 with 10,600 MiB free, Q8 KV and a 131,072-token context limit. Both used five MTP steps, a 0.55 threshold and single-token verification arithmetic. The newer build used the IQ3_XXS preset's larger routed batch and lazy expert loading plus the optional 90,112-token draft vocabulary. These figures measure the combined changes since the first strict build.
 
 | Warm median (tokens/s) | First strict build | Updated strict build | Change |
 |---|---:|---:|---:|
@@ -586,22 +588,22 @@ Rates use median warm decode time for 255 tokens following the first token. The 
 
 One L4 run with 10,600 MiB free compared the embedded MTP head against Q8_0 DFlash2. Each process generated 256 tokens for code and prose twice. The table shows the second request per prompt in tokens/s, with Q8 KV, a 131,072-token context limit, prefix reuse off and suffix drafting off.
 
-| Drafter | Strict prose | Strict code | Default math prose | Default math code |
+| Drafter | Strict prose | Strict code | Fast math prose | Fast math code |
 |---|---:|---:|---:|---:|
 | MTP, 5 steps, threshold 0.55 | 110.47 | 134.48 | 121.85 | 138.09 |
 | DFlash2, 3 steps | 87.73 | 114.16 | 121.21 | 129.48 |
 | DFlash2, 5 steps | 78.17 | 122.71 | 111.54 | 137.47 |
 | DFlash2, 7 steps | 67.48 | 125.48 | 97.06 | 136.00 |
 
-All strict requests reproduced the greedy reference IDs. With default math, the prose diverged at token 13. These are single warm observations on two short prompts. DFlash2 at width seven accepted 28% of all proposed positions on strict prose and 66% on strict code. The longer block made prose verification more expensive per accepted token.
+All strict requests reproduced the greedy reference IDs. With fast math, the prose diverged at token 13. These are single warm observations on two short prompts. DFlash2 at width seven accepted 28% of all proposed positions on strict prose and 66% on strict code. The longer block made prose verification more expensive per accepted token.
 
 #### Reusing FP32 activations during MTP verification
 
-On CUDA SM89, the opt-in verification path shares FP32 activations between adjacent output rows in Q4_K, Q5_K, Q6_K and IQ4_XS projections. IQ4_XS also uses byte permutations to look up four weights at a time in the multi-vector dot product. Each lane accumulates the same products in the same order as in single-token decoding.
+On CUDA SM89, exact verification shares FP32 activations between adjacent output rows in Q4_K, Q5_K, Q6_K and IQ4_XS projections. IQ4_XS also uses byte permutations to look up four weights at a time in the multi-vector dot product. Each lane accumulates the same products in the same order as in single-token decoding.
 
 A paired test on one L4 with 10,600 MiB free measured the Q4_K and Q6_K changes alone. Median greedy decode rose from 90.77 to 97.37 tokens/s for prose (+7.3%) and from 110.15 to 119.15 for code (+8.2%). Both sides used `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`, Q8 KV, five MTP steps and a 131,072-token context limit. The runs alternated baseline, candidate, candidate, baseline. Each process generated 256 tokens for code and prose twice, with prefix reuse and suffix drafting disabled. All 16 requests reproduced their single-token reference IDs.
 
-A second L4 test compared that Q4_K and Q6_K baseline with the additional Q5_K and IQ4_XS changes. Four processes per build ran in ABBA then BAAB order. Counting only the second request per prompt in each process, median throughput rose from 100.94 to 110.41 tokens/s for prose (+9.38%) and from 123.82 to 133.75 for code (+8.02%). Across both passes, all 32 responses matched the reference token IDs. These figures measure greedy decoding with the optional verification setting enabled. With it disabled, a separate ABBA run showed less than 0.3% change in warm throughput for both prompts.
+A second L4 test compared that Q4_K and Q6_K baseline with the additional Q5_K and IQ4_XS changes. Four processes per build ran in ABBA then BAAB order. Counting only the second request per prompt in each process, median throughput rose from 100.94 to 110.41 tokens/s for prose (+9.38%) and from 123.82 to 133.75 for code (+8.02%). Across both passes, all 32 responses matched the reference token IDs. These figures measure greedy decoding with exact verification enabled. With it disabled, a separate ABBA run showed less than 0.3% change in warm throughput for both prompts.
 
 ## Concurrent requests and prefix slots
 
@@ -609,7 +611,9 @@ Set `TINTERO_QWEN4_BATCH=2` to run two clients on one native engine. The schedul
 
 The default is one active request. Request 1–32 active contexts (`TINTERO_QWEN4_BATCH`), each up to `--max-context` including the reply. Active admission is decoupled from the 16-token per-sequence verification window and automatically admits fewer slots when free VRAM, reclaimable expert cache, per-slot state, batch workspace scratch and VRAM headroom do not fit every requested context. The first context keeps elastic KV growth when enabled. Admission reserves full KV for each additional active context, so a smaller `--max-context` can admit more clients. When the HTTP server is running, `/health` reports `active_slots` and `cache_slots`. Requests above the active count wait in the HTTP queue.
 
-Concurrent batching works with embedded MTP, explicit `--draft` MTP or DFlash2 drafters, per-request block projection (`ablate`), and live LoRA (`TINTERO_QWEN4_LIVE_LORA=1`). You can disable embedded MTP with `TINTERO_QWEN4_MTP=0`.
+Concurrent batching works with embedded MTP, explicit `--draft` MTP or DFlash2 drafters, per-request block projection (`ablate`), and live LoRA (`TINTERO_QWEN4_LIVE_LORA=1`). With default MTP, requests can overlap but verification runs the exact path separately per active slot. The slot retains its verified residual until the scheduler resumes that request. Fast grouped MTP is experimental and cannot be selected with more than two requested slots, except through the separate [gfx1201 kernels](FOUR_SESSIONS.md) that `TINTERO_QWEN4_RDNA4_BATCH_VERIFY=1` selects for two to four slots. You can disable embedded MTP with `TINTERO_QWEN4_MTP=0`.
+
+Exact verification costs some speed. On one L4 with the IQ3_XXS model, six code prompts from a single client fell from 132.3 to 122.6 tokens/s compared with fast verification. With four clients and short prompts, total decode was 97.3 tokens/s with fast verification, 93.4 with exact and 127.0 with MTP off. If you serve four clients on a similar card, compare against `TINTERO_QWEN4_MTP=0`.
 
 With `TINTERO_QWEN4_PREFIX=1`, each active slot can keep a reusable prompt. Set `TINTERO_QWEN4_CACHE_SLOTS` (up to 64) and `TINTERO_QWEN4_SLOT_PARK_MIB` to keep extra inactive prompts in RAM. The engine evicts the least recently used parked prompt to stay within the configured slot and payload limits. Restoring a prompt copies its KV and checkpoints back to the GPU. An alternating pair of conversations can reuse their prefixes even if only one fits actively. For example, to try the 131,072-token context preset on a memory-constrained card, launch the server with that context and these settings:
 
@@ -627,6 +631,20 @@ With a fresh log directory, the native benchmark uses the GGUF's tokenizer, comp
 python3 tools/qwen4_batch_bench.py --engine build/tintero \
   --model /path/to/stock.gguf --logs /tmp/qwen4-batch-run
 ```
+
+For exact MTP parity, keep a fresh log directory, use the two-shard IQ3_XXS model and compare with the serial target-only decoder. The benchmark checks token IDs, finish reason, overlap and actual draft offers for each client. `scheduled_exact_verify_width` counts overlapping verification requests handled separately, not a grouped GPU verify kernel width.
+
+```sh
+env -u TINTERO_QWEN4_VERIFY_DECODE_MATH \
+  TINTERO_QWEN4_KV=q8 TINTERO_QWEN4_PREFILL_CHUNK=1024 TINTERO_QWEN4_MTP_STEPS=4 \
+  python3 tools/qwen4_batch_bench.py --engine build/tintero --model "$model" \
+    --widths 2 4 --tokens 128 --mtp --target-reference --require-coverage \
+    --expect-mtp-verify exact --logs /tmp/qwen4-mtp-exact
+```
+
+Add `--compare-drafts` to also require each client to offer and accept as many drafts as the same request run alone. A lost MTP residual lowers acceptance without changing exact tokens.
+
+Repeat at width four with `TINTERO_QWEN4_VERIFY_DECODE_MATH=0` instead of unsetting it to check the guard; still require `--expect-mtp-verify exact`. The prefill chunk selection is unchanged: do not force 2,048 in the 1,024-token L4 reproduction because long-prompt logits and tokens can change when the chunk size changes.
 
 To test two long prefixes, keep the Q8_0 and window settings above and add `--long-lines 4650 --park-mib 6144`. Add `--long-width 1` to exercise host parking even if the device can admit two active contexts. Adjust `--long-lines` if the tokenizer puts either history outside the benchmark's 110K–131K range. Native runs save the engine's actual batch-width and parking traces. VRAM is sampled across the selected NVIDIA device. Keep other GPU processes idle for comparable memory readings.
 
@@ -732,11 +750,11 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_CACHE_GRAPH` | Run decode and MTP verify steps as CUDA graphs while the expert cache is in use (default 1; 0 disables). A graph step that routes to an expert outside VRAM is discarded and repeated on the normal path, so the tokens do not change. Graphs start after 16 steps in a row without a miss (`TINTERO_QWEN4_CACHE_GRAPH_AFTER`). |
 | `TINTERO_QWEN4_NO_GRAPH=1` | Never run decode as a CUDA graph. |
 | `TINTERO_QWEN4_DUAL_GATE` | Set to 1 to share FP32 activation loads between separate Q4_K or Q5_K routed gate and up projections in the expert-cache decode path. Default 0. |
-| `TINTERO_QWEN4_VERIFY_DECODE_MATH` | Set to 1 to use single-token arithmetic for dense projections, routed experts and split-KV attention during single-request MTP or DFlash2 verification with up to seven draft tokens per block. Slower, useful for greedy parity checks. Default 0. Leaves prefill, the draft head, larger verification blocks and batched verification unchanged. |
+| `TINTERO_QWEN4_VERIFY_DECODE_MATH` | Exact MTP verification is on by default, with single-token arithmetic for dense projections, routed experts and split-KV attention with up to seven draft tokens per block. In concurrent MTP, exact verification runs per slot. `0` opts in to fast MTP for up to two requested slots, which can emit different tokens than serial target decode. On gfx1201, [`TINTERO_QWEN4_RDNA4_BATCH_VERIFY=1`](FOUR_SESSIONS.md) also selects fast arithmetic for two to four slots unless this is `1`. `1` also enables the existing exact single-request DFlash2 path; DFlash2 otherwise keeps its existing default. Leaves prefill and the draft head unchanged. |
 | `TINTERO_QWEN4_MTP_STEPS` | Maximum chained MTP draft tokens proposed per verify step, from 1 to 7 (default 3). Chaining stops early when the top-1 draft probability drops below `TINTERO_QWEN4_MTP_MIN_P` (default 0.55; 0 disables gating). |
 | `TINTERO_QWEN4_MTP_COND_GRAPH` | Use a CUDA conditional WHILE graph to chain MTP drafts when eligible (CUDA 12.4+). Defaults to off on Windows WDDM because [decode can crash on the first request](https://github.com/GodGMN/tintero/issues/245), on elsewhere. Set `0` to run the loop on the host while keeping MTP and per-step CUDA graphs available. Set `1` to opt in on WDDM for testing. |
 | `TINTERO_QWEN4_SUFFIX_FIRST` | Search for a direct continuation before chaining MTP (default 0). Requires suffix drafting, a prompt of at least `TINTERO_QWEN4_SUFFIX_MIN_PROMPT` tokens (default 256) and a match of at least `TINTERO_QWEN4_SUFFIX_MIN_DIRECT` tokens (default 7, below 4 disables direct matches). The proposal budget is the larger of MTP steps and 1 + suffix max extra, capped at 7. |
-| `TINTERO_QWEN4_SUFFIX_STATE_ONLY` | For direct suffix drafts, advance the resident MTP block's KV cache and pooled index and skip its unused prediction. Enabled in the coding preset for single-request fast verification on SM 8.9 with width 2048. Set to 0 for the full MTP step. |
+| `TINTERO_QWEN4_SUFFIX_STATE_ONLY` | For direct suffix drafts, advance the resident MTP block's KV cache and pooled index and skip its unused prediction. Applies only to a single request with fast verification (`TINTERO_QWEN4_VERIFY_DECODE_MATH=0`) on SM 8.9 with width 2048. The coding preset sets it, but it has no effect there under the default exact verification. Set to 0 for the full MTP step. |
 | `TINTERO_QWEN4_SUFFIX_MAX_EXTRA` | Extra n-gram suffix draft tokens added after a single MTP proposal on long prompts (`TINTERO_QWEN4_SUFFIX_DRAFT=1`), from 1 to 6 (default 2). Single-request fast MTP on SM 8.9 with suffix snapshots supports up to 14 extra tokens. |
 | `TINTERO_QWEN4_DRAFT_VOCAB_FILE` | Optional [fixed table of MTP token IDs](../../data/qwen4-draft/README.md) for a compact draft proxy. Takes precedence over the numeric draft limit. Omit both for the full vocabulary. |
 | `TINTERO_QWEN4_DRAFT_FIFO` | Extra rows for distinct prompt and emitted IDs outside that table (0–8192 per request, default 0). |
@@ -901,7 +919,9 @@ For independent performance comparisons, see the [llama.cpp coding benchmarks](C
 
 The opt-in [vision preset](native-q4-k-m-vision.json) runs the Qwen4 language model on CUDA and the image encoder on CPU. It accepts still images through OpenAI chat completions, including streaming. With `TINTERO_QWEN4_PREFIX=1`, a conversation that keeps sending the same pictures reads only its new tokens each turn. The server caches each picture's embeddings by its hash, and the engine compares the embedding rows and grid coordinates of every picture in the shared part of the prompt. A different picture reads on from the last checkpoint before it. When a model includes embedded MTP or an MTP `--draft`, speculative drafting stays active on both text-only and still-image turns (DFlash2 drafters decode directly on turns containing images). Video and the CPU reference language model remain unsupported in this profile.
 
-The CUDA packages include the preset and the helper sources in `tools/vision/`. To use the vision preset on Linux, build the helper separately and download the projector. The documented vision procedure is for Linux.
+The CUDA packages include the preset and the helper sources in `tools/vision/`. The Windows archive also ships the helper itself as `build-vision\bin\tintero-vision.exe`, so on Windows you only [download the projector](#images-on-windows). On Linux, build the helper separately and download the projector.
+
+### Images on Linux
 
 Build the helper with the following llama.cpp revision on the host. Run the commands from the package or repository root. For a container, build for the container's CPU architecture and mount the resulting executable read-only at `/opt/tintero/build-vision/bin/tintero-vision`. Put the projector under the mounted `models/` directory and set `TINTERO_CONFIG=docs/qwen4/native-q4-k-m-vision.json`.
 
@@ -920,6 +940,21 @@ echo '3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6  models/q
 python3 tintero.py --config docs/qwen4/native-q4-k-m-vision.json \
   --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf --port 8085
 ```
+
+### Images on Windows
+
+The Windows archive includes `build-vision\bin\tintero-vision.exe`, built from the same llama.cpp revision for the CPU (AVX2), so nothing needs compiling. Download the projector into the extracted folder and start the vision preset:
+
+```powershell
+New-Item -ItemType Directory -Force models\qwen4 | Out-Null
+Invoke-WebRequest https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf -OutFile models\qwen4\mmproj-F16.gguf
+if ((Get-FileHash models\qwen4\mmproj-F16.gguf -Algorithm SHA256).Hash -ne '3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6') { throw 'mmproj-F16.gguf checksum mismatch' }
+.\START-TINTERO.bat --config docs\qwen4\native-q4-k-m-vision.json --model "C:\Models\Qwen4-35B-A3B-Q4_K_M.gguf" --port 8085
+```
+
+The preset's paths are relative to the extracted folder. To keep the projector elsewhere, copy the preset and set `vision.mmproj` to a full path, written with forward slashes or doubled backslashes in JSON (`"C:/Models/mmproj-F16.gguf"`). The bundled encoder runs on the CPU only, so `"gpu": true` has no effect with it; each new picture takes several seconds, and a picture the conversation already sent is reused from the cache. For a GPU encoder, build `tools/vision` yourself with `-DSTRATA_VISION_CUDA=ON` and point `vision.exe` at that build.
+
+### Check the server
 
 Before enabling attachments in a client, check that `/health` reports `ready: true`, `images: true` and `videos: false`, and that `/v1/models` lists `["text","image"]` under `architecture.input_modalities`. In Pi's `~/.pi/agent/models.json`, set `"input": ["text", "image"]` on the provider's `qwen4` model. Start a new Pi process and send a screenshot with `@picture.png`.
 

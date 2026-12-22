@@ -5,6 +5,7 @@ import base64
 import contextlib
 import http.client
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -237,3 +238,26 @@ class MediaPreparation(unittest.TestCase):
                     self.assertTrue(body.endswith(b"data: [DONE]\n\n"))
                 self.assertFalse(list(self.vision.dir.glob("*.sve")))
         self.assertEqual(self.engine.received, [])
+
+
+class EncoderPaths(unittest.TestCase):
+    def test_work_directory_with_spaces_and_relative_config_paths(self):
+        root = Path(tempfile.mkdtemp(prefix="tintero vision é "))
+        self.addCleanup(shutil.rmtree, root)
+        (root / "models").mkdir()
+        (root / "models/mmproj.gguf").write_bytes(b"projector")
+        here = os.getcwd()
+        os.chdir(root)
+        try:
+            with patch.object(tempfile, "tempdir", str(root)):
+                vision = FixtureVision(dict(exe="", mmproj="models/mmproj.gguf", model="models/model.gguf"),
+                                       start=False)
+        finally:
+            os.chdir(here)
+        self.addCleanup(vision.close)
+        self.assertEqual(vision.args[2], str(root / "models/mmproj.gguf"))
+        self.assertEqual(vision.args[4], str(root / "models/model.gguf"))
+        self.assertIn(" ", str(vision.dir))
+        out, tokens = vision.encode("data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\nok").decode())
+        self.assertEqual((out.parent, tokens), (vision.dir, 2))
+        self.assertTrue(out.read_bytes().startswith(b"SVE1"))

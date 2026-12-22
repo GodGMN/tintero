@@ -11,6 +11,16 @@ namespace glimmer {
 constexpr int width = 6656, ffn = 19968, head = 128, queries = 4096, vocab = 202048;
 constexpr int layers = 52, taps = 5, window = 2048, batch = 16, group = 16, rank = 256;
 constexpr int prefill = 128;
+// Evict complete prefill chunks. One chunk can be partially aged and
+// another can be in flight, including uncommitted verification branches.
+constexpr int recent = 4096, recent_ring = recent + 2 * prefill;
+constexpr int q8_row_halves = 2 * (256 / 2 + 256 / 16);
+#if defined(__CUDACC__) || defined(__HIP__)
+__host__ __device__
+#endif
+constexpr int cold_rows(int pos) {
+    return pos > recent ? (pos - recent) / prefill * prefill : 0;
+}
 constexpr int mask_token = 201818, eos = 200001, eot = 200008;
 constexpr float epsilon = 1e-5f, theta = 500000.f;
 constexpr int tap_layers[taps] = {2, 14, 26, 38, 50};
@@ -24,9 +34,23 @@ struct Layer {
     Matrix q, k, v, out, gate, up, down, attn_gate;
     Matrix attn_norm, q_norm, k_norm, ffn_norm, post_attn, post_ffn;
     Matrix attn_conv, attn_base, ffn_conv, ffn_base;
-    bool local;
+    bool local, ring;
     int capacity;
     size_t cache;
+};
+
+// Keep a contiguous range in VRAM. In Meta's file the embedding comes first,
+// followed by the output matrix used by both the draft and the target.
+struct WeightPlacement {
+    size_t begin = 0, end = 0;
+
+    size_t device_bytes() const { return end - begin; }
+    bool resident(size_t offset) const { return begin <= offset && offset < end; }
+    size_t host_offset(size_t offset) const { return offset < begin ? offset : offset - device_bytes(); }
+
+    bool crosses(size_t offset, size_t size) const {
+        return (offset < begin && size > begin - offset) || (offset < end && size > end - offset);
+    }
 };
 
 struct Layout {
@@ -35,7 +59,7 @@ struct Layout {
     size_t cache_size = 0;
     float scale = 1, cap = 0;
 
-    Layout(const strata::GgufFile& file, bool draft, int context) {
+    Layout(const strata::GgufFile& file, bool draft, int context, WeightPlacement placement = {}, bool q8 = false) {
         const std::string arch = draft ? "dflash" : "muse-glimmer";
         auto meta = [&](const std::string& name) -> const strata::MetaValue& {
             auto* value = file.get(name);
@@ -78,6 +102,8 @@ struct Layout {
             const size_t bytes = file.file_size() - file.data_start();
             if ((file.data_start() + t->offset) % 4 || t->offset > bytes || size > bytes - t->offset)
                 throw std::runtime_error("invalid tensor extent " + name);
+            if (placement.crosses(t->offset, size))
+                throw std::runtime_error("tensor crosses host/device split: " + name);
             return Matrix{t->offset, cols, rows};
         };
         norm = tensor("output_norm.weight", width);
@@ -117,9 +143,11 @@ struct Layout {
             l.local = pattern.items[i].u;
             if (l.local != (draft || i % 4 != 3)) throw std::runtime_error("unexpected " + prefix + "window");
             // Leave room for a full prompt chunk without evicting any committed prefix.
-            l.capacity = l.local ? window + prefill : context;
+            l.ring = l.local || q8;
+            l.capacity = l.local ? window + prefill : (q8 ? recent_ring : context);
             l.cache = cache_size;
             cache_size += size_t(2) * kv * l.capacity;
+            if (q8 && !l.local) cache_size += size_t(cold_rows(context)) * q8_row_halves;
             l.q = tensor(prefix + "attn_q.weight", width, queries, 12);
             l.k = tensor(prefix + "attn_k.weight", width, kv, 12);
             l.v = tensor(prefix + "attn_v.weight", width, kv, 12);

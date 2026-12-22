@@ -1227,6 +1227,11 @@ class StrataEngine:
                      "decode_ms": float(f[4]), "finish": f[5]}
         if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
             self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
+        # Glimmer appends named fields after reused. Other engines append positional expert counters.
+        if len(f) > 9 and f[-1].startswith("tier="):
+            self.last["cache_tier"] = f.pop()[5:]
+        if len(f) == 10 and f[9].startswith("shared="):
+            self.last["shared_rounds"] = int(f[9][7:])
         if len(f) >= 11:                                  # the expert cache's decode hits and lookups
             self.last.update(hits=int(f[9]), lookups=int(f[10]))
         if len(f) >= 13:                                  # the experts' MiB uploaded to VRAM and read from disk
@@ -1752,7 +1757,8 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, engine_model: Path | None = None,
                  start: bool = True):
         """start=False (start_unloaded): the encoder process starts with the model (load), or with the first image."""
-        args = [cfg["exe"], "--mmproj", cfg["mmproj"], "--model", cfg["model"]]
+        args = [self.local_path(cfg["exe"], program=True), "--mmproj", self.local_path(cfg["mmproj"]),
+                "--model", self.local_path(cfg["model"])]
         if cfg.get("gpu"):
             args.append("--gpu")
         if cfg.get("threads"):
@@ -1775,6 +1781,7 @@ class Vision:
         self.shutdown = threading.Event()
         self.cache: dict[str, tuple[Path, int | list[int]]] = {}
         self.ready_line = ""
+        self.projection_id, self.projection_width = None, 0
         if not start:
             return
         try:
@@ -1782,6 +1789,17 @@ class Vision:
         except BaseException:
             self._workdir.cleanup()
             raise
+
+    @staticmethod
+    def local_path(value: str, program: bool = False) -> str:
+        """The encoder runs in its work directory, so the config's relative paths are made absolute here (a bare
+        program name stays a PATH lookup). On Windows a preset's `build-vision/bin/tintero-vision` is the .exe."""
+        if not value or program and not os.path.dirname(value):
+            return value
+        path = Path(value)
+        if program and os.name == "nt" and not path.suffix and path.with_suffix(".exe").is_file():
+            path = path.with_suffix(".exe")
+        return str(path.absolute())
 
     @property
     def loaded(self) -> bool:
@@ -1824,7 +1842,7 @@ class Vision:
         self._check_cancel(cancel)
         self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.log or subprocess.DEVNULL, text=True, encoding="utf-8",
-                                     bufsize=1, env=env, start_new_session=os.name != "nt")
+                                     bufsize=1, env=env, cwd=self.dir, start_new_session=os.name != "nt")
         # A pipe can hold half a line indefinitely. Each process owns its reader and replies.
         stdout, replies = self.proc.stdout, queue.Queue()
 
@@ -1900,7 +1918,9 @@ class Vision:
     def _encode(self, command, source, out, kind, cancel):
         self._ensure_encoder(cancel)
         try:
-            self.proc.stdin.write(f"{command} {source} {out}\n")
+            # Bare names in the encoder's work directory: a Windows %TEMP% can hold spaces or non-ASCII letters,
+            # which the line's last-space split and the encoder's fopen do not survive.
+            self.proc.stdin.write(f"{command} {source.name} {out.name}\n")
             self.proc.stdin.flush()
             line = self._reply(cancel)
         except OSError:
@@ -1996,7 +2016,8 @@ class Vision:
             check_cancel()
             if self.projections is not None:
                 self._ensure_encoder(cancel)
-            persistent = self.projection_id is not None and self._projection_assets_match()
+            persistent = (self.projections is not None and self.projection_id is not None
+                          and self._projection_assets_match())
             key = image_key(self.projection_id, original, data) if persistent else hashlib.sha256(data).hexdigest()
             if key in self.cache:
                 return self.cache[key]
@@ -2852,15 +2873,43 @@ class Service:
         if has_request_ablation(self.engine):
             default = self.sampling_defaults.get("ablate") is True
         return {"available": loaded, "default": default,
-                "why": "" if loaded else
+                "why": "" if loaded else "the model is not loaded yet" if not self.engine_facts_known() else
                 (getattr(self, "ablate_why", "") or "no refusal direction loaded for this model")}
+
+    def engine_facts_known(self) -> bool:
+        """Whether engine.info is the running engine's.  Before start_unloaded's first load it is empty or an earlier
+        run's (unloaded_engine_facts), and during any load it is being read."""
+        return not (self.loading or (self.start_unloaded and not self._loaded_once))
+
+    def check_after_load(self, req: dict) -> None:
+        """The engine's half of check_request, for a request it let through with the engine's facts unknown: the model
+        is loaded first, so an engine without the capability is still a 400 before any answer starts."""
+        if req.get("_engine_check") != "pending":
+            return
+        with self.status_lock:
+            self.status["queued"] += 1                  # (/v1/status shows it waiting for the load)
+        try:
+            with self._turn([False, False]):
+                if self.stopping:
+                    raise ValueError("the server is stopping: send the request again once the model is back")
+                with self._engine_start:                # (a load under way: its engine is alive before it is ready)
+                    pass
+                self.ensure_engine()
+                self.last_request_at = time.time()      # (the idle unload counts from here, not from the start)
+                req["_engine_check"] = "loaded"
+                self.check_request(req)
+        finally:
+            with self.status_lock:
+                self.status["queued"] -= 1
 
     def check_request(self, req: dict) -> None:
         """A request's sampling fields and logit_bias, checked (a ValueError is the 400) and kept in the form the engine
         line takes, before anything is sent.  A logit_bias needs an engine that applies it (INFO logit_bias=1): an
-        older one would answer as if it had none."""
+        older one would answer as if it had none.  With the engine's facts unknown (engine_facts_known) what depends on
+        them is left to check_after_load."""
+        known = req.pop("_engine_check", None) == "loaded" or self.engine_facts_known()
         check_request_sampling(req)
-        ik2 = is_ik2(self.engine)
+        ik2 = known and is_ik2(self.engine)
         for key, value in req.items():
             if key in LEGACY_SAMPLING_KEYS or key.startswith(("think_", "_think_")) or (ik2 and key == "logit_bias"):
                 if value not in (None, False, "", {}, []):
@@ -2869,15 +2918,15 @@ class Service:
         if budget is not None and (type(budget) is not int or budget < 0):
             raise ValueError("thinking_budget must be a non-negative integer")
         bias = logit_bias_of(req.get("logit_bias"), len(getattr(self.tok, "tokens", None) or ()) or None)
-        if bias and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
+        if known and bias and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
             raise ValueError("logit_bias: this engine does not apply token biases - update Tintero (git pull, then rebuild the engine)")
         ablate = req.get("ablate")
         if ablate is not None and not isinstance(ablate, bool):
             raise ValueError("ablate: true or false")
         ablate_available = self.ablate_state()["available"]
-        if ablate is False and ablate_available and not has_request_ablation(self.engine):
+        if known and ablate is False and ablate_available and not has_request_ablation(self.engine):
             raise ValueError("ablate: ablation is set at engine start. Restart with IK2_ABLATE_MODE=off to disable it.")
-        if ablate is True and not ablate_available:
+        if known and ablate is True and not ablate_available:
             raise ValueError("ablate: no refusal direction loaded for this model")
         # ignore_eos (vLLM's and llama.cpp's): the tokens that end an answer are banned, so it runs to max_tokens - as
         # llama.cpp does it, through the logit bias, so the text past the model's natural end stays text it would write
@@ -2893,10 +2942,10 @@ class Service:
                 limit = 0
             if limit <= 0:
                 raise ValueError("ignore_eos: needs max_tokens (the answer would run until the context is full)")
-            if (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
+            if known and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
                 raise ValueError("ignore_eos: this engine does not apply token biases - update Tintero (git pull, then rebuild the engine)")
             bias = {**bias, **{t: -100.0 for t in sorted(self.stop_ids | self.eos_ids)}}
-        if "logit_bias" in req or ignore:
+        if known and ("logit_bias" in req or ignore):
             req["logit_bias"] = bias
         # logprobs need an engine that writes them (INFO logprobs=<n>); another would answer
         # without them, which a client that asked could not tell from a bug
@@ -2906,8 +2955,10 @@ class Service:
         top = (getattr(self.engine, "info", None) or {}).get("logprobs")
         if n is not None and ik2:
             raise ValueError("logprobs: this parameter is not supported by Tintero")
-        if n is not None and not (isinstance(top, int) and top >= n):
+        if known and n is not None and not (isinstance(top, int) and top >= n):
             raise ValueError("logprobs: this model's engine does not report token log-probabilities")
+        if not known and (bias or ignore or ablate is not None or n is not None):
+            req["_engine_check"] = "pending"
         if not req.get("_responses") and req.get("response_format") is not None:
             schema_wire = extract_chat_json_schema(req)
             if schema_wire is not None:
@@ -4970,7 +5021,7 @@ class Service:
 
 
 CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups", "upload_mib", "disk_mib",
-             "doorbell_stalls")
+             "doorbell_stalls", "shared_rounds")
 
 
 def merge_calls(calls: list[dict]) -> dict:
@@ -4983,7 +5034,7 @@ def merge_calls(calls: list[dict]) -> dict:
     if not calls:
         return {}
     first, merged = calls[0], dict(calls[-1])
-    for k in ("prompt_tokens", "reused", "prompt_ms"):
+    for k in ("prompt_tokens", "reused", "prompt_ms", "cache_tier"):
         if k in first:
             merged[k] = first[k]
         else:
@@ -5020,6 +5071,8 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1),
             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded else None,
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms > 0 else None,
+            **({"cache_tier": last["cache_tier"]} if "cache_tier" in last else {}),
+            **({"shared_rounds": last["shared_rounds"]} if "shared_rounds" in last else {}),
             # the speculative drafts, as llama.cpp names them (from @mikicvi): only when the engine reported them
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
                if last.get("drafts_offered") is not None else {})}
@@ -6145,6 +6198,7 @@ def make_handler(svc: Service):
             sampling["_api"] = "openai"
             sampling["_responses"] = True
             svc.check_request(sampling)
+            svc.check_after_load(sampling)
             if req.get("background"):
                 initial = new_response(svc.response_model(sampling), req, status="queued")
                 work = lambda cancel, rid: self._response_work(req, sampling, history, validation, owner, cancel, rid, False)
@@ -6269,6 +6323,7 @@ def make_handler(svc: Service):
         def _chat(self, req, messages, tools, kw, max_req, mcp_names=None):
             anthropic = req["_api"] == "anthropic"
             stream = req.get("stream")
+            svc.check_after_load(req)
             cancel = threading.Event()
             watch_client(self, cancel)
             svc.embeddings.path = None

@@ -227,6 +227,29 @@ void sparse_w2_case(int type, int rows, int cols, int experts_batch) {
         }
     }
 
+    // A verify window or prompt chunk uses another warp split than a decode step. Every row must keep its bits,
+    // also when the rows are scattered to other output slots.
+    for (int copies : {2, 4, 8, 13}) {
+        const int n = experts_batch * copies;
+        Buffer<const uint8_t*> wide_routes(static_cast<size_t>(n));
+        Buffer<int> slots(static_cast<size_t>(n));
+        Buffer<float> wide_x(size_t(n) * size_t(cols)), wide_y(size_t(n) * size_t(rows));
+        for (int i = 0; i < n; ++i) {
+            wide_routes.data[i] = routes.data[i % experts_batch];
+            slots.data[i] = n - 1 - i;
+            std::memcpy(wide_x.data + size_t(i) * size_t(cols), x.data + size_t(i % experts_batch) * size_t(cols),
+                        size_t(cols) * sizeof(float));
+        }
+        for (const int* out : {static_cast<const int*>(nullptr), static_cast<const int*>(slots.data)}) {
+            nemo::sparse_w2_project(w, wide_x.data, wide_y.data, n, wide_routes.data, nullptr, out);
+            check(cudaDeviceSynchronize());
+            for (int i = 0; i < n; ++i)
+                if (std::memcmp(wide_y.data + size_t(out ? out[i] : i) * size_t(rows),
+                                y1.data + size_t(i % experts_batch) * size_t(rows), size_t(rows) * sizeof(float)))
+                    throw std::runtime_error("sparse W2 GPU result depends on the batch size");
+        }
+    }
+
     // Also verify single-matrix (routes == nullptr) dispatch path.
     nemo::sparse_w2_project(w, x.data + cols, y2.data, 1, nullptr);
     check(cudaDeviceSynchronize());

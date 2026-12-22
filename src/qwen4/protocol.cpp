@@ -12,6 +12,7 @@
 #include "../spec_metrics.hpp"
 #include "../prefix_store.hpp"
 #include "../prefix_archive.hpp"
+#include "../utf8_path.hpp"
 
 #include <algorithm>
 #include <array>
@@ -376,6 +377,7 @@ struct Session {
                     gpu_count, cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, int(live_lora), context,
                     systems.budget ? gpu_model->prefill_chunk_size() : 0,
                     is_mtp ? (multi ? 7 : gpu_model->suffix_limit()) : 0);
+        if (is_mtp) std::printf(" mtp_verify=%s", gpu_model->strict_draft_verify() ? "exact" : "fast");
         if (prefill_limit) std::printf(" max_prefill=%d", prefill_limit);
         if (disk_mib) std::printf(" slot_disk_mib=%d", disk_mib);
         if (gpu_model) {
@@ -422,7 +424,7 @@ struct Session {
         if (!req.image_file.empty()) {
             if (!image_input_enabled())
                 throw std::invalid_argument("Qwen4 images require native 35B-A3B CUDA");
-            std::ifstream in(req.image_file, std::ios::binary);
+            std::ifstream in(tintero::utf8_path(req.image_file), std::ios::binary);
             if (!in) throw std::invalid_argument("cannot open image embeddings");
             req.vision = read_images(in, req.prompt, req.limit, static_cast<int>(weights.dims("token_embd.weight")[0]));
             for (const ImageRows& image : req.vision.images) req.images.push_back(image_key(image));
@@ -787,7 +789,7 @@ struct Session {
         const bool coupled = dflash_drafting && env_flag("TINTERO_QWEN4_DFLASH_COUPLED");
         const double draft_cutoff = coupled ? dflash_min_p() : 0.0;
         const bool serial_verify = env_flag("TINTERO_QWEN4_SERIAL_VERIFY");
-        const bool fast_verify = drafting && !env_flag("TINTERO_QWEN4_VERIFY_DECODE_MATH");
+        const bool fast_verify = drafting && !gpu_model->strict_draft_verify();
         if (serial_verify && (!drafting || dflash_drafting || !rid.empty()))
             throw std::invalid_argument("serial verification reference requires single-request text mode with MTP loaded");
         const int draft_steps = (drafting && !dflash_drafting) ? std::max(1, gpu_model->draft_steps()) : 0;
@@ -1215,9 +1217,11 @@ struct Session {
             // together, and every matching prefix stands. When suffix drafting is enabled, exact
             // n-gram continuations from prompt+output extend the batch up to width `kMaxVerifyTokens`.
             const size_t read = req.prompt.size() + out.size() - 1;
-            const int max_total_drafts = use_suffix
+            int max_total_drafts = use_suffix
                 ? std::min(kMaxMtpDrafts, std::max(draft_steps, 1 + suffix_max_extra))
                 : std::min(kMaxMtpDrafts, draft_steps);
+            if (drafting && !rid.empty())
+                max_total_drafts = std::min(max_total_drafts, gpu_model->mtp_verify_snapshots());
             const int max_ctx_drafts = static_cast<int>(std::min<size_t>(
                 static_cast<size_t>(max_total_drafts),
                 (static_cast<size_t>(context) > read + 1) ? (static_cast<size_t>(context) - read - 1) : 0));
@@ -1864,7 +1868,7 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         if (use_cpu_ref) {
             cpu_model = std::make_unique<Model>(weights);
         } else {
-            gpu_model = std::make_unique<GpuModel>(weights, context, enable_mtp, gpus);
+            gpu_model = std::make_unique<GpuModel>(weights, context, enable_mtp, gpus, serve ? requested : 1);
         }
         tintero::PrefixArchive persistent;
         Session session{weights, gpu_model.get(), cpu_model.get(), context, eos, gpus};
