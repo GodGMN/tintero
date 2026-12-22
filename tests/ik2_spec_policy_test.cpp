@@ -41,10 +41,12 @@ int main() {
     check(a.cost(4) == prior && b.cost(4) == prior && a.c_plain == b.c_plain &&
           a.verify_cost(4) == b.verify_cost(4), "cost priors changed");
     a.took_spec(4, 3, .01, nullptr, true, 12);
-    a.reset_request();
     SpecCtl fresh;
     fresh.deterministic = true;
+    check(a.pace.trust(0, high[0]) != fresh.pace.trust(0, high[0]), "acceptance history was not recorded");
+    a.reset_request();
     check(a.choose(8) == initial && a.chance_rate(high[0]) == fresh.chance_rate(high[0]) &&
+          a.pace.trust(0, high[0]) == fresh.pace.trust(0, high[0]) &&
           a.lookup_rate(12) == fresh.lookup_rate(12), "history crossed requests");
     check(a.choose(1) == 1 && a.choose(2) <= 2, "exceeded remaining budget");
     a.adapt = false;

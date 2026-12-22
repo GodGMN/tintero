@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 import threading
 
@@ -265,14 +266,21 @@ def run_server(args, tokenizer, template):
         required = {"<|patch|>": 200092, "<|image_start|>": 200080, "<|image_end|>": 200081}
         if any(tokenizer.special_tokens.get(k) != v for k, v in required.items()):
             raise ValueError("expected Muse Glimmer 1.5 image tokens")
-    engine = StrataEngine(args.exe, command)
+    env = os.environ.copy()
+    if args.parallel is not None:
+        env["TINTERO_GLIMMER_PARALLEL"] = str(args.parallel)
+    engine = StrataEngine(args.exe, command, env=env)
     vision = None
     try:
+        if args.parallel is not None and (engine.multi or 1) != args.parallel:
+            raise RuntimeError("Glimmer did not enable the requested number of slots. Rebuild tintero-glimmer.")
         if args.mmproj:
             vision = Vision({"exe": args.vision_exe, "mmproj": args.mmproj, "model": args.model,
                              "threads": 6, "max_tokens": 512}, start=False)
         service = GlimmerService(engine, tokenizer, template, "glimmer", vision=vision,
                                  sampling_defaults={"temperature": 0})
+        if engine.multi:
+            service.fifo.set_capacity(engine.multi)
         service.stop_ids = service.eos_ids = {tokenizer.special_ids["tokenizer.ggml." + name + "_token_id"]
                                               for name in ("eot", "eos")}
         service.loop_guard = False
