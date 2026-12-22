@@ -4,6 +4,7 @@
 #include <type_traits>
 #include "mma_emulation.cuh"
 #include "prefill_fp16.cuh"
+#include "recurrent_wmma.cuh"
 
 namespace qwen4 {
 

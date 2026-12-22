@@ -28,6 +28,7 @@
 #include "qsa_topk.cuh"
 #include "q6_head_rdna4.cuh"
 #include "recurrent.cuh"
+#include "recurrent_wmma.cuh"
 #include "router_fp32.cuh"
 #include "ternary.cuh"
 #include "top20.cuh"
@@ -13361,6 +13362,7 @@ struct GpuModel::Impl {
     int cc_minor = 0;
     int no_wy_override = -1;
     bool prefer_chunked_recurrent = false;
+    bool hip_gdn_wmma = false;
     bool rdna2 = false;
     bool gfx1201 = false;
     bool rdna4_fp16 = false;
@@ -13739,6 +13741,7 @@ struct GpuModel::Impl {
                 const std::string_view arch(prop.gcnArchName);
                 prefer_chunked_recurrent = arch.substr(0, arch.find(':')) == "gfx1100";
             }
+            hip_gdn_wmma = qwen4::gdn_wmma::available(stream) && env_flag("TINTERO_QWEN4_HIP_GDN_WMMA");
         }
 #endif
         check_cublas(cublasCreate(&cublas), "create cublas");
@@ -17453,7 +17456,29 @@ struct GpuModel::Impl {
             }
             if (gdn_side_ba) check_cuda(cudaStreamWaitEvent(stream, qsa_join_ev, 0), "wait gdn ba join");
             const bool skip_wy = no_wy_override >= 0 ? no_wy_override != 0 : (prefer_chunked_recurrent && M >= 128);
-            if (tensor_cores && ssm_dim == 128 && M >= 32 && !verifying && !skip_wy) {
+            const bool use_hip_gdn_wmma = hip_gdn_wmma && tensor_cores && ssm_dim == 128 &&
+                                          M >= qwen4::gdn_wmma::kBlockTokens && !verifying && no_wy_override != 1;
+            if (use_hip_gdn_wmma) {
+#ifdef STRATA_USE_HIP
+                const int n_chunks = (M + qwen4::gdn_wmma::kBlockTokens - 1) / qwen4::gdn_wmma::kBlockTokens;
+                const size_t mat_elems = size_t(ssm_val_heads) * n_chunks * qwen4::gdn_wmma::kBlockTokens * 128;
+                const size_t m_elems = size_t(ssm_val_heads) * n_chunks *
+                                       qwen4::gdn_wmma::kBlockTokens * qwen4::gdn_wmma::kBlockTokens;
+                d_wy_W.alloc(mat_elems * sizeof(__half));
+                d_wy_Qs.alloc(mat_elems * sizeof(__half));
+                d_wy_U.alloc(mat_elems * sizeof(float));
+                d_wy_M.alloc(2 * m_elems * sizeof(__half));
+                d_wy_g_end.alloc(size_t(ssm_val_heads) * n_chunks * sizeof(qwen4::gdn_wmma::ChunkMeta));
+                qwen4::gdn_wmma::launch_prefill(
+                    qkv_base, qkv_stride, b_base, b_stride, a_base, a_stride,
+                    L.d_ssm_dt, L.d_ssm_a,
+                    d_wy_W.as<__half>(), d_wy_Qs.as<__half>(), d_wy_U.as<float>(),
+                    d_wy_M.as<__half>(), d_wy_M.as<__half>() + m_elems,
+                    d_wy_g_end.as<qwen4::gdn_wmma::ChunkMeta>(),
+                    L.d_ssm_state.as<float>(), d_ssm_in.as<float>(),
+                    ssm_key_heads, ssm_val_heads, M, stream);
+#endif
+            } else if (tensor_cores && ssm_dim == 128 && M >= 32 && !verifying && !skip_wy) {
                 const int n_chunks = (M + 31) / 32;
                 const size_t mat_elems = size_t(ssm_val_heads) * n_chunks * 32 * 128;
                 const size_t m_elems = size_t(ssm_val_heads) * n_chunks * 32 * 32;
