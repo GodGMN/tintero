@@ -12,6 +12,7 @@
 #include "../spec_metrics.hpp"
 #include "../prefix_store.hpp"
 #include "../prefix_archive.hpp"
+#include "../utf8_path.hpp"
 
 #include <algorithm>
 #include <array>
@@ -425,7 +426,7 @@ struct Session {
         if (!req.image_file.empty()) {
             if (!image_input_enabled())
                 throw std::invalid_argument("Qwen4 images require native 35B-A3B CUDA");
-            std::ifstream in(req.image_file, std::ios::binary);
+            std::ifstream in(tintero::utf8_path(req.image_file), std::ios::binary);
             if (!in) throw std::invalid_argument("cannot open image embeddings");
             req.vision = read_images(in, req.prompt, req.limit, static_cast<int>(weights.dims("token_embd.weight")[0]));
             for (const ImageRows& image : req.vision.images) req.images.push_back(image_key(image));
