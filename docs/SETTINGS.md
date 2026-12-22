@@ -109,7 +109,8 @@ the model is not loaded yet, unless the saved facts list a refusal direction.
 
 Inkling and NemoChonk compare the measured time per token with and without speculation, and pause speculation
 while it is slower. These settings apply to both engines. `IK2_DRAFT_DETERMINISTIC=1` turns the timing off for
-Inkling.
+Inkling. To keep the comparison current, one token in every 65 steps is decoded without speculation when no other step
+was. A single slow step is ignored. Repeated slow steps move the average.
 
 | Setting | Default | Effect |
 | --- | --- | --- |

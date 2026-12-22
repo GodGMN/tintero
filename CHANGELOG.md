@@ -7,6 +7,8 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 - NemoChonk suffix speculation is now off by default because it can change answers, including greedy ones, and make identical runs differ. Set `TINTERO_NEMOCHONK_SPEC=1` to opt in. [Settings](docs/SETTINGS.md#speculation-pacing-and-nemochonk-suffix-drafts).
 
+- The speculation auto-pause no longer gets stuck when plain decoding becomes lastingly slower, and a slow first plain step no longer disables it. Applies to Inkling and NemoChonk.
+
 - NemoChonk sparse expert projections add their partial sums in one order for every batch size. Before, a prompt chunk or verification window rounded differently from a single-token step.
 
 - Fix `start_unloaded` rejecting a first request with `ablate`, `logit_bias`, `ignore_eos` or `logprobs`: the model loads first, then the request is checked against what the engine supports (#269).
