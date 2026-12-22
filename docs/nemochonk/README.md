@@ -49,7 +49,7 @@ When the budget fills up, the engine evicts the state that saves the fewest toke
 
 Each request logs `NemoChonk prefix: source=... reused=...`. The source is `none`, `live`, `prompt`, `mark`, `ram` or `disk`. A follow-up can only use `live` if it repeats the answer token for token. Reasoning that the client or the template leaves out ends the match at the previous prompt.
 
-Host tests check the policy with a simulated device. The figures below come from the HIP port of the same cache, which has no suffix drafts. With drafts on, 35 shorter requests on this engine built for the same card were also bit-identical to a full read. CUDA has not been tested yet.
+Host tests check the policy with a simulated device. The figures below come from the HIP port of the same cache, which has no suffix drafts. With drafts on, 35 shorter requests on this engine built for the same card were also bit-identical to a full read. On CUDA (RTX PRO 6000, IQ2_XXS) with every expert on the GPU, all 13 requests gave the same greedy tokens as a full read, including edits, a stopped prompt, RAM and disk restores and suffix drafts. Returning to a displaced conversation of about 3,200 tokens took 72 to 88 ms instead of about 2,900. When some experts run on the CPU, reused and full reads can round differently: 6 of 13 answers differed with this cache, and also with the previous engine.
 
 Measured on 2026-12-22 on an R9700 with DMix-Q2_K, 32,768 context, 512-token chunks and the default 512 MiB. Median time to first token in ms, over two processes for this cache and one for the previous engine:
 
