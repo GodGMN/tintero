@@ -17,7 +17,8 @@ constexpr int kVerifyMaxTokens = 8;
 constexpr int kMaxSuffixDraft = kVerifyMaxTokens - 1;
 
 struct SpecConfig {
-    bool enabled = true;
+    // Opt-in: a verify window computes some experts on other hardware than a serial step, which can change tokens.
+    bool enabled = false;
     int min_match = 6;
     int max_draft = kMaxSuffixDraft;
     bool edit_tracking = true;

@@ -575,6 +575,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         }
         g_abl_active = any_ablate;
         g_abl_use_srow = any_ablate;
+        bool captured = false;
         if (g_graph && !generation) {
             auto& cached = verify_graphs[solo ? B : 0][std::max(0, block_bucket)][any_ablate ? 1 : 0];
             auto& graph = cached.graph;
@@ -583,6 +584,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
                     CU(cudaGraphExecDestroy(graph.exec));
                     CU(cudaGraphDestroy(graph.graph));
                 }
+                captured = true;
                 CU(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeGlobal));
                 launch();
                 CU(cudaStreamEndCapture(g_s, &graph.graph));
@@ -680,8 +682,8 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         if (solo && !commits.empty() && solo_ctl[active.front()].adapt) {
             CU(cudaStreamSynchronize(g_s));
             auto& ctl = solo_ctl[active.front()];
-            if (single) ctl.took_plain(now() - step_start);
-            else ctl.took_spec(B, commits.front().count - 1, now() - step_start);
+            if (single) ctl.took_plain(now() - step_start, captured);
+            else ctl.took_spec(B, commits.front().count - 1, now() - step_start, nullptr, false, 0, false, captured);
         }
         std::fflush(stdout);
     }

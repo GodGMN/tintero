@@ -585,8 +585,11 @@ static void report_sparse_active(int pos) {
     reported = true;
 }
 
+bool g_last_token_captured = false;
+
 void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>& logits_out,
                 std::vector<int>* argmax_out, bool generation) {
+    g_last_token_captured = false;
     const Config& c = M.c;
     Work& W = dev_work(0);
     const size_t rb = (size_t) c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
@@ -614,6 +617,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
             G = {};
         }
         if (!G.exec) {   // the first token of this kind: its launches recorded
+            g_last_token_captured = true;
             G.attention_bucket = attention_bucket;
             G.sparse = sparse;
             CU(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeGlobal));
