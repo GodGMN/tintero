@@ -2,6 +2,7 @@
 #include "engine.hpp"
 #include "model.hpp"
 #include "mtp_client.hpp"
+#include "prefix_cache.hpp"
 #include "../ik2/ik2_metal_dispatch.h"
 #include "../ik2/ik2_sampler.hpp"
 
@@ -47,6 +48,23 @@ uint64_t read_bytes() {
     return 0;
 }
 
+PrefixOptions prefix_options() {
+    PrefixOptions options{size_t(512) << 20, true};
+    if (const char* value = std::getenv("TINTERO_NANO_PREFIX_MIB"); value && *value) {
+        const std::string_view text(value);
+        size_t mib = 0;
+        auto parsed = std::from_chars(text.data(), text.data() + text.size(), mib);
+        if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || mib > (SIZE_MAX >> 20))
+            throw std::invalid_argument("invalid TINTERO_NANO_PREFIX_MIB");
+        options.budget = mib << 20;
+        // 0 is the engine as it was: one checkpoint, at the end of the last prompt.
+        options.turns = mib > 0;
+    }
+    if (const char* value = std::getenv("TINTERO_NANO_PREFIX_TURN"); value && *value)
+        options.turns = std::string_view(value) != "0";
+    return options;
+}
+
 struct Request {
     int limit;
     std::vector<int> prompt, stops;
@@ -74,8 +92,7 @@ struct Request {
 struct Session {
     Engine& gpu;
     std::vector<int> eos;
-    std::vector<int> prefix;
-    std::vector<float> prefix_logits;
+    PrefixCache& prefix;
 
     MtpClient* mtp;
     int steps;
@@ -84,8 +101,9 @@ struct Session {
     void ready() {
         std::printf("INFO engine=nemochonk-native engine_kind=nemochonk model=NemoChonk gpus=%d "
                     "cache_slots=1 active_slots=1 image_input=off dflash=0 mtp=%d logit_bias=1 "
-                    "experts_total=14336 expert_cache_mib=%zu ctx=%d\n"
-                    "READY %d stop\n", mtp ? 2 : 1, steps, gpu.cache_bytes() >> 20, gpu.capacity(), gpu.capacity());
+                    "experts_total=14336 expert_cache_mib=%zu prefix_ram_mib=%zu ctx=%d\n"
+                    "READY %d stop\n", mtp ? 2 : 1, steps, gpu.cache_bytes() >> 20,
+                    prefix.budget() >> 20, gpu.capacity(), gpu.capacity());
         std::fflush(stdout);
     }
 
@@ -96,12 +114,11 @@ struct Session {
         auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b-a).count(); };
         const auto before = gpu.traffic();
         const auto io = read_bytes();
-        const size_t reuse = !prefix.empty() && req.prompt.size() >= prefix.size() &&
-            std::equal(prefix.begin(), prefix.end(), req.prompt.begin()) ? prefix.size() : 0;
-        if (reuse) gpu.restore_prefix();
-        else gpu.reset();
-        prefix.clear();
+        const size_t reuse = prefix.begin(gpu, req.prompt);
+        const double restore_ms = ms(start, Clock::now());
         size_t pos = reuse;
+        std::vector<float> logits;
+        if (pos == req.prompt.size()) logits = prefix.logits();
         if (mtp && !reuse) prefix_state.assign(width, 0.f);
         auto progress = [&](size_t count) {
             pos += count;
@@ -113,26 +130,28 @@ struct Session {
             }
         };
         if (mtp && pos < req.prompt.size()) {
-            prefix_logits = gpu.prefill_mtp(std::span(req.prompt).subspan(pos), prefix_state, stop,
+            logits = gpu.prefill_mtp(std::span(req.prompt).subspan(pos), prefix_state, stop,
                 [&](std::span<const int> ids, std::span<const float> rows) {
                     mtp->update(pos, ids, rows, 0);
+                    prefix.advance(gpu, ids, req.prompt);
                     progress(ids.size());
                 });
             // Include the last KV update in prefill time and drain even on STOP.
             mtp->finish_prefill();
         } else {
             while (pos < req.prompt.size() && !stop) {
-                const size_t count = std::min(size_t(gpu.batch_size()), req.prompt.size()-pos);
-                auto ids = std::span(req.prompt).subspan(pos,count);
-                prefix_logits = gpu.forward(ids, pos+count == req.prompt.size());
-                progress(count);
+                const auto ids = std::span<const int>(req.prompt).subspan(pos, prefix.next(req.prompt.size()));
+                logits = gpu.forward(ids, pos+ids.size() == req.prompt.size());
+                prefix.advance(gpu, ids, req.prompt);
+                progress(ids.size());
             }
         }
-        if (!stop && stream) {
-            gpu.save_prefix();
-            prefix = req.prompt;
-        }
-        auto logits = prefix_logits;
+        if (stream && pos == req.prompt.size()) prefix.finish(gpu, logits);
+        // The B50 rows and the carried target state follow one prompt only. After STOP start over.
+        else if (mtp) prefix.invalidate();
+        if (stream && prefix.enabled())
+            std::fprintf(stderr, "NemoChonk prefix: source=%s reused=%zu/%zu restore_ms=%.1f marks=%zu ram_mib=%zu\n",
+                         name(prefix.source()), reuse, req.prompt.size(), restore_ms, prefix.marks(), prefix.bytes() >> 20);
         auto prefilled = Clock::now();
         const auto pp = gpu.traffic();
         std::mt19937_64 rng(req.seed < 0 ? std::random_device{}() : uint64_t(req.seed));
@@ -152,7 +171,7 @@ struct Session {
         bool ahead = false, aligned = false, reuse_window = false;
         int launched = 0, reused = 0, skipped = 0;
         int row = 0, drafts = 0;
-        for (int i = 0; i < req.limit && !stop; ++i) {
+        for (int i = 0; i < req.limit && !stop && (i || !logits.empty()); ++i) {
             if (i && !drafts) {
                 const auto action = mtp && i+1 < req.limit ? selection.next(req.limit-i)
                                                            : MtpSelection::Action::target;
@@ -204,6 +223,7 @@ struct Session {
                     }
                     if (greedy) winners[0] = gpu.decode_greedy(output.back(), state);
                     else logits = gpu.forward(std::span(output).last(1), true, state);
+                    if (!mtp) prefix.decoded(output.back());
                 }
             }
             // Only target rows are sampled. The row after the last accepted
@@ -309,7 +329,7 @@ struct Session {
             }
             generate(std::move(req),stop,true);
         } catch (const std::exception& e) {
-            prefix.clear();
+            prefix.invalidate();
             std::printf("ERR %s\nDONE 0 0 0 0 cancel 0 0 0\n",e.what());
             std::fflush(stdout);
         }
@@ -335,7 +355,15 @@ int run(const std::string& path, const std::string& tokens, int generate, int co
         }
         Engine gpu(path, context, limits);
         if (eos.empty()) eos.push_back(2);
-        Session session{gpu, std::move(eos), {}, {}, limits.mtp_steps ? &worker : nullptr, limits.mtp_steps, {}};
+        // The MTP worker keeps its own rows for one conversation, so it reuses the last prompt only.
+        const bool reuse = serve && !limits.mtp_steps;
+        const PrefixOptions options = reuse ? prefix_options() : PrefixOptions{};
+        tintero::PrefixArchive archive;
+        if (reuse)
+            archive.open({path}, "nemochonk/1/" + std::to_string(gpu.batch_size()) + "/" +
+                         std::to_string(options.turns), gpu.capacity(), gpu.state_bytes(), true);
+        PrefixCache prefix(options, gpu.batch_size(), archive ? &archive : nullptr);
+        Session session{gpu, std::move(eos), prefix, limits.mtp_steps ? &worker : nullptr, limits.mtp_steps, {}};
         if (serve) ik2_metal::serve(session, std::cin);
         else session.generate({generate, parse_ids(tokens),session.eos}, std::atomic_bool{false},false);
         return 0;
