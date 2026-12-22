@@ -115,6 +115,7 @@ struct CheckpointStore::Impl {
     size_t limit[2] = {0, 0};
     int step = 0;
     bool disk = false;
+    const Node* restoring = nullptr;  // must stay in both tiers until its blocks are read
 
     Impl(const Shape& s, const Options& o) : shape(s), options(o) { limit[Ram] = o.ram; }
 
@@ -231,7 +232,7 @@ struct CheckpointStore::Impl {
             Node* victim = nullptr;
             double worst = std::numeric_limits<double>::infinity();
             for (Node* at : checkpoints()) {
-                if (at == keep || !at->checkpoint->in[tier]) continue;
+                if (at == keep || at == restoring || !at->checkpoint->in[tier]) continue;
                 size_t freed = 0;
                 each(at, [&](Node& n, int p) {
                     if (refs(n.part[p], tier) == 1) freed += shape.bytes[p];
@@ -685,7 +686,11 @@ struct CheckpointStore::Impl {
     }
 
     bool restore(Node* at, int live, const Upload& upload) {
-        drain();
+        const struct Pin {
+            const Node*& slot;
+            Pin(const Node*& s, const Node* at) : slot(s) { slot = at; }
+            ~Pin() { slot = nullptr; }
+        } pin(restoring, at);
         const auto start = std::chrono::steady_clock::now();
         touch(at);
         const auto list = ordered(at);
@@ -850,6 +855,8 @@ CheckpointStore::Match CheckpointStore::find(std::span<const int> prompt) const 
 }
 
 bool CheckpointStore::restore(std::span<const int> prompt, int length, int live, const Upload& upload) {
+    // A failed write can drop the checkpoint, so collect results before looking for it.
+    impl->drain();
     Node* at = impl->locate(prompt, length / block);
     if (!at || !at->checkpoint) return false;
     return impl->restore(at, live, upload);

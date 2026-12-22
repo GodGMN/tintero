@@ -1,6 +1,7 @@
 #include "../src/glimmer/kv_store.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -9,6 +10,7 @@
 #include <map>
 #include <random>
 #include <stdexcept>
+#include <thread>
 #ifndef _WIN32
 #include <sys/stat.h>
 #endif
@@ -147,7 +149,8 @@ struct Directory {
     std::vector<fs::path> files(char kind = 0) const {
         std::vector<fs::path> found;
         for (auto& f : fs::directory_iterator(dir))
-            if (!kind || f.path().extension() == std::string(".") + kind) found.push_back(f.path());
+            if (f.path().extension() != ".lock" &&           // Windows keeps one while a store is open
+                (!kind || f.path().extension() == std::string(".") + kind)) found.push_back(f.path());
         return found;
     }
     size_t bytes() const {
@@ -314,6 +317,56 @@ void write_failure() {
 #endif
 }
 
+// The writer fails after find() chose a checkpoint that only the disk has.
+void write_failure_before_restore() {
+#ifndef _WIN32
+    Directory d;
+    Store store(fp16, {0, 8192});
+    CHECK(store.open_disk({d.model.string()}, "test", 65536));
+    const auto away = fs::path(d.dir.string() + "-away");
+    fs::rename(d.dir, away);
+    Gpu gpu{fp16};
+    const auto a = tokens(4000, 41);
+    run(store, gpu, a);
+    // Let the writes fail without collecting their results.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const auto match = store.find(a);
+    CHECK(match.length == Store::end(a.size()));
+    if (store.restore(a, match.length, 0, gpu.upload())) gpu.check(a, match.length);
+    store.flush();
+    CHECK(!store.find(a).length && store.usage().disk == 0);
+    CHECK(run(store, gpu, a).reused == 0);
+    fs::rename(away, d.dir);
+#endif
+}
+
+// Making room in RAM can push another conversation to a full disk. The checkpoint being restored
+// must not be the one that leaves.
+void restore_with_both_tiers_full() {
+    Directory d;
+    const Store::Shape shape{{16384, 49152, 0}, 16, 0};
+    const auto a = tokens(6100, 42), b = tokens(6000, 43);
+    set_env("TINTERO_PREFIX_PERSIST_MIB", "2");                      // room for one conversation
+    const std::vector<std::string> models{d.model.string()};
+    {
+        Store store(shape, {0, 0});
+        CHECK(store.open_disk(models, "test", 65536));
+        Gpu gpu{shape};
+        run(store, gpu, a);
+    }
+    set_env("TINTERO_PREFIX_PERSIST_STEP", "16384");                 // b stays in RAM until evicted
+    Store store(shape, {full(shape, 47), 0});
+    CHECK(store.open_disk(models, "test", 65536));
+    Gpu gpu{shape};
+    run(store, gpu, b);
+    CHECK(store.find(join(b, {1})).ram);
+    CHECK(run(store, gpu, a).reused == Store::end(a.size()));
+    store.flush();
+    Store::Match kept = store.find(join(a, {1}));
+    CHECK(kept.length == Store::end(a.size()) && kept.ram);
+    CHECK(d.files('c').size() == 1);
+}
+
 // Random conversations that grow, branch, repeat and restart, with little RAM and disk.
 void random_traffic(const Store::Shape& shape, unsigned seed) {
     Directory d;
@@ -354,7 +407,10 @@ int main() {
             std::puts("PASS eviction to disk, restart, damaged files and disk budget");
         }
         write_failure();
-        std::puts("PASS failed writes leave the RAM tier working");
+        write_failure_before_restore();
+        std::puts("PASS failed writes leave the RAM tier working and drop what only the disk had");
+        restore_with_both_tiers_full();
+        std::puts("PASS a restore keeps its checkpoint while making room");
         for (unsigned seed = 0; seed < 6; ++seed) random_traffic(seed % 2 ? q8 : fp16, seed);
         std::puts("PASS random traffic");
     } catch (const std::exception& e) {
