@@ -74,6 +74,16 @@ class PersistentVision(unittest.TestCase):
         executable.chmod(0o700)
         self.exe = script_exe(executable)
 
+    def test_first_image_without_disk_cache(self):
+        vision = Vision({"exe": self.exe, "mmproj": str(self.projector), "model": str(self.model)}, start=False)
+        self.addCleanup(vision.close)
+        source = image(ENDPOINT, "A")[0]["image_url"]["url"]
+        self.assertFalse(vision.loaded)
+        first = vision.encode(source)
+        self.assertEqual(first[1], 2)
+        self.assertEqual(vision.encode(source), first)
+        self.assertEqual(self.encodes(), ["A"])
+
     @contextlib.contextmanager
     def server(self, limit=1024, **options):
         cfg = {"exe": self.exe, "mmproj": str(self.projector), "model": str(self.model),

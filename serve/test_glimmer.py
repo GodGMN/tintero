@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from serve.frontend import effort_kwargs, openai_to_messages
 from serve.glimmer import GlimmerParser, GlimmerService, GlimmerTemplate
+from serve.test_media_preparation import FixtureVision, image
 from serve.server import ByteTokenizer, MockEngine, Service, serve
 
 
@@ -116,7 +117,8 @@ class GlimmerCallParsing(unittest.TestCase):
 
 
 class GlimmerWireTokenizer(ByteTokenizer):
-    SPECIALS = ByteTokenizer.SPECIALS + ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"]
+    SPECIALS = ByteTokenizer.SPECIALS + ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>",
+                                          "<|patch|>", "<|image_start|>", "<|image_end|>"]
     special_tokens = {s: 256 + k for k, s in enumerate(SPECIALS)}
     special_ids = {"tokenizer.ggml.eot_token_id": special_tokens["<|eot|>"],
                    "tokenizer.ggml.eos_token_id": special_tokens["<|end_of_text|>"]}
@@ -125,7 +127,11 @@ class GlimmerWireTokenizer(ByteTokenizer):
 # Small original fixture. Set TINTERO_GLIMMER_GGUF_HEADER for the same HTTP tests against real metadata + BPE.
 FIXTURE = '''{{ bos_token }}{# <atem:function_calls> #}
 {%- for t in tools -%}[offer:{{ t.function.name }}]{%- endfor -%}
-{%- for m in messages -%}{{ m.content or '' }}
+{%- for m in messages -%}
+{%- if m.content is string -%}{{ m.content }}
+{%- else -%}
+{%- for part in m.content or [] -%}{{ '<|patch|>' if part.type == 'image' else part.text }}{%- endfor -%}
+{%- endif -%}
 {%- if m.role == 'tool' -%}<tool_output name="{{ m.name }}">{{ m.content }}</tool_output>{%- endif -%}
 {%- endfor -%}<|start|>assistant'''
 
@@ -166,6 +172,33 @@ class GlimmerHTTP(unittest.TestCase):
                 return [json.loads(line[6:]) for line in resp.read().decode().splitlines()
                         if line.startswith("data: {")]
             return json.load(resp)
+
+    def test_images_with_tools(self):
+        endpoint = "/v1/chat/completions"
+        content = image(endpoint, "first") + [{"type": "text", "text": "compare <|patch|>"}] + image(endpoint, "last")
+        messages = [{"role": "user", "content": content}]
+        with self.assertRaises(HTTPError) as err:
+            self.post(messages=messages)
+        self.assertEqual(err.exception.code, 400)
+        vision = FixtureVision(dict(exe="", mmproj="", model=""), start=False)
+        self.addCleanup(vision.close)
+        self.service.vision = vision
+        reply = self.post(messages=messages, tools=OPENAI_TOOLS)["choices"][0]
+        self.assertEqual(reply["finish_reason"], "tool_calls")
+        ids = self.engine.last_prompt
+        tokens = self.tok.special_tokens
+        patch = tokens["<|patch|>"]
+        frame = [tokens["<|image_start|>"], patch, patch, tokens["<|image_end|>"]]
+        self.assertEqual(ids.count(patch), 4)
+        self.assertEqual(sum(ids[i:i+4] == frame for i in range(len(ids))), 2)
+        self.assertIsNotNone(self.engine.last_embeddings)
+        self.assertFalse(self.service.supports_video())
+
+    def test_bad_image_frames(self):
+        patch = self.tok.special_tokens["<|patch|>"]
+        for media in ([], [("image", 0)], [("video", [1])], [("image", 1), ("image", 2)]):
+            with self.subTest(media=media), self.assertRaises(ValueError):
+                self.service._expand_media([patch], media, False)
 
     def test_eot_eom_sse_and_tool_round_trip(self):
         reply = self.post(tools=OPENAI_TOOLS)["choices"][0]
