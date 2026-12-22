@@ -45,7 +45,7 @@ python3 tintero.py glimmer "models/$model" --serve --draft "models/$draft" \
   --mmproj "models/$projector" --vision-exe build-vision/bin/tintero-vision
 ```
 
-The first `image_url` starts the encoder. It uses six CPU threads and requests up to 512 image tokens per picture. Image rows and their delimiters count toward the context. Changing the image embeddings invalidates the prompt checkpoint even if the image dimensions stay the same. Without `--mmproj` the server accepts text only.
+The first `image_url` starts the encoder. It uses six CPU threads and requests up to 512 image tokens per picture. Image rows and their delimiters count toward the context. Prefix reuse identifies each picture by a digest of its embeddings, in GPU slots, RAM and disk alike. A different picture of the same size only shares the text before it. With `--parallel`, encoding waits for the running answers and then uses the server alone. Image prompts are read and answered next to other requests. Without `--mmproj` the server accepts text only.
 
 ## Function tools
 
@@ -116,11 +116,11 @@ TINTERO_GLIMMER_FLASH=1 TINTERO_GLIMMER_LOCAL_FLASH=1 TINTERO_GLIMMER_MAX_PREFIL
 
 The scheduler rotates through prompts one block at a time (128 tokens on the packed path, 16 on DP4A). When output is ready it allows up to four decode rounds between blocks. Each round recomputes the active set. On the packed path, one DFlash pass processes all active draft blocks, with a separate convolution boundary at every anchor. DP4A processes one draft block at a time. Both paths share the target projections and feed-forward work across ready conversations. Each conversation has its own attention, positions, tree, cancellation and stopping criteria. With DFlash the 16 verification rows are split evenly across the active set, including each anchor. This can change proposal counts and numerical rounding. Multi-slot execution bypasses HIP graph replay and does not support logit dumps.
 
-The native protocol reports `READY ... stop multi=N`. Use a positive `rid=N` on each GEN and `STOP N` to cancel only that request. The HTTP server handles these IDs. `timings.shared_rounds` counts target passes that also generated for another request. Per-request prompt and decode times include competing work. Use elapsed wall time to measure aggregate throughput. Equal-length prompts can both wait longer for their first token than the first request in a serial run.
+The native protocol reports `READY ... stop multi=N`. Use a positive `rid=N` on each GEN or GENI (images) and `STOP N` to cancel only that request. The HTTP server handles these IDs. `timings.shared_rounds` counts target passes that also generated for another request. Per-request prompt and decode times include competing work. Use elapsed wall time to measure aggregate throughput. Equal-length prompts can both wait longer for their first token than the first request in a serial run.
 
 ### Persistent Glimmer prefixes
 
-Resident GPU reuse is the first level. Host RAM and disk persistence are independently optional. The engine first checks idle GPU slots, then RAM, then looks for a longer checkpoint on disk using the incremental archive from [#246](https://github.com/GodGMN/tintero/pull/246). A tie favors the faster tier. The file format identifies the Glimmer layout, model and optional draft, executable, device name, attention settings and context. Use a separate private local directory and budget for each running server. These files contain token IDs and model state in plaintext. They persist after shutdown.
+Resident GPU reuse is the first level. Host RAM and disk persistence are independently optional. The engine first checks idle GPU slots, then RAM, then looks for a longer checkpoint on disk using the incremental archive from [#246](https://github.com/GodGMN/tintero/pull/246). A tie favors the faster tier. The file format identifies the Glimmer layout, model and optional draft, executable, device name, attention settings and context. Use a separate private local directory and budget for each running server. These files contain token IDs, image digests and model state in plaintext. `TINTERO_GLIMMER_HOST_MIB` moves weights without changing the saved state, so the same files stay valid when you change it. They persist after shutdown.
 
 ```sh
 mkdir -m 700 glimmer-prefixes

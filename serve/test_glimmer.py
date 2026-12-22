@@ -38,18 +38,24 @@ class GlimmerText(unittest.TestCase):
             self.assertEqual(start.call_args.kwargs["env"]["TINTERO_GLIMMER_PARALLEL"], "2")
             start.return_value.shutdown.assert_called_once()
 
-    def test_parallel_slots_reach_the_request_queue(self):
-        args = SimpleNamespace(exe="unused", model="model", context=4096, draft=None, parallel=2, port=0, mmproj=None)
+    def test_slots_and_vision_reach_the_service(self):
+        args = SimpleNamespace(exe="unused", model="model", context=4096, draft=None, parallel=2, port=0,
+                               mmproj="projector", vision_exe="encoder")
         tok = GlimmerWireTokenizer()
+        tok.special_tokens = {**tok.special_tokens, "<|patch|>": 200092, "<|image_start|>": 200080,
+                              "<|image_end|>": 200081}
         engine = MockEngine(tok, [""])
         engine.multi, engine.shutdown = 2, lambda: None
         with (patch("serve.glimmer.StrataEngine", return_value=engine), patch("serve.glimmer.serve") as start,
-              patch("serve.glimmer.threading.Event") as event, patch("builtins.print")):
+              patch("serve.glimmer.Vision") as vision, patch("serve.glimmer.threading.Event") as event,
+              patch("builtins.print")):
             event.return_value.wait.side_effect = KeyboardInterrupt
             run_server(args, tok, self.template)
         service = start.call_args.args[0]
         self.assertIsInstance(service, GlimmerService)
         self.assertEqual(service.fifo.capacity, 2)
+        self.assertIs(service.vision, vision.return_value)
+        vision.return_value.close.assert_called_once()
 
     def test_shared_pass_metrics(self):
         engine = StrataEngine("unused", [], start=False)

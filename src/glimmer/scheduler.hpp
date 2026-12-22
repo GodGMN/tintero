@@ -14,7 +14,8 @@ class Scheduler {
         std::unique_ptr<Buffer<half>> target, draft;
         Engine::PromptCache saved;
         Engine::Decode state;
-        std::vector<int> prompt;
+        std::vector<int> prompt, key;
+        ImageRows images;
         Engine::Reuse reuse;
         bool cache = false;
         Clock::time_point begin, ready, idle;
@@ -43,7 +44,7 @@ class Scheduler {
         auto& s = slot.state;
         if (cancel && slot.cache && s.tokens.empty() && s.pos > slot.reuse.tokens) {
             Binding binding(engine, slot);
-            engine.checkpoint(slot.prompt, s.pos, slot.reuse.tokens);
+            engine.checkpoint(slot.key, s.pos, slot.reuse.tokens);
         }
         const auto now = Clock::now();
         if (s.tokens.empty()) slot.ready = now;
@@ -55,15 +56,21 @@ class Scheduler {
                   << ' ' << slot.reuse.tokens << " shared=" << s.shared_rounds << " tier=" << slot.reuse.tier << std::endl;
         slot.idle = now;
         s.rid = 0;
+        if (!slot.images.spans.empty()) {
+            // A cancelled prefill may still have a copy of these rows in flight.
+            check(cudaStreamSynchronize(nullptr));
+            slot.images = {};
+        }
     }
 
-    void admit(long long rid, int limit, std::vector<int> prompt) {
+    void admit(long long rid, int limit, std::vector<int> prompt, ImageRows images) {
+        auto key = images.key(prompt);
         Slot* best = nullptr;
         int longest = -1;
         for (auto& slot : slots) {
             if (slot.state.rid == rid) throw std::runtime_error("duplicate request id");
             if (slot.state.rid) continue;
-            const int n = slot.saved.match(prompt, chunk);
+            const int n = slot.saved.match(key, chunk);
             if (n > longest || (n == longest && slot.idle < best->idle)) {
                 best = &slot;
                 longest = n;
@@ -77,12 +84,14 @@ class Scheduler {
         slot.begin = Clock::now();
         Binding binding(engine, slot);
         slot.cache = Engine::reuse_enabled() && engine.saved.prepare(engine.target, engine.draft.get());
-        slot.reuse = slot.cache ? engine.select_prompt(prompt, chunk) : Engine::Reuse{};
+        slot.reuse = slot.cache ? engine.select_prompt(key, chunk) : Engine::Reuse{};
         if (engine.max_prefill && prompt.size() - slot.reuse.tokens > engine.max_prefill) {
             std::cout << "ERR " << rid << " Glimmer prefill limit exceeded" << std::endl;
             return;
         }
         slot.prompt = std::move(prompt);
+        slot.key = std::move(key);
+        slot.images = std::move(images);
         auto& s = slot.state;
         s = {};
         s.rid = rid;
@@ -101,7 +110,7 @@ class Scheduler {
 
     bool command(const std::string& line) {
         std::istringstream in(line);
-        std::string op, field, csv;
+        std::string op, field, path, csv;
         in >> op;
         if (op == "QUIT") return false;
         long long rid = 0;
@@ -113,8 +122,7 @@ class Scheduler {
         }
         int limit;
         if ((op != "GEN" && op != "GENI") || !(in >> limit)) throw std::runtime_error("expected GEN");
-        // Image prompts are only supported with one slot.
-        bool valid = op == "GEN" && limit > 0 && limit < engine.capacity;
+        bool valid = limit > 0 && limit < engine.capacity;
         while (in >> field) {
             if (field == "temperature=0") continue;
             if (field.starts_with("rid=")) {
@@ -122,6 +130,7 @@ class Scheduler {
                 auto result = std::from_chars(field.data() + 4, end, rid);
                 if (result.ec != std::errc{} || result.ptr != end) throw std::runtime_error("invalid rid");
             } else if (field.find('=') != std::string::npos || !csv.empty()) valid = false;
+            else if (op == "GENI" && path.empty()) path = std::move(field);
             else csv = std::move(field);
         }
         if (rid <= 0) throw std::runtime_error("multi requires a positive rid");
@@ -138,8 +147,11 @@ class Scheduler {
             p = next.ptr + 1;
             valid = *next.ptr == ',' && p != end;
         }
+        ImageRows images;
         if (!valid || prompt.empty()) std::cout << "ERR " << rid << " invalid Glimmer request" << std::endl;
-        else admit(rid, limit, std::move(prompt));
+        else if (op == "GENI" && !images.read(path, prompt))
+            std::cout << "ERR " << rid << " invalid Glimmer image embeddings" << std::endl;
+        else admit(rid, limit, std::move(prompt), std::move(images));
         return true;
     }
 
@@ -179,14 +191,14 @@ class Scheduler {
             Binding binding(engine, slot);
             const int n = std::min(chunk, int(slot.prompt.size()) - s.pos);
             const bool last = s.pos + n == int(slot.prompt.size());
-            if (slot.cache && last) engine.persist(slot.prompt, s.pos);
+            if (slot.cache && last) engine.persist(slot.key, s.pos);
             check(cudaMemcpy(engine.ids.p, slot.prompt.data() + s.pos, n * sizeof(int), cudaMemcpyHostToDevice));
-            engine.forward(engine.target, s.pos, n, last);
+            engine.forward(engine.target, s.pos, n, last, nullptr, nullptr, &slot.images);
             engine.advance_kv(engine.target.cache.p, s.pos, n);
             if (engine.draft) engine.inject(s.pos, n);
             s.pos += n;
             if (last) {
-                if (slot.cache) engine.checkpoint(slot.prompt, s.pos, slot.reuse.tokens);
+                if (slot.cache) engine.checkpoint(slot.key, s.pos, slot.reuse.tokens);
                 int first = engine.predict(1).front();
                 if (slot.cache) engine.saved.first = first;
                 slot.ready = Clock::now();
