@@ -159,6 +159,8 @@ def launch(args, width, context, park=0, draft=None, mtp=False):
     env = {**os.environ, "TINTERO_QWEN4_BATCH": str(width),
            "TINTERO_QWEN4_CACHE_SLOTS": str(max(width, 2 if park else 1)), "TINTERO_QWEN4_SLOT_PARK_MIB": str(park),
            "TINTERO_QWEN4_PREFIX": "1", "TINTERO_QWEN4_MTP": "1" if mtp else "0", "TINTERO_QWEN4_BATCH_TRACE": "1"}
+    if args.target_reference:
+        env["TINTERO_QWEN4_PREFIX"] = "0"
     config = ["--model", str(args.model), "--max-context", str(context)]
     if draft:
         config += ["--draft", str(draft)]
@@ -179,12 +181,44 @@ def generate(engine, ids, limit, first=None, cancel_at=None):
                 cancel.set()
     last = engine.last
     return dict(start=start, end=time.perf_counter(), events=events, tokens=len(out), ids=out,
-                finish=last.get("finish"), reused=last.get("reused", 0), reread=len(ids) - last.get("reused", 0))
+                finish=last.get("finish"), offered=last.get("drafts_offered", 0),
+                accepted=last.get("drafts_accepted", 0),
+                reused=last.get("reused", 0), reread=len(ids) - last.get("reused", 0))
 
 
-def parity(result, reference):
-    if result["ids"] != reference["ids"]:
-        raise RuntimeError("greedy token IDs differ from serial")
+def parity(result, reference, where="request"):
+    want, got = reference["ids"], result["ids"]
+    if got != want:
+        i = next((i for i, (a, b) in enumerate(zip(want, got)) if a != b), min(len(got), len(want)))
+        raise RuntimeError(f"{where}: greedy token IDs differ from serial at token {i + 1} "
+                           f"(serial={want[i:i + 1]}, batch={got[i:i + 1]}, lengths={len(want)}/{len(got)})")
+    if result["finish"] != reference["finish"]:
+        raise RuntimeError(f"{where}: finish differs from serial ({reference['finish']} vs {result['finish']})")
+
+
+def draft_parity(result, alone, where="request"):
+    """Exact token checks hide a wrong MTP residual: it only changes what is drafted."""
+    want, got = ((r["accepted"], r["offered"]) for r in (alone, result))
+    if got != want:
+        raise RuntimeError(f"{where}: accepted/offered drafts differ from the same request alone "
+                           f"({got[0]}/{got[1]} vs {want[0]}/{want[1]})")
+
+
+def batch_widths(trace):
+    def peak(pattern):
+        return max(map(int, re.findall(pattern, trace)), default=0)
+    return (peak(r"gpu_batch_width=(\d+)"), peak(r"qwen4 verify: gpu_batch_width=(\d+)"),
+            peak(r"qwen4 verify: scheduled_width=(\d+) mode=exact-per-slot"))
+
+
+def has_coverage(width, overlaps, offered, mode, gpu_width, verify_width, scheduled_width):
+    if not overlaps:
+        return False
+    if mode == "exact":
+        return len(offered) == width and all(offered) and scheduled_width >= width
+    if mode == "fast":
+        return len(offered) == width and all(offered) and verify_width >= width
+    return gpu_width >= width
 
 
 def native(args):
@@ -194,15 +228,33 @@ def native(args):
         rendered = template.render([{"role": "user", "content": text}], enable_thinking=True)
         return tokenizer.encode(rendered, parse_special=True)
 
-    inputs = [tokens(prompt(i)) for i in range(max(3, max(args.widths)))]
-    engine, _ = launch(args, 1, args.context, draft=args.draft, mtp=args.mtp)
+    # To compare drafts, later clients read several prompt chunks while the first
+    # one decodes, so their prefill runs between its verification and rollback.
+    inputs = [tokens(prompt(i, 150 if args.compare_drafts and i else 0)) for i in range(max(3, max(args.widths)))]
+    engine, _ = launch(args, 1, args.context, draft=None if args.target_reference else args.draft,
+                       mtp=args.mtp and not args.target_reference)
     try:
+        if args.target_reference and (engine.info.get("mtp", 0) or engine.info.get("dflash", 0)):
+            raise RuntimeError("target-only reference unexpectedly loaded a draft head")
         with memory_peaks(engine.proc.pid, args.gpu) as peaks:
             serial = [generate(engine, ids, args.tokens) for ids in inputs]
         print(json.dumps({"serial": {**summarize(serial), **peaks},
                           "mtp": engine.info.get("mtp", 0), "dflash": engine.info.get("dflash", 0)}), flush=True)
     finally:
         engine.close()
+
+    alone = []
+    if args.compare_drafts:
+        engine, _ = launch(args, 1, args.context, draft=args.draft, mtp=True)
+        try:
+            if engine.info.get("mtp_verify") != "exact":
+                raise RuntimeError("--compare-drafts needs exact MTP verification")
+            alone = [generate(engine, ids, args.tokens) for ids in inputs]
+        finally:
+            engine.close()
+        for i, (result, reference) in enumerate(zip(alone, serial), 1):
+            parity(result, reference, f"MTP alone, prompt {i}")
+        print(json.dumps({"mtp_alone": {k: [r[k] for r in alone] for k in ("accepted", "offered")}}), flush=True)
 
     for width in args.widths:
         if width == 1:
@@ -213,18 +265,36 @@ def native(args):
             print(json.dumps({"requested": width, "admitted": active, "cache_slots": engine.info["cache_slots"],
                               "mtp": engine.info.get("mtp", 0), "dflash": engine.info.get("dflash", 0)}), flush=True)
             if active < width:
+                if args.require_coverage:
+                    raise RuntimeError(f"B{width} requested, only {active} active (no parity coverage)")
                 continue
             def many(i, first):
                 return generate(engine, inputs[i], args.tokens, first)
             with memory_peaks(engine.proc.pid, args.gpu) as peaks:
                 results = concurrent(many, width, stagger=True)
-            for result, reference in zip(results, serial):
-                parity(result, reference)
-            widths = [int(x) for x in re.findall(r"gpu_batch_width=(\d+)", log.read_text())]
-            if width > 1 and (max(widths, default=0) < width or not overlap(*results[:2])):
-                raise RuntimeError(f"B{width} did not reach width {width} with overlapping streams")
+            gpu_width, verify_width, scheduled_width = batch_widths(log.read_text(encoding="utf-8", errors="replace"))
+            mode = engine.info.get("mtp_verify")
+            if not mode and engine.info.get("mtp", 0):
+                mode = "fast" if verify_width else None  # logs from before the mode field existed
+            if args.expect_mtp_verify and mode != args.expect_mtp_verify:
+                raise RuntimeError(f"B{width} expected MTP {args.expect_mtp_verify}, got {mode!r}")
+            offered = [r["offered"] for r in results]
+            overlaps = overlap(*results[:2])
+            covered = has_coverage(width, overlaps, offered, mode, gpu_width, verify_width, scheduled_width)
+            if (args.mtp or args.expect_mtp_verify) and not engine.info.get("mtp", 0):
+                covered = False
+            print(json.dumps({"width": width, "covered": covered, "overlap": overlaps,
+                              "gpu_peak_width": gpu_width, "gpu_peak_verify_width": verify_width,
+                              "scheduled_exact_verify_width": scheduled_width, "mtp_verify": mode,
+                              "drafts_offered": offered, "drafts_accepted": [r["accepted"] for r in results]}), flush=True)
+            for i, (result, reference) in enumerate(zip(results, serial), 1):
+                parity(result, reference, f"B{width} client {i}")
+            for i, (result, reference) in enumerate(zip(results, alone), 1):
+                draft_parity(result, reference, f"B{width} client {i}")
+            if not covered:
+                raise RuntimeError(f"B{width} did not exercise the requested path with overlapping streams (see {log})")
             serial_rate = summarize(serial[:width])["aggregate_tok_s"]
-            print(json.dumps({"width": width, "gpu_peak_width": max(widths, default=1),
+            print(json.dumps({"width": width, "gpu_peak_width": gpu_width,
                               "serial_same_prompts_tok_s": serial_rate, **summarize(results), **peaks}), flush=True)
             if width == 2:
                 def cancelling(i, first):
@@ -235,7 +305,8 @@ def native(args):
                     raise RuntimeError("directed cancellation failed")
                 parity(generate(engine, inputs[0], args.tokens), serial[0])
                 parity(generate(engine, inputs[2], args.tokens), serial[2])
-                print(json.dumps({"directed_cancel": "pass", "reuse_after_cancel": "pass"}), flush=True)
+                after_cancel = "followup_after_cancel" if args.target_reference else "reuse_after_cancel"
+                print(json.dumps({"directed_cancel": "pass", after_cancel: "pass"}), flush=True)
         finally:
             engine.close()
 
@@ -267,6 +338,12 @@ def main():
     parser.add_argument("--model", type=Path, help="Stock GGUF")
     parser.add_argument("--draft", type=Path, help="Optional explicit MTP or DFlash2 drafter GGUF")
     parser.add_argument("--mtp", action="store_true", help="Enable embedded MTP during batching")
+    parser.add_argument("--target-reference", action="store_true",
+                        help="Compare with width-one, one-token decode without a draft; test without prefix reuse")
+    parser.add_argument("--require-coverage", action="store_true", help="Fail if any requested width is not admitted")
+    parser.add_argument("--expect-mtp-verify", choices=("exact", "fast"), help="Require this observed native MTP policy")
+    parser.add_argument("--compare-drafts", action="store_true",
+                        help="With --mtp --target-reference, require the draft counts of each request run alone")
     parser.add_argument("--context", type=int, default=8192)
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--widths", nargs="+", type=int, choices=(1, 2, 4, 8, 9, 10, 12, 16, 24, 32), default=[1, 2, 4, 8])
@@ -277,6 +354,13 @@ def main():
                         help="Request one active slot to exercise host parking even when two fit")
     parser.add_argument("--park-mib", type=int, default=6144)
     args = parser.parse_args()
+    if (args.target_reference or args.require_coverage or args.expect_mtp_verify) and (
+            args.http or not any(width > 1 for width in args.widths)):
+        parser.error("MTP parity and coverage options need native mode and a batch width greater than one")
+    if args.target_reference and args.long_lines:
+        parser.error("target-reference disables prefix reuse; run the long-prefix test separately")
+    if args.compare_drafts and not (args.mtp and args.target_reference):
+        parser.error("--compare-drafts needs --mtp and --target-reference")
     if args.http:
         if not args.url:
             parser.error("--url is required for --http")

@@ -71,6 +71,21 @@ jobs:
           )
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_CUDA=ON -DTINTERO_BUILD_TESTS=OFF -DCMAKE_CUDA_ARCHITECTURES="80;86;89;120a" %CUDA_EXTRA_FLAGS% || exit /b 1
           cmake --build build --target tintero --parallel 4 || exit /b 1
+      - name: Check out the pinned llama.cpp source for the image encoder
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 2d4f84836c8c1d1722496b9eb3d5d99dd1ed1ba5
+          path: third_party/llama-vision
+          persist-credentials: false
+      - name: Build the image encoder (CPU)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          if not defined VSINSTALL exit /b 1
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR="%GITHUB_WORKSPACE%\third_party\llama-vision" -DSTRATA_PORTABLE=ON || exit /b 1
+          cmake --build build-vision --target tintero-vision --parallel 4 || exit /b 1
       - name: Archive the engine and server
         shell: pwsh
         run: |
@@ -104,6 +119,15 @@ jobs:
 
           Copy-Item third_party\ggml\LICENSE (Join-Path $bundle 'LICENSE.ggml')
           Copy-Item build\tintero.exe $bundleBuild
+          $bundleVision = Join-Path $bundle 'build-vision\bin'
+          New-Item -ItemType Directory -Force -Path $bundleVision | Out-Null
+          Copy-Item build-vision\bin\tintero-vision.exe $bundleVision
+          $llamaLicenses = Join-Path $bundle 'licenses\llama.cpp'
+          New-Item -ItemType Directory -Force -Path $llamaLicenses | Out-Null
+          Copy-Item third_party\llama-vision\LICENSE $llamaLicenses
+          if (Test-Path third_party\llama-vision\licenses) {
+            Copy-Item -Recurse third_party\llama-vision\licenses (Join-Path $llamaLicenses 'licenses')
+          }
 
           $cudaBin = Join-Path $env:CUDA_PATH 'bin'
           foreach ($pattern in @('cudart64_*.dll', 'cublas64_*.dll', 'cublasLt64_*.dll')) {
@@ -150,6 +174,7 @@ jobs:
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
           call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           dumpbin /dependents "%STEM%\build\tintero.exe" || exit /b 1
+          dumpbin /dependents "%STEM%\build-vision\bin\tintero-vision.exe" || exit /b 1
       - name: Run the unpacked engine and server launchers
         shell: pwsh
         run: |
@@ -172,6 +197,17 @@ jobs:
             Write-Host $engineText
             if ($engineRc -ne 1 -or $engineText -notmatch '(?m)^(tintero: )?usage: tintero --model') {
               throw "Unexpected build\tintero.exe result (exit $engineRc): $engineText"
+            }
+
+            if (-not (Test-Path 'build-vision\bin\tintero-vision.exe')) {
+              throw 'Missing build-vision\bin\tintero-vision.exe'
+            }
+            $visionOut = & cmd /c 'build-vision\bin\tintero-vision.exe 2>&1'
+            $visionRc = $LASTEXITCODE
+            $visionText = ($visionOut | Out-String)
+            Write-Host $visionText
+            if ($visionRc -ne 2 -or $visionText -notmatch 'usage: tintero-vision --mmproj') {
+              throw "Unexpected build-vision\bin\tintero-vision.exe result (exit $visionRc): $visionText"
             }
 
             python -m venv .venv

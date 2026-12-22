@@ -8,6 +8,14 @@ The tested model is Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS with Q8_0 n-grams.
 Single requests, FP16, Q8-recent, DFlash, ablation, live adapters, CPU
 expert caching and unsupported verification widths skip this grouping.
 
+MTP verifies with exact single-token arithmetic by default, one slot at
+a time. This switch selects the grouped kernels instead, which use the
+fast multi-row arithmetic. Setting `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`
+keeps exact verification. At startup the engine prints either
+`grouped fast MTP verification on for N slots` or the reason it ignores
+the switch. With three or four slots, a round that the grouped kernels
+cannot take is verified with fast arithmetic one slot at a time.
+
 ## One, two and four active agents at 256K
 
 Measured on commit `5797bf0e` with the same four-slot HIP engine at
@@ -130,6 +138,10 @@ The global histogram and comparison order are unchanged. Only gfx1201
 was tested.
 
 ## Reproduction
+
+The runs with the switch off in this document used fast verification,
+the default at the time. With `flag=0` the loop below now measures exact
+verification per slot, so its baseline is not comparable with those rows.
 
 Build the HIP Release target for gfx1201. Set `MODEL` to the first
 GGUF shard, choose the dedicated GPU and run on an idle device. Use

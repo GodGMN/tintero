@@ -55,7 +55,9 @@ void test_ewma_convergence_and_outliers() {
     }
     cold.observe_spec(4, 1, 15.0);
     check(cold.needs_serial_baseline() && !cold.should_speculate(),
-          "cold pace should request one serial baseline pass after warmup");
+          "cold pace should request a serial baseline after warmup");
+    cold.observe_serial(12.0);
+    check(cold.needs_serial_baseline(), "one serial sample must not be enough for a baseline");
     cold.observe_serial(12.0);
     check(!cold.needs_serial_baseline() && cold.should_speculate(),
           "pace should resume after serial baseline confirms spec is faster (7.5 <= 12.6)");
@@ -120,6 +122,67 @@ void test_autopause_trigger_and_recovery() {
         pace.observe_spec(4, 3, 15.0);
         check(!pace.is_paused(), "falsely re-paused after recovery");
     }
+}
+
+// Runs the controller against fixed costs and returns the share of speculative steps over the last half.
+double spec_share(tintero::SpecPace& pace, int steps, double serial_ms, double spec_ms, int accepted) {
+    int spec = 0;
+    for (int i = 0; i < steps; ++i) {
+        if (pace.should_speculate()) {
+            pace.observe_spec(7, accepted, spec_ms);
+            spec += i >= steps / 2;
+        } else {
+            pace.observe_serial(serial_ms);
+        }
+    }
+    return double(spec) / (steps - steps / 2);
+}
+
+void test_pause_follows_the_machine() {
+    // Plain steps go from 15 to 80 ms (experts now come from disk). Speculation at 25 ms/token is 3x faster.
+    tintero::SpecPace slower;
+    for (int i = 0; i < 50; ++i) slower.observe_serial(15.0);
+    for (int i = 0; i < 20; ++i) slower.observe_spec(4, 3, 50.0);
+    check(spec_share(slower, 2000, 80.0, 100.0, 3) > 0.9, "pause got stuck after serial steps became slower");
+    check(slower.serial_ms_per_tok() > 60.0, "serial reference did not follow a lasting slowdown");
+
+    // Every other plain step is slow: 47 ms on average, still slower than speculation.
+    tintero::SpecPace mixed;
+    for (int i = 0; i < 50; ++i) mixed.observe_serial(15.0);
+    for (int i = 0; i < 40; ++i) mixed.observe_serial(i % 2 ? 80.0 : 15.0);
+    check(mixed.serial_ms_per_tok() > 25.0, "alternating slow serial steps were ignored");
+
+    // One isolated spike is noise.
+    tintero::SpecPace spike;
+    for (int i = 0; i < 20; ++i) spike.observe_serial(15.0);
+    spike.observe_serial(900.0);
+    check(std::fabs(spike.serial_ms_per_tok() - 15.0) < 1e-9, "an isolated spike moved the serial reference");
+
+    // The first plain step costs 400 ms (warm-up), the rest 10 ms. Speculation at 30 ms/token must pause,
+    // whether or not the caller knows that the step recorded a graph.
+    for (const bool flagged : {false, true}) {
+        tintero::SpecPace first;
+        for (int i = 0; i < 4; ++i) first.observe_spec(4, 0, 30.0);
+        first.observe_serial(400.0, flagged);
+        check(spec_share(first, 2000, 10.0, 30.0, 0) < 0.1, "a slow first serial step disabled the pause");
+        check(std::fabs(first.serial_ms_per_tok() - 10.0) < 1e-6, "serial reference kept the warm-up step");
+    }
+
+    // Plain steps were slow in an earlier request and are fast now, but speculation always has a draft.
+    tintero::SpecPace stale;
+    for (int i = 0; i < 50; ++i) stale.observe_serial(200.0);
+    stale.reset_request();
+    check(spec_share(stale, 4000, 10.0, 30.0, 0) < 0.1, "a stale serial reference disabled the pause");
+
+    // A lasting slowdown of speculation itself must also trigger the pause.
+    tintero::SpecPace spec_slow;
+    for (int i = 0; i < 20; ++i) spec_slow.observe_serial(20.0);
+    for (int i = 0; i < 20; ++i) spec_slow.observe_spec(4, 1, 25.0);
+    check(spec_share(spec_slow, 2000, 20.0, 120.0, 1) < 0.1, "a lasting speculative slowdown was ignored");
+
+    // Good speculation pays for the refresh with at most one plain step in 64 windows.
+    tintero::SpecPace good;
+    check(spec_share(good, 6400, 20.0, 60.0, 7) > 0.98, "serial refresh is too frequent");
 }
 
 void test_trust_calibration_and_trimming() {
@@ -228,6 +291,13 @@ void test_inkling_spec_ctl_integration() {
 
     // Establish plain latency ~10 ms/tok.
     for (int i = 0; i < 4; ++i) ctl.took_plain(0.010);
+
+    // A plain step that recorded a graph is not a timing sample.
+    ik2::engine::SpecCtl capture;
+    capture.deterministic = false;
+    capture.took_plain(0.400, /*captured=*/true);
+    check(!capture.pace.has_serial_ref() && capture.pace.serial_observations() == 0,
+          "a captured plain step became the serial reference");
 
     // Slow speculation (25 ms for 0 accepted drafts => 25 ms/tok) must trigger EWMA auto-pause.
     for (int i = 0; i < 5; ++i) ctl.took_spec(5, 0, 0.025);
@@ -494,12 +564,39 @@ void test_nemochonk_parity_and_pause() {
                               /*expect_spec_hits=*/false, /*expect_pause=*/true);
 }
 
+void set_env(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+void test_nemochonk_speculation_is_opt_in() {
+    set_env("TINTERO_NEMOCHONK_SPEC", "");
+    check(!nemo::SpecConfig{}.enabled && !nemo::SpecConfig::from_env().enabled,
+          "NemoChonk speculation must be off by default");
+    nemo::SpecController off;
+    const std::vector<int> prompt = {1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7};
+    off.start_request(prompt);
+    int draft[nemo::kMaxSuffixDraft] = {};
+    check(off.propose_next(4, draft) == 0, "disabled NemoChonk speculation proposed a draft");
+    set_env("TINTERO_NEMOCHONK_SPEC", "1");
+    nemo::SpecController on;
+    on.start_request(prompt);
+    check(on.propose_next(4, draft) > 0 && draft[0] == 8, "TINTERO_NEMOCHONK_SPEC=1 did not enable speculation");
+    set_env("TINTERO_NEMOCHONK_SPEC", "0");
+    check(!nemo::SpecConfig::from_env().enabled, "TINTERO_NEMOCHONK_SPEC=0 did not disable speculation");
+    set_env("TINTERO_NEMOCHONK_SPEC", "");
+}
+
 void test_telemetry_serialization() {
     tintero::SpecPaceConfig cfg;
     cfg.pause_tokens = 2;
     cfg.probe_passes = 1;
     cfg.min_spec_obs = 1;
     tintero::SpecPace pace(cfg);
+    pace.observe_serial(10.0);
     pace.observe_serial(10.0);
     pace.observe_spec(4, 0, 20.0, nullptr, /*from_suffix=*/true);
     pace.observe_serial(10.0);
@@ -527,10 +624,12 @@ void test_telemetry_serialization() {
 int main() {
     test_ewma_convergence_and_outliers();
     test_autopause_trigger_and_recovery();
+    test_pause_follows_the_machine();
     test_trust_calibration_and_trimming();
     test_suffix_draft_edits_and_exact_rollback();
     test_inkling_spec_ctl_integration();
     test_nemochonk_parity_and_pause();
+    test_nemochonk_speculation_is_opt_in();
     test_telemetry_serialization();
     std::printf("spec_pace_test: all checks passed\n");
     return 0;

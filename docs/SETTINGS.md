@@ -105,6 +105,30 @@ even with a saved file, and then runs or gets the usual 400 from what the loaded
 sends no headers or keep-alives until then. Until the first load, `ablate.why` in `/health` and `/props` says that
 the model is not loaded yet, unless the saved facts list a refusal direction.
 
+## Speculation pacing and NemoChonk suffix drafts
+
+Inkling and NemoChonk compare the measured time per token with and without speculation, and pause speculation
+while it is slower. These settings apply to both engines. `IK2_DRAFT_DETERMINISTIC=1` turns the timing off for
+Inkling. To keep the comparison current, one token in every 65 steps is decoded without speculation when no other step
+was. A single slow step is ignored. Repeated slow steps move the average.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `TINTERO_SPEC_PAUSE_TOKENS` | `60` | Tokens to decode one by one after speculation proves slower. `0` never pauses. |
+| `TINTERO_SPEC_PAUSE_MARGIN` | `1.05` | Pause when speculation costs more than this many times the plain time per token. Minimum `0.5`. |
+| `TINTERO_SPEC_PROBE_PASSES` | `2` | Speculative passes measured after a pause before deciding whether to pause again. |
+| `TINTERO_SPEC_EWMA_ALPHA` | `0.2` | Weight of the newest timing in the moving averages, above `0` and up to `1`. |
+| `TINTERO_SPEC_TRUST_MIN_PROB` | `0.25` | Inkling with DFlash2 only. Drop drafts once the estimated chance of accepting the whole prefix falls below this value. |
+
+NemoChonk can also draft tokens by copying text that already appeared in the conversation:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `TINTERO_NEMOCHONK_SPEC` | `0` | Set to `1` to enable suffix drafts. **This can change answers**, even with greedy decoding or a fixed seed, and two identical runs can differ. See [NemoChonk](nemochonk/README.md#memory-and-features). |
+| `TINTERO_NEMOCHONK_SUFFIX_MIN_MATCH` | `6` | Tokens that must match before drafting. Useful range `4` to `24`. Values above `24` stop repeated-text matches. |
+| `TINTERO_NEMOCHONK_SUFFIX_MAX_DRAFT` | `7` | Longest draft, from `1` to `7`. |
+| `TINTERO_NEMOCHONK_SUFFIX_EDIT` | `1` | Learn small replacements while copying the prompt. `0` drafts exact copies only. |
+
 ## Persistent image projections
 
 Add this `cache` object to the existing `vision` section of the run config to
@@ -402,7 +426,7 @@ By default the native Qwen4 engine serves one active request at a time. Set `TIN
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `TINTERO_QWEN4_BATCH` | `1` | Requested concurrent active slots on one GPU (`1` to `32`, with or without MTP / DFlash2 drafters, block projection, or live LoRA). Actual `active_slots` is clamped to what fits in free VRAM plus shrinkable expert cache after reserving per-slot state and batch workspace scratch. |
-| `TINTERO_QWEN4_RDNA4_BATCH_VERIFY` | off | Experimental [grouped MTP verification](qwen4/FOUR_SESSIONS.md) on gfx1201 for two to four resident Qwen4 MoE requests with Q8 KV and compact candidates. Does not change admission or context limits. |
+| `TINTERO_QWEN4_RDNA4_BATCH_VERIFY` | off | Experimental [grouped MTP verification](qwen4/FOUR_SESSIONS.md) on gfx1201 for two to four resident Qwen4 MoE requests with Q8 KV and compact candidates. Replaces the default exact MTP verification with fast arithmetic, unless `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`. Where it cannot run, the engine prints the reason at startup and ignores it. Does not change admission or context limits. |
 | `TINTERO_QWEN4_RDNA4_SHARED_HEAD` | off | Experimental [shared Q6_K output projection](qwen4/FOUR_SESSIONS.md#sharing-decoded-q6_k-weights) on gfx1201. Requires grouped verification and the K-quant GEMV path. Uses four Wave32s per pair of vocabulary rows for 12, 15 or 16 verified tokens. |
 | `TINTERO_QWEN4_RDNA4_BATCH_PLE` | off | On gfx1201, queue grouped MTP indices before the first block for a host PLE table in block 1. Also allow the optional packed PLE cache with two to four slots after budgeting for all contexts. See [measurements](qwen4/FOUR_SESSIONS.md#ple-and-recurrent-launches). |
 | `TINTERO_QWEN4_RDNA4_BATCH_RECURRENT` | off | For grouped verification on gfx1201, run one convolution and one DeltaNet update per supported recurrent layer across all requests. |
@@ -597,7 +621,7 @@ Engine flags: `--max-context N` (alias `--ctx`, default `262144`), `--chunk N` (
 | `IK2_DRAFT_WIDTH` | `5` CUDA, `8` HIP single; `7` batched | Maximum verification window including the anchor: `2..16` with DFlash2, `2..8` with DSpark/MTP. On HIP, single-stream defaults to `8` because the calibrated confidence-guided controller trims uncertain windows dynamically down to `2..7`. DFlash2 serves up to eight concurrent draft requests with `IK2_BATCH=2..8`. A lone active request uses the single-stream controller. |
 | `IK2_DRAFT_ADAPT`, `IK2_DRAFT_PROBE`, `IK2_DRAFT_DECAY` | `1`, `8`, `0.85` | the controller: for DFlash2, calibrated per-token confidence bins and depth-tracking window costs select the optimal verify width `2..IK2_DRAFT_WIDTH` each step (using unbiased top-16 peak probability for stochastic sampling); after `PROBE` plain tokens one window checks acceptance again; `DECAY` how fast acceptance is forgotten. `IK2_DRAFT_ADAPT=0`: always `IK2_DRAFT_WIDTH` wide |
 | `IK2_SPEC_SUFFIX` | `1` | Simultaneous O(1) trigram + 8-gram context suffix lookup alongside DFlash2 (lossless for greedy and stochastic sampling). Strong `>= 6`-token matches with calibrated acceptance `>= 0.85` fast-skip DFlash2 and sync DFlash2 context after verification. Set `0` to disable. |
-| `TINTERO_SPEC_METRICS` | `0` | Set to `1` to log [speculative decoding metrics](SPEC-METRICS.md) to stderr for native Inkling and Qwen4. |
+| `TINTERO_SPEC_METRICS` | `0` | Set to `1` to log [speculative decoding metrics](SPEC-METRICS.md) to stderr for native Inkling, Qwen4 and NemoChonk. |
 | `IK2_DF2_SCREEN` | `1` (HIP) | HIP only. Pack a 130 MiB 2-bit symmetric Lloyd-Max proxy of the planar Q8_0 LM head at load time, screen all 200k vocab rows with WMMA FP16, and rescore the top-256 candidates with exact Q8_0 for `active == 1` DFlash2 proposals. Set `0` to use the full Q8_0 head GEMM. |
 | `IK2_DF2_MV8`, `IK2_NVFP4_SUB`, `IK2_Q8_FDOT2` | `1`, `1`, `0` (HIP) | HIP RDNA3 A/B switches: `IK2_DF2_MV8` (`0` falls back) uses coalesced 8-weight/lane `v_dot2_f32_f16` for 8-row DFlash2 backbone GEMMs; `IK2_NVFP4_SUB` (`0` falls back) uses sub-wave NVFP4 block-verify experts (8 lanes/row down, 16 lanes/row fused-`x` gate/up); `IK2_Q8_FDOT2` (opt-in `1`, off by default to preserve FP32 accumulation precision) uses 8-weight/lane `v_dot2_f32_f16` for small-T planar Q8 projections. |
 | `IK2_KV_SLABS` | `1` (HIP) | HIP only. Allocates fixed 32,768-token global KV slabs lazily as context grows when running single-GPU, single-slot (`IK2_BATCH=1`), quantized global KV (`fp8`, `fp8-global`, `fp4-global` or `fp4`), unmanaged KV and `--max-context > 32768`. Keeps device slab-table pointers stable for HIP graph replay, frees excess slabs on reset, and guards growth against Windows DXGI local VRAM availability (`IK2_DXGI_CLAMP`, default `1`). Provides the HIP counterpart to CUDA's `IK2_KV_VMM`. Set `IK2_KV_SLABS=0` to pre-allocate the full `--max-context` buffer upfront. |

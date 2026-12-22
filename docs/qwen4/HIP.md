@@ -2549,7 +2549,8 @@ All 18 timed requests matched the reference for their mode
 on all 257 output IDs and both draft counts.
 In the reference, the modes first differed at output indices 20, 76
 and 50 respectively (zero-based).
-Default MTP [verifies with multi-row arithmetic](README.md#comparing-mtp-and-dflash2-with-greedy-single-token-decoding).
+MTP [verified with multi-row arithmetic](README.md#measuring-the-fast-verification-path) by default
+when this was measured. That path now needs `TINTERO_QWEN4_VERIFY_DECODE_MATH=0`.
 A comparison between the modes can therefore include different work.
 
 For a comparison on identical continuations, the optimized binary
@@ -2623,13 +2624,14 @@ The [resident benchmark](#decode-with-and-without-mtp-on-gfx1201)
 uses the same three inputs, model and settings as the previous section.
 The baseline is `72aa753d`. Values are medians of three unprofiled
 requests per case, each with 256 timed decode steps. The single-token
-arithmetic rows use `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`.
+arithmetic rows use `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`, now the default
+for MTP. The fast rows need `TINTERO_QWEN4_VERIFY_DECODE_MATH=0`.
 
 | Verification | Input | Before (tok/s) | After (tok/s) | Change |
 | --- | --- | ---: | ---: | ---: |
-| Default MTP | Python, 57 | 203.70 | 213.83 | +4.97% |
-| Default MTP | Prose, 4K | 147.18 | 153.02 | +3.97% |
-| Default MTP | Code, 32K | 191.87 | 199.47 | +3.96% |
+| Fast MTP | Python, 57 | 203.70 | 213.83 | +4.97% |
+| Fast MTP | Prose, 4K | 147.18 | 153.02 | +3.97% |
+| Fast MTP | Code, 32K | 191.87 | 199.47 | +3.96% |
 | Single-token arithmetic | Python, 57 | 190.34 | 197.19 | +3.60% |
 | Single-token arithmetic | Prose, 4K | 145.12 | 149.82 | +3.24% |
 | Single-token arithmetic | Code, 32K | 189.02 | 197.33 | +4.40% |
@@ -2689,13 +2691,14 @@ The [resident benchmark](#decode-with-and-without-mtp-on-gfx1201)
 uses the same three inputs, model and settings as the previous section.
 The baseline is `2063107a`. Values are medians of three unprofiled
 requests per case, each with 256 timed decode steps. The single-token
-arithmetic rows use `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`.
+arithmetic rows use `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`, now the default
+for MTP. The fast rows need `TINTERO_QWEN4_VERIFY_DECODE_MATH=0`.
 
 | Verification | Input | Before (tok/s) | After (tok/s) | Change |
 | --- | --- | ---: | ---: | ---: |
-| Default MTP | Python, 57 | 213.83 | 215.76 | +0.90% |
-| Default MTP | Prose, 4K | 153.02 | 154.41 | +0.91% |
-| Default MTP | Code, 32K | 199.47 | 203.13 | +1.83% |
+| Fast MTP | Python, 57 | 213.83 | 215.76 | +0.90% |
+| Fast MTP | Prose, 4K | 153.02 | 154.41 | +0.91% |
+| Fast MTP | Code, 32K | 199.47 | 203.13 | +1.83% |
 | Single-token arithmetic | Python, 57 | 197.19 | 197.62 | +0.22% |
 | Single-token arithmetic | Prose, 4K | 149.82 | 148.37 | -0.97% |
 | Single-token arithmetic | Code, 32K | 197.33 | 197.10 | -0.12% |
@@ -2705,10 +2708,10 @@ arithmetic rows use `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`.
 
 All 27 timed requests matched their references on all 257 output IDs
 and both draft counts. With single-token arithmetic all nine outputs
-also matched non-MTP decode. Only default MTP uses the optimized
+also matched non-MTP decode. Only fast MTP uses the optimized
 kernels in this benchmark. The other modes serve as controls.
 
-With default MTP, the first request for each input was about 10–13% slower
+With fast MTP, the first request for each input was about 10–13% slower
 than the mean of the two repeats in both builds. The medians therefore
 describe repeated requests better than the first use of a new input.
 Prefix reuse was disabled throughout.

@@ -29,6 +29,7 @@
 #include "ik2_slot_rows.hpp"
 #include "../hip_wmma_probe.cuh"
 #include "../persistent_prefix.hpp"
+#include "../utf8_path.hpp"
 #include <cerrno>
 #include <list>
 #ifdef TINTERO_QWEN4_CUDA
@@ -1330,7 +1331,7 @@ Pictures g_img;
 // kept state's key beside the ids.  -> an error's text, or empty
 std::string load_pictures(const std::string& path, const std::vector<int>& ids, int image_token, int C, Pictures& P,
                           std::vector<uint64_t>& sig) {
-    FILE* f = std::fopen(path.c_str(), "rb");
+    FILE* f = tintero::open_utf8_file(path);
     if (!f) return "cannot read the pictures' file";
     for (;;) {
         int32_t h[5];
@@ -5713,7 +5714,7 @@ int main(int argc, char** argv) {
                     ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, 1, (int) hist.size());
                     ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, 0);
                     CU(cudaStreamSynchronize(g_s));
-                    sctl.took_plain(now() - tp0);
+                    sctl.took_plain(now() - tp0, g_last_token_captured);
                 }
                 hist.push_back(tok);
             }
@@ -5982,7 +5983,7 @@ int main(int argc, char** argv) {
                 ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, 1, P);
                 ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, 0);
                 CU(cudaStreamSynchronize(g_s));
-                ctl.took_plain(now() - ts);
+                ctl.took_plain(now() - ts, g_last_token_captured);
                 spec_hist.push_back(anchor);
                 anchor = ag[0], P += 1;
                 out.push_back(anchor);
