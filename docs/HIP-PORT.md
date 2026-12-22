@@ -246,6 +246,31 @@ The engine advertises `READY 4096 stop multi=32`. The HTTP server queues excess 
 
 Concurrent decode requires a single GPU with resident experts and planar Q8 attention projections and output head. Batched speculative decoding with `--draft` supports up to eight concurrent slots (`IK2_BATCH=2..8`, default `IK2_DRAFT_WIDTH=7`). For the concurrent path, leave `IK2_CACHE_SLOTS` unset or use the same count as `IK2_BATCH`. Increasing the slot count reserves a sliding ring for each slot as well as its global KV. The measured throughput and correctness checks are in the [concurrent decode measurements](#concurrent-decode-measurements).
 
+### Batched MTP and DFlash2
+
+Batched MTP on HIP is experimental. Use a resident Inkling-2-Mini model, the matching `mtp.safetensors` and the tokenizer from the preset. The checkpoint test uses synthetic target features and a small synthetic vocabulary head. It compares batched draft IDs against independent slots, including uneven commits and slot reuse.
+
+```sh
+cmake --build build-ik2 --target tintero ik2_spec_policy_test ik2_dflash2_test
+build-ik2/ik2_spec_policy_test
+build-ik2/ik2_dflash2_test --mtp models/mtp.safetensors
+```
+
+For a full inference check on gfx1100, use the same target-only preset and context in every run. The sweep warms up and measures one, two and four concurrent requests in a four-slot server. It records output IDs and mismatches against plain decoding at each load. Set the GGUF path, tokenizer and total context in a local copy of the preset if needed.
+
+```sh
+sweep() {
+    python3 tests/ik2_spec_sweep.py --engine build-ik2/tintero \
+        --preset docs/inkling2-mini/ik2-mini-gfx1100.json --width 4 --tokens 512 "$@"
+}
+sweep > plain.jsonl
+sweep --draft models/mtp.safetensors --reference plain.jsonl > mtp.jsonl
+sweep --draft models/mtp.safetensors --draft-width 4 --reference plain.jsonl > fixed.jsonl
+sweep --draft models/dflash2/model.safetensors --reference plain.jsonl > dflash.jsonl
+```
+
+Compare `mismatches`, `aggregate_tok_s` and `median_decode_tok_s` at each concurrency. Inspect the `mtp_shared` and `dflash2_shared` records on stderr for actual proposal counts. An adaptive run can spend most of its time in plain decoding. Use `--draft-probe 2` to retry after two plain steps. Test mixed sampling and cancellation separately with [the batch harness](../tests/ik2_batch_decode.py).
+
 ## Image encoder
 
 Images go through `tintero-vision`, a small program built on llama.cpp's `mtmd` library. The encoder can run on the CPU or on the GPU. Upstream llama.cpp added the Inkling 2 image tower in tag `b12590`; use `b12600` when building with `-DSTRATA_VISION_HOST_WEIGHTS=ON`.

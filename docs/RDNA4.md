@@ -294,7 +294,7 @@ include the dedicated control, timing protocol and limitations.
 ### R9700 results on 00ccbb12
 
 One pass per configuration on the same 32 GiB gfx1201 card with IQ4_NL and FP8 KV.
-The HIP backend explicitly rejects batched MTP at startup (`batched HIP drafting requires DFlash2`).
+The tested revision rejected batched MTP. See [batched MTP and DFlash2](HIP-PORT.md#batched-mtp-and-dflash2) for the current test procedure.
 Single-slot results use the default adaptive controller. Rates are tokens per second.
 
 | Dedicated server | Aggregate | Decode/request | TTFT (ms) | Exact vs plain |

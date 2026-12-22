@@ -107,7 +107,7 @@ def main():
     parser.add_argument("--draft-width", type=int, choices=range(2, 9),
                         help="fix the verification window and disable adaptation")
     parser.add_argument("--draft-probe", type=int,
-                        help="plain tokens before retrying adaptive speculation (single slot, 0 always probes)")
+                        help="plain steps before retrying adaptive speculation (0 always probes)")
     parser.add_argument("--prompt-offset", type=int, default=0, help="first lesson index in the prompt corpus")
     parser.add_argument("--width", type=int, default=1)
     parser.add_argument("--single-active", action="store_true",
@@ -120,9 +120,9 @@ def main():
         parser.error("--repeat must be positive")
     if args.draft_width and not args.draft:
         parser.error("--draft-width requires --draft")
-    if args.draft_probe is not None and (not args.draft or args.draft_width or args.width != 1
+    if args.draft_probe is not None and (not args.draft or args.draft_width
                                          or not 0 <= args.draft_probe <= 2**31 - 1):
-        parser.error("--draft-probe requires a nonnegative int, --draft, one slot and adaptive width")
+        parser.error("--draft-probe requires a nonnegative int, --draft and adaptive width")
     cfg = json.loads(args.preset.read_text())
     ids = prompts(cfg["tokenizer"])
     group = 1 if args.single_active else args.width

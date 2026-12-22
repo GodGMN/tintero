@@ -111,8 +111,27 @@ class SweepTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             references([row, dict(row, concurrency=2)], args)
 
+    def test_shared_mtp_probe(self):
+        argv = ["sweep", "--engine", "test", "--preset", "fake", "--draft", "mtp",
+                "--width", "2", "--draft-probe", "3", "--count", "2", "--tokens", "2"]
+        cfg = json.dumps(dict(env={}, args=[], tokenizer="unused"))
+        def reply(rid, n):
+            return f"T {rid} 5\n" * n + f"DONE {rid} {n} 1 0 0 length\n"
+        transcript = "READY 4096 multi=2\n" + reply(1, 32) + reply(1, 2) * 2
+        transcript += reply(1, 32) + reply(2, 32) + reply(1, 2) + reply(2, 2)
+        with patch("sys.argv", argv), patch("pathlib.Path.read_text", return_value=cfg), \
+                patch("ik2_spec_sweep.prompts", return_value=[[11], [12]]), \
+                patch("subprocess.Popen") as popen, patch("sys.stdout", new=io.StringIO()) as out:
+            p = popen.return_value.__enter__.return_value
+            p.stdout, p.stdin = io.StringIO(transcript), io.StringIO()
+            p.wait.return_value = 0
+            main()
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual((env["IK2_BATCH"], env["IK2_DRAFT_ADAPT"], env["IK2_DRAFT_PROBE"]), ("2", "1", "3"))
+        self.assertEqual([json.loads(r)["concurrency"] for r in out.getvalue().splitlines()], [1, 2])
+
     def test_invalid_probe(self):
-        for opts in ([], ["--draft", "df2", "--width", "2"], ["--draft", "df2", "--draft-width", "5"],
+        for opts in ([], ["--draft", "df2", "--draft-width", "5"],
                      ["--draft", "df2", "--draft-probe", "-1"]):
             argv = ["sweep", "--engine", "test", "--preset", "fake", "--draft-probe", "2", *opts]
             with self.subTest(opts=opts), patch("sys.argv", argv), patch("sys.stderr", new=io.StringIO()):

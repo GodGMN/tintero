@@ -216,7 +216,12 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         std::vector<int> slots, buckets;
         OutMode mode = OutMode::kNone;
     };
-    VerifyGraph verify_graphs[kBlockMax + 1][3][2];  // lone-slot width, attention depth bucket, and ablation active
+    VerifyGraph verify_graphs[kBlockMax + 1][3][2];
+    // Keep the plain and speculative graphs across concurrency changes. Slot
+    // order, position buckets and sampling mode are checked again on replay.
+    using AblationGraphs = std::array<VerifyGraph, 2>;
+    std::vector<std::vector<AblationGraphs>> shared_graphs;
+    if (drafter) shared_graphs.resize(width + 1, std::vector<AblationGraphs>(draft_width + 1));
     auto inbox = std::make_shared<BatchInbox>();
     std::thread([inbox] {
         std::string line;
@@ -237,6 +242,16 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
     for (auto& ctl : solo_ctl) {
         ctl.wmax = solo_wmax;
         ctl.adapt = !getenv("IK2_DRAFT_ADAPT") || atoi(getenv("IK2_DRAFT_ADAPT"));
+    }
+    std::vector<SpecCtl> shared_ctl(width + 1);
+    for (auto& ctl : shared_ctl) {
+        ctl.wmax = draft_width;
+#ifdef STRATA_USE_HIP
+        // A deterministic request must not learn from its neighbours.
+        ctl.adapt = solo_ctl.front().adapt && !ctl.deterministic;
+#else
+        ctl.adapt = false;
+#endif
     }
     const bool stats = env_enabled("IK2_STATS");
     const bool spec_metrics_on = env_enabled("TINTERO_SPEC_METRICS");
@@ -501,11 +516,15 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         }
         if (active.empty()) continue;
         const bool solo = drafter && active.size() == 1;
+        auto& ctl = solo ? solo_ctl[active.front()] : shared_ctl[active.size()];
         if (solo) {
             auto& r = *slots[active.front()];
-            B = solo_ctl[active.front()].choose(std::min(ctx - r.pos, r.limit - r.generated));
+            B = ctl.choose(std::min(ctx - r.pos, r.limit - r.generated));
+        } else if (drafter) {
+            B = ctl.choose(B);
         }
-        const double step_start = solo ? now() : 0;
+        const bool learning = drafter && ctl.adapt;
+        const double step_start = learning ? now() : 0;
         rows.window = drafter ? B : 0;
         for (int s : active) {
             const auto& r = *slots[s];
@@ -575,14 +594,17 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         }
         g_abl_active = any_ablate;
         g_abl_use_srow = any_ablate;
+        bool captured = false;
         if (g_graph && !generation) {
-            auto& cached = verify_graphs[solo ? B : 0][std::max(0, block_bucket)][any_ablate ? 1 : 0];
+            auto& cached = drafter && !solo ? shared_graphs[active.size()][B][any_ablate]
+                                            : verify_graphs[solo ? B : 0][std::max(0, block_bucket)][any_ablate];
             auto& graph = cached.graph;
             if (!graph.exec || cached.slots != rows.slots || cached.buckets != rows.buckets || cached.mode != mode) {
                 if (graph.exec) {
                     CU(cudaGraphExecDestroy(graph.exec));
                     CU(cudaGraphDestroy(graph.graph));
                 }
+                captured = true;
                 CU(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeGlobal));
                 launch();
                 CU(cudaStreamEndCapture(g_s, &graph.graph));
@@ -636,6 +658,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             candidates = logit_candidates(logits, c.n_vocab, r.sampling, r.penalties);
             return pick(candidates);
         };
+        int matches = 0, misses = 0;
         std::vector<ik2::draft::ContextWindow> commits;
         for (int first = 0; first < T; first += B) {
             const int s = rows.slots[first];
@@ -654,14 +677,17 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
                 matched = kept < B && token == tokens[first + kept];
                 if (reason || !matched) break;
             }
+            const int accepted = matched ? kept : kept - 1;
+            const bool rejected = !matched && kept < B;
             if (B > 1) {
                 r.drafts_offered += B - 1;
-                r.drafts_accepted += matched ? kept : kept - 1;
+                r.drafts_accepted += accepted;
+                matches += accepted;
+                misses += rejected;
             }
             if (measure_window) {
                 auto& metrics = solo ? r.solo_metrics : r.shared_metrics;
-                const int accepted = matched ? kept : kept - 1;
-                const tintero::SpecWindow window{B - 1, accepted, !matched && kept < B,
+                const tintero::SpecWindow window{B - 1, accepted, rejected,
                                                  (verify_start - draft_start) * ms_per_slot,
                                                  (verify_end - verify_start) * ms_per_slot};
                 metrics.record(window);
@@ -677,11 +703,12 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             }
         }
         if (drafter) ik2::draft::commit_windows(drafter, g_taps, g_taps_ld, commits);
-        if (solo && !commits.empty() && solo_ctl[active.front()].adapt) {
+        if (learning && !commits.empty()) {
             CU(cudaStreamSynchronize(g_s));
-            auto& ctl = solo_ctl[active.front()];
-            if (single) ctl.took_plain(now() - step_start);
-            else ctl.took_spec(B, commits.front().count - 1, now() - step_start);
+            const double elapsed = now() - step_start;
+            if (!solo) ctl.took_batch(B, matches, misses, elapsed, captured);
+            else if (single) ctl.took_plain(elapsed);
+            else ctl.took_spec(B, commits.front().count - 1, elapsed);
         }
         std::fflush(stdout);
     }

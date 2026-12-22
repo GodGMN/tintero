@@ -511,6 +511,21 @@ struct SpecCtl {
 #endif
     }
 
+    // A shared launch gives one cost sample, but each request tests its own
+    // prefix. A stop on a matching draft contributes no rejection.
+    void took_batch(int width, int matches, int misses, double elapsed, bool captured) {
+        if (width == 1) {
+            if (!captured && !deterministic) update_plain_cost(elapsed);
+            ++plain;
+            ++plain_run;
+            return;
+        }
+        if (!captured) observe_cost(width, elapsed);
+        S = decay * S + matches;
+        F = decay * F + misses;
+        plain_run = 0;
+    }
+
     void took_spec(int B, int acc, double t, const float* conf = nullptr, bool from_lookup = false, int match = 0,
                    bool skipped_draft = false, bool captured = false) {
         pace.config().timing_enabled = !deterministic;
