@@ -109,7 +109,43 @@ With the server running, use `python3 tools/nemochonk/smoke.py` to check chat, t
 - The model file is mapped read-only. Input embeddings still come from the mapping in both modes. The OS caches file pages in RAM and reads evicted pages from storage. Use a local SSD. On Linux the disk figure in `DONE` is the change in the process's physical read counter during the request, including embeddings. Other platforms currently report zero.
 - Set `--vram-gb`, `--cache-gb` or `--ram-gb` in the preset's `args`. These respectively cap engine allocations on the GPU, persistent GPU expert slots, and the model's target working set of mapped expert pairs. The RAM setting excludes the file header, embeddings, staging buffers, page boundaries and unrelated OS cache. Without a RAM limit the OS manages eviction. Reserve memory for the driver, desktop and other applications.
 - `--chunk` sets the prefill batch (up to 512). Increasing it uses more workspace. Context length also consumes memory. The GGUF's training context is not a guarantee of available memory or tested accuracy.
-- One active conversation, streaming, STOP, exact prompt-prefix reuse, seeded sampling, penalties, logit bias, thinking budgets and tool calls. The model accepts low, high or max effort. A client asking to disable reasoning selects low effort. The server separates any generated reasoning. No vision, target sharding, simultaneous slots or adapters.
+- One active conversation, streaming, STOP, [prompt reuse](#prompt-cache) across turns and conversations, seeded sampling, penalties, logit bias, thinking budgets and tool calls. The model accepts low, high or max effort. A client asking to disable reasoning selects low effort. The server separates any generated reasoning. No vision, target sharding, simultaneous slots or adapters.
+
+## Prompt cache
+
+Nano has 32 recurrent layers and 8 attention layers. Attention rows can be cut at any token. The recurrent state cannot, so a prompt can only resume where the engine saved that state (30.2 MiB, as much as about 3,100 tokens of rows). The engine keeps states at a few positions and resumes from the longest match among:
+
+1. The live conversation, including the answer it just generated, or the prompt it had read when a request was stopped.
+2. The end of the last prompt, in VRAM.
+3. Marks of the active conversation in host RAM: the end of the system prompt and tools, the start of the last user turn, the point where an earlier prompt diverged, and every 4,096 tokens. These positions round down to a whole prefill chunk. When a turn resumes from the live conversation or the last prompt, that exact position is marked too, so editing the turn reads only the turn.
+4. Conversations displaced by another one, in host RAM. Blocks of rows with the same start are stored once, and only blocks the device lacks are copied back.
+5. [Persistent text prefixes](../SETTINGS.md#persistent-text-prefixes) on disk, if enabled. They survive a restart.
+
+When the budget fills up, the engine evicts the state that saves the fewest tokens per byte, adjusted for age and use. A conversation is copied to RAM only when another prompt is about to overwrite a substantial part of it, so a single growing conversation copies marks only. Marks use at most half of the budget.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `TINTERO_NANO_PREFIX_MIB` | `512` | Host RAM for marks and displaced conversations, allocated as needed. A conversation takes about 10 MiB per 1,024 tokens plus its states. This is additional to `--ram-gb`. `0` keeps only the state at the end of the last prompt, as before. |
+| `TINTERO_NANO_PREFIX_TURN` | `1` (`0` without a RAM budget) | Resume after generated tokens. Decode and prefill can round differently, so set `0` to read answers again as prompt text. |
+
+Each request logs `NemoChonk prefix: source=... reused=...`. The source is `none`, `live`, `prompt`, `mark`, `ram` or `disk`. A follow-up can only use `live` if it repeats the answer token for token. Reasoning that the client or the template leaves out ends the match at the previous prompt.
+
+With the B50 MTP worker enabled, only the end of the last prompt is reused.
+
+Host tests check the policy with a simulated device. The figures below are from the HIP engine, which has no suffix drafts. The CUDA engine with drafts on, built for the same card, also gave bit-identical results in 35 shorter requests. CUDA has not been tested yet.
+
+Measured on 2026-12-22 on an R9700 with DMix-Q2_K, 32,768 context, 512-token chunks and the default 512 MiB. Median time to first token in ms, over two processes for this cache and one for the previous engine:
+
+| Request | Prompt tokens (mean) | Previous | This cache |
+| --- | ---: | ---: | ---: |
+| Next turn, answer repeated in full | 6,008 | 472 | 359 |
+| Next turn, reasoning left out | 6,058 | 422 | 428 |
+| Last turn edited, long history | 7,605 | 6,078 | 380 |
+| Turn after an answer, edited | 7,465 | 5,989 | 294 |
+| New chat, same system prompt | 4,403 | 3,592 | 729 |
+| Two conversations in turns | 8,535 | 6,890 | 291 |
+
+Saving a mark takes about 10 ms. All 40 greedy answers per run matched the previous engine, and decode stayed at 97 tok/s. In a separate check, the first logits of 51 requests were bit-identical to a full read, including evictions with a 300 MiB budget, stopped prompts, RAM restores and a disk restore after a restart.
 
 ## Reproducing comparisons
 
