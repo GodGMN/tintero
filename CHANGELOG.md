@@ -7,6 +7,12 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 - NemoChonk Nano reuses prompts across edits, turns and alternating conversations. It keeps recurrent states at selected positions and displaced conversations in up to 512 MiB of host RAM, and supports persistent text prefixes on disk. `TINTERO_NANO_PREFIX_MIB=0` restores the single checkpoint. [Prompt cache](docs/nemochonk/README.md#prompt-cache).
 
+- NemoChonk suffix speculation is now off by default because it can change answers, including greedy ones, and make identical runs differ. Set `TINTERO_NEMOCHONK_SPEC=1` to opt in. [Settings](docs/SETTINGS.md#speculation-pacing-and-nemochonk-suffix-drafts).
+
+- The speculation auto-pause no longer gets stuck when plain decoding becomes lastingly slower, and a slow first plain step no longer disables it. Applies to Inkling and NemoChonk.
+
+- NemoChonk sparse expert projections add their partial sums in one order for every batch size. Before, a prompt chunk or verification window rounded differently from a single-token step.
+
 - Fix `start_unloaded` rejecting a first request with `ablate`, `logit_bias`, `ignore_eos` or `logprobs`: the model loads first, then the request is checked against what the engine supports (#269).
 
 - Glimmer resident prompt reuse is now on by default in CUDA builds too (verified on an L4, sm_89), matching HIP. Set `TINTERO_GLIMMER_NO_REUSE=1` before starting the server to disable it. [Glimmer](docs/glimmer/README.md#resident-prompt-reuse).

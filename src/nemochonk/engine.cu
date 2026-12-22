@@ -333,7 +333,7 @@ struct Engine::Impl {
         size_t free_after = 0, total_after = 0;
         check(cudaMemGetInfo(&free_after, &total_after));
         const size_t used_vram = required + slot_bytes + scratch_bytes;
-        if (batch >= 2 && used_vram + verify_bytes <= limits.vram && free_after >= verify_bytes + 64 * MiB) {
+        if (SpecConfig::from_env().enabled && batch >= 2 && used_vram + verify_bytes <= limits.vram && free_after >= verify_bytes + 64 * MiB) {
             verify_rec.allocate(recurrent_bytes);
             verify_gdp.allocate(verify_gdp_bytes);
             verify_logits.allocate(verify_logits_bytes);

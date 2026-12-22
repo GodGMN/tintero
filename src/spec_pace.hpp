@@ -78,6 +78,9 @@ class SpecPace {
   public:
     static constexpr int kMaxPos = 16;
     static constexpr int kTrustBins = 8;
+    static constexpr int kSpikeWindow = 8;      // a second outlier this soon is a trend, not a spike
+    static constexpr int kMinSerialObs = 2;     // the first serial step can include warm-up work
+    static constexpr int kSerialRefresh = 64;   // speculative passes before the serial cost is measured again
 
     explicit SpecPace(SpecPaceConfig cfg = {}) : cfg_(cfg) {
         reset_all();
@@ -95,6 +98,8 @@ class SpecPace {
         serial_ms_ = 0.0;
         spec_obs_ = 0;
         serial_obs_ = 0;
+        spec_since_serial_ = 0;
+        serial_since_spike_ = spec_since_spike_ = kSpikeWindow;
         pause_remaining_ = 0;
         probe_left_ = 0;
         probe_ms_ = 0.0;
@@ -115,6 +120,8 @@ class SpecPace {
             serial_ms_ = 0.0;
             spec_obs_ = 0;
             serial_obs_ = 0;
+            spec_since_serial_ = 0;
+            serial_since_spike_ = spec_since_spike_ = kSpikeWindow;
         }
         if (clear_trust_table) clear_trust();
     }
@@ -208,14 +215,14 @@ class SpecPace {
     }
 
     bool has_serial_ref() const {
-        return serial_obs_ > 0 || cfg_.serial_ms_prior > 0.0;
+        return serial_obs_ >= kMinSerialObs || cfg_.serial_ms_prior > 0.0;
     }
 
-    // When speculation has run for min_spec_obs passes without ever observing a real serial
-    // step (and no prior was supplied), request one serial calibration token.
+    // Request a serial token when speculation has run for min_spec_obs passes without enough serial
+    // samples (and no prior was supplied), or when the last serial sample is kSerialRefresh passes old.
     bool needs_serial_baseline() const {
-        return cfg_.timing_enabled && cfg_.pause_tokens > 0 && !has_serial_ref() &&
-               spec_obs_ >= cfg_.min_spec_obs && pause_remaining_ == 0 && probe_left_ == 0;
+        return cfg_.timing_enabled && cfg_.pause_tokens > 0 && pause_remaining_ == 0 && probe_left_ == 0 &&
+               ((!has_serial_ref() && spec_obs_ >= cfg_.min_spec_obs) || spec_since_serial_ >= kSerialRefresh);
     }
 
     bool is_paused() const {
@@ -253,9 +260,11 @@ class SpecPace {
     void observe_serial(double ms, bool captured = false) {
         ++stats_.serial_passes;
         if (cfg_.timing_enabled && !captured && ms > 0.0 && std::isfinite(ms)) {
-            const bool outlier = serial_obs_ > 0 && ms > cfg_.outlier_ratio * serial_ms_ && ms > cfg_.outlier_floor_ms;
-            if (!outlier) {
-                if (serial_obs_ == 0) {
+            const bool replace = serial_obs_ < kMinSerialObs || spec_since_serial_ >= kSerialRefresh;
+            spec_since_serial_ = 0;
+            if (serial_obs_ == 0 || admit(ms, serial_ms_, serial_since_spike_)) {
+                // A much faster sample shows that a lone first sample or an old average was not representative.
+                if (serial_obs_ == 0 || (replace && ms * cfg_.outlier_ratio < serial_ms_)) {
                     serial_ms_ = ms;
                 } else {
                     const double a = std::clamp(cfg_.ewma_alpha, 1e-4, 1.0);
@@ -291,7 +300,9 @@ class SpecPace {
             observe_trust(conf, d_cnt, a_cnt);
         }
 
-        if (!cfg_.timing_enabled || captured || ms <= 0.0 || !std::isfinite(ms)) return;
+        if (!cfg_.timing_enabled) return;
+        if (spec_since_serial_ < kSerialRefresh) ++spec_since_serial_;
+        if (captured || ms <= 0.0 || !std::isfinite(ms)) return;
 
         const double emitted = static_cast<double>(a_cnt + 1);
         const double a = std::clamp(cfg_.ewma_alpha, 1e-4, 1.0);
@@ -319,8 +330,7 @@ class SpecPace {
             return;
         }
 
-        const bool outlier = spec_obs_ > 0 && ms > cfg_.outlier_ratio * spec_ms_ && ms > cfg_.outlier_floor_ms;
-        if (!outlier) {
+        if (spec_obs_ == 0 || admit(ms, spec_ms_, spec_since_spike_)) {
             if (spec_obs_ == 0) {
                 spec_ms_ = ms;
                 spec_toks_ = emitted;
@@ -343,6 +353,19 @@ class SpecPace {
     }
 
   private:
+    // Drops an isolated spike. Outliers that keep coming are clamped instead, so the average follows a lasting change.
+    bool admit(double& ms, double average, int& since_spike) const {
+        const double limit = std::max(cfg_.outlier_ratio * average, cfg_.outlier_floor_ms);
+        if (ms <= limit) {
+            if (since_spike < kSpikeWindow) ++since_spike;
+            return true;
+        }
+        const bool isolated = since_spike >= kSpikeWindow;
+        since_spike = 0;
+        ms = limit;
+        return !isolated;
+    }
+
     SpecPaceConfig cfg_;
     SpecPaceStats stats_;
     double spec_ms_ = 0.0;
@@ -351,6 +374,9 @@ class SpecPace {
     double serial_ms_ = 0.0;
     int spec_obs_ = 0;
     int serial_obs_ = 0;
+    int spec_since_serial_ = 0;
+    int serial_since_spike_ = kSpikeWindow;
+    int spec_since_spike_ = kSpikeWindow;
     int pause_remaining_ = 0;
     int probe_left_ = 0;
     double probe_ms_ = 0.0;
