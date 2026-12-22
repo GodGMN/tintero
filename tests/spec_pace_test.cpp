@@ -494,6 +494,32 @@ void test_nemochonk_parity_and_pause() {
                               /*expect_spec_hits=*/false, /*expect_pause=*/true);
 }
 
+void set_env(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+void test_nemochonk_speculation_is_opt_in() {
+    set_env("TINTERO_NEMOCHONK_SPEC", "");
+    check(!nemo::SpecConfig{}.enabled && !nemo::SpecConfig::from_env().enabled,
+          "NemoChonk speculation must be off by default");
+    nemo::SpecController off;
+    const std::vector<int> prompt = {1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7};
+    off.start_request(prompt);
+    int draft[nemo::kMaxSuffixDraft] = {};
+    check(off.propose_next(4, draft) == 0, "disabled NemoChonk speculation proposed a draft");
+    set_env("TINTERO_NEMOCHONK_SPEC", "1");
+    nemo::SpecController on;
+    on.start_request(prompt);
+    check(on.propose_next(4, draft) > 0 && draft[0] == 8, "TINTERO_NEMOCHONK_SPEC=1 did not enable speculation");
+    set_env("TINTERO_NEMOCHONK_SPEC", "0");
+    check(!nemo::SpecConfig::from_env().enabled, "TINTERO_NEMOCHONK_SPEC=0 did not disable speculation");
+    set_env("TINTERO_NEMOCHONK_SPEC", "");
+}
+
 void test_telemetry_serialization() {
     tintero::SpecPaceConfig cfg;
     cfg.pause_tokens = 2;
@@ -531,6 +557,7 @@ int main() {
     test_suffix_draft_edits_and_exact_rollback();
     test_inkling_spec_ctl_integration();
     test_nemochonk_parity_and_pause();
+    test_nemochonk_speculation_is_opt_in();
     test_telemetry_serialization();
     std::printf("spec_pace_test: all checks passed\n");
     return 0;
