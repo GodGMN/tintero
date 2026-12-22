@@ -917,7 +917,9 @@ For independent performance comparisons, see the [llama.cpp coding benchmarks](C
 
 The opt-in [vision preset](native-q4-k-m-vision.json) runs the Qwen4 language model on CUDA and the image encoder on CPU. It accepts still images through OpenAI chat completions, including streaming. With `TINTERO_QWEN4_PREFIX=1`, a conversation that keeps sending the same pictures reads only its new tokens each turn. The server caches each picture's embeddings by its hash, and the engine compares the embedding rows and grid coordinates of every picture in the shared part of the prompt. A different picture reads on from the last checkpoint before it. When a model includes embedded MTP or an MTP `--draft`, speculative drafting stays active on both text-only and still-image turns (DFlash2 drafters decode directly on turns containing images). Video and the CPU reference language model remain unsupported in this profile.
 
-The CUDA packages include the preset and the helper sources in `tools/vision/`. To use the vision preset on Linux, build the helper separately and download the projector. The documented vision procedure is for Linux.
+The CUDA packages include the preset and the helper sources in `tools/vision/`. The Windows archive also ships the helper itself as `build-vision\bin\tintero-vision.exe`, so on Windows you only [download the projector](#images-on-windows). On Linux, build the helper separately and download the projector.
+
+### Images on Linux
 
 Build the helper with the following llama.cpp revision on the host. Run the commands from the package or repository root. For a container, build for the container's CPU architecture and mount the resulting executable read-only at `/opt/tintero/build-vision/bin/tintero-vision`. Put the projector under the mounted `models/` directory and set `TINTERO_CONFIG=docs/qwen4/native-q4-k-m-vision.json`.
 
@@ -936,6 +938,21 @@ echo '3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6  models/q
 python3 tintero.py --config docs/qwen4/native-q4-k-m-vision.json \
   --model /path/to/Qwen4-35B-A3B-Q4_K_M.gguf --port 8085
 ```
+
+### Images on Windows
+
+The Windows archive includes `build-vision\bin\tintero-vision.exe`, built from the same llama.cpp revision for the CPU (AVX2), so nothing needs compiling. Download the projector into the extracted folder and start the vision preset:
+
+```powershell
+New-Item -ItemType Directory -Force models\qwen4 | Out-Null
+Invoke-WebRequest https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf -OutFile models\qwen4\mmproj-F16.gguf
+if ((Get-FileHash models\qwen4\mmproj-F16.gguf -Algorithm SHA256).Hash -ne '3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6') { throw 'mmproj-F16.gguf checksum mismatch' }
+.\START-TINTERO.bat --config docs\qwen4\native-q4-k-m-vision.json --model "C:\Models\Qwen4-35B-A3B-Q4_K_M.gguf" --port 8085
+```
+
+The preset's paths are relative to the extracted folder. To keep the projector elsewhere, copy the preset and set `vision.mmproj` to a full path, written with forward slashes or doubled backslashes in JSON (`"C:/Models/mmproj-F16.gguf"`). The bundled encoder runs on the CPU only, so `"gpu": true` has no effect with it; each new picture takes several seconds, and a picture the conversation already sent is reused from the cache. For a GPU encoder, build `tools/vision` yourself with `-DSTRATA_VISION_CUDA=ON` and point `vision.exe` at that build.
+
+### Check the server
 
 Before enabling attachments in a client, check that `/health` reports `ready: true`, `images: true` and `videos: false`, and that `/v1/models` lists `["text","image"]` under `architecture.input_modalities`. In Pi's `~/.pi/agent/models.json`, set `"input": ["text", "image"]` on the provider's `qwen4` model. Start a new Pi process and send a screenshot with `@picture.png`.
 
