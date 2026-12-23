@@ -1,8 +1,8 @@
-# NemoChonk Nano on CUDA
+# NemoChonk Nano on CUDA and HIP
 
 [L4 checks and benchmark results](RESULTS.md)
 
-Experimental text support for Mistral 5 Nano 95B-A7B. Build from this checkout. Both presets load the tokenizer from the GGUF and use the same Mistral v15 conversation format, including tool calls on IQ2_XXS. The presets select low reasoning effort, greedy decoding, 512-token prefill chunks and a 4,096-token context.
+Experimental text support for Mistral 5 Nano 95B-A7B. Build from this checkout. The presets load the tokenizer from the GGUF and use the same Mistral v15 conversation format, including tool calls on IQ2_XXS. They select low reasoning effort, greedy decoding and 512-token prefill chunks. The standard context is 4,096 tokens.
 
 | Preset | GGUF | Bytes | SHA-256 |
 | --- | --- | ---: | --- |
@@ -11,9 +11,89 @@ Experimental text support for Mistral 5 Nano 95B-A7B. Build from this checkout. 
 
 Start with DMix. IQ2_XXS saves about 1.63 GiB on disk and reduces the size of the routed experts when other applications need RAM. Put one GGUF in `models/` or supply its path with `--model`.
 
+### Radeon AI PRO R9700 (HIP)
+
+Use ROCm with hipBLAS and select the dedicated GPU before running the tests or the server. On a multi-GPU host, set `ROCR_VISIBLE_DEVICES` to the R9700 UUID from `rocminfo`. Set `GGUF` to the DMix-Q2_K file above.
+
+```sh
+cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_HIP=ON \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1201 -DCMAKE_PREFIX_PATH=/opt/rocm -DTINTERO_BUILD_TESTS=ON
+cmake --build build-hip --target tintero nemochonk_cache_test nemochonk_overlap_test nemochonk_sparse_w2_test \
+  nemochonk_mxfp4_test nemochonk_doorbell_test nemochonk_hip_test
+ctest --test-dir build-hip -R nemochonk --output-on-failure
+python3 -m serve.server --engine tintero --config docs/nemochonk/dmix-hip.json --model "$GGUF"
+```
+
+The HIP build uses the same Wave32 reductions and packed signed dot products through Tintero's HIP compatibility headers. For the benchmark below add `--exe build-hip/tintero` to the Tintero command.
+
+#### R9700 validation
+
+[Kernel profile, control timings and optimization priorities](R9700_PROFILE.md)
+
+An optional [MTP worker on Intel Arc Pro B50](B50_MTP.md) can propose one, two or three tokens for the R9700 to verify in a single pass. It requires separate head weights and a Linux SYCL build. The standard presets keep drafting off. Enabling MTP automatically overlaps [prefill transfers and KV updates](B50_MTP.md#asynchronous-prefill) with later HIP chunks. During decode, [`NEMO_MTP_POLICY=auto`](B50_MTP.md#acceptance-based-drafting) pauses and retries drafting based on acceptance. Independently, `NEMO_MTP_OVERLAP=auto` reduces lookahead work and `NEMO_MTP_OVERLAP=1` overlaps every eligible window. See the [two-row verification measurements](B50_MTP.md#two-row-verification-on-gfx1201).
+
+For long prompts on a dedicated R9700, use [dmix-hip-325k.json](dmix-hip-325k.json) in the server command above. It sets **332,800 total positions** including the chat template, prompt, reasoning and answer. For example, reserve 4,096 positions for generation by keeping the formatted input within 328,704 tokens. The standard preset remains at 4,096.
+
+The [long-context test](R9700_PROFILE.md#long-context-memory-and-verification) used nearly all device memory. Check for `experts/layer=512` and `mode=resident` at startup. Other GPU users, driver versions and different weights can reduce the usable context. Lower `--max-context` if experts spill into on-demand mode.
+
+On gfx1201 the [batched expert router](R9700_PROFILE.md#batched-expert-routing) computes scores for multiple tokens and experts together starting at eight tokens per chunk. It preserves the FP32 accumulation order and uses the existing workspace.
+
+Single-token [Q6_K output projections](R9700_PROFILE.md#q6_k-residual-writes-and-expert-normalization) on gfx1201 update the three residual streams directly. For routed layers, the kernel that combines the ten experts keeps three sums per thread in registers through RMS normalization and quantizes the result for the latent expansion.
+
+For single-token decode on gfx1201, the [combined Q6_K and Q8_0 projection](R9700_PROFILE.md#combined-q6_k-and-q8_0-decode) quantizes the attention input during the normalized stream read. Sparse attention adds the index query to the same launch using its own layer-normalized input and scales. This path uses the existing workspace and runs automatically for compatible weights.
+
+With a Q6_K vocabulary matrix on gfx1201, [greedy decode](R9700_PROFILE.md#q6_k-vocabulary-projection-and-greedy-selection) selects the next token on the GPU at zero temperature with no active penalties or logit bias. Each step transfers an eight-byte result to the host. The first token still uses the saved prompt logits, so a later request can reuse the prefix with different sampling settings.
+
+During [single-token decode](R9700_PROFILE.md#expert-routing-during-decode), resident gfx1201 layers with Q6_K shared FFN and latent compression weights run the FP32 router alongside the shared FFN. They select ten experts and resolve their addresses on the GPU. On-demand layers start routing before attention so that they can overlap expert transfers with computation.
+
+For a single token on gfx1201, [IQ2 and IQ3 expert projections](R9700_PROFILE.md#iq2-and-iq3-expert-projections-in-decode) compute two up rows or four down rows per wave. They use the existing expert pointers and quantized activations in both resident and on-demand modes.
+
+With all experts resident on gfx1201, [grouped MoE prefill](R9700_PROFILE.md#grouped-moe-prefill) starts automatically at 32 tokens per chunk. Chunks of 2 to 31 tokens and multi-token chunks with on-demand expert caches use the original expert projections.
+
+When both expert matrices use IQ2_XXS, IQ2_XS or IQ3_XXS, the [adaptive scheduler](R9700_PROFILE.md#adaptive-iq2-and-iq3-expert-tiles) handles groups of up to four routes with direct dot products and groups of five to sixteen with INT8 WMMA. Each expert can use both paths in the same chunk.
+
+Dense [Q6_K prefill with WMMA](R9700_PROFILE.md#q6_k-prefill-with-wmma) activates automatically on gfx1201 for eligible chunks of at least eight tokens. It uses the existing quantization workspace and preserves the accumulation order of the four-element dots. At 384 tokens or more, [weight packing](R9700_PROFILE.md#packing-q6_k-weights-for-long-prefill) shares unpacked weights across token tiles when the matrix fits in the existing expert workspace. The packed kernel [groups token tiles](R9700_PROFILE.md#q6_k-reuse-across-wmma-blocks) to reduce the activation working set.
+
+With all experts resident on gfx1201, the engine automatically reuses [HIP graphs](R9700_PROFILE.md#hip-graphs-through-250-ki-positions) for single-token steps with 32 through 256,000 visible positions. The first step in each range includes graph creation. For a 250 Ki session use `--max-context 256000`. Larger sessions switch to direct launches above that position. Set `NEMO_HIP_GRAPHS=0` before starting the process to run the same fused kernels with direct launches throughout.
+
+Single-token [Q6_K decode](R9700_PROFILE.md#grouping-projections-for-q6_k-decode) on gfx1201 groups the auxiliary Q8_0 projections with Q/K/V and pairs the shared FFN input projection with latent compression. The recurrent and expert outputs feed Q6_K directly from fused normalization and quantization. These paths work with direct launches and HIP graphs.
+
+For single-token [sparse attention](R9700_PROFILE.md#sparse-index-scoring-and-selection-in-decode) on gfx1201, eight lanes share each index key above 16,384 visible positions. From 32,769 through 256,000 positions the engine also distributes exact top-2,048 selection across GPU blocks, reusing existing VRAM.
+
+Tested on 2026-12-19 with ROCm 10.0, HIP 7.15, a 32 GB R9700, Ryzen 9 9900X, 32 GB DDR5 and local NVMe. The DMix-Q2_K SHA-256 matched the table above. At 4,096 context and 512-token chunks the engine allocated 25,008 MiB of expert cache for 512 experts per routed layer. The engine preloads all 14,336 expert pairs before reporting READY when they fit.
+
+```sh
+NEMO_GGUF="$GGUF" python3 -m unittest serve.test_nemochonk
+python3 tools/nemochonk/bench.py tintero "$GGUF" --exe build-hip/tintero --chunk 512 --rounds 2 > hip.jsonl
+python3 tools/nemochonk/summarize.py hip.jsonl
+```
+
+Run the benchmark with the server stopped. Each round aggregates 988 prompt and 347 decoded tokens over four cases, excluding warm-up and the first generated token per answer from decode. Both rounds used the same process.
+
+| Round | Prompt (tok/s) | Decode (tok/s) | Wall (s) |
+| --- | ---: | ---: | ---: |
+| First pass after short warm-up | 277.28 | 63.72 | 9.01 |
+| Repeated prompts | 277.91 | 64.45 | 8.94 |
+
+All nine generated sequences matched the earlier on-demand run at `f3f441b8` token for token. Expert uploads during inference were zero. A separate 16 GiB cache test selected 335 experts per layer and matched all four reference prefixes tested (48-token cap).
+
+For a cold comparison on the same host we requested Linux page-cache eviction for this GGUF alone before each launch. Each column below is one run. The first request is the 12-token warm-up. The four requests include that warm-up, arithmetic, JSON and code. Times include process startup only where stated.
+
+| Elapsed seconds | On demand (f3f441b8) | Resident |
+| --- | ---: | ---: |
+| Launch to READY | 6.26 | 15.91 |
+| First request after READY | 6.57 | 0.27 |
+| Launch through first request | 12.83 | 16.18 |
+| Launch through four requests | 28.43 | 21.70 |
+
+Arithmetic, JSON and record retrieval returned the expected answers. The benchmark capped the code case at 192 tokens. The separate HTTP smoke test finished it in 197 tokens and passed all eight checks, including tool calls and streaming. Both CTests and all five Python tests passed. These checks cover DMix-Q2_K on HIP and do not measure quality loss against full precision.
+
+### NVIDIA (CUDA)
+
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_CUDA=ON -DTINTERO_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=native
-cmake --build build --target tintero nemochonk_cache_test nemochonk_cuda_test
+cmake --build build --target tintero nemochonk_cache_test nemochonk_overlap_test nemochonk_sparse_w2_test \
+  nemochonk_mxfp4_test nemochonk_doorbell_test nemochonk_cuda_test
 ctest --test-dir build -R nemochonk --output-on-failure
 python3 serve/server.py --engine tintero --config docs/nemochonk/dmix.json --model "$GGUF"
 ```
@@ -22,13 +102,15 @@ With the server running, use `python3 tools/nemochonk/smoke.py` to check chat, t
 
 ## Memory and features
 
-- A single GPU stores dense projections, recurrent state, a prompt checkpoint, KV and index keys, and an LRU cache of paired expert projections per routed layer. A shared buffer holds experts that overflow the cache. If a batch needs more distinct experts than fit in both, the engine processes the routed projections in smaller groups of whole tokens. Each token still uses all ten of its selected experts. Expert selection can overlap attention and the shared FFN.
+- On HIP, a single GPU stores dense projections, recurrent state, a prompt checkpoint, KV and index keys. When all 512 experts per routed layer fit within the available VRAM and configured limits, startup reports `mode=resident`. The GPU resolves expert addresses directly, skipping CPU routing transfers and LRU updates. HIP stages weights through a reusable 64 MiB pinned buffer, reading full blocks in four parallel 16 MiB stripes.
+- With less space, `mode=on-demand` retains an LRU cache of paired expert projections per layer and a shared overflow area. A smaller `--cache-gb` can select this path for shorter startup at the cost of transfers during inference.
+- On CUDA, a single GPU stores dense projections, recurrent state, a prompt checkpoint, KV and index keys, and an LRU cache of paired expert projections per routed layer. A shared buffer holds experts that overflow the cache. If a batch needs more distinct experts than fit in both, the engine processes the routed projections in smaller groups of whole tokens. Each token still uses all ten of its selected experts. Expert selection can overlap attention and the shared FFN.
 - On CUDA, set `TINTERO_NANO_HOST_OUTPUT=1` to put the output projection in pinned host RAM. This saves 630 MiB of VRAM with the DMix Q2_K file. The GPU reads the projection over PCIe for each prediction, which can slow generation. The default keeps it in VRAM. To offload more, set `TINTERO_NANO_HOST_MIB` to a minimum number of MiB. This overrides `TINTERO_NANO_HOST_OUTPUT` and rounds up to whole matrices, starting with the output projection. Pinned memory is additional to the expert budget in `--ram-gb`.
-- The model file is mapped read-only. Experts enter VRAM on demand. The OS caches file pages in RAM and reads evicted pages from storage. Use a local SSD. On Linux the disk figure in `DONE` is the change in the process's physical read counter during the request, including embeddings. Other platforms currently report zero.
+- The model file is mapped read-only. Input embeddings still come from the mapping in both modes. The OS caches file pages in RAM and reads evicted pages from storage. Use a local SSD. On Linux the disk figure in `DONE` is the change in the process's physical read counter during the request, including embeddings. Other platforms currently report zero.
 - Set `--vram-gb`, `--cache-gb` or `--ram-gb` in the preset's `args`. These respectively cap engine allocations on the GPU, persistent GPU expert slots, and the model's target working set of mapped expert pairs. The RAM setting excludes the file header, embeddings, staging buffers, page boundaries and unrelated OS cache. Without a RAM limit the OS manages eviction. Reserve memory for the driver, desktop and other applications.
 - `--chunk` sets the prefill batch (up to 512). Increasing it uses more workspace. Context length also consumes memory. The GGUF's training context is not a guarantee of available memory or tested accuracy.
-- One active conversation, streaming, STOP, [prompt reuse](#prompt-cache) across turns and conversations, seeded sampling, penalties, logit bias, thinking budgets and tool calls. The model accepts low, high or max effort. A client asking to disable reasoning selects low effort. The server separates any generated reasoning. No vision, multi-GPU, simultaneous slots, adapters or draft model support.
-- Suffix speculation is off by default. Set `TINTERO_NEMOCHONK_SPEC=1` to draft tokens that repeat text already in the conversation. It can change answers, including greedy ones, because a verification window and a single-token step can compute the same expert on different hardware (GPU or CPU). On an L4 with the default settings, 11 of 15 greedy answers differed from the run without speculation, while decoding rose from 30.5 to 36.9 tokens/s. With all experts computed on the GPU, all 32 test requests gave the same tokens with speculation on and off. Leave it off when answers must repeat. [Speculation settings](../SETTINGS.md#speculation-pacing-and-nemochonk-suffix-drafts).
+- One active conversation, streaming, STOP, [prompt reuse](#prompt-cache) across turns and conversations (CUDA; exact prompt-prefix reuse on HIP), seeded sampling, penalties, logit bias, thinking budgets and tool calls. The model accepts low, high or max effort. A client asking to disable reasoning selects low effort. The server separates any generated reasoning. No vision, target sharding, simultaneous slots or adapters.
+- On CUDA, suffix speculation is off by default. Set `TINTERO_NEMOCHONK_SPEC=1` to draft tokens that repeat text already in the conversation. It can change answers, including greedy ones, because a verification window and a single-token step can compute the same expert on different hardware (GPU or CPU). On an L4 with the default settings, 11 of 15 greedy answers differed from the run without speculation, while decoding rose from 30.5 to 36.9 tokens/s. With all experts computed on the GPU, all 32 test requests gave the same tokens with speculation on and off. Leave it off when answers must repeat. [Speculation settings](../SETTINGS.md#speculation-pacing-and-nemochonk-suffix-drafts).
 
 ## Prompt cache
 
@@ -66,7 +148,7 @@ Saving a mark takes about 10 ms. All 40 greedy answers per run matched the previ
 
 ## Reproducing comparisons
 
-Run the two commands sequentially on an otherwise idle machine with identical free GPU memory and RAM. Use llama.cpp b13468. Both evaluate the same token IDs, use one sequence, greedy decoding and a fresh prompt for each case. The first request warms the engine. JSONL includes time in milliseconds to evaluate the prompt, generation time, wall time and complete token sequences. A different continuation can change both token count and expert traffic.
+Run the two commands sequentially on an otherwise idle machine with identical free GPU memory and RAM. Use llama.cpp b13468. Both evaluate the same token IDs, use one sequence, greedy decoding and a fresh prompt for each case. The first request warms the engine. The `ready_s` field is process launch to readiness in seconds, repeated on each row. JSONL includes time in milliseconds to evaluate the prompt, generation time, wall time and complete token sequences. A different continuation can change both token count and expert traffic.
 
 ```sh
 NEMO_GGUF="$GGUF" python3 -m unittest serve.test_nemochonk

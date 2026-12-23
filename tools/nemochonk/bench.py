@@ -48,16 +48,20 @@ def read_line(proc):
     return line.split()
 
 
-def native(proc, ids, limit):
-    proc.stdin.write(f"GEN {limit} temperature=0 " + ",".join(map(str, ids)) + "\n")
+def native(proc, ids, limit, *, expected_reuse=0, progress=None, force_logits=False):
+    # A neutral bias exercises full-logit sampling with the same greedy result.
+    bias = "logit_bias=0:0 " if force_logits else ""
+    proc.stdin.write(f"GEN {limit} temperature=0 {bias}" + ",".join(map(str, ids)) + "\n")
     proc.stdin.flush()
     tokens = []
     while True:
         row = read_line(proc)
-        if row[0] == "T":
+        if row[0] == "PP" and progress is not None:
+            progress.append((int(row[1]), float(row[3])))
+        elif row[0] == "T":
             tokens.append(int(row[1]))
         elif row[0] == "DONE":
-            if int(row[8]) or int(row[2]) != len(ids) or int(row[1]) != len(tokens):
+            if int(row[8]) != expected_reuse or int(row[2]) != len(ids) or int(row[1]) != len(tokens):
                 raise ValueError(f"unexpected reuse or token count {row}")
             return tokens, float(row[3]), float(row[4]), {"done": row}
 
@@ -100,6 +104,7 @@ def main():
         cmd = [args.exe or "build/tintero", "--model", args.model, "--serve", "--max-context", "4096"]
         if args.chunk:
             cmd += ["--chunk", str(args.chunk)]
+    launched = time.monotonic()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=sys.stderr if is_ref else subprocess.PIPE, text=True)
     try:
         if is_ref:
@@ -115,6 +120,7 @@ def main():
         else:
             while read_line(proc)[0] != "READY":
                 pass
+        ready_s = time.monotonic() - launched
         for iteration in range(args.rounds):
             for label, ids, limit in prompts:
                 if iteration and label == "warm":
@@ -127,7 +133,7 @@ def main():
                 if before is not None and after is not None:
                     extra["read_bytes"] = after - before
                 print(json.dumps(dict(engine=args.engine, model=args.model.name, case=label, iteration=iteration,
-                                      ids=ids, output=tokens, pp_ms=pp, tg_ms=tg, wall_s=wall,
+                                      ids=ids, output=tokens, pp_ms=pp, tg_ms=tg, wall_s=wall, ready_s=ready_s,
                                       text=tok.decode(tokens), **extra), ensure_ascii=False), flush=True)
     finally:
         proc.terminate()

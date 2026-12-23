@@ -58,12 +58,18 @@ struct Layout {
         Weight w = get(key, cols, rows);
         if (w.type != 8 && w.type != 14 && w.type != 30)
             invalid(prefix + key + " (expected Q8_0, Q6_K or BF16)");
+#ifdef STRATA_USE_HIP
+        if (w.type == 30) invalid(prefix + key + " (BF16 on HIP)");
+#endif
         return w;
     }
     Residual residual(const std::string& part) {
         auto base = "hc_" + part;
         auto mix = get(base + "_mix", 3, 3);
         if (mix.type != 1 && mix.type != 30 && mix.type != 0) invalid(prefix + base + "_mix");
+#ifdef STRATA_USE_HIP
+        if (mix.type != 1) invalid(prefix + base + "_mix (expected FP16 on HIP)");
+#endif
         return {fp(base + "_read", 3), mix, fp(base + "_write", 3), fp(part + "_norm", width)};
     }
 };
@@ -102,7 +108,9 @@ Model::Model(const strata::GgufFile& file) {
     output = l.dense("output", width, vocab);
     norm = l.fp("output_norm", width);
     read = l.fp("hc_head_read", 3);
+#ifndef STRATA_USE_HIP
     sparse_w2 = sparse_w2_enabled();
+#endif
     int routed = 0, attention = 0;
     for (int i = 0; i < layers; ++i) {
         auto& b = block[i];
@@ -140,6 +148,9 @@ Model::Model(const strata::GgufFile& file) {
         b.down = l.get(moe ? "ffn_down_shexp" : "ffn_down", moe ? hidden : ff, width);
         for (int type : {b.up.type, b.down.type})
             if (type != 8 && type != 14 && type != 39) invalid(l.prefix + "ffn type");
+#ifdef STRATA_USE_HIP
+        if (b.up.type == 39 || b.down.type == 39) invalid(l.prefix + "MXFP4 FFN on HIP");
+#endif
         if (!moe) continue;
         ++routed;
         b.read = l.fp("hc_moe_read", 3);
@@ -154,6 +165,9 @@ Model::Model(const strata::GgufFile& file) {
         for (int type : {b.up_exps.type, b.down_exps.type})
             if (type != 16 && type != 17 && type != 18 && type != 10 && type != 39)
                 invalid(l.prefix + "expert type");
+#ifdef STRATA_USE_HIP
+        if (b.up_exps.type == 39 || b.down_exps.type == 39) invalid(l.prefix + "MXFP4 experts on HIP");
+#endif
         if (sparse_w2 && sparse_w2_supports(b.down_exps.type))
             b.down_col_stride = sparse_w2_bytes(b.down_exps.type, b.down_exps.rows, b.down_exps.cols);
         expert_set_bytes += b.pair_size();

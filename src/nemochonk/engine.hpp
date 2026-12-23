@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -11,6 +13,7 @@ namespace nemo {
 struct Limits {
     size_t vram = SIZE_MAX, cache = SIZE_MAX, ram = SIZE_MAX;
     int batch = 128;
+    int mtp_steps = 0;
 };
 
 struct Traffic {
@@ -28,11 +31,28 @@ public:
     int batch_size() const;
     size_t cache_bytes() const;
     Traffic traffic() const;
+#ifdef STRATA_USE_HIP
+    std::vector<float> forward(std::span<const int> tokens, bool logits = true,
+                               std::span<float> states = {});
+    // The sink borrows one chunk of IDs and their preceding target states
+    // until it returns. previous carries the last state across prefix reuse.
+    using PrefillSink = std::function<void(std::span<const int>, std::span<const float>)>;
+    std::vector<float> prefill_mtp(std::span<const int> tokens, std::span<float> previous,
+                                   const std::atomic_bool& stop, const PrefillSink& sink);
+    // Consume one token and return the first maximum of the unmodified logits.
+    int decode_greedy(int token, std::span<float> state = {});
+    // Window starts with the last emitted token. Keep the agreed prefix
+    // and discard the speculative suffix on the first mismatch.
+    std::vector<float> verify(std::span<const int> window, std::span<float> states);
+    void verify_greedy(std::span<const int> window, std::span<float> states, std::span<int> winners);
+    void reject_draft(int accepted);
+#else
     std::vector<float> forward(std::span<const int> tokens, bool logits = true);
     bool verify_supported() const;
     int verify_max_tokens() const;
     std::vector<float> verify(std::span<const int> tokens);
     void rollback_verify(int keep);
+#endif
     void save_prefix();
     void restore_prefix();
 
