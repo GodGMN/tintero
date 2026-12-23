@@ -1,5 +1,7 @@
 #pragma once
 
+#include "quant.cuh"
+
 #ifdef STRATA_USE_HIP
 namespace glimmer {
 
@@ -228,129 +230,6 @@ __global__ void attention_tiles(const float* q, const half* cache, float* partia
 #endif
 }
 
-// Portable HIP Split-KV + 16:1 GQA-sharing attention for RDNA 2 (and any non-gfx1201 HIP GPU).
-// Grid: dim3(2, n, splits), Block: dim3(32, 4) (4 warps x 4 query heads = 16 query heads per KV head).
-// Stages 16 KV positions in LDS so all 16 query heads share 1 single K/V read from VRAM.
-// Supports Linear FP16 KV (Local=true or Q8=false) and Linear recent_ring + Q8Tile cold history (Local=false, Q8=true).
-template <bool Local, bool Q8 = false>
-__launch_bounds__(128)
-__global__ void attention_rdna2_tiles(const float* __restrict__ q, const half* __restrict__ cache,
-                                      float* __restrict__ partial, int pos, int capacity,
-                                      const Paths* paths, const int* position) {
-    if (position) pos = *position;
-    constexpr int kv = 2 * head;
-    const int lane = threadIdx.x;
-    const int warp = threadIdx.y;
-    const int kv_head = blockIdx.x;
-    const int token = blockIdx.y;
-    const int end = pos + (paths ? paths->depth[token] : token) + 1;
-    const int begin = Local ? max(0, end - window) : 0;
-    const int ring = Local ? begin - begin % capacity : 0;
-    const int h0 = kv_head * 16 + warp * 4;
-    const float inv_sqrt_d = rsqrtf(float(head));
-
-    float qv[4][4];
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const float* qp = q + (token * 32 + h0 + r) * head + 4 * lane;
-        const float4 q4 = *reinterpret_cast<const float4*>(qp);
-        qv[r][0] = q4.x * inv_sqrt_d;
-        qv[r][1] = q4.y * inv_sqrt_d;
-        qv[r][2] = q4.z * inv_sqrt_d;
-        qv[r][3] = q4.w * inv_sqrt_d;
-    }
-
-    float maximum[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
-    float total[4] = {0.f, 0.f, 0.f, 0.f};
-    float acc[4][4] = {};
-
-    __shared__ half s_k[16][128];
-    __shared__ half s_v[16][128];
-
-    const int cold_end = Q8 ? cold_rows(pos) : 0;
-    const auto* q8_tiles = Q8 ? reinterpret_cast<const Q8Tile*>(cache + size_t(2) * recent_ring * kv) : nullptr;
-
-    for (int p = begin + blockIdx.z * 16; p < end; p += gridDim.z * 16) {
-        const int m_count = min(16, end - p);
-        const bool is_cold = Q8 && (p < cold_end);
-
-        // 4 warps cooperatively load up to 16 KV positions (4 positions per warp, 4 channels per lane).
-#pragma unroll
-        for (int wi = 0; wi < 4; ++wi) {
-            const int t_off = warp * 4 + wi;
-            if (t_off < m_count) {
-                if (is_cold) {
-                    const Q8Tile& tile = q8_tiles[p / 16];
-                    const int idx = t_off * 256 + kv_head * head + 4 * lane;
-                    const int sc_idx = t_off * 16 + (lane >> 1);
-                    const float ks = __half2float(tile.k.scales[sc_idx]);
-                    const float vs = __half2float(tile.v.scales[sc_idx]);
-                    const uint32_t kb = *reinterpret_cast<const uint32_t*>(tile.k.bytes + idx);
-                    const uint32_t vb = *reinterpret_cast<const uint32_t*>(tile.v.bytes + idx);
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const float kf = (float((kb >> (8 * j)) & 0xFFu) - 128.f) * ks;
-                        const float vf = (float((vb >> (8 * j)) & 0xFFu) - 128.f) * vs;
-                        s_k[t_off][4 * lane + j] = __float2half(kf);
-                        s_v[t_off][4 * lane + j] = __float2half(vf);
-                    }
-                } else {
-                    const int jpos = p + t_off;
-                    int slot = (paths && jpos >= pos ? pos + paths->slot[token][jpos - pos] : jpos);
-                    if constexpr (Local) {
-                        slot -= ring;
-                        if (slot >= capacity) slot -= capacity;
-                    } else if constexpr (Q8) {
-                        slot %= recent_ring;
-                    }
-                    const half* kp = cache + size_t(slot) * kv + kv_head * head + 4 * lane;
-                    const half* vp = kp + size_t(capacity) * kv;
-                    *reinterpret_cast<uint2*>(&s_k[t_off][4 * lane]) = *reinterpret_cast<const uint2*>(kp);
-                    *reinterpret_cast<uint2*>(&s_v[t_off][4 * lane]) = *reinterpret_cast<const uint2*>(vp);
-                }
-            }
-        }
-        __syncthreads();
-
-        for (int m = 0; m < m_count; ++m) {
-            const half* kp = &s_k[m][4 * lane];
-            const half* vp = &s_v[m][4 * lane];
-            const float k0 = __half2float(kp[0]), k1 = __half2float(kp[1]);
-            const float k2 = __half2float(kp[2]), k3 = __half2float(kp[3]);
-            const float v0 = __half2float(vp[0]), v1 = __half2float(vp[1]);
-            const float v2 = __half2float(vp[2]), v3 = __half2float(vp[3]);
-#pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                float score = qv[r][0] * k0 + qv[r][1] * k1 + qv[r][2] * k2 + qv[r][3] * k3;
-#pragma unroll
-                for (int d = 16; d > 0; d >>= 1) score += __shfl_xor(score, d, 32);
-                const float next = fmaxf(maximum[r], score);
-                const float decay = __expf(maximum[r] - next);
-                const float weight = __expf(score - next);
-                total[r] = total[r] * decay + weight;
-                acc[r][0] = acc[r][0] * decay + weight * v0;
-                acc[r][1] = acc[r][1] * decay + weight * v1;
-                acc[r][2] = acc[r][2] * decay + weight * v2;
-                acc[r][3] = acc[r][3] * decay + weight * v3;
-                maximum[r] = next;
-            }
-        }
-        __syncthreads();
-    }
-
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const int h = h0 + r;
-        float* row = partial + (token * 32 + h) * gridDim.z * partial_stride;
-        float* out = row + blockIdx.z * head;
-        *reinterpret_cast<float4*>(out + 4 * lane) = make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
-        if (lane == 0) {
-            row[gridDim.z * head + blockIdx.z * 2 + 0] = maximum[r];
-            row[gridDim.z * head + blockIdx.z * 2 + 1] = total[r];
-        }
-    }
-}
-
 __device__ __forceinline__ float fdot2_h2(half2 a, half2 b, float c) {
 #if defined(__HIP_DEVICE_COMPILE__)
     using h2v = _Float16 __attribute__((ext_vector_type(2)));
@@ -361,41 +240,37 @@ __device__ __forceinline__ float fdot2_h2(half2 a, half2 b, float c) {
 #endif
 }
 
-// Exchange values within groups of eight lanes without touching LDS.
-template <int Mask> __device__ __forceinline__ float max_xor8(float x) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    constexpr auto selector = [] {
-        int sel = 0;
-        for (int i = 0; i < 8; ++i) sel |= (i ^ Mask) << (3 * i);
-        return sel;
-    }();
-    return fmaxf(x, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp8(__builtin_bit_cast(uint32_t, x), selector)));
-#else
-    return x;
-#endif
-}
-
-// Register-tiled FlashAttention-2 for RDNA 2 prefill (n >= 16, no tree).
-// Grid: dim3(2, (n + 3) / 4, splits), Block: dim3(32, 4).
-// Each block crosses 64 query rows (4 tokens x 16 heads of one KV head) with
-// 32 KV positions at a time. Scores use 4 x 4 register tiles, outputs use
+// Register-tiled FlashAttention-2 for RDNA 2 prefill, decode and tree verification.
+// Grid: dim3(32 / Heads, ceil(n / (64 / Heads)), splits), Block: dim3(32, 4).
+// Each block crosses 64 query rows with 32 KV positions at a time: 4 tokens x 16
+// heads of one target KV head, or 16 tokens x 4 heads of one draft KV head.
+// Tree branches occupy consecutive slots after `pos`. A token only sees its ancestors.
+// Scores use 4 x 4 register tiles, outputs use
 // 16 x 4 register tiles, and both only read operands staged in LDS, so the
 // inner products need no cross-lane reduction. The softmax needs one running
 // maximum per row and tile.
 constexpr int prefill_tile = 32;
-template <bool Local, bool Q8 = false>
+template <bool Local, bool Q8 = false, int Heads = 16>
 __launch_bounds__(128)
 __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half* __restrict__ cache,
-                                        float* __restrict__ partial, int pos, int capacity, int n) {
-    constexpr int kv = 2 * head, tile = prefill_tile;
+                                        float* __restrict__ partial, int pos, int capacity, int n,
+                                        const Paths* paths = nullptr, const int* position = nullptr) {
+    if (position) pos = *position;
+    constexpr bool causal = Heads == 16; // the draft attends to its whole block
+    constexpr int tokens = 64 / Heads, kv = 32 / Heads * head, tile = prefill_tile;
     static_assert(head == 128 && recent_ring % tile == 0 && prefill % tile == 0);
     const int lane = threadIdx.x, warp = threadIdx.y;
     const int kv_head = blockIdx.x;
-    const int tok0 = blockIdx.y * 4;
-    const int tok_count = min(4, n - tok0);
-    const int end = pos + tok0 + tok_count;
-    const int begin = Local ? max(0, pos + tok0 + 1 - window) : 0;
+    const int tok0 = blockIdx.y * tokens;
+    const int tok_count = min(tokens, n - tok0);
+    const int end = causal ? pos + tok0 + tok_count : pos + n;
+    const int begin = Local ? max(0, pos + (paths ? 0 : tok0) + 1 - window) : 0;
     const int ring = Local ? begin - begin % capacity : 0;
+    // Tiles and splits cover absolute positions. A token then adds up its history
+    // in the same order whether it is decoded alone or verified in a batch.
+    const int step = gridDim.z * tile, aligned = begin / tile * tile;
+    int p = aligned / step * step + blockIdx.z * tile;
+    if (p < aligned) p += step;
     const int cold_end = Q8 ? cold_rows(pos) : 0;
     const auto* q8_tiles = reinterpret_cast<const Q8Tile*>(cache + size_t(2) * recent_ring * kv);
 
@@ -412,15 +287,15 @@ __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half*
     const int vec = lane % 16;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const int h = i * 2 + lane / 16;
+        const int row = warp * 16 + i * 2 + lane / 16;
         half2 out[4] = {};
-        if (warp < tok_count) {
-            const float* src = q + size_t((tok0 + warp) * 32 + kv_head * 16 + h) * head + vec * 8;
+        if (row / Heads < tok_count) {
+            const float* src = q + size_t((tok0 + row / Heads) * 32 + kv_head * Heads + row % Heads) * head + vec * 8;
             const float scale = rsqrtf(float(head));
 #pragma unroll
             for (int j = 0; j < 4; ++j) out[j] = __floats2half2_rn(src[2 * j] * scale, src[2 * j + 1] * scale);
         }
-        s_q[warp * 16 + h][vec] = __builtin_bit_cast(uint4, out);
+        s_q[row][vec] = __builtin_bit_cast(uint4, out);
     }
 
     // Each lane loads eight channels at four positions: two V pairs.
@@ -450,7 +325,7 @@ __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half*
             for (int i = 0; i < 4; ++i) {
                 const int r = row_of(i);
                 rows.data[i] = make_uint4(0, 0, 0, 0);
-                if (p + r >= end) continue;
+                if (p + r >= end || p + r < begin) continue;
                 int slot = first + r;
                 if (Local && slot >= capacity) slot -= capacity;
                 const half* src = cache + size_t(slot + (value ? capacity : 0)) * kv + kv_head * head + vec * 8;
@@ -478,7 +353,7 @@ __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half*
         return x;
     };
 
-    // Scores: four tokens of one query head by four KV positions per lane.
+    // Scores: four query rows by four KV positions per lane.
     const int group = warp * 4 + lane / 8, col = lane % 8;
     float maximum[4], total[4];
 #pragma unroll
@@ -487,11 +362,9 @@ __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half*
         maximum[i] = -1e20f;
         total[i] = 0;
     }
-    // Outputs: 16 query heads of one token by four channels per lane.
+    // Outputs: 16 query rows by four channels per lane.
     float acc[16][4] = {};
 
-    int p = begin + blockIdx.z * tile;
-    const int step = gridDim.z * tile;
     Rows keys;
     if (p < end) keys = load(p, false);
     for (; p < end; p += step) {
@@ -499,7 +372,7 @@ __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half*
         const Rows values = load(p, true);
 #pragma unroll
         for (int i = 0; i < 4; ++i) s_kv[row_of(i) * 17 + vec] = expand(keys, i);
-        __syncthreads();
+        sync_shared();
 
         float score[4][4] = {};
 #pragma unroll 2
@@ -523,21 +396,31 @@ __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half*
             accumulate([](const uint4& x) { return x.w; });
         }
 
-        if (p + tile > pos + tok0 + 1 || (Local && p < end - window)) {
+        if (p + tile > pos + (paths ? 0 : tok0 + 1) || (Local && p < max(end - window, begin))) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const int stop = pos + tok0 + i + 1;
+                // Rows past the last token only need a valid tree index.
+                const int t = tok0 + min((i * 16 + group) / Heads, tok_count - 1);
+                const int next = pos + (paths ? paths->depth[t] : t) + 1;
+                const int stop = causal ? pos + t + 1 : end;
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const int k = p + j * 8 + col;
-                    if (k >= stop || (Local && k < stop - window)) score[i][j] = -1e30f;
+                    bool visible = k < stop && !(Local && k < next - window);
+                    if (paths && visible && k >= pos) {
+                        const int d = paths->depth[k - pos];
+                        visible = d <= paths->depth[t] && paths->slot[t][d] == k - pos;
+                    }
+                    if (!visible) score[i][j] = -1e30f;
                 }
             }
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             float next = fmaxf(fmaxf(score[i][0], score[i][1]), fmaxf(score[i][2], score[i][3]));
-            next = fmaxf(maximum[i], max_xor8<4>(max_xor8<2>(max_xor8<1>(next))));
+            next = fmaxf(next, lane_xor<1>(next));
+            next = fmaxf(next, lane_xor<2>(next));
+            next = fmaxf(maximum[i], fmaxf(next, lane_xor<4>(next)));
             const float decay = __expf(maximum[i] - next);
             maximum[i] = next;
             total[i] *= decay;
@@ -550,7 +433,7 @@ __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half*
             if (!col) reinterpret_cast<float*>(s_decay)[i * 16 + group] = decay;
         }
         if (p + step < end) keys = load(p + step, false);
-        __syncthreads();
+        sync_shared();
 
 #pragma unroll
         for (int i = 0; i < 4; i += 2) {
@@ -561,7 +444,7 @@ __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half*
             s_kv[dst] = make_uint4(low(lo.x, hi.x), high(lo.x, hi.x), low(lo.y, hi.y), high(lo.y, hi.y));
             s_kv[dst + 1] = make_uint4(low(lo.z, hi.z), high(lo.z, hi.z), low(lo.w, hi.w), high(lo.w, hi.w));
         }
-        __syncthreads();
+        sync_shared();
 
         float decay[16];
         bool changed = false;
@@ -593,24 +476,26 @@ __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half*
 #pragma unroll
                 for (int c = 0; c < 4; ++c) acc[i][c] = fdot2_h2(weight[i], value[c], acc[i][c]);
         }
-        __syncthreads();
+        sync_shared();
     }
 
-    if (warp < tok_count) {
+    auto output_row = [&](int row) {
+        return partial + size_t((tok0 + row / Heads) * 32 + kv_head * Heads + row % Heads) * gridDim.z * partial_stride;
+    };
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            float* row = partial + size_t((tok0 + warp) * 32 + kv_head * 16 + i) * gridDim.z * partial_stride;
-            *reinterpret_cast<float4*>(row + blockIdx.z * head + 4 * lane) =
+    for (int i = 0; i < 16; ++i) {
+        const int row = warp * 16 + i;
+        if (row / Heads < tok_count)
+            *reinterpret_cast<float4*>(output_row(row) + blockIdx.z * head + 4 * lane) =
                 make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
-        }
     }
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         float sum = total[i];
 #pragma unroll
         for (int d = 4; d; d >>= 1) sum += __shfl_xor(sum, d, 32);
-        if (i < tok_count && !col) {
-            float* row = partial + size_t((tok0 + i) * 32 + kv_head * 16 + group) * gridDim.z * partial_stride;
+        if ((i * 16 + group) / Heads < tok_count && !col) {
+            float* row = output_row(i * 16 + group);
             row[gridDim.z * head + blockIdx.z * 2 + 0] = maximum[i];
             row[gridDim.z * head + blockIdx.z * 2 + 1] = sum;
         }
@@ -636,7 +521,7 @@ __global__ void merge_tiles(const float* partial, const float* gate, float* outp
         total += scale * stats[i * 2 + 1];
     }
     const int j = row * head + threadIdx.x;
-    output[j] = sum / total / (1.f + __expf(-gate[j]));
+    output[j] = sum / total / (gate ? 1.f + __expf(-gate[j]) : 1.f);
 }
 } // namespace glimmer
 #endif

@@ -256,13 +256,7 @@ struct Engine {
     // Round up to stable launch shapes for graph replay. For a fixed context
     // allow up to 4096 tiles for short prompts with a partial final chunk.
     int global_splits(int pos, int n) const {
-        if (rdna2_flash) {
-            if (pos < 512) return n >= 16 ? 1 : 4;
-            int splits = (n >= 16) ? 4 : 8;
-            while (splits < max_splits && (splits * n < 512 || splits * 512 < pos)) splits *= 2;
-            while (splits > 1 && splits * n > prefill_chunk * 8) splits /= 2;
-            return splits;
-        }
+        if (rdna2_flash) return n > batch ? prompt_splits(n, false) : decode_splits(pos);
         if (!global_flash || pos < 1024) return 0;
         int splits = 16;
         while (splits < max_splits && (splits * n < 2048 || splits * 512 < pos)) splits *= 2;
@@ -274,6 +268,15 @@ struct Engine {
     static int prompt_splits(int n, bool local) {
         int splits = local ? 2 : 4;
         while (splits < 16 && splits * n < 2 * rdna2_prefill) splits *= 2;
+        return splits;
+    }
+
+    // Enough blocks to occupy the GPU even with a single token, and shorter
+    // blocks as the history grows. The count does not depend on the batch, so
+    // plain decoding and verification round their partial sums alike.
+    static int decode_splits(int pos) {
+        int splits = 32;
+        for (int reach = 8192; reach <= pos && splits < max_splits; reach *= 8) splits *= 2;
         return splits;
     }
 
@@ -291,19 +294,27 @@ struct Engine {
     const bool graphs = enabled("TINTERO_GLIMMER_GRAPHS");
 #endif
 
+    // Matrices stay in their GGUF layout and activations in Q8_1 groups.
+    bool unpacked(const Model& model) const { return model.layout.mixed_quants || rdna2; }
+
+    half2* q8_scales(int n) const { return n > batch ? reinterpret_cast<half2*>(packed_scales.p) : scales.p; }
+
+    // Without `input`, quant.p already holds the quantized activations.
     void project(const Model& model, const float* input, int n, std::initializer_list<Product> products,
                  const float* swiglu_up = nullptr) {
         if (products.size() == 0 || products.size() > 4) throw std::logic_error("invalid projection group");
         const int cols = products.begin()->m.cols;
         const int blocks = n * cols / 32;
-        if (model.layout.mixed_quants || rdna2) {
-            half2* q8_scales = (n > batch) ? reinterpret_cast<half2*>(packed_scales.p) : scales.p;
-            quantize_q8_1_swiglu_kernel<<<(blocks + 3) / 4, dim3(32, 4), 0, stream>>>(
-                input, swiglu_up, quant.p, q8_scales, blocks);
+        if (unpacked(model)) {
+            if (input)
+                quantize_q8_1_swiglu_kernel<<<(blocks + 3) / 4, dim3(32, 4), 0, stream>>>(
+                    input, swiglu_up, quant.p, q8_scales(n), blocks);
+            MatmulJobs jobs;
             for (auto [m, output] : products) {
                 if (m.cols != cols) throw std::logic_error("inconsistent projection input widths");
-                launch_quant_matmul(m.type, model.get<uint8_t>(m), quant.p, q8_scales, output, m.cols, m.rows, n, stream);
+                jobs.part[jobs.count++] = {model.get<uint8_t>(m), output, m.rows, m.type};
             }
+            launch_quant_matmul(jobs, quant.p, q8_scales(n), cols, n, stream);
             return;
         }
         if (tensor_cores) {
@@ -406,37 +417,36 @@ struct Engine {
     }
 
     void attend_group(Model& model, const Layer& l, const Group& group) {
-        write_kv(model, l, group);
         const auto [cache, pos, first, n, tree] = group;
         const bool proposing = &model != &target;
         const int offset = first * queries;
-        norm_rope<<<dim3(queries / head, n), head / 2, 0, stream>>>(q.p + offset, model.get(l.q_norm), pos, l.local,
-                                                                    proposing, nullptr, 0, nullptr, tree, position);
+        if (rdna2) {
+            const int kv_offset = first * l.k.rows, kv_heads = l.k.rows / head;
+            norm_rope_pair<<<dim3(kv_heads + queries / head, n), head / 2, 0, stream>>>(
+                k.p + kv_offset, model.get(l.k_norm), v.p + kv_offset, q.p + offset, model.get(l.q_norm), pos, l.local,
+                proposing, cache + l.cache, l.capacity, kv_heads, tree, position);
+        } else {
+            write_kv(model, l, group);
+            norm_rope<<<dim3(queries / head, n), head / 2, 0, stream>>>(q.p + offset, model.get(l.q_norm), pos, l.local,
+                                                                        proposing, nullptr, 0, nullptr, tree, position);
+        }
 #ifdef STRATA_USE_HIP
-        if (rdna2_flash && !proposing && partial) {
-            const bool prompt = n >= 16 && !tree;
-            const int splits = prompt    ? prompt_splits(n, l.local)
-                               : l.local ? (n >= 16 ? 2 : (n >= 4 ? 8 : 16))
-                                         : global_splits(pos, n);
-            if (prompt) {
-                auto launch = [&]<bool Local, bool Q8>() {
-                    attention_rdna2_prefill<Local, Q8><<<dim3(2, (n + 3) / 4, splits), dim3(32, 4), 0, stream>>>(
-                        q.p + offset, cache + l.cache, partial->p, pos, l.capacity, n);
-                };
-                if (l.local) launch.operator()<true, false>();
-                else if (q8_kv) launch.operator()<false, true>();
-                else launch.operator()<false, false>();
-            } else if (l.local) {
-                attention_rdna2_tiles<true, false><<<dim3(2, n, splits), dim3(32, 4), 0, stream>>>(
-                    q.p + offset, cache + l.cache, partial->p, pos, l.capacity, tree, position);
-            } else if (q8_kv) {
-                attention_rdna2_tiles<false, true><<<dim3(2, n, splits), dim3(32, 4), 0, stream>>>(
-                    q.p + offset, cache + l.cache, partial->p, pos, l.capacity, tree, position);
-            } else {
-                attention_rdna2_tiles<false, false><<<dim3(2, n, splits), dim3(32, 4), 0, stream>>>(
-                    q.p + offset, cache + l.cache, partial->p, pos, l.capacity, tree, position);
-            }
-            merge_tiles<<<32 * n, head, 0, stream>>>(partial->p, gate.p + offset, attention.p + offset, splits);
+        if (rdna2_flash && partial) {
+            const bool prompt = n >= 16 && !tree && !proposing;
+            // Every local history fits in the window, whatever its position.
+            const int splits = prompt ? prompt_splits(n, l.local) : decode_splits(l.local ? 0 : pos);
+            auto launch = [&]<bool Local, bool Q8, int Heads = 16>() {
+                constexpr int tokens = 64 / Heads;
+                attention_rdna2_prefill<Local, Q8, Heads>
+                    <<<dim3(queries / head / Heads, (n + tokens - 1) / tokens, splits), dim3(32, 4), 0, stream>>>(
+                        q.p + offset, cache + l.cache, partial->p, pos, l.capacity, n, tree, position);
+            };
+            if (proposing) launch.template operator()<true, false, 4>();
+            else if (l.local) launch.template operator()<true, false>();
+            else if (q8_kv) launch.template operator()<false, true>();
+            else launch.template operator()<false, false>();
+            merge_tiles<<<32 * n, head, 0, stream>>>(partial->p, proposing ? nullptr : gate.p + offset,
+                                                     attention.p + offset, splits);
             return;
         }
         // The local ring has at most 2048 entries. Its split count stays
@@ -487,6 +497,11 @@ struct Engine {
     }
 
     void bf16(Matrix m, const float* input, float* out, int n) {
+        if (rdna2) {
+            project_bf16_batch<<<dim3(m.rows / 32, (n + 15) / 16), dim3(32, 8), 0, stream>>>(
+                draft->get<__nv_bfloat16>(m), input, out, m.rows, n);
+            return;
+        }
         project_bf16<<<dim3(m.rows / 4, (n + 7) / 8), dim3(32, 2), 0, stream>>>(draft->get<__nv_bfloat16>(m), input,
                                                                                 out, m.rows, n);
     }
@@ -534,6 +549,14 @@ struct Engine {
             launch_embed_quant(target.layout.embedding.type, target.get<uint8_t>(target.layout.embedding), ids.p, x.p, n, stream);
         if (images) overlay(*images, groups.front().pos, n);
         if (!proposing) rms<<<n, 256, 0, stream>>>(x.p, nullptr, x.p, epsilon);
+        // The unpacked target path joins the end of each residual block with the
+        // normalization and quantization that start the next one.
+        const bool joined = !proposing && unpacked(model);
+        auto join = [&](const float* input, const float* post, Matrix next) {
+            residual_norm_quantize_kernel<<<n, dim3(32, 8), 0, stream>>>(input, post, x.p, model.get(next), quant.p,
+                                                                         q8_scales(n), 1e-8f, epsilon);
+        };
+        if (joined) join(nullptr, nullptr, model.layout.blocks.front().attn_norm);
         int tap = 0, i = 0;
         for (const Layer& l : model.layout.blocks) {
             if (!proposing && draft && tap < taps && i == tap_layers[tap]) {
@@ -543,7 +566,9 @@ struct Engine {
                 ++tap;
             }
             ++i;
-            auto pre = [&](Matrix weight, Matrix proj, Matrix base) {
+            const Matrix* next = i < int(model.layout.blocks.size()) ? &model.layout.blocks[i].attn_norm : nullptr;
+            auto pre = [&](Matrix weight, Matrix proj, Matrix base) -> const float* {
+                if (joined) return nullptr;
                 rms<<<n, 256, 0, stream>>>(x.p, model.get(weight), norm.p, epsilon);
                 if (!proposing) return norm.p;
                 bf16(proj, norm.p, dynamic.p, n);
@@ -551,8 +576,10 @@ struct Engine {
                                                                    nullptr);
                 return conv.p;
             };
-            auto post = [&](Matrix weight, Matrix base) {
-                if (proposing)
+            auto post = [&](Matrix weight, Matrix base, const Matrix* next) {
+                if (joined && next)
+                    join(tmp.p, model.get(weight), *next);
+                else if (proposing)
                     convolve<<<dim3(width / 256, n), 256, 0, stream>>>(tmp.p, dynamic.p, model.get(base), 1, x.p, x.p);
                 else rms<<<n, 256, 0, stream>>>(tmp.p, model.get(weight), x.p, 1e-8f, x.p);
             };
@@ -565,26 +592,26 @@ struct Engine {
             // visibility are local to each conversation, even at equal positions.
             for (const auto& group : groups) attend_group(model, l, group);
             linear(model, l.out, attention.p, tmp.p, n);
-            post(l.post_attn, l.attn_base);
+            post(l.post_attn, l.attn_base, &l.ffn_norm);
             input = pre(l.ffn_norm, l.ffn_conv, l.ffn_base);
 #ifdef STRATA_USE_HIP
             if (rdna4 && tensor_cores && !model.layout.mixed_quants && n <= batch) {
                 if (n == 1) small_ffn<1>(model, l, input, n);
                 else if (n <= 8) small_ffn<8>(model, l, input, n);
                 else small_ffn<16>(model, l, input, n);
-                post(l.post_ffn, l.ffn_base);
+                post(l.post_ffn, l.ffn_base, next);
                 continue;
             }
 #endif
             project(model, input, n, {{l.gate, act.p}, {l.up, up.p}});
-            if (rdna4 && tensor_cores) {
+            if ((rdna4 && tensor_cores) || unpacked(model)) {
                 // Consume gate and up directly while packing the down projection.
                 project(model, act.p, n, {{l.down, tmp.p}}, up.p);
             } else {
                 swiglu<<<n * ffn / 256, 256, 0, stream>>>(act.p, up.p);
                 linear(model, l.down, act.p, tmp.p, n);
             }
-            post(l.post_ffn, l.ffn_base);
+            post(l.post_ffn, l.ffn_base, next);
         }
         check(cudaGetLastError());
         if (!outputs) return;

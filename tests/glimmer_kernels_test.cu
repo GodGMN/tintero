@@ -679,12 +679,16 @@ void test_mixed_quants() {
         }
         check(cudaDeviceSynchronize());
 
-        for (int n : {4, 6, 8, 16, 64}) {
+        for (int n : {2, 4, 6, 7, 8, 11, 16, 64}) {
             check(cudaMemset(out_test.p, 0, size_t(n) * rows * sizeof(float)));
             launch_quant_matmul(ty, w.p, yq.p, yds.p, out_test.p, cols, rows, n, nullptr);
             check(cudaDeviceSynchronize());
             for (int i = 0; i < n * rows; ++i) {
                 const float ref = out_ref.p[i], got = out_test.p[i];
+                // Verification must reproduce plain decoding, or greedy tokens could change.
+                if (n <= batch && got != ref)
+                    throw std::runtime_error("batched projection changed the rounding for type " + std::to_string(ty) +
+                                             " n=" + std::to_string(n));
                 if (!std::isfinite(got) || std::fabs(got - ref) > 1e-3f * (1.0f + std::fabs(ref))) {
                     throw std::runtime_error("mixed quant mismatch for type " + std::to_string(ty) +
                                              " n=" + std::to_string(n) + " got=" + std::to_string(got) +
@@ -715,6 +719,93 @@ void test_mixed_quants() {
     }
 }
 
+// Every fused kernel must agree with the separate kernels it replaces.
+void test_joined_norms() {
+    constexpr int n = 5, groups = n * width / 32;
+    Managed<float> x(n * width), skip(n * width), actual(n * width), norm(n * width), post(width), pre(width);
+    Managed<int8_t> q(n * width), ref_q(n * width);
+    Managed<half2> ds(groups), ref_ds(groups);
+    std::mt19937 gen(344);
+    auto value = [&]() { return (int(gen() % 2001) - 1000) * 0.002f; };
+    for (int i = 0; i < width; ++i) {
+        post.p[i] = value();
+        pre.p[i] = value();
+    }
+    for (bool start : {false, true}) {
+        for (int i = 0; i < n * width; ++i) {
+            x.p[i] = value() * (1 + i / width);
+            actual.p[i] = skip.p[i] = value();
+        }
+        if (!start) rms<<<n, 256>>>(x.p, post.p, skip.p, 1e-8f, skip.p);
+        rms<<<n, 256>>>(skip.p, pre.p, norm.p, epsilon);
+        quantize_q8_1_swiglu_kernel<<<(groups + 3) / 4, dim3(32, 4)>>>(norm.p, nullptr, ref_q.p, ref_ds.p, groups);
+        residual_norm_quantize_kernel<<<n, dim3(32, 8)>>>(start ? nullptr : x.p, post.p, actual.p, pre.p, q.p, ds.p,
+                                                          1e-8f, epsilon);
+        check(cudaDeviceSynchronize());
+        for (int i = 0; i < n * width; ++i)
+            if (!(std::fabs(actual.p[i] - skip.p[i]) < 1e-5f) || std::abs(q.p[i] - ref_q.p[i]) > 1)
+                throw std::runtime_error("joined normalization mismatch at " + std::to_string(i));
+        for (int i = 0; i < groups; ++i) {
+            const auto a = __half22float2(ds.p[i]), b = __half22float2(ref_ds.p[i]);
+            int sum = 0;
+            for (int j = 0; j < 32; ++j) sum += q.p[i * 32 + j];
+            if (!(std::fabs(a.x - b.x) <= 2e-3f * b.x) || !(std::fabs(a.y - a.x * sum) <= 2e-3f * (std::fabs(a.y) + a.x)))
+                throw std::runtime_error("joined quantization scale mismatch at " + std::to_string(i));
+        }
+    }
+}
+
+void test_joined_rope() {
+    constexpr int n = 4, pos = 2500, capacity = window + 512;
+    for (int kv : {256, 1024}) {
+        const bool draft = kv == 1024;
+        Managed<float> k(n * kv), v(n * kv), q(n * queries), k2(n * kv), q2(n * queries), kw(head), qw(head);
+        Managed<half> cache(2 * capacity * kv), cache2(2 * capacity * kv);
+        Managed<Paths> paths(1);
+        *paths.p = branching_tree().paths;
+        std::mt19937 gen(344);
+        auto value = [&]() { return (int(gen() % 2001) - 1000) * 0.002f; };
+        for (int i = 0; i < n * kv; ++i) {
+            k2.p[i] = k.p[i] = value();
+            v.p[i] = value();
+        }
+        for (int i = 0; i < n * queries; ++i) q2.p[i] = q.p[i] = value();
+        for (int i = 0; i < head; ++i) {
+            kw.p[i] = value();
+            qw.p[i] = value();
+        }
+        std::fill_n(cache.p, 2 * capacity * kv, half(7.f));
+        std::fill_n(cache2.p, 2 * capacity * kv, half(7.f));
+        const Paths* tree = draft ? nullptr : paths.p;
+        norm_rope<<<dim3(kv / head, n), head / 2>>>(k.p, kw.p, pos, true, draft, cache.p, capacity, v.p, tree);
+        norm_rope<<<dim3(queries / head, n), head / 2>>>(q.p, qw.p, pos, true, draft, nullptr, 0, nullptr, tree);
+        norm_rope_pair<<<dim3((kv + queries) / head, n), head / 2>>>(k2.p, kw.p, v.p, q2.p, qw.p, pos, true, draft,
+                                                                     cache2.p, capacity, kv / head, tree, nullptr);
+        check(cudaDeviceSynchronize());
+        if (memcmp(cache.p, cache2.p, 2 * capacity * kv * sizeof(half)) || memcmp(q.p, q2.p, n * queries * sizeof(float)))
+            throw std::runtime_error("joined RoPE mismatch");
+    }
+}
+
+void test_bf16_batch() {
+    constexpr int rows = 256, max_n = 32;
+    Managed<__nv_bfloat16> w(rows * width);
+    Managed<float> x(max_n * width), expected(max_n * rows), actual(max_n * rows);
+    std::mt19937 gen(344);
+    auto value = [&]() { return (int(gen() % 2001) - 1000) * 0.002f; };
+    for (int i = 0; i < rows * width; ++i) w.p[i] = __float2bfloat16(value());
+    for (int i = 0; i < max_n * width; ++i) x.p[i] = value();
+    for (int n : {1, 5, 16, 32}) {
+        std::fill_n(actual.p, max_n * rows, 123.f);
+        project_bf16<<<dim3(rows / 4, (n + 7) / 8), dim3(32, 2)>>>(w.p, x.p, expected.p, rows, n);
+        project_bf16_batch<<<dim3(rows / 32, (n + 15) / 16), dim3(32, 8)>>>(w.p, x.p, actual.p, rows, n);
+        check(cudaDeviceSynchronize());
+        for (int i = 0; i < max_n * rows; ++i)
+            if (!(std::fabs(actual.p[i] - (i < n * rows ? expected.p[i] : 123.f)) < 2e-3f))
+                throw std::runtime_error("BF16 batch projection mismatch at " + std::to_string(i));
+    }
+}
+
 #ifdef STRATA_USE_HIP
 void test_rdna2_attention() {
     constexpr int kv = 256, n = 4, pos = 1031, capacity = 1200, splits = 16;
@@ -729,13 +820,13 @@ void test_rdna2_attention() {
         gate.p[i] = val();
     }
     attend<<<dim3(queries / head, n), dim3(32, 8)>>>(q.p, cache.p, gate.p, ref.p, pos, capacity, kv, false, false);
-    attention_rdna2_tiles<false, false><<<dim3(2, n, splits), dim3(32, 4)>>>(
-        q.p, cache.p, partial.p, pos, capacity, nullptr, nullptr);
+    attention_rdna2_prefill<false, false><<<dim3(2, 1, splits), dim3(32, 4)>>>(
+        q.p, cache.p, partial.p, pos, capacity, n);
     merge_tiles<<<32 * n, head>>>(partial.p, gate.p, got.p, splits);
     check(cudaDeviceSynchronize());
     for (int i = 0; i < n * queries; ++i) {
         if (!std::isfinite(got.p[i]) || std::fabs(got.p[i] - ref.p[i]) > 1e-4f)
-            throw std::runtime_error("attention_rdna2_tiles FP16 mismatch at " + std::to_string(i));
+            throw std::runtime_error("attention_rdna2_prefill FP16 mismatch at " + std::to_string(i));
     }
 
     // Verify Q8 cold + Linear recent matches Linear FP16 within Q8 quantization tolerance.
@@ -767,13 +858,13 @@ void test_rdna2_attention() {
         }
     }
     attend<<<dim3(queries / head, n), dim3(32, 8)>>>(q.p, lin_cache.p, gate.p, ref.p, q8_pos, q8_ctx, kv, false, false);
-    attention_rdna2_tiles<false, true><<<dim3(2, n, splits), dim3(32, 4)>>>(
-        q.p, q8_cache.p, partial.p, q8_pos, recent_ring, nullptr, nullptr);
+    attention_rdna2_prefill<false, true><<<dim3(2, 1, splits), dim3(32, 4)>>>(
+        q.p, q8_cache.p, partial.p, q8_pos, recent_ring, n);
     merge_tiles<<<32 * n, head>>>(partial.p, gate.p, got.p, splits);
     check(cudaDeviceSynchronize());
     for (int i = 0; i < n * queries; ++i) {
         if (!std::isfinite(got.p[i]) || std::fabs(got.p[i] - ref.p[i]) > 2e-3f)
-            throw std::runtime_error("attention_rdna2_tiles Q8 mismatch at " + std::to_string(i) +
+            throw std::runtime_error("attention_rdna2_prefill Q8 mismatch at " + std::to_string(i) +
                                      " got=" + std::to_string(got.p[i]) + " ref=" + std::to_string(ref.p[i]));
     }
 }
@@ -854,6 +945,61 @@ template <bool Local, bool Q8 = false> void test_rdna2_prefill(int n, int pos, i
               << " splits=" << splits << " max error=" << worst << '\n';
 }
 
+// Trees and drafts, with the position read from device memory like a replayed
+// graph does. The launch argument is wrong on purpose.
+template <bool Local, int Heads = 16> void test_rdna2_verify(int n, int pos, int splits, bool branch) {
+    constexpr bool draft = Heads == 4;
+    constexpr int kv = 32 / Heads * head, tokens = 64 / Heads;
+    const int capacity = Local ? window + rdna2_prefill : pos + n;
+    const size_t plane = size_t(capacity) * kv;
+    Managed<half> cache(2 * plane);
+    Managed<float> q(n * queries), gate(n * queries), expected(n * queries), actual(n * queries);
+    Managed<float> partial(size_t(n) * 32 * splits * partial_stride);
+    Managed<Paths> paths(1);
+    Managed<int> position(1);
+    *position.p = pos;
+    *paths.p = {};
+    std::mt19937 gen(n * 31 + pos + splits);
+    auto value = [&]() { return (int(gen() % 2001) - 1000) * 0.002f; };
+    for (size_t i = 0; i < 2 * plane; ++i) cache.p[i] = half(value());
+    for (int i = 0; i < n * queries; ++i) {
+        q.p[i] = value();
+        gate.p[i] = value();
+    }
+    // Random tree: every node extends one of the nodes before it.
+    for (int t = 1; t < std::min(n, batch); ++t) {
+        const int parent = gen() % t, d = paths.p->depth[t] = paths.p->depth[parent] + 1;
+        std::copy_n(paths.p->slot[parent], d, paths.p->slot[t]);
+        paths.p->slot[t][d] = t;
+    }
+    const Paths* tree = branch ? paths.p : nullptr;
+    const float* gates = draft ? nullptr : gate.p;
+    attend<<<dim3(32, n), dim3(32, 8)>>>(q.p, cache.p, gates, expected.p, pos, capacity, kv, Local, draft, tree);
+    attention_rdna2_prefill<Local, false, Heads><<<dim3(32 / Heads, (n + tokens - 1) / tokens, splits), dim3(32, 4)>>>(
+        q.p, cache.p, partial.p, pos / 2 + 3, capacity, n, tree, position.p);
+    merge_tiles<<<32 * n, head>>>(partial.p, gates, actual.p, splits);
+    check(cudaDeviceSynchronize());
+    const float tolerance = pos < 1000 ? 2e-3f : 5e-4f;
+    for (int i = 0; i < n * queries; ++i)
+        if (!(std::fabs(actual.p[i] - expected.p[i]) <= tolerance))
+            throw std::runtime_error("RDNA2 verification attention mismatch: local=" + std::to_string(Local) +
+                                     " heads=" + std::to_string(Heads) + " n=" + std::to_string(n) + " pos=" +
+                                     std::to_string(pos) + " splits=" + std::to_string(splits) + " tree=" +
+                                     std::to_string(branch) + " at " + std::to_string(i));
+}
+
+void test_rdna2_verify() {
+    for (int splits : {1, 16, 64})
+        for (int pos : {1, 37, 1031, 2045, 3 * (window + rdna2_prefill) - 5}) {
+            for (int n : {1, 3, 6, 8, 16})
+                for (bool branch : {false, true}) {
+                    test_rdna2_verify<true>(n, pos, splits, branch);
+                    test_rdna2_verify<false>(n, pos, splits, branch);
+                }
+            test_rdna2_verify<true, 4>(batch, pos, splits, false);
+        }
+}
+
 void test_rdna2_prefill() {
     for (int n : {16, 17, 64, 128, 511, 512}) {
         for (int splits : {1, 4, 8}) {
@@ -914,8 +1060,12 @@ int main(int argc, char** argv) try {
     test_tree();
     test_winners();
     test_mixed_quants();
+    test_joined_norms();
+    test_joined_rope();
+    test_bf16_batch();
 #ifdef STRATA_USE_HIP
     test_rdna2_attention();
+    test_rdna2_verify();
     test_rdna2_prefill();
 #endif
     std::cout << "Glimmer projections, branch selection, KV compaction and attention passed\n";
