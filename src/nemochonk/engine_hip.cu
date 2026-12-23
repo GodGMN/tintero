@@ -69,6 +69,32 @@ struct PrefillSlot {
     }
 };
 
+// Saved prefixes live in ordinary memory and pass through one pinned buffer. HIP can keep a mapping
+// for each pageable range it copies until the process exits, and CUDA copies those more slowly.
+struct HostCopies {
+    static constexpr size_t block = size_t(8) << 20;
+    uint8_t* staging = nullptr;
+    ~HostCopies() { if (staging) (void)cudaFreeHost(staging); }
+
+    void init() { if (!staging) check(cudaMallocHost(&staging, block)); }
+    void read(uint8_t* dst, const void* src, size_t bytes) {
+        init();
+        for (size_t at = 0; at < bytes; at += block) {
+            const size_t n = std::min(block, bytes - at);
+            check(cudaMemcpy(staging, static_cast<const uint8_t*>(src) + at, n, cudaMemcpyDeviceToHost));
+            std::memcpy(dst + at, staging, n);
+        }
+    }
+    void write(void* dst, const uint8_t* src, size_t bytes) {
+        init();
+        for (size_t at = 0; at < bytes; at += block) {
+            const size_t n = std::min(block, bytes - at);
+            std::memcpy(staging, src + at, n);
+            check(cudaMemcpy(static_cast<uint8_t*>(dst) + at, staging, n, cudaMemcpyHostToDevice));
+        }
+    }
+};
+
 struct Arena {
     uint8_t* base = nullptr;
     size_t off = 0;
@@ -133,6 +159,7 @@ struct State {
 };
 
 constexpr size_t recurrent_bytes = 32 * size_t(state_size + channels * 3) * sizeof(float);
+constexpr size_t kv_layers = 8, kv_width = 640;    // key, value and index key of one token
 constexpr size_t MiB = 1u << 20;
 
 // HIP can retain mappings for pageable host transfers until the process exits.
@@ -263,6 +290,7 @@ struct Engine::Impl {
     bool resident = false;
     int resident_lookups = 0;
     Transfers copy;
+    HostCopies host_copies;
     PrefillSlot prefill;
     size_t slot_bytes = 0;
     int host_rows = experts;
@@ -293,7 +321,7 @@ struct Engine::Impl {
         embeddings.resize(batch * width/32 * 34);
         rows.resize(batch*selected);
         pointers.resize(rows.size()*2);
-        const size_t kv_bytes = size_t(ctx)*8*640*sizeof(half);
+        const size_t kv_bytes = size_t(ctx)*kv_layers*kv_width*sizeof(half);
         const size_t work_bytes = w.layout(nullptr, batch, ctx, steps);
         const size_t required = model.fixed_bytes + (2+steps)*recurrent_bytes + kv_bytes + work_bytes;
         if (required > limits.vram) throw std::runtime_error("NemoChonk fixed weights and state exceed --vram-gb");
@@ -345,7 +373,7 @@ struct Engine::Impl {
                 r += state_size + channels*3;
             } else {
                 s.kv = keys;
-                keys += size_t(ctx)*640;
+                keys += size_t(ctx)*kv_width;
             }
             if (b.routed()) {
                 s.cache = Cache(capacity);
@@ -933,6 +961,38 @@ void Engine::restore_prefix() {
     check(cudaMemcpyAsync(impl_->rec.ptr, impl_->checkpoint.ptr, recurrent_bytes, cudaMemcpyDeviceToDevice));
     impl_->pos = impl_->saved;
     impl_->pending = 0;
+}
+
+size_t Engine::state_bytes() const { return recurrent_bytes; }
+size_t Engine::row_bytes() const { return kv_layers * kv_width * sizeof(half); }
+size_t Engine::row_layers() const { return kv_layers; }
+
+void Engine::read_state(std::span<uint8_t> dst, bool checkpoint) const {
+    if (dst.size() != recurrent_bytes || (checkpoint && impl_->saved < 0))
+        throw std::logic_error("invalid NemoChonk state copy");
+    impl_->host_copies.read(dst.data(), checkpoint ? impl_->checkpoint.ptr : impl_->rec.ptr, recurrent_bytes);
+}
+
+void Engine::write_state(std::span<const uint8_t> src, size_t position) {
+    if (src.size() != recurrent_bytes || position > size_t(impl_->context))
+        throw std::logic_error("invalid NemoChonk state copy");
+    impl_->host_copies.write(impl_->rec.ptr, src.data(), recurrent_bytes);
+    impl_->pos = int(position);
+    impl_->pending = 0;
+}
+
+void Engine::read_rows(size_t from, size_t to, uint8_t* dst) const {
+    if (from > to || to > size_t(impl_->context)) throw std::logic_error("invalid NemoChonk rows");
+    const size_t bytes = (to-from)*kv_width*sizeof(half);
+    for (size_t l = 0; bytes && l < kv_layers; ++l, dst += bytes)
+        impl_->host_copies.read(dst, impl_->kv.as<half>() + (l*impl_->context + from)*kv_width, bytes);
+}
+
+void Engine::write_rows(size_t from, size_t to, const uint8_t* src) {
+    if (from > to || to > size_t(impl_->context)) throw std::logic_error("invalid NemoChonk rows");
+    const size_t bytes = (to-from)*kv_width*sizeof(half);
+    for (size_t l = 0; bytes && l < kv_layers; ++l, src += bytes)
+        impl_->host_copies.write(impl_->kv.as<half>() + (l*impl_->context + from)*kv_width, src, bytes);
 }
 
 } // namespace nemo
