@@ -2,6 +2,7 @@
 #include "../src/glimmer/mma.cuh"
 #include "../src/glimmer/quant.cuh"
 #include "../src/glimmer/rdna4_attention.cuh"
+#include "../src/qwen4/weight_codec.hpp"
 
 #include <iostream>
 #include <random>
@@ -631,6 +632,18 @@ template <int N> void projection_resources() {
     std::cout << N << ',' << attr.numRegs << ',' << attr.sharedSizeBytes << ',' << blocks << '\n';
 }
 
+float cpu_dequant_elem(uint32_t ty, const uint8_t* row, int i) {
+    if (ty == kTypeQ4_0) {
+        const uint8_t* blk = row + size_t(i / 32) * 18;
+        const int j = i % 32;
+        const int q = (blk[2 + (j % 16)] >> (4 * (j / 16))) & 15;
+        return qwen4::iq_lowbit::half_bits_to_float(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8)) * float(q - 8);
+    }
+    float out = 0.f;
+    qwen4::dispatch(ty, [&](auto tag) { out = qwen4::unpack<decltype(tag)::value>(row, i); });
+    return out;
+}
+
 void test_mixed_quants() {
     constexpr int rows = 128, cols = 512, max_n = 64;
     Managed<float> x(max_n * cols), out_ref(max_n * rows), out_test(max_n * rows);
@@ -672,12 +685,32 @@ void test_mixed_quants() {
                 }
             }
         }
-        // Reference: run n=1 for each column independently.
+        // Reference: run n=1 for each column independently and verify against independent CPU dequantizer.
         for (int c = 0; c < max_n; ++c) {
             launch_quant_matmul(ty, w.p, yq.p + size_t(c) * cols, yds.p + size_t(c) * (cols / 32),
                                 out_ref.p + size_t(c) * rows, cols, rows, 1, nullptr);
         }
         check(cudaDeviceSynchronize());
+
+        const size_t row_bytes = size_t(cols / 256) * bbytes;
+        for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < rows; ++r) {
+                const uint8_t* w_row = w.p + size_t(r) * row_bytes;
+                double acc = 0.0;
+                for (int k = 0; k < cols; ++k) {
+                    uint16_t d_bits;
+                    std::memcpy(&d_bits, &yds.p[c * (cols / 32) + k / 32], sizeof(d_bits));
+                    const float xk = float(yq.p[c * cols + k]) * qwen4::iq_lowbit::half_bits_to_float(d_bits);
+                    acc += double(cpu_dequant_elem(ty, w_row, k)) * double(xk);
+                }
+                const float cpu_ref = float(acc), got = out_ref.p[c * rows + r];
+                if (!std::isfinite(got) || std::fabs(got - cpu_ref) > 1e-3f * (1.0f + std::fabs(cpu_ref))) {
+                    throw std::runtime_error("CPU reference mismatch for type " + std::to_string(ty) +
+                                             " c=" + std::to_string(c) + " r=" + std::to_string(r) +
+                                             " got=" + std::to_string(got) + " cpu_ref=" + std::to_string(cpu_ref));
+                }
+            }
+        }
 
         for (int n : {2, 4, 6, 7, 8, 11, 16, 64}) {
             check(cudaMemset(out_test.p, 0, size_t(n) * rows * sizeof(float)));
@@ -698,24 +731,52 @@ void test_mixed_quants() {
         }
     }
 
-    // Verify embed_quant matches embed exactly on Q4_K.
-    Managed<uint8_t> emb(size_t(4) * (width / 256) * 144);
-    for (size_t i = 0; i < size_t(4) * (width / 256) * 144; ++i) emb.p[i] = uint8_t((i * 37 + 11) & 0xFF);
-    for (int r = 0; r < 4; ++r) {
-        for (int b = 0; b < width / 256; ++b) {
-            uint8_t* blk = emb.p + (size_t(r) * (width / 256) + b) * 144;
-            blk[0] = 0x00; blk[1] = 0x2C; blk[2] = 0x00; blk[3] = 0x2C;
-        }
-    }
+    // Verify embed_quant against independent CPU reference on all 10 supported quant types (and vs embed on Q4_K).
     Managed<int> ids(2);
     ids.p[0] = 1; ids.p[1] = 3;
     Managed<float> e_ref(2 * width), e_got(2 * width);
-    embed<<<dim3(width / 256, 2), 256>>>(emb.p, ids.p, e_ref.p);
-    launch_embed_quant(kTypeQ4K, emb.p, ids.p, e_got.p, 2, nullptr);
-    check(cudaDeviceSynchronize());
-    for (int i = 0; i < 2 * width; ++i) {
-        if (std::fabs(e_got.p[i] - e_ref.p[i]) > 1e-5f)
-            throw std::runtime_error("embed_quant Q4_K mismatch");
+    const uint16_t f16_small = 0x2C00u; // 0.0625
+    for (uint32_t ty : types) {
+        const size_t bbytes = quant_block_bytes(ty);
+        const size_t row_bytes = size_t(width / 256) * bbytes;
+        Managed<uint8_t> emb(size_t(4) * row_bytes);
+        uint32_t rng = 0x55AA3311u ^ (ty * 0x9E3779B9u);
+        for (size_t i = 0; i < size_t(4) * row_bytes; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            emb.p[i] = uint8_t(rng >> 24);
+        }
+        for (int r = 0; r < 4; ++r) {
+            for (int b = 0; b < width / 256; ++b) {
+                uint8_t* blk = emb.p + size_t(r) * row_bytes + size_t(b) * bbytes;
+                if (ty == kTypeQ4_0) {
+                    for (int g = 0; g < 8; ++g) {
+                        blk[g * 18 + 0] = f16_small & 0xFF;
+                        blk[g * 18 + 1] = f16_small >> 8;
+                    }
+                } else if (ty == kTypeQ6K) {
+                    blk[208] = f16_small & 0xFF; blk[209] = f16_small >> 8;
+                } else {
+                    blk[0] = f16_small & 0xFF; blk[1] = f16_small >> 8;
+                    if (ty == kTypeQ4K || ty == kTypeQ5K) {
+                        blk[2] = f16_small & 0xFF; blk[3] = f16_small >> 8;
+                    }
+                }
+            }
+        }
+        launch_embed_quant(ty, emb.p, ids.p, e_got.p, 2, nullptr);
+        if (ty == kTypeQ4K) embed<<<dim3(width / 256, 2), 256>>>(emb.p, ids.p, e_ref.p);
+        check(cudaDeviceSynchronize());
+        for (int t = 0; t < 2; ++t) {
+            const uint8_t* row = emb.p + size_t(ids.p[t]) * row_bytes;
+            for (int j = 0; j < width; ++j) {
+                const float cpu_ref = cpu_dequant_elem(ty, row, j);
+                const float got = e_got.p[t * width + j];
+                if (!std::isfinite(got) || std::fabs(got - cpu_ref) > 1e-4f * (1.0f + std::fabs(cpu_ref)))
+                    throw std::runtime_error("embed_quant CPU mismatch for type " + std::to_string(ty));
+                if (ty == kTypeQ4K && std::fabs(got - e_ref.p[t * width + j]) > 1e-5f)
+                    throw std::runtime_error("embed_quant Q4_K mismatch vs embed");
+            }
+        }
     }
 }
 

@@ -862,16 +862,25 @@ struct Engine {
 
         std::vector<std::string> files{path};
         if (assistant) files.emplace_back(assistant);
-        std::string layout = tensor_cores ? "glimmer-v1-packed" : "glimmer-v1-dp4a";
+        std::string layout = unpacked(target) ? "glimmer-v1-dp4a" : "glimmer-v1-packed";
         cudaDeviceProp prop{};
         int device;
         check(cudaGetDevice(&device));
         check(cudaGetDeviceProperties(&prop, device));
         layout += std::string("/") + prop.name;
 #ifdef STRATA_USE_HIP
-        layout += global_flash ? "/flash" : "/plain";
+        if (rdna2_flash) {
+            layout += "/rdna2-flash";
+            if (prefill_chunk != prefill) layout += "-chunk-" + std::to_string(prefill_chunk);
+        } else {
+            layout += global_flash ? "/flash" : "/plain";
+        }
         if (tiled_kv) layout += "/tiles16";
-        if (q8_kv) layout += "/q8-16-recent-" + std::to_string(recent);
+        if (q8_kv) {
+            layout += "/q8-16-recent-" + std::to_string(recent);
+            const int ring_cap = recent_ring_for(prefill_chunk);
+            if (ring_cap != recent_ring) layout += "-ring-" + std::to_string(ring_cap);
+        }
         if (local_flash) layout += "/local";
         if (graphs) layout += "/graphs";
 #endif

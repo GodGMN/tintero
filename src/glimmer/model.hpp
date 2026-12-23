@@ -12,8 +12,9 @@ constexpr int width = 6656, ffn = 19968, head = 128, queries = 4096, vocab = 202
 constexpr int layers = 52, taps = 5, window = 2048, batch = 16, group = 16, rank = 256;
 constexpr int prefill = 128, rdna2_prefill = 512;
 // Evict complete prefill chunks. One chunk can be partially aged and
-// another can be in flight, including uncommitted verification branches or a 512-token RDNA2 prefill.
-constexpr int recent = 4096, recent_ring = recent + 5 * prefill;
+// another can be in flight, including uncommitted verification branches.
+constexpr int recent = 4096, recent_ring = recent + 2 * prefill;
+constexpr int recent_ring_for(int max_chunk) { return max_chunk > prefill ? recent + max_chunk + prefill : recent_ring; }
 constexpr int q8_row_halves = 2 * (256 / 2 + 256 / 16);
 #if defined(__CUDACC__) || defined(__HIP__)
 __host__ __device__
@@ -197,7 +198,7 @@ struct Layout {
             if (l.local != (draft || i % 4 != 3)) throw std::runtime_error("unexpected " + prefix + "window");
             // Leave room for a full prompt chunk without evicting any committed prefix.
             l.ring = l.local || q8;
-            l.capacity = l.local ? window + max_chunk : (q8 ? recent_ring : context);
+            l.capacity = l.local ? window + max_chunk : (q8 ? recent_ring_for(max_chunk) : context);
             l.cache = cache_size;
             cache_size += size_t(2) * kv * l.capacity;
             if (q8 && !l.local) cache_size += size_t(cold_rows(context)) * q8_row_halves;

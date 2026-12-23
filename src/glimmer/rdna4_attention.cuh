@@ -21,10 +21,11 @@ __global__ void compress_history(half* cache, const __grid_constant__ CacheMap m
     constexpr int kv = 256;
     const int layer = blockIdx.z * 4 + 3;
     const int pos = first + blockIdx.y * 16;
+    const int ring_cap = map.capacities[layer];
     half* ring = cache + map.offsets[layer];
-    auto& tile = reinterpret_cast<Q8Tile*>(ring + 2 * recent_ring * kv)[pos / 16];
+    auto& tile = reinterpret_cast<Q8Tile*>(ring + size_t(2) * ring_cap * kv)[pos / 16];
     auto& plane = blockIdx.x ? tile.v : tile.k;
-    const half* src = ring + (blockIdx.x * recent_ring + pos % recent_ring) * kv;
+    const half* src = ring + (size_t(blockIdx.x) * ring_cap + pos % ring_cap) * kv;
     const int j = threadIdx.x;
     const int start = (j / 16) * 256 + (j % 16) * 8;
     float values[16], peak = 0;
@@ -272,7 +273,7 @@ __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half*
     int p = aligned / step * step + blockIdx.z * tile;
     if (p < aligned) p += step;
     const int cold_end = Q8 ? cold_rows(pos) : 0;
-    const auto* q8_tiles = reinterpret_cast<const Q8Tile*>(cache + size_t(2) * recent_ring * kv);
+    const auto* q8_tiles = reinterpret_cast<const Q8Tile*>(cache + size_t(2) * capacity * kv);
 
     // Rows span 17 vectors where lanes read several rows at once. The odd
     // stride moves consecutive rows to different LDS banks.
@@ -320,7 +321,7 @@ __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half*
                 rows.data[i] = make_uint4(bytes.x, bytes.y, reinterpret_cast<const uint16_t*>(plane.scales)[r % 16 * 16 + vec], 0);
             }
         } else {
-            const int first = Local ? p - ring : (Q8 ? p % recent_ring : p);
+            const int first = Local ? p - ring : (Q8 ? p % capacity : p);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int r = row_of(i);
