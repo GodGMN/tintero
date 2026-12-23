@@ -776,16 +776,95 @@ void test_rdna2_attention() {
             throw std::runtime_error("attention_rdna2_tiles Q8 mismatch at " + std::to_string(i) +
                                      " got=" + std::to_string(got.p[i]) + " ref=" + std::to_string(ref.p[i]));
     }
+}
 
-    // Verify attention_rdna2_prefill (4 tokens/block + fdot2) matches attend on Q8 cold + Linear recent.
-    attention_rdna2_prefill<false, true><<<dim3(2, (n + 3) / 4, splits), dim3(32, 8)>>>(
-        q.p, q8_cache.p, partial.p, q8_pos, recent_ring, n);
-    merge_tiles<<<32 * n, head>>>(partial.p, gate.p, got.p, splits);
-    check(cudaDeviceSynchronize());
+// Compare the register-tiled prompt kernel with attend. The Q8 reference is a
+// full FP16 cache whose cold rows were dequantized on the host, so every mode
+// is held to the same rounding error.
+template <bool Local, bool Q8 = false> void test_rdna2_prefill(int n, int pos, int splits) {
+    constexpr int kv = 256;
+    // Neither logical slots past the prompt nor stale ring slots may be read.
+    const int capacity = Local ? window + rdna2_prefill : pos + n;
+    const int stored = Q8 ? recent_ring : capacity;
+    const int cold = Q8 ? cold_rows(pos) : 0;
+    const size_t plane = size_t(capacity) * kv, ring = size_t(stored) * kv;
+    Managed<half> linear(2 * plane), mixed(2 * ring + size_t(cold) * q8_row_halves);
+    Managed<float> q(n * queries), gate(n * queries), expected(n * queries), actual(n * queries);
+    // The last block may hold fewer than four tokens.
+    const size_t used = size_t(n) * 32 * splits * partial_stride, spare = size_t(3) * 32 * splits * partial_stride;
+    Managed<float> partial(used + spare);
+    std::mt19937 gen(n * 31 + pos);
+    auto value = [&]() { return (int(gen() % 2001) - 1000) * 0.002f; };
+    for (size_t i = 0; i < 2 * plane; ++i) linear.p[i] = half(value());
     for (int i = 0; i < n * queries; ++i) {
-        if (!std::isfinite(got.p[i]) || std::fabs(got.p[i] - ref.p[i]) > 2e-3f)
-            throw std::runtime_error("attention_rdna2_prefill Q8 mismatch at " + std::to_string(i) +
-                                     " got=" + std::to_string(got.p[i]) + " ref=" + std::to_string(ref.p[i]));
+        q.p[i] = value();
+        gate.p[i] = value();
+    }
+    // Growing keys along one query head make its running maximum rise often.
+    for (int p = 0; p < capacity; ++p)
+        for (int c = 0; c < 16; ++c) linear.p[size_t(p) * kv + c] = half(p * 2.f / capacity);
+    for (int c = 0; c < head; ++c) q.p[c] = c < 16 ? 2.f : 0.f;
+    std::fill_n(mixed.p, 2 * ring, half(NAN));
+    if constexpr (Q8) {
+        CacheMap map{};
+        for (int p = 0; p < cold; p += prefill) {
+            for (int side : {0, 1})
+                std::copy_n(linear.p + side * plane + size_t(p) * kv, prefill * kv,
+                            mixed.p + side * ring + size_t(p % recent_ring) * kv);
+            compress_history<<<dim3(2, prefill / 16, 1), 256>>>(mixed.p, map, p);
+            check(cudaDeviceSynchronize());
+        }
+        std::fill_n(mixed.p, 2 * ring, half(NAN));
+        const auto* tiles = reinterpret_cast<const Q8Tile*>(mixed.p + 2 * ring);
+        for (int side : {0, 1})
+            for (int p = 0; p < cold; ++p)
+                for (int c = 0; c < kv; ++c) {
+                    const auto& src = side ? tiles[p / 16].v : tiles[p / 16].k;
+                    linear.p[side * plane + size_t(p) * kv + c] =
+                        half((int(src.bytes[p % 16 * kv + c]) - 128) * float(src.scales[p % 16 * 16 + c % 128 / 8]));
+                }
+    }
+    // Leave expired ring slots poisoned. Out-of-window reads then surface as NaN.
+    const int first = Local ? std::max(0, pos + 1 - window) : cold;
+    for (int side : {0, 1})
+        for (int p = first; p < pos + n; ++p)
+            std::copy_n(linear.p + side * plane + size_t(p % capacity) * kv, kv,
+                        mixed.p + side * ring + size_t(p % stored) * kv);
+    std::fill_n(partial.p, used + spare, 123.f);
+    attend<<<dim3(32, n), dim3(32, 8)>>>(q.p, linear.p, gate.p, expected.p, pos, capacity, kv, Local, false);
+    attention_rdna2_prefill<Local, Q8><<<dim3(2, (n + 3) / 4, splits), dim3(32, 4)>>>(q.p, mixed.p, partial.p, pos,
+                                                                                      stored, n);
+    merge_tiles<<<32 * n, head>>>(partial.p, gate.p, actual.p, splits);
+    check(cudaDeviceSynchronize());
+    if (std::any_of(partial.p + used, partial.p + used + spare, [](float x) { return x != 123.f; }))
+        throw std::runtime_error("attention_rdna2_prefill wrote past the last token");
+    // FP16 weights lose up to 2^-11 each, which only averages out over a long history.
+    const float tolerance = pos < 1000 ? 2e-3f : 5e-4f;
+    float worst = 0;
+    for (int i = 0; i < n * queries; ++i) {
+        const float error = std::fabs(actual.p[i] - expected.p[i]);
+        if (!(error <= tolerance))
+            throw std::runtime_error("attention_rdna2_prefill<" + std::to_string(Local) + "," + std::to_string(Q8) +
+                                     "> mismatch: n=" + std::to_string(n) + " pos=" + std::to_string(pos) +
+                                     " splits=" + std::to_string(splits) + " at " + std::to_string(i) +
+                                     " got=" + std::to_string(actual.p[i]) + " ref=" + std::to_string(expected.p[i]));
+        worst = std::max(worst, error);
+    }
+    std::cout << "rdna2 prefill local=" << Local << " q8=" << Q8 << " n=" << n << " pos=" << pos
+              << " splits=" << splits << " max error=" << worst << '\n';
+}
+
+void test_rdna2_prefill() {
+    for (int n : {16, 17, 64, 128, 511, 512}) {
+        for (int splits : {1, 4, 8}) {
+            // Empty history, a partial window, and wrapped rings.
+            for (int pos : {0, 1031, 2040, 3 * (window + rdna2_prefill) - 13})
+                test_rdna2_prefill<true>(n, pos, splits);
+            for (int pos : {0, 7, 1031, 4096}) test_rdna2_prefill<false>(n, pos, splits);
+            // No cold rows, one cold chunk, an unaligned position and a wrap.
+            for (int pos : {1031, recent + prefill, recent + 256 + 13, 2 * recent_ring - 2})
+                test_rdna2_prefill<false, true>(n, pos, splits);
+        }
     }
 }
 #endif
@@ -837,6 +916,7 @@ int main(int argc, char** argv) try {
     test_mixed_quants();
 #ifdef STRATA_USE_HIP
     test_rdna2_attention();
+    test_rdna2_prefill();
 #endif
     std::cout << "Glimmer projections, branch selection, KV compaction and attention passed\n";
     return 0;

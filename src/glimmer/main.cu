@@ -269,6 +269,14 @@ struct Engine {
         return splits;
     }
 
+    // Give short RDNA2 chunks enough blocks to occupy the GPU. The partial
+    // buffer holds eight splits of a complete chunk.
+    static int prompt_splits(int n, bool local) {
+        int splits = local ? 2 : 4;
+        while (splits < 16 && splits * n < 2 * rdna2_prefill) splits *= 2;
+        return splits;
+    }
+
     struct Replay {
         int splits = -1;
         cudaGraphExec_t exec = nullptr;
@@ -406,19 +414,18 @@ struct Engine {
                                                                     proposing, nullptr, 0, nullptr, tree, position);
 #ifdef STRATA_USE_HIP
         if (rdna2_flash && !proposing && partial) {
-            const int splits = l.local ? (n >= 16 ? 2 : (n >= 4 ? 8 : 16)) : global_splits(pos, n);
-            if (n >= 16 && !tree) {
-                const dim3 grid(2, (n + 3) / 4, splits);
-                if (l.local) {
-                    attention_rdna2_prefill<true, false><<<grid, dim3(32, 8), 0, stream>>>(
+            const bool prompt = n >= 16 && !tree;
+            const int splits = prompt    ? prompt_splits(n, l.local)
+                               : l.local ? (n >= 16 ? 2 : (n >= 4 ? 8 : 16))
+                                         : global_splits(pos, n);
+            if (prompt) {
+                auto launch = [&]<bool Local, bool Q8>() {
+                    attention_rdna2_prefill<Local, Q8><<<dim3(2, (n + 3) / 4, splits), dim3(32, 4), 0, stream>>>(
                         q.p + offset, cache + l.cache, partial->p, pos, l.capacity, n);
-                } else if (q8_kv) {
-                    attention_rdna2_prefill<false, true><<<grid, dim3(32, 8), 0, stream>>>(
-                        q.p + offset, cache + l.cache, partial->p, pos, l.capacity, n);
-                } else {
-                    attention_rdna2_prefill<false, false><<<grid, dim3(32, 8), 0, stream>>>(
-                        q.p + offset, cache + l.cache, partial->p, pos, l.capacity, n);
-                }
+                };
+                if (l.local) launch.operator()<true, false>();
+                else if (q8_kv) launch.operator()<false, true>();
+                else launch.operator()<false, false>();
             } else if (l.local) {
                 attention_rdna2_tiles<true, false><<<dim3(2, n, splits), dim3(32, 4), 0, stream>>>(
                     q.p + offset, cache + l.cache, partial->p, pos, l.capacity, tree, position);

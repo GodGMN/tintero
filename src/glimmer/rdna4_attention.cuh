@@ -361,146 +361,258 @@ __device__ __forceinline__ float fdot2_h2(half2 a, half2 b, float c) {
 #endif
 }
 
-// Multi-token Q-tiled Split-KV + 16:1 GQA attention for RDNA 2 prefill (n >= 16, no tree).
-// Grid: dim3(2, (n + 3) / 4, splits), Block: dim3(32, 8) (8 warps x 2 query heads = 16 query heads, 4 tokens/block).
-// 64 query vectors (4 tokens x 16 heads) share 1 single 16-pos KV tile in LDS -> 4x less KV traffic during prefill.
-// Uses v_dot2_f32_f16 (fdot2) with m as the outer loop so each LDS K/V load is shared across all 8 (t, r) pairs.
+// Exchange values within groups of eight lanes without touching LDS.
+template <int Mask> __device__ __forceinline__ float max_xor8(float x) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    constexpr auto selector = [] {
+        int sel = 0;
+        for (int i = 0; i < 8; ++i) sel |= (i ^ Mask) << (3 * i);
+        return sel;
+    }();
+    return fmaxf(x, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp8(__builtin_bit_cast(uint32_t, x), selector)));
+#else
+    return x;
+#endif
+}
+
+// Register-tiled FlashAttention-2 for RDNA 2 prefill (n >= 16, no tree).
+// Grid: dim3(2, (n + 3) / 4, splits), Block: dim3(32, 4).
+// Each block crosses 64 query rows (4 tokens x 16 heads of one KV head) with
+// 32 KV positions at a time. Scores use 4 x 4 register tiles, outputs use
+// 16 x 4 register tiles, and both only read operands staged in LDS, so the
+// inner products need no cross-lane reduction. The softmax needs one running
+// maximum per row and tile.
+constexpr int prefill_tile = 32;
 template <bool Local, bool Q8 = false>
-__launch_bounds__(256)
+__launch_bounds__(128)
 __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half* __restrict__ cache,
                                         float* __restrict__ partial, int pos, int capacity, int n) {
-    constexpr int kv = 2 * head;
-    const int lane = threadIdx.x;
-    const int warp = threadIdx.y;
+    constexpr int kv = 2 * head, tile = prefill_tile;
+    static_assert(head == 128 && recent_ring % tile == 0 && prefill % tile == 0);
+    const int lane = threadIdx.x, warp = threadIdx.y;
     const int kv_head = blockIdx.x;
     const int tok0 = blockIdx.y * 4;
     const int tok_count = min(4, n - tok0);
-    const int h0 = kv_head * 16 + warp * 2;
-    const float inv_sqrt_d = rsqrtf(float(head));
-
-    const int end_max = pos + tok0 + tok_count;
-    const int begin_min = Local ? max(0, pos + tok0 + 1 - window) : 0;
-    const int ring = Local ? begin_min - begin_min % capacity : 0;
-
-    half2 qv0[4][2], qv1[4][2];
-#pragma unroll
-    for (int t = 0; t < 4; ++t) {
-        const int tok = tok0 + min(t, tok_count - 1);
-#pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            const float* qp = q + (tok * 32 + h0 + r) * head + 4 * lane;
-            const float4 q4 = *reinterpret_cast<const float4*>(qp);
-            qv0[t][r] = __floats2half2_rn(q4.x * inv_sqrt_d, q4.y * inv_sqrt_d);
-            qv1[t][r] = __floats2half2_rn(q4.z * inv_sqrt_d, q4.w * inv_sqrt_d);
-        }
-    }
-
-    float maximum[4][2];
-    float total[4][2];
-    float acc[4][2][4];
-#pragma unroll
-    for (int t = 0; t < 4; ++t) {
-#pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            maximum[t][r] = -INFINITY;
-            total[t][r] = 0.f;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) acc[t][r][j] = 0.f;
-        }
-    }
-
-    __shared__ half s_k[16][128];
-    __shared__ half s_v[16][128];
-
+    const int end = pos + tok0 + tok_count;
+    const int begin = Local ? max(0, pos + tok0 + 1 - window) : 0;
+    const int ring = Local ? begin - begin % capacity : 0;
     const int cold_end = Q8 ? cold_rows(pos) : 0;
-    const auto* q8_tiles = Q8 ? reinterpret_cast<const Q8Tile*>(cache + size_t(2) * recent_ring * kv) : nullptr;
+    const auto* q8_tiles = reinterpret_cast<const Q8Tile*>(cache + size_t(2) * recent_ring * kv);
 
-    for (int p = begin_min + blockIdx.z * 16; p < end_max; p += gridDim.z * 16) {
-        const int m_count = min(16, end_max - p);
-        const bool is_cold = Q8 && (p < cold_end);
+    // Rows span 17 vectors where lanes read several rows at once. The odd
+    // stride moves consecutive rows to different LDS banks.
+    // K and V take turns in one buffer. V interleaves positions j and j + 8
+    // so that one dot product consumes both.
+    __shared__ uint4 s_q[64][17];
+    __shared__ uint4 s_kv[tile * 17];
+    __shared__ uint4 s_p[tile / 2][17];
+    __shared__ uint4 s_decay[16];
 
-        // 8 warps cooperatively load up to 16 KV positions (2 positions per warp).
+    // Every lane stages eight adjacent channels of eight query heads.
+    const int vec = lane % 16;
 #pragma unroll
-        for (int wi = 0; wi < 2; ++wi) {
-            const int t_off = warp * 2 + wi;
-            if (t_off < m_count) {
-                if (is_cold) {
-                    const Q8Tile& tile = q8_tiles[p / 16];
-                    const int idx = t_off * 256 + kv_head * head + 4 * lane;
-                    const int sc_idx = t_off * 16 + (lane >> 1);
-                    const float ks = __half2float(tile.k.scales[sc_idx]);
-                    const float vs = __half2float(tile.v.scales[sc_idx]);
-                    const uint32_t kb = *reinterpret_cast<const uint32_t*>(tile.k.bytes + idx);
-                    const uint32_t vb = *reinterpret_cast<const uint32_t*>(tile.v.bytes + idx);
+    for (int i = 0; i < 8; ++i) {
+        const int h = i * 2 + lane / 16;
+        half2 out[4] = {};
+        if (warp < tok_count) {
+            const float* src = q + size_t((tok0 + warp) * 32 + kv_head * 16 + h) * head + vec * 8;
+            const float scale = rsqrtf(float(head));
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        s_k[t_off][4 * lane + j] = __float2half((float((kb >> (8 * j)) & 0xFFu) - 128.f) * ks);
-                        s_v[t_off][4 * lane + j] = __float2half((float((vb >> (8 * j)) & 0xFFu) - 128.f) * vs);
-                    }
-                } else {
-                    int slot = p + t_off;
-                    if constexpr (Local) {
-                        slot -= ring;
-                        if (slot >= capacity) slot -= capacity;
-                    } else if constexpr (Q8) {
-                        slot %= recent_ring;
-                    }
-                    const half* kp = cache + size_t(slot) * kv + kv_head * head + 4 * lane;
-                    const half* vp = kp + size_t(capacity) * kv;
-                    *reinterpret_cast<uint2*>(&s_k[t_off][4 * lane]) = *reinterpret_cast<const uint2*>(kp);
-                    *reinterpret_cast<uint2*>(&s_v[t_off][4 * lane]) = *reinterpret_cast<const uint2*>(vp);
+            for (int j = 0; j < 4; ++j) out[j] = __floats2half2_rn(src[2 * j] * scale, src[2 * j + 1] * scale);
+        }
+        s_q[warp * 16 + h][vec] = __builtin_bit_cast(uint4, out);
+    }
+
+    // Each lane loads eight channels at four positions: two V pairs.
+    struct Rows {
+        uint4 data[4];
+        bool cold;
+    };
+    auto row_of = [&](int i) {
+        const int pair = warp * 4 + lane / 16 * 2 + i / 2;
+        return pair / 8 * 16 + pair % 8 + i % 2 * 8;
+    };
+    auto load = [&](int p, bool value) {
+        Rows rows;
+        rows.cold = Q8 && p < cold_end;
+        if (rows.cold) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = row_of(i);
+                const Q8Tile& t = q8_tiles[(p + r) / 16];
+                const Q8Plane& plane = value ? t.v : t.k;
+                const uint2 bytes = *reinterpret_cast<const uint2*>(plane.bytes + r % 16 * 256 + kv_head * head + vec * 8);
+                rows.data[i] = make_uint4(bytes.x, bytes.y, reinterpret_cast<const uint16_t*>(plane.scales)[r % 16 * 16 + vec], 0);
+            }
+        } else {
+            const int first = Local ? p - ring : (Q8 ? p % recent_ring : p);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = row_of(i);
+                rows.data[i] = make_uint4(0, 0, 0, 0);
+                if (p + r >= end) continue;
+                int slot = first + r;
+                if (Local && slot >= capacity) slot -= capacity;
+                const half* src = cache + size_t(slot + (value ? capacity : 0)) * kv + kv_head * head + vec * 8;
+                rows.data[i] = *reinterpret_cast<const uint4*>(src);
+            }
+        }
+        return rows;
+    };
+    // Conversion waits for the load, so delay it until the values are needed.
+    auto expand = [&](const Rows& rows, int i) {
+        uint4 x = rows.data[i];
+#if defined(__HIP_DEVICE_COMPILE__)
+        if (Q8 && rows.cold) {
+            // Interleaving a byte with 0x64 gives the FP16 value 1024 + byte.
+            using H2 = _Float16 __attribute__((ext_vector_type(2)));
+            const _Float16 scale = __builtin_bit_cast(_Float16, uint16_t(x.z));
+            auto decode = [&](uint32_t word, uint32_t selector) {
+                const H2 biased = __builtin_bit_cast(H2, __builtin_amdgcn_perm(0x64646464, word, selector));
+                return __builtin_bit_cast(uint32_t, (biased - (_Float16)1152) * scale);
+            };
+            x = make_uint4(decode(x.x, 0x04010400), decode(x.x, 0x04030402),
+                           decode(x.y, 0x04010400), decode(x.y, 0x04030402));
+        }
+#endif
+        return x;
+    };
+
+    // Scores: four tokens of one query head by four KV positions per lane.
+    const int group = warp * 4 + lane / 8, col = lane % 8;
+    float maximum[4], total[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        // A finite floor keeps fully masked tiles free of inf - inf.
+        maximum[i] = -1e20f;
+        total[i] = 0;
+    }
+    // Outputs: 16 query heads of one token by four channels per lane.
+    float acc[16][4] = {};
+
+    int p = begin + blockIdx.z * tile;
+    const int step = gridDim.z * tile;
+    Rows keys;
+    if (p < end) keys = load(p, false);
+    for (; p < end; p += step) {
+        // Start the V loads before the scores to hide their latency.
+        const Rows values = load(p, true);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s_kv[row_of(i) * 17 + vec] = expand(keys, i);
+        __syncthreads();
+
+        float score[4][4] = {};
+#pragma unroll 2
+        for (int d = 0; d < head / 8; ++d) {
+            uint4 a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = s_q[i * 16 + group][d];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) b[j] = s_kv[(j * 8 + col) * 17 + d];
+            auto accumulate = [&](auto channel) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        score[i][j] = fdot2_h2(__builtin_bit_cast(half2, channel(a[i])),
+                                               __builtin_bit_cast(half2, channel(b[j])), score[i][j]);
+            };
+            accumulate([](const uint4& x) { return x.x; });
+            accumulate([](const uint4& x) { return x.y; });
+            accumulate([](const uint4& x) { return x.z; });
+            accumulate([](const uint4& x) { return x.w; });
+        }
+
+        if (p + tile > pos + tok0 + 1 || (Local && p < end - window)) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int stop = pos + tok0 + i + 1;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int k = p + j * 8 + col;
+                    if (k >= stop || (Local && k < stop - window)) score[i][j] = -1e30f;
                 }
             }
         }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float next = fmaxf(fmaxf(score[i][0], score[i][1]), fmaxf(score[i][2], score[i][3]));
+            next = fmaxf(maximum[i], max_xor8<4>(max_xor8<2>(max_xor8<1>(next))));
+            const float decay = __expf(maximum[i] - next);
+            maximum[i] = next;
+            total[i] *= decay;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const half2 w = __floats2half2_rn(__expf(score[i][2 * j] - next), __expf(score[i][2 * j + 1] - next));
+                total[i] = fdot2_h2(w, __floats2half2_rn(1.f, 1.f), total[i]);
+                reinterpret_cast<half2*>(s_p[j * 8 + col])[i * 16 + group] = w;
+            }
+            if (!col) reinterpret_cast<float*>(s_decay)[i * 16 + group] = decay;
+        }
+        if (p + step < end) keys = load(p + step, false);
         __syncthreads();
 
-        for (int m = 0; m < m_count; ++m) {
-            const int jpos = p + m;
-            const half2* kp2 = reinterpret_cast<const half2*>(&s_k[m][4 * lane]);
-            const half2 k0 = kp2[0], k1 = kp2[1];
-            const half2* vp2 = reinterpret_cast<const half2*>(&s_v[m][4 * lane]);
-            const float2 v01 = __half22float2(vp2[0]);
-            const float2 v23 = __half22float2(vp2[1]);
 #pragma unroll
-            for (int t = 0; t < 4; ++t) {
-                const int end_t = pos + tok0 + t + 1;
-                const int beg_t = Local ? max(0, end_t - window) : 0;
-                if (t >= tok_count || jpos < beg_t || jpos >= end_t) continue;
+        for (int i = 0; i < 4; i += 2) {
+            const uint4 lo = expand(values, i), hi = expand(values, i + 1);
+            const int dst = (warp * 4 + lane / 16 * 2 + i / 2) * 32 + vec * 2;
+            auto low = [](uint32_t a, uint32_t b) { return (a & 0xffff) | (b << 16); };
+            auto high = [](uint32_t a, uint32_t b) { return (a >> 16) | (b & 0xffff0000); };
+            s_kv[dst] = make_uint4(low(lo.x, hi.x), high(lo.x, hi.x), low(lo.y, hi.y), high(lo.y, hi.y));
+            s_kv[dst + 1] = make_uint4(low(lo.z, hi.z), high(lo.z, hi.z), low(lo.w, hi.w), high(lo.w, hi.w));
+        }
+        __syncthreads();
+
+        float decay[16];
+        bool changed = false;
 #pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    float score = fdot2_h2(qv0[t][r], k0, fdot2_h2(qv1[t][r], k1, 0.f));
+        for (int i = 0; i < 4; ++i) {
+            const uint4 x = s_decay[warp * 4 + i];
+            __builtin_memcpy(&decay[i * 4], &x, sizeof(x));
+        }
 #pragma unroll
-                    for (int d = 16; d > 0; d >>= 1) score += __shfl_xor(score, d, 32);
-                    const float next = fmaxf(maximum[t][r], score);
-                    const float decay = __expf(maximum[t][r] - next);
-                    const float weight = __expf(score - next);
-                    total[t][r] = total[t][r] * decay + weight;
-                    acc[t][r][0] = fmaf(decay, acc[t][r][0], weight * v01.x);
-                    acc[t][r][1] = fmaf(decay, acc[t][r][1], weight * v01.y);
-                    acc[t][r][2] = fmaf(decay, acc[t][r][2], weight * v23.x);
-                    acc[t][r][3] = fmaf(decay, acc[t][r][3], weight * v23.y);
-                    maximum[t][r] = next;
-                }
+        for (int i = 0; i < 16; ++i) changed |= decay[i] != 1.f;
+        if (changed) {
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[i][c] *= decay[i];
+        }
+#pragma unroll 2
+        for (int k = 0; k < tile / 2; ++k) {
+            const uint4 v = s_kv[k * 32 + lane];
+            half2 weight[16], value[4];
+            __builtin_memcpy(value, &v, sizeof(v));
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint4 x = s_p[k][warp * 4 + i];
+                __builtin_memcpy(&weight[i * 4], &x, sizeof(x));
             }
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[i][c] = fdot2_h2(weight[i], value[c], acc[i][c]);
         }
         __syncthreads();
     }
 
+    if (warp < tok_count) {
 #pragma unroll
-    for (int t = 0; t < 4; ++t) {
-        if (t >= tok_count) continue;
-        const int tok = tok0 + t;
+        for (int i = 0; i < 16; ++i) {
+            float* row = partial + size_t((tok0 + warp) * 32 + kv_head * 16 + i) * gridDim.z * partial_stride;
+            *reinterpret_cast<float4*>(row + blockIdx.z * head + 4 * lane) =
+                make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+        }
+    }
 #pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            const int h = h0 + r;
-            float* row = partial + (tok * 32 + h) * gridDim.z * partial_stride;
-            float* out = row + blockIdx.z * head;
-            *reinterpret_cast<float4*>(out + 4 * lane) =
-                make_float4(acc[t][r][0], acc[t][r][1], acc[t][r][2], acc[t][r][3]);
-            if (lane == 0) {
-                row[gridDim.z * head + blockIdx.z * 2 + 0] = maximum[t][r];
-                row[gridDim.z * head + blockIdx.z * 2 + 1] = total[t][r];
-            }
+    for (int i = 0; i < 4; ++i) {
+        float sum = total[i];
+#pragma unroll
+        for (int d = 4; d; d >>= 1) sum += __shfl_xor(sum, d, 32);
+        if (i < tok_count && !col) {
+            float* row = partial + size_t((tok0 + i) * 32 + kv_head * 16 + group) * gridDim.z * partial_stride;
+            row[gridDim.z * head + blockIdx.z * 2 + 0] = maximum[i];
+            row[gridDim.z * head + blockIdx.z * 2 + 1] = sum;
         }
     }
 }

@@ -12,11 +12,7 @@ namespace glimmer {
 static __device__ const uint32_t d_glimmer_iq3xxs_grid[256] = {IK2_IQ3XXS_GRID};
 
 __device__ __forceinline__ int32_t dp4a_i8(int32_t a, int32_t b, int32_t c) {
-#if defined(STRATA_USE_HIP)
-    return __builtin_amdgcn_sdot4(a, b, c, false);
-#else
     return __dp4a(a, b, c);
-#endif
 }
 
 __device__ __forceinline__ float load_f16_unaligned(const uint8_t* p) {
