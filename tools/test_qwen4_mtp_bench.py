@@ -358,11 +358,23 @@ class ExactVerify(unittest.TestCase):
         import os
         for flag, env, expected in [(True, "0", True), (False, "1", False),
                                     (None, "1", True), (None, "0", False),
-                                    (None, "", False), (None, None, False)]:
+                                    (None, "", True), (None, None, True)]:
             environ = {} if env is None else {"TINTERO_QWEN4_VERIFY_DECODE_MATH": env}
             with patch.dict(os.environ, environ, clear=True):
-                args = SimpleNamespace(exact_verify=flag)
+                args = SimpleNamespace(exact_verify=flag, dflash=None, serial_verify=False)
                 self.assertEqual(bench.exact_verify_enabled(args), expected)
+
+    def test_default_depends_on_draft_mode(self):
+        import os
+        with patch.dict(os.environ, {}, clear=True):
+            mtp = SimpleNamespace(exact_verify=None, dflash=None, serial_verify=False)
+            self.assertTrue(bench.exact_verify_enabled(mtp))
+            self.assertFalse(bench.exact_verify_enabled(mtp, drafting=False))
+            mtp.serial_verify = True
+            self.assertFalse(bench.exact_verify_enabled(mtp))
+            mtp.serial_verify = False
+            mtp.dflash = pathlib.Path("draft.gguf")
+            self.assertFalse(bench.exact_verify_enabled(mtp))
 
     def test_exact_verify_reaches_engine_env_and_rows(self):
         import json
@@ -383,20 +395,27 @@ class ExactVerify(unittest.TestCase):
             return dict(tokens=[1, 2, 3], generated=3, finish="stop", offered=int(len(calls) > 1),
                         prompt_ms=2, decode_ms=3)
 
-        output = io.StringIO()
-        with tempfile.TemporaryDirectory() as tmp:
-            prompt = pathlib.Path(tmp) / "prompt"
-            prompt.write_text("6,7")
-            argv = ["bench", "engine", "model", str(prompt), "--steps", "3",
-                    "--repeat", "1", "--exact-verify"]
-            with patch.object(sys, "argv", argv), patch.object(sys, "stdout", output), \
-                 patch.object(bench.subprocess, "Popen", process), \
-                 patch.object(bench, "generate", generate), \
-                 patch.object(bench, "storage_read_bytes", return_value=0):
-                self.assertEqual(bench.main(), 0)
-        self.assertEqual(envs, ["1", "1"])  # reference and MTP processes alike
-        rows = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertTrue(all(row["verify_decode_math"] for row in rows))
+        import os
+        for override, expected in [(None, ["0", "1"]), ("--exact-verify", ["1", "1"]),
+                                   ("--no-exact-verify", ["0", "0"])]:
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as tmp:
+                calls.clear()
+                envs.clear()
+                output = io.StringIO()
+                prompt = pathlib.Path(tmp) / "prompt"
+                prompt.write_text("6,7")
+                argv = ["bench", "engine", "model", str(prompt), "--steps", "3", "--repeat", "1"]
+                if override:
+                    argv.append(override)
+                with patch.object(sys, "argv", argv), patch.object(sys, "stdout", output), \
+                     patch.object(bench.subprocess, "Popen", process), \
+                     patch.object(bench, "generate", generate), \
+                     patch.object(bench, "storage_read_bytes", return_value=0), \
+                     patch.dict(os.environ, {}, clear=True):
+                    self.assertEqual(bench.main(), 0)
+                self.assertEqual(envs, expected)
+                rows = [json.loads(line) for line in output.getvalue().splitlines()]
+                self.assertEqual([row["verify_decode_math"] for row in rows], [x == "1" for x in expected])
 
     def test_serial_verify_rejects_exact_arithmetic(self):
         with tempfile.TemporaryDirectory() as tmp:

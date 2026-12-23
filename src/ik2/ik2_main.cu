@@ -29,6 +29,7 @@
 #include "ik2_slot_rows.hpp"
 #include "../hip_wmma_probe.cuh"
 #include "../persistent_prefix.hpp"
+#include "../utf8_path.hpp"
 #include <cerrno>
 #include <list>
 #ifdef TINTERO_QWEN4_CUDA
@@ -1330,7 +1331,7 @@ Pictures g_img;
 // kept state's key beside the ids.  -> an error's text, or empty
 std::string load_pictures(const std::string& path, const std::vector<int>& ids, int image_token, int C, Pictures& P,
                           std::vector<uint64_t>& sig) {
-    FILE* f = std::fopen(path.c_str(), "rb");
+    FILE* f = tintero::open_utf8_file(path);
     if (!f) return "cannot read the pictures' file";
     for (;;) {
         int32_t h[5];

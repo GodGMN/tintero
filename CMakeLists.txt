@@ -108,7 +108,7 @@ if(TINTERO_ENABLE_HIP)
     tests/qwen4_mma_emulation_test.cu tests/qwen4_top20_test.cu tests/qwen4_head_proxy_test.cu
     tests/qwen4_elastic_vmm_test.cu tests/qwen4_iq_lowbit_test.cu tests/qwen4_qsa_topk_test.cu
     tests/qwen4_mma_wmma_parity_test.cu tests/qwen4_dense_wmma_parity_test.cu
-    tests/qwen4_router_fp32_test.cu tests/qwen4_prefill_fp16_test.cu tests/qwen4_mixer_test.cu
+    tests/qwen4_router_fp32_test.cu tests/qwen4_moe_route_test.cu tests/qwen4_prefill_fp16_test.cu tests/qwen4_mixer_test.cu
     tests/qwen4_ple_prefill_test.cu tests/qwen4_recurrent_test.cu tests/qwen4_moe_down_test.cu tests/qwen4_splitkv_test.cu
     tests/qwen4_q6_head_test.cu
     tests/qwen4_hadamard_gpu_test.cu tests/qwen4_tq1_0_test.cu
@@ -210,12 +210,29 @@ else()
   target_link_libraries(ik2_draft PUBLIC CUDA::cublas)
 endif()
 
-target_sources(tintero-glimmer PRIVATE src/prefix_archive.cpp)
+target_sources(tintero-glimmer PRIVATE src/glimmer/kv_store.cpp)
 target_link_libraries(tintero-glimmer PRIVATE Threads::Threads)
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|MSVC")
   find_package(OpenMP QUIET COMPONENTS CXX)
   if(OpenMP_CXX_FOUND)
+    # FindOpenMP can pair Clang's -fopenmp=libomp with GNU libgomp (MSYS2 on PATH), which has no __kmpc_* symbols.
+    include(CheckCXXSourceCompiles)
+    set(CMAKE_REQUIRED_LIBRARIES OpenMP::OpenMP_CXX)
+    check_cxx_source_compiles("
+#include <omp.h>
+int main(int argc, char**) {
+  int n = 0;
+#pragma omp parallel for num_threads(argc + 1) reduction(+:n)
+  for (int i = 0; i < 8; ++i) n += omp_get_thread_num();
+  return n < 0;
+}" TINTERO_OPENMP_LINKS)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+    if(NOT TINTERO_OPENMP_LINKS)
+      message(WARNING "OpenMP was found but does not link (${OpenMP_CXX_LIBRARIES}). Building without the AVX2 host lane.")
+    endif()
+  endif()
+  if(OpenMP_CXX_FOUND AND TINTERO_OPENMP_LINKS)
     target_sources(tintero PRIVATE src/ik2/ik2_cpu_deep.cpp)
     if(MSVC)
       set_source_files_properties(src/ik2/ik2_cpu_deep.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:precise")
@@ -254,11 +271,11 @@ endif()
 if(STRATA_BUILD_TESTS)
   add_executable(nemochonk_cache_test tests/nemochonk_cache_test.cpp)
   add_test(NAME nemochonk_cache_test COMMAND nemochonk_cache_test)
+  add_executable(nemochonk_overlap_test tests/nemochonk_overlap_test.cpp)
+  add_test(NAME nemochonk_overlap_test COMMAND nemochonk_overlap_test)
   add_executable(nemochonk_prefix_test tests/nemochonk_prefix_test.cpp src/prefix_archive.cpp)
   target_link_libraries(nemochonk_prefix_test PRIVATE Threads::Threads)
   add_test(NAME nemochonk_prefix_test COMMAND nemochonk_prefix_test)
-  add_executable(nemochonk_overlap_test tests/nemochonk_overlap_test.cpp)
-  add_test(NAME nemochonk_overlap_test COMMAND nemochonk_overlap_test)
   add_executable(nemochonk_sparse_w2_test tests/nemochonk_sparse_w2_test.cpp)
   add_test(NAME nemochonk_sparse_w2_test COMMAND nemochonk_sparse_w2_test)
   add_executable(nemochonk_mxfp4_test tests/nemochonk_mxfp4_test.cpp)
@@ -273,6 +290,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(prefix_archive_test tests/prefix_archive_test.cpp src/prefix_archive.cpp)
   target_link_libraries(prefix_archive_test PRIVATE Threads::Threads)
   add_test(NAME prefix_archive_test COMMAND prefix_archive_test)
+  add_executable(glimmer_kv_store_test tests/glimmer_kv_store_test.cpp src/glimmer/kv_store.cpp)
+  target_link_libraries(glimmer_kv_store_test PRIVATE Threads::Threads)
+  add_test(NAME glimmer_kv_store_test COMMAND glimmer_kv_store_test)
+  add_executable(utf8_path_test tests/utf8_path_test.cpp)
+  add_test(NAME utf8_path_test COMMAND utf8_path_test)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(glimmer_prefix_test tests/glimmer_prefix_test.cpp)
     add_test(NAME glimmer_prefix_test COMMAND glimmer_prefix_test)
@@ -301,6 +323,8 @@ if(STRATA_BUILD_TESTS)
   add_executable(qwen4_doorbell_guard_test tests/qwen4_doorbell_guard_test.cpp)
   target_link_libraries(qwen4_doorbell_guard_test PRIVATE Threads::Threads)
   add_test(NAME qwen4_doorbell_guard_test COMMAND qwen4_doorbell_guard_test)
+  add_executable(qwen4_verify_policy_test tests/qwen4_verify_policy_test.cpp)
+  add_test(NAME qwen4_verify_policy_test COMMAND qwen4_verify_policy_test)
   add_executable(qwen4_draft_test tests/qwen4_draft_test.cpp)
   add_test(NAME qwen4_draft_test COMMAND qwen4_draft_test)
   add_executable(qwen4_vision_test tests/qwen4_vision_test.cpp)
@@ -402,6 +426,9 @@ if(STRATA_BUILD_TESTS)
     add_executable(qwen4_top20_test tests/qwen4_top20_test.cu)
     add_test(NAME qwen4_top20_test COMMAND qwen4_top20_test)
     set_tests_properties(qwen4_top20_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(qwen4_moe_route_test tests/qwen4_moe_route_test.cu)
+    add_test(NAME qwen4_moe_route_test COMMAND qwen4_moe_route_test)
+    set_tests_properties(qwen4_moe_route_test PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(qwen4_head_proxy_test tests/qwen4_head_proxy_test.cu)
     add_test(NAME qwen4_head_proxy_test COMMAND qwen4_head_proxy_test)
     set_tests_properties(qwen4_head_proxy_test PROPERTIES SKIP_RETURN_CODE 77)
@@ -460,7 +487,7 @@ if(STRATA_BUILD_TESTS)
     # gfx1201 projections, mixer, PLE, recurrent and MoE kernels.
     foreach(test qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test qwen4_iq_lowbit_test
                  qwen4_qsa_topk_test qwen4_mma_wmma_parity_test qwen4_dense_wmma_parity_test
-                 qwen4_router_fp32_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_ple_prefill_test qwen4_recurrent_test
+                 qwen4_router_fp32_test qwen4_moe_route_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_ple_prefill_test qwen4_recurrent_test
                  qwen4_moe_down_test qwen4_q6_head_test qwen4_splitkv_test qwen4_tq1_0_test)
       add_executable(${test} tests/${test}.cu)
       target_link_libraries(${test} PRIVATE ik2_kernels)

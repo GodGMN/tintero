@@ -948,6 +948,12 @@ void Engine::restore_prefix() {
     impl_->verify_len = 0;
 }
 
+std::string Engine::arithmetic() const {
+    return std::string("w2=") + (impl_->model.sparse_w2 ? "sparse" : "dense") +
+           " doorbell=" + (impl_->hybrid.doorbell_enabled ? "1" : "0") +
+           " split=" + (impl_->hybrid.prefill_split_enabled ? "1" : "0");
+}
+
 size_t Engine::state_bytes() const { return recurrent_bytes; }
 size_t Engine::row_bytes() const { return kv_layers * kv_width * sizeof(half); }
 size_t Engine::row_layers() const { return kv_layers; }

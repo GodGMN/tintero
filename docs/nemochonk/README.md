@@ -7,7 +7,7 @@ Experimental text support for Mistral 5 Nano 95B-A7B. Build from this checkout. 
 | Preset | GGUF | Bytes | SHA-256 |
 | --- | --- | ---: | --- |
 | [DMix](dmix.json) | [Me-Daniel, DMix-Q2_K](https://huggingface.co/Me-Daniel/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/dfe5881b8782dc3def8bcf25883be0b5891286f0/NemoChonk-Nano-95B-A7B-Preview-30.7G-DMix-Q2_K.gguf) | 30,691,576,064 | `36835681435f94ff1dc879b1078487678ce806b7394929ab64fad53eda565bc0` |
-| [IQ2_XXS](iq2-xxs.json) | [AtomicChat, IQ2_XXS](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/resolve/bba6846a4e3ac82f21905d03d70607fab2810fda/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf) | 28,946,523,744 | `732e39afe86a93aadc70bb652716581f37943d619f45cb8ce36b851aeb47bd2d` |
+| [IQ2_XXS](iq2-xxs.json) | [AtomicChat, IQ2_XXS](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/resolve/main/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf) | 28,946,523,744 | `732e39afe86a93aadc70bb652716581f37943d619f45cb8ce36b851aeb47bd2d` |
 
 Start with DMix. IQ2_XXS saves about 1.63 GiB on disk and reduces the size of the routed experts when other applications need RAM. Put one GGUF in `models/` or supply its path with `--model`.
 
@@ -133,7 +133,7 @@ Each request logs `NemoChonk prefix: source=... reused=...`. The source is `none
 
 With the B50 MTP worker enabled, only the end of the last prompt is reused.
 
-Host tests check the policy with a simulated device. The figures below are from the HIP engine, which has no suffix drafts. The CUDA engine with drafts on, built for the same card, also gave bit-identical results in 35 shorter requests. CUDA has not been tested yet.
+Host tests check the policy with a simulated device. The figures below come from the HIP port of the same cache, which has no suffix drafts. With drafts on, 35 shorter requests on this engine built for the same card were also bit-identical to a full read. On CUDA (RTX PRO 6000, IQ2_XXS) with every expert on the GPU, all 13 requests gave the same greedy tokens as a full read, including edits, a stopped prompt, RAM and disk restores and suffix drafts. Returning to a displaced conversation of about 3,200 tokens took 72 to 88 ms instead of about 2,900. When some experts run on the CPU, reused and full reads can round differently: 6 of 13 answers differed with this cache, and also with the previous engine.
 
 Measured on 2026-12-22 on an R9700 with DMix-Q2_K, 32,768 context, 512-token chunks and the default 512 MiB. Median time to first token in ms, over two processes for this cache and one for the previous engine:
 

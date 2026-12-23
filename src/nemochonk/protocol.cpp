@@ -315,7 +315,7 @@ int run(const std::string& path, const std::string& tokens, int generate, int co
         tintero::PrefixArchive archive;
         if (serve)
             archive.open({path}, "nemochonk/1/" + std::to_string(gpu.batch_size()) + "/" +
-                         std::to_string(options.turns), gpu.capacity(), gpu.state_bytes(), true);
+                         std::to_string(options.turns) + "/" + gpu.arithmetic(), gpu.capacity(), gpu.state_bytes(), true);
         PrefixCache prefix(options, gpu.batch_size(), archive ? &archive : nullptr);
         Session session{gpu, std::move(eos), prefix, SpecController{}};
         if (serve) ik2_metal::serve(session, std::cin);

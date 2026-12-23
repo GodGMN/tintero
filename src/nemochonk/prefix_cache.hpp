@@ -160,7 +160,7 @@ public:
             const size_t incoming = missing * (row_bytes + sizeof(int)) + (at->end() == path.size() && at->snapshot
                                     ? 0 : last.snapshot->bytes());
             if (outside > budget_ || kept + incoming > budget_ - outside) continue;
-            Pin pin(at);
+            Extend extend(*this, at);
             if (!make_room(incoming, outside)) continue;
             Node* end = missing ? append(*at, path, row_bytes, read, last) : at;
             if (!missing) attach(*at, last);
@@ -262,6 +262,21 @@ private:
         }
     }
 
+    // Pins the node an insertion extends. Making room can evict everything below that node, so if
+    // nothing is added after all, it goes too: without a state it could never be evicted.
+    struct Extend {
+        PrefixTree& tree;
+        Node* node;
+        bool before;
+        Extend(PrefixTree& t, Node* n) : tree(t), node(n), before(n->pinned) { node->pinned = true; }
+        ~Extend() {
+            node->pinned = before;
+            tree.prune(node);
+        }
+        Extend(const Extend&) = delete;
+        Extend& operator=(const Extend&) = delete;
+    };
+
     static bool removable(const Node& node, size_t children) {
         return node.parent && !node.snapshot && !node.pinned && node.children.size() == children;
     }
@@ -269,6 +284,10 @@ private:
     void evict(Node* node) {
         used_ -= node->snapshot->bytes();
         node->snapshot.reset();
+        prune(node);
+    }
+
+    void prune(Node* node) {
         while (removable(*node, 0)) {
             Node* parent = node->parent;
             used_ -= node->row_bytes();
@@ -357,6 +376,8 @@ public:
         size_t branch = match.shared;
         if (shared < live_.size()) branch = std::max(branch, shared);
 
+        // Decoded rows cannot precede a state read from prompt text, except with `turns`.
+        const size_t rows = decoded_ && !options_.turns ? std::min(shared, saved_) : shared;
         PrefixTree::Pin pin(match.node);
         if (options_.budget && saved_ > shared && saved_ - shared >= std::max(grid_, saved_ / 8))
             park(device, std::min(shared, reuse));
@@ -373,7 +394,7 @@ public:
         case Source::Mark: device.write_state(snapshot->state, reuse); break;
         case Source::Store:
             // The device already has the rows of the tokens both conversations start with.
-            PrefixTree::visit(*match.node, shared, [&](const PrefixTree::Node& n) {
+            PrefixTree::visit(*match.node, rows, [&](const PrefixTree::Node& n) {
                 device.write_rows(n.from, n.end(), n.rows.data());
             });
             device.write_state(snapshot->state, reuse);
