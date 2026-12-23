@@ -351,9 +351,20 @@ __global__ void attention_rdna2_tiles(const float* __restrict__ q, const half* _
     }
 }
 
+__device__ __forceinline__ float fdot2_h2(half2 a, half2 b, float c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    using h2v = _Float16 __attribute__((ext_vector_type(2)));
+    return __builtin_amdgcn_fdot2(__builtin_bit_cast(h2v, a), __builtin_bit_cast(h2v, b), c, false);
+#else
+    const float2 fa = __half22float2(a), fb = __half22float2(b);
+    return c + fa.x * fb.x + fa.y * fb.y;
+#endif
+}
+
 // Multi-token Q-tiled Split-KV + 16:1 GQA attention for RDNA 2 prefill (n >= 16, no tree).
 // Grid: dim3(2, (n + 3) / 4, splits), Block: dim3(32, 8) (8 warps x 2 query heads = 16 query heads, 4 tokens/block).
 // 64 query vectors (4 tokens x 16 heads) share 1 single 16-pos KV tile in LDS -> 4x less KV traffic during prefill.
+// Uses v_dot2_f32_f16 (fdot2) with m as the outer loop so each LDS K/V load is shared across all 8 (t, r) pairs.
 template <bool Local, bool Q8 = false>
 __launch_bounds__(256)
 __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half* __restrict__ cache,
@@ -445,12 +456,11 @@ __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half*
 
         for (int m = 0; m < m_count; ++m) {
             const int jpos = p + m;
-            const half* kp = &s_k[m][4 * lane];
-            const half* vp = &s_v[m][4 * lane];
-            const float k0 = __half2float(kp[0]), k1 = __half2float(kp[1]);
-            const float k2 = __half2float(kp[2]), k3 = __half2float(kp[3]);
-            const float v0 = __half2float(vp[0]), v1 = __half2float(vp[1]);
-            const float v2 = __half2float(vp[2]), v3 = __half2float(vp[3]);
+            const half2* kp2 = reinterpret_cast<const half2*>(&s_k[m][4 * lane]);
+            const half2 k0 = kp2[0], k1 = kp2[1];
+            const half2* vp2 = reinterpret_cast<const half2*>(&s_v[m][4 * lane]);
+            const float2 v01 = __half22float2(vp2[0]);
+            const float2 v23 = __half22float2(vp2[1]);
 #pragma unroll
             for (int t = 0; t < 4; ++t) {
                 const int end_t = pos + tok0 + t + 1;
@@ -458,19 +468,17 @@ __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half*
                 if (t >= tok_count || jpos < beg_t || jpos >= end_t) continue;
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
-                    const float2 q0 = __half22float2(qv0[t][r]);
-                    const float2 q1 = __half22float2(qv1[t][r]);
-                    float score = q0.x * k0 + q0.y * k1 + q1.x * k2 + q1.y * k3;
+                    float score = fdot2_h2(qv0[t][r], k0, fdot2_h2(qv1[t][r], k1, 0.f));
 #pragma unroll
                     for (int d = 16; d > 0; d >>= 1) score += __shfl_xor(score, d, 32);
                     const float next = fmaxf(maximum[t][r], score);
                     const float decay = __expf(maximum[t][r] - next);
                     const float weight = __expf(score - next);
                     total[t][r] = total[t][r] * decay + weight;
-                    acc[t][r][0] = acc[t][r][0] * decay + weight * v0;
-                    acc[t][r][1] = acc[t][r][1] * decay + weight * v1;
-                    acc[t][r][2] = acc[t][r][2] * decay + weight * v2;
-                    acc[t][r][3] = acc[t][r][3] * decay + weight * v3;
+                    acc[t][r][0] = fmaf(decay, acc[t][r][0], weight * v01.x);
+                    acc[t][r][1] = fmaf(decay, acc[t][r][1], weight * v01.y);
+                    acc[t][r][2] = fmaf(decay, acc[t][r][2], weight * v23.x);
+                    acc[t][r][3] = fmaf(decay, acc[t][r][3], weight * v23.y);
                     maximum[t][r] = next;
                 }
             }

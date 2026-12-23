@@ -226,10 +226,12 @@ struct Engine {
             map.tiled[i] = tiled_kv && !target.layout.blocks[i].local;
         }
 #ifdef STRATA_USE_HIP
-        if ((rdna4 && (local_flash || (context > 1024 && global_flash))) || rdna2_flash)
+        if (rdna4 && (local_flash || (context > 1024 && global_flash)))
             partial = std::make_unique<Buffer<float>>(size_t(prefill_chunk) * 32 *
                                                       std::max(32, global_splits(context, prefill_chunk)) *
                                                       partial_stride);
+        else if (rdna2_flash)
+            partial = std::make_unique<Buffer<float>>(size_t(prefill_chunk) * 32 * 8 * partial_stride);
 #endif
         if (tensor_cores && !rdna2) target.pack(false);
         if (assistant) draft = std::make_unique<Model>(strata::GgufFile(assistant), true, context, false, prefill_chunk);
@@ -258,7 +260,7 @@ struct Engine {
             if (pos < 512) return n >= 16 ? 1 : 4;
             int splits = (n >= 16) ? 4 : 8;
             while (splits < max_splits && (splits * n < 512 || splits * 512 < pos)) splits *= 2;
-            while (splits > 1 && splits * n > prefill_chunk * 32) splits /= 2;
+            while (splits > 1 && splits * n > prefill_chunk * 8) splits /= 2;
             return splits;
         }
         if (!global_flash || pos < 1024) return 0;

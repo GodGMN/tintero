@@ -777,7 +777,7 @@ void test_rdna2_attention() {
                                      " got=" + std::to_string(got.p[i]) + " ref=" + std::to_string(ref.p[i]));
     }
 
-    // Verify attention_rdna2_prefill (4 tokens/block) matches attend on Q8 cold + Linear recent.
+    // Verify attention_rdna2_prefill (4 tokens/block + fdot2) matches attend on Q8 cold + Linear recent.
     attention_rdna2_prefill<false, true><<<dim3(2, (n + 3) / 4, splits), dim3(32, 8)>>>(
         q.p, q8_cache.p, partial.p, q8_pos, recent_ring, n);
     merge_tiles<<<32 * n, head>>>(partial.p, gate.p, got.p, splits);
