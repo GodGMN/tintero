@@ -25,9 +25,52 @@ constexpr int mask_token = 201818, eos = 200001, eot = 200008;
 constexpr float epsilon = 1e-5f, theta = 500000.f;
 constexpr int tap_layers[taps] = {2, 14, 26, 38, 50};
 
+constexpr uint32_t kTypeQ4K    = 12;
+constexpr uint32_t kTypeQ5K    = 13;
+constexpr uint32_t kTypeQ6K    = 14;
+constexpr uint32_t kTypeIQ2XXS = 16;
+constexpr uint32_t kTypeIQ2XS  = 17;
+constexpr uint32_t kTypeIQ3XXS = 18;
+constexpr uint32_t kTypeIQ3S   = 21;
+constexpr uint32_t kTypeIQ2S   = 22;
+constexpr uint32_t kTypeIQ4XS  = 23;
+
+inline constexpr bool is_supported_quant(uint32_t type) {
+    switch (type) {
+        case kTypeQ4K:
+        case kTypeQ5K:
+        case kTypeQ6K:
+        case kTypeIQ2XXS:
+        case kTypeIQ2XS:
+        case kTypeIQ3XXS:
+        case kTypeIQ3S:
+        case kTypeIQ2S:
+        case kTypeIQ4XS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline constexpr size_t quant_block_bytes(uint32_t type) {
+    switch (type) {
+        case kTypeQ4K:    return 144;
+        case kTypeQ5K:    return 176;
+        case kTypeQ6K:    return 210;
+        case kTypeIQ2XXS: return 66;
+        case kTypeIQ2XS:  return 74;
+        case kTypeIQ3XXS: return 98;
+        case kTypeIQ3S:   return 110;
+        case kTypeIQ2S:   return 82;
+        case kTypeIQ4XS:  return 136;
+        default:          return 0;
+    }
+}
+
 struct Matrix {
     size_t offset;
     int cols, rows;
+    uint32_t type = 0;
 };
 
 struct Layer {
@@ -58,6 +101,7 @@ struct Layout {
     Matrix embedding, output, norm, fc, enc_norm, selector, predecessor, successor;
     size_t cache_size = 0;
     float scale = 1, cap = 0;
+    bool mixed_quants = false;
 
     Layout(const strata::GgufFile& file, bool draft, int context, WeightPlacement placement = {}, bool q8 = false) {
         const std::string arch = draft ? "dflash" : "muse-glimmer";
@@ -96,15 +140,20 @@ struct Layout {
                 shape.insert(shape.end(), {2, 2});
             else if (rows > 1)
                 shape.push_back(rows);
-            if (!t || t->shape != shape || t->type != uint32_t(type))
-                throw std::runtime_error("expected Meta INT4 tensor " + name);
-            const size_t size = type == 12 ? t->elements() / 256 * 144 : t->elements() * (type == 30 ? 2 : 4);
+            if (!t || t->shape != shape)
+                throw std::runtime_error("unexpected tensor shape for " + name);
+            const bool quant_ok = (type == 12 && is_supported_quant(t->type));
+            if (!quant_ok && t->type != uint32_t(type))
+                throw std::runtime_error("unsupported tensor type for " + name);
+            if (quant_ok && t->type != kTypeQ4K) mixed_quants = true;
+            const size_t size = quant_ok ? (t->elements() / 256 * quant_block_bytes(t->type))
+                                         : (t->elements() * (t->type == 30 ? 2 : 4));
             const size_t bytes = file.file_size() - file.data_start();
             if ((file.data_start() + t->offset) % 4 || t->offset > bytes || size > bytes - t->offset)
                 throw std::runtime_error("invalid tensor extent " + name);
             if (placement.crosses(t->offset, size))
                 throw std::runtime_error("tensor crosses host/device split: " + name);
-            return Matrix{t->offset, cols, rows};
+            return Matrix{t->offset, cols, rows, t->type};
         };
         norm = tensor("output_norm.weight", width);
         if (draft) {
@@ -127,8 +176,8 @@ struct Layout {
             predecessor = tensor("selector_predecessor.weight", rank, vocab, 30);
             successor = tensor("selector_successor.weight", rank, vocab, 30);
         } else {
-            require(key + "rope.freq_base_swa", theta);
-            require(key + "rope.dimension_count", head);
+            if (file.get(key + "rope.freq_base_swa")) require(key + "rope.freq_base_swa", theta);
+            if (file.get(key + "rope.dimension_count")) require(key + "rope.dimension_count", head);
             require(key + "vocab_size", vocab);
             scale = meta(key + "logit_scale").num();
             cap = meta(key + "final_logit_softcapping").num();

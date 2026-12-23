@@ -1,6 +1,7 @@
 #include "kernels.cuh"
 #include "kv_store.hpp"
 #include "mma.cuh"
+#include "quant.cuh"
 #include "prefix.hpp"
 #include "rdna4_attention.cuh"
 #include "../hip_wmma_probe.cuh"
@@ -105,10 +106,12 @@ struct Model {
     }
 
     void pack(bool assistant) {
+        if (layout.mixed_quants) return;
         // Repack one chunk at a time so the output head needs no second full copy.
         const size_t scratch = size_t(width) * (assistant ? taps * width : ffn) / 256 * 144;
         Buffer<PackedTile> tmp(scratch / sizeof(PackedTile));
         auto convert = [&](Matrix m) {
+            if (m.type != kTypeQ4K) return;
             if (m.offset % alignof(PackedTile)) throw std::runtime_error("unaligned Q4_K matrix");
             const int blocks = m.cols / 256;
             const int per_chunk = int(scratch / (blocks * 144)) / 16 * 16;
@@ -161,10 +164,19 @@ struct Engine {
         return std::string(prop.gcnArchName).starts_with("gfx1201");
     }
 
+    static bool is_rdna2() {
+        int device;
+        cudaDeviceProp prop{};
+        check(cudaGetDevice(&device));
+        check(cudaGetDeviceProperties(&prop, device));
+        return std::string(prop.gcnArchName).starts_with("gfx103");
+    }
+
     const bool rdna4 = (tensor_cores || local_flash || global_flash) && is_rdna4();
+    const bool rdna2 = is_rdna2();
     const bool tiled_kv = rdna4 && global_flash && capacity >= 16384 && !enabled("TINTERO_GLIMMER_LINEAR_KV");
 #else
-    static constexpr bool rdna4 = false, tiled_kv = false;
+    static constexpr bool rdna4 = false, rdna2 = false, tiled_kv = false;
 #endif
 
     const bool q8_kv = [this] {
@@ -214,9 +226,9 @@ struct Engine {
             partial = std::make_unique<Buffer<float>>(prefill * 32 * std::max(32, global_splits(context, prefill)) *
                                                       partial_stride);
 #endif
-        if (tensor_cores) target.pack(false);
+        if (tensor_cores && !rdna2) target.pack(false);
         if (assistant) draft = std::make_unique<Model>(strata::GgufFile(assistant), true, context);
-        if (draft && tensor_cores) draft->pack(true);
+        if (draft && tensor_cores && !rdna2) draft->pack(true);
         check(cudaMemset(lattice.p, 0, max_slots * sizeof(Transitions)));
         check(cudaMemset(quant.p, 0, prefill * taps * width));
         check(cudaMemset(packed_scales.p, 0, prefill * taps * width / 32 * sizeof(float2)));
@@ -262,6 +274,16 @@ struct Engine {
         if (products.size() == 0 || products.size() > 4) throw std::logic_error("invalid projection group");
         const int cols = products.begin()->m.cols;
         const int blocks = n * cols / 32;
+        if (model.layout.mixed_quants || rdna2) {
+            half2* q8_scales = (n > batch) ? reinterpret_cast<half2*>(packed_scales.p) : scales.p;
+            quantize_q8_1_swiglu_kernel<<<(blocks + 3) / 4, dim3(32, 4), 0, stream>>>(
+                input, swiglu_up, quant.p, q8_scales, blocks);
+            for (auto [m, output] : products) {
+                if (m.cols != cols) throw std::logic_error("inconsistent projection input widths");
+                launch_quant_matmul(m.type, model.get<uint8_t>(m), quant.p, q8_scales, output, m.cols, m.rows, n, stream);
+            }
+            return;
+        }
         if (tensor_cores) {
             Projections jobs{};
             int tiles = 0;
@@ -457,7 +479,10 @@ struct Engine {
     void forward_groups(Model& model, int n, int outputs, std::span<const Group> groups,
                         const ImageRows* images = nullptr) {
         const bool proposing = &model != &target;
-        embed<<<dim3(width / 256, n), 256, 0, stream>>>(target.get<uint8_t>(target.layout.embedding), ids.p, x.p);
+        if (target.layout.embedding.type == kTypeQ4K)
+            embed<<<dim3(width / 256, n), 256, 0, stream>>>(target.get<uint8_t>(target.layout.embedding), ids.p, x.p);
+        else
+            launch_embed_quant(target.layout.embedding.type, target.get<uint8_t>(target.layout.embedding), ids.p, x.p, n, stream);
         if (images) overlay(*images, groups.front().pos, n);
         if (!proposing) rms<<<n, 256, 0, stream>>>(x.p, nullptr, x.p, epsilon);
         int tap = 0, i = 0;
@@ -494,7 +519,7 @@ struct Engine {
             post(l.post_attn, l.attn_base);
             input = pre(l.ffn_norm, l.ffn_conv, l.ffn_base);
 #ifdef STRATA_USE_HIP
-            if (rdna4 && tensor_cores && n <= batch) {
+            if (rdna4 && tensor_cores && !model.layout.mixed_quants && n <= batch) {
                 if (n == 1) small_ffn<1>(model, l, input, n);
                 else if (n <= 8) small_ffn<8>(model, l, input, n);
                 else small_ffn<16>(model, l, input, n);
