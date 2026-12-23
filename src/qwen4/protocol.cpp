@@ -381,6 +381,7 @@ struct Session {
         if (prefill_limit) std::printf(" max_prefill=%d", prefill_limit);
         if (disk_mib) std::printf(" slot_disk_mib=%d", disk_mib);
         if (gpu_model) {
+            if (gpu_model->adaptive_rdna4()) std::printf(" adaptive_rdna4=1");
             // Where the routed experts are at startup (GpuModel::expert_residency).
             const auto r = gpu_model->expert_residency();
             if (r.total) {
@@ -1736,6 +1737,7 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             if (closed && pending.empty() && control_pending.empty()) break;
             continue;
         }
+        gpu.set_batch_load(jobs);
         decode_rows.clear();
         verify_rows.clear();
         bool prefilled = false;

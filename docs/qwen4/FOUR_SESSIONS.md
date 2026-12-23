@@ -16,6 +16,96 @@ keeps exact verification. At startup the engine prints either
 the switch. With three or four slots, a round that the grouped kernels
 cannot take is verified with fast arithmetic one slot at a time.
 
+## Adaptive execution with four slots
+
+`TINTERO_QWEN4_RDNA4_ADAPTIVE=1` is an experimental profile for the
+resident IQ3_XXS model above. It requires the explicit grouped mode
+`TINTERO_QWEN4_RDNA4_BATCH_VERIFY=1` and respects the exact verification
+override. It also requires two to four requested slots,
+plain Q8 KV, MTP and graph support. Look for `adaptive_rdna4=1` in
+the native INFO line to confirm activation. The default is off.
+
+The engine keeps each conversation's KV and recurrent state in its slot.
+After 16 scheduler iterations with a single active request it enables
+graph replay for decode, verification and eligible MTP proposals. This
+delay avoids capturing graphs for a short tail at the end of a batch.
+When a second job joins, the scheduler disables replay before resuming
+the jobs and can group verification and draft scoring. The graph cache
+belongs to one slot at a time. Changing the owner at launch invalidates
+captured addresses, as does relocating scratch storage. A cold capture
+can slow the first reply after switching conversations.
+
+The profile enables the grouped kernels listed below, including the
+shared Q6_K head, direct QSA histogram and packed Q5_K reads. Explicit
+kernel settings take precedence. It keeps Q8 across load changes so no
+live prefix needs requantization or a second prefill. The one-slot FP16
+configuration can produce different tokens and MTP acceptance.
+
+For the four-slot benchmark, start with the other kernel switches unset.
+The benchmark sets `TINTERO_QWEN4_BATCH=4`, `TINTERO_QWEN4_KV=q8`,
+three MTP steps by default, prefix reuse, a 120,000-token prefill limit
+and split prompt GEMM with 2,048-token chunks.
+
+```bash
+export TINTERO_QWEN4_RDNA4_BATCH_VERIFY=1 TINTERO_QWEN4_RDNA4_ADAPTIVE=1
+export TINTERO_QWEN4_PLE_VRAM_CACHE_MIB=512 TINTERO_QWEN4_PLE_STATS=1
+python3 tools/qwen4_four_bench.py --model "$MODEL" --engine build/tintero \
+    --independent --serial --cycle --k 256 --tokens 513 --rounds 5 \
+    --archive "$work/adaptive" --log "$work/adaptive.log" \
+    --vram /sys/bus/pci/devices/0000:03:00.0/mem_info_vram_used > "$work/adaptive.jsonl"
+```
+
+`--cycle` measures agent zero before and after the synchronized four-way
+rounds in the same process. Each solo phase begins with a full-length
+warm-up recorded as trial -1. The checks cover prefix reuse, output
+IDs, draft counts and actual GPU batch width. Use `--resume` with the
+same executable, archive and environment after a restart. Add
+`--reference "$work/adaptive.jsonl"` to check the four-way signatures
+and `--stagger` to exercise arrivals after token 80, cancellation of
+one peer after nine tokens and subsequent reuse in reverse slot order.
+
+### Adaptive results on 22 December 2026
+
+These measurements used the adaptive changes on top of `b3a7f25d`,
+before the verification policy update in #258.
+The R9700 at 250 W used the same four tasks as the earlier run below,
+with 262,144 tokens per independent prompt and 513 output tokens. The
+engine had a 264,192-position limit and kept four slots throughout.
+Preparing the four prefixes in three requests each took 247.22 s.
+The largest uncached prefill was 110,592 tokens. Each phase reports
+five measured rounds. Rates exclude the first token except in the
+aggregate column. TTFT and aggregate rates are medians.
+
+| Phase | Median tok/s per agent | Minimum | Aggregate tok/s incl. TTFT | TTFT, ms | MTP accepted |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LRU alone before the group | 211.54 | 211.43 | 206.77 | 60.45 | 74.78% |
+| Four requests | 79.89 | 78.08 | 307.69 | 134.46 | 78.75% |
+| LRU alone after the group | 211.57 | 211.39 | 206.88 | 59.80 | 74.78% |
+
+With the earlier grouped switches on the unmodified `b3a7f25d` build,
+the same solo task reached 197.79 tok/s with four slots. Solo decode
+improved by 6.95%. The first full-length solo trial on return from the
+group, excluded as warm-up, ran at 209.82 tok/s. All 30 measured outputs
+matched the token hashes and draft counts from PR #276. No measured
+request reread prompt tokens. Peak post-group VRAM was 31.38 GiB.
+
+The four task medians were 78.38, 80.62, 80.16 and 79.85 tok/s.
+Eight of 20 requests reached 80 tok/s. No round did so on all four.
+The solo LRU task also fell short of 220 tok/s. An earlier experimental
+Split-KV rewrite changed output IDs and MTP acceptance. Its higher
+throughput is excluded. The profile uses the original Split-KV kernel.
+
+After restart, each slot restored 260,096 positions from its archive
+and read 2,048 tokens. Three more four-way rounds delivered a median
+of 79.38 tok/s per request, a minimum of 75.70 and a median aggregate
+of 308.52 tok/s. Solo medians were 212.64 before and 211.87 after.
+All three surviving streams in the staggered test matched serial
+execution and all four prefixes were reusable after cancellation.
+With two active requests and the same four-slot configuration, three
+rounds delivered 143.93 tok/s per request and 275.88 tok/s aggregate.
+The 54 measured outputs across the initial cycle, restart and two-way
+run matched PR #276, including accepted and offered MTP counts.
+
 ## One, two and four active agents at 256K
 
 Measured on commit `5797bf0e` with the same four-slot HIP engine at
