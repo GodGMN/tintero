@@ -13383,6 +13383,7 @@ struct GpuModel::Impl {
     bool rdna4_recurrent_q8 = false;
     bool rdna4_moe_down = false;
     bool rdna4_moe_route = false;
+    bool cuda_moe_route = false;
     bool rdna4_decode = false;
     bool reuse_attention_scratch = false;
     int qsa_prompt_end = 0;
@@ -13725,6 +13726,8 @@ struct GpuModel::Impl {
             rdna4_moe_gate_q8 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_GATE_Q8");
 #endif
         }
+#else
+        cuda_moe_route = env_flag_default_on("TINTERO_QWEN4_CUDA_MOE_ROUTE");
 #endif
         {
             const int hhs = env_tristate("TINTERO_QWEN4_RDNA2_HHS");
@@ -18380,18 +18383,21 @@ struct GpuModel::Impl {
     }
 
     bool use_wave_router(int M) const {
-        if (!rdna4_moe_route || n_experts != 256 || k_used != 8) return false;
+        if (n_experts != 256 || k_used != 8 || M <= 0) return false;
+#ifdef STRATA_USE_HIP
+        if (!rdna4_moe_route) return false;
         if (reading_prompt && !verifying) return M > kMaxVerifyTokens;
-        return rdna4_decode && M > 0 && M <= kMaxVerifyTokens;
+        return rdna4_decode && M <= kMaxVerifyTokens;
+#else
+        return cuda_moe_route;
+#endif
     }
 
     void route_experts(int M, int* ids, float* weights) {
-#ifdef STRATA_USE_HIP
         if (use_wave_router(M)) {
-            moe_route8_kernel<<<(M + 3) / 4, 128, 0, stream>>>(d_router_logits.as<float>(), ids, weights, M);
+            launch_moe_route8(d_router_logits.as<float>(), ids, weights, M, stream);
             return;
         }
-#endif
         moe_route_topk_batch_kernel<<<M, 256, 0, stream>>>(d_router_logits.as<float>(), n_experts, k_used, ids, weights);
     }
 
@@ -18400,13 +18406,11 @@ struct GpuModel::Impl {
         int* offsets = d_exp_offsets.as<int>();
         int* active = d_active_experts.as<int>();
         int* n_active = d_n_active.as<int>();
-#ifdef STRATA_USE_HIP
         // Layer-major windows can contain more assignments than one block can hold.
         if (use_wave_router(M) && M <= 2048) {
             launch_moe_bucket8(ids, weights, M, offsets, tokens, bucket_w, positions, active, n_active, stream, jobs);
             return;
         }
-#endif
         moe_bucket_tokens_kernel<<<1, 256, 0, stream>>>(
             ids, weights, M, k_used, n_experts, offsets, tokens, bucket_w, positions, active, n_active);
     }
@@ -18669,10 +18673,16 @@ struct GpuModel::Impl {
             auto routed = [&](const ExpertDevice::Rows& rows, int n, cudaStream_t worker) {
                 if (remote_mma_ok && n >= mma_min_m) {
                     const size_t pairs = size_t(n) * k_used;
-                    moe_bucket_tokens_kernel<<<1, 256, 0, worker>>>(
-                        rows.ids, rows.weights, n, k_used, n_experts,
-                        rows.exp_offsets, rows.bucket_tok, rows.bucket_w, rows.bucket_pos,
-                        rows.active_experts, rows.n_active);
+                    if (use_wave_router(n) && n <= 2048) {
+                        launch_moe_bucket8(rows.ids, rows.weights, n,
+                                           rows.exp_offsets, rows.bucket_tok, rows.bucket_w, rows.bucket_pos,
+                                           rows.active_experts, rows.n_active, worker);
+                    } else {
+                        moe_bucket_tokens_kernel<<<1, 256, 0, worker>>>(
+                            rows.ids, rows.weights, n, k_used, n_experts,
+                            rows.exp_offsets, rows.bucket_tok, rows.bucket_w, rows.bucket_pos,
+                            rows.active_experts, rows.n_active);
+                    }
                     const bool short_iq3 = n < 32 && down.type == QUANT_IQ3_XXS;
                     const bool down_i8 = remote_allow_i8 && !short_iq3 &&
                         (q4k_pair_i8 || (use_dense_q8(ff_dim) &&
