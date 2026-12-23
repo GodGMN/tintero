@@ -1,5 +1,5 @@
-#include "../prefix_archive.hpp"
 #include "kernels.cuh"
+#include "kv_store.hpp"
 #include "mma.cuh"
 #include "prefix.hpp"
 #include "rdna4_attention.cuh"
@@ -10,7 +10,6 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
-#include <list>
 #include <memory>
 #include <span>
 #include <sstream>
@@ -575,13 +574,8 @@ struct Engine {
     }
 
     // Append-only planes stay in place. Snapshot every ring that decode can overwrite.
-    using Disk = tintero::PrefixArchive;
-    Disk disk;
-    struct Prefix : PromptKey {
-        Disk::Source source;
-    };
+    struct PromptCache : PromptKey {
 
-    struct PromptCache : Prefix {
         std::unique_ptr<Buffer<half>> rings;
         size_t ring_count = 0;
 
@@ -612,55 +606,159 @@ struct Engine {
         }
     } saved;
 
-    // Inactive prompts live in host RAM. Only global target layers need
-    // length-dependent storage. The draft has sliding-window layers only.
-    struct Archive : Prefix {
-        std::unique_ptr<half[]> data;
-        size_t bytes;
-    };
-    std::list<Archive> history;
-    size_t archive_limit = 0, archive_used = 0;
     size_t max_prefill = 0;
 
-    void transfer_archive(Archive& entry, bool restore) {
-        half* host = entry.data.get();
-        auto copy = [&](half* device, size_t count) {
-            if (restore) check(cudaMemcpy(device, host, count * sizeof(half), cudaMemcpyHostToDevice));
-            else check(cudaMemcpy(host, device, count * sizeof(half), cudaMemcpyDeviceToHost));
-            host += count;
+    // Checkpoints of earlier prompts in host RAM and on disk. A block is one full prefill chunk,
+    // so a restored prompt continues with the shapes and positions of a cold run.
+    using Store = CheckpointStore;
+    static_assert(Store::block == prefill && window % prefill == 0 && recent % prefill == 0);
+    std::unique_ptr<Store> store;
+
+    // Moves blocks between the caches and host memory in batches: one 2D copy per layer and plane
+    // on the GPU and one transfer per batch. Two pinned buffers let the CPU copy one batch while
+    // the other is in flight.
+    struct Mover {
+        struct Plane {
+            bool draft;
+            size_t offset, bytes;      // of block zero, and of each block
+            int ring;                  // blocks before it wraps, zero if it never does
         };
-        // Decode may already have overwritten the live local rings.
-        copy(saved.rings->p, saved.ring_count);
-        global_planes(0, cache_rows(entry.ids.size()), [&](half* device, size_t bytes) {
-            if (bytes) copy(device, bytes / sizeof(half));
+        std::vector<Plane> planes[Store::parts];
+        size_t bytes[Store::parts] = {};
+        size_t capacity = 0;
+        std::unique_ptr<Buffer<uint8_t>> device;
+        uint8_t* pinned[2] = {};
+        cudaEvent_t event[2] = {};
+        int turn = 0;
+
+        void add(Store::Part part, Plane plane) {
+            planes[part].push_back(plane);
+            bytes[part] += plane.bytes;
+        }
+        void allocate() {
+            capacity = std::max({size_t(16) << 20, bytes[0], bytes[1], bytes[2]});
+            device = std::make_unique<Buffer<uint8_t>>(capacity, true);
+            for (int i = 0; i < 2; ++i) {
+                check(cudaMallocHost(reinterpret_cast<void**>(&pinned[i]), capacity));
+                check(cudaEventCreate(&event[i]));
+            }
+        }
+        ~Mover() {
+            for (int i = 0; i < 2; ++i) {
+                if (pinned[i]) (void)cudaFreeHost(pinned[i]);
+                if (event[i]) (void)cudaEventDestroy(event[i]);
+            }
+        }
+    } mover;
+
+    // Copy `count` consecutive blocks between the caches and the batch buffer on the GPU.
+    void gather(Store::Part part, int first, int count, bool restore) {
+        const size_t row = mover.bytes[part];
+        uint8_t* packed = mover.device->p;
+        for (const auto& plane : mover.planes[part]) {
+            const int slot = plane.ring ? first % plane.ring : first;
+            auto* live = reinterpret_cast<uint8_t*>((plane.draft ? *draft : target).cache.p) + plane.offset +
+                         slot * plane.bytes;
+            check(cudaMemcpy2DAsync(restore ? live : packed, restore ? plane.bytes : row, restore ? packed : live,
+                                    restore ? row : plane.bytes, plane.bytes, count, cudaMemcpyDeviceToDevice));
+            packed += plane.bytes;
+        }
+    }
+
+    // How many blocks from `first` fit in a batch without wrapping any ring.
+    int batch_blocks(Store::Part part, int first) const {
+        int n = int(mover.capacity / mover.bytes[part]);
+        for (const auto& plane : mover.planes[part])
+            if (plane.ring) n = std::min(n, plane.ring - first % plane.ring);
+        return n;
+    }
+
+    void capture(std::span<const Store::Piece> pieces) {
+        std::span<const Store::Piece> flying[2];
+        auto land = [&](int i) {
+            if (flying[i].empty()) return;
+            check(cudaEventSynchronize(mover.event[i]));
+            const uint8_t* src = mover.pinned[i];
+            for (const auto& piece : flying[i]) {
+                std::memcpy(piece.data, src, mover.bytes[piece.part]);
+                src += mover.bytes[piece.part];
+            }
+            flying[i] = {};
+        };
+        int i = 0;
+        while (!pieces.empty()) {
+            const auto part = pieces[0].part;
+            const int first = pieces[0].index;
+            const size_t most = std::min(pieces.size(), size_t(batch_blocks(part, first)));
+            size_t n = 1;
+            while (n < most && pieces[n].part == part && pieces[n].index == first + int(n)) ++n;
+            land(i);
+            gather(part, first, int(n), false);
+            check(cudaMemcpyAsync(mover.pinned[i], mover.device->p, n * mover.bytes[part], cudaMemcpyDeviceToHost));
+            check(cudaEventRecord(mover.event[i]));
+            flying[i] = pieces.first(n);
+            pieces = pieces.subspan(n);
+            i ^= 1;
+        }
+        land(i);
+        land(i ^ 1);
+    }
+
+    bool restore(const std::vector<int>& prompt, int length, int live) {
+        Store::Part part{};
+        int first = 0, count = 0, most = 0;
+        auto send = [&] {
+            if (!count) return;
+            const int i = mover.turn;
+            check(cudaMemcpyAsync(mover.device->p, mover.pinned[i], count * mover.bytes[part], cudaMemcpyHostToDevice));
+            gather(part, first, count, true);
+            check(cudaEventRecord(mover.event[i]));
+            mover.turn ^= 1;
+            count = 0;
+        };
+        const bool complete = store->restore(prompt, length, live, [&](Store::Part p, int index, const uint8_t* data) {
+            if (count && (p != part || index != first + count || count == most)) send();
+            if (!count) {
+                part = p;
+                first = index;
+                most = batch_blocks(p, index);
+                // An event that was never recorded counts as complete.
+                check(cudaEventSynchronize(mover.event[mover.turn]));
+            }
+            std::memcpy(mover.pinned[mover.turn] + count++ * mover.bytes[p], data, mover.bytes[p]);
         });
+        send();
+        check(cudaStreamSynchronize(nullptr));
+        return complete;
     }
 
-    void archive_prompt(std::list<Archive>::iterator hit) {
-        // Protect the incoming snapshot while making space for the outgoing
-        // one. Both count against the budget for the duration of a switch.
-        if (hit != history.end()) history.splice(history.begin(), history, hit);
-        size_t count = saved.ring_count;
-        global_planes(0, cache_rows(saved.ids.size()), [&](half*, size_t bytes) { count += bytes / sizeof(half); });
-        const size_t bytes = count * sizeof(half) + saved.ids.size() * sizeof(int);
-        if (bytes > archive_limit || (hit != history.end() && hit->bytes > archive_limit - bytes)) return;
-        while (archive_used > archive_limit - bytes) {
-            archive_used -= history.back().bytes;
-            history.pop_back();
+    void open_store(const char* path, const char* assistant, size_t ram, int interval) {
+        const char* dir = std::getenv("TINTERO_PREFIX_PERSIST_DIR");
+        if (!(ram || (dir && *dir)) || !reuse_enabled() || !saved.prepare(target, draft.get())) return;
+        for (auto* model : {&target, draft.get()}) {
+            if (!model) continue;
+            const bool assist = model != &target;
+            for (const auto& layer : model->layout.blocks) {
+                const size_t row = layer.k.rows * sizeof(half), base = layer.cache * sizeof(half);
+                const size_t values = size_t(layer.capacity) * row;
+                if (q8_kv && !layer.local)
+                    mover.add(Store::Global, {assist, base + 2 * values, prefill * q8_row_halves * sizeof(half), 0});
+                const auto part = layer.local ? Store::Local : q8_kv ? Store::Recent : Store::Global;
+                for (size_t offset : {base, base + values})
+                    mover.add(part, {assist, offset, prefill * row, layer.ring ? layer.capacity / prefill : 0});
+            }
         }
-        try {
-            Archive outgoing{saved, std::unique_ptr<half[]>(new half[count]), bytes};
-            transfer_archive(outgoing, false);
-            history.push_front(std::move(outgoing));
-            archive_used += bytes;
-        } catch (const std::bad_alloc&) {
-            // A missed checkpoint only costs a future cold prefill.
-        }
-    }
-
-    void open_disk(const char* path, const char* assistant) {
-        if (!std::getenv("TINTERO_PREFIX_PERSIST_DIR") || !reuse_enabled() || !saved.prepare(target, draft.get()))
+        mover.allocate();
+        if (!mover.device->p) {
+            std::cerr << "glimmer kv: no GPU memory for checkpoints" << std::endl;
             return;
+        }
+        Store::Shape shape;
+        std::copy_n(mover.bytes, Store::parts, shape.bytes.begin());
+        shape.local = window / prefill;
+        shape.recent = q8_kv ? recent / prefill : 0;
+        store = std::make_unique<Store>(shape, Store::Options{ram, interval});
+
         std::vector<std::string> files{path};
         if (assistant) files.emplace_back(assistant);
         std::string layout = tensor_cores ? "glimmer-v1-packed" : "glimmer-v1-dp4a";
@@ -676,128 +774,67 @@ struct Engine {
         if (local_flash) layout += "/local";
         if (graphs) layout += "/graphs";
 #endif
-        disk.open(files, layout, capacity, saved.ring_count * sizeof(half), true);
+        if (!store->open_disk(files, layout, capacity) && !ram) store.reset();
     }
 
-    // For Q8, only the immutable cold tiles are appended to a segment.
-    // The full-precision tail is checkpointed with the local rings.
-    template <class Copy> void global_planes(size_t from, size_t to, Copy copy) {
-        for (const auto& layer : target.layout.blocks) {
-            if (layer.local) continue;
-            if (q8_kv) {
-                half* cold = target.cache.p + layer.cache + 2 * layer.capacity * layer.k.rows;
-                copy(cold + cold_rows(from) * q8_row_halves,
-                     (cold_rows(to) - cold_rows(from)) * q8_row_halves * sizeof(half));
-                continue;
-            }
-            half* keys = target.cache.p + layer.cache + from * layer.k.rows;
-            const size_t bytes = (to - from) * layer.k.rows * sizeof(half);
-            copy(keys, bytes);
-            copy(keys + size_t(layer.capacity) * layer.k.rows, bytes);
-        }
-    }
-
-    auto disk_pieces() {
-        return [this](size_t n) {
-            std::vector<size_t> sizes;
-            global_planes(0, n, [&](half*, size_t bytes) { sizes.push_back(bytes); });
-            return sizes;
-        };
-    }
-
-    void persist(const std::vector<int>& prompt, int pos) {
-        if (!disk || !pos) return;
-        auto capture = [&](size_t from, size_t to, bool state) {
-            Disk::Rows result;
-            if (state) {
-                result.state.resize(saved.ring_count * sizeof(half));
-                size_t offset = 0;
-                for (auto* model : {&target, draft.get()}) {
-                    if (!model) continue;
-                    for (const auto& layer : model->layout.blocks) {
-                        if (!layer.ring) continue;
-                        // Never persist unused ring slots. They may belong to a
-                        // previous conversation, including after a rewind.
-                        const size_t row = layer.k.rows * sizeof(half);
-                        const size_t begin = layer.local ? to - std::min(to, size_t(window - 1)) : cold_rows(to);
-                        for (int plane = 0; plane < 2; ++plane) {
-                            for (size_t at = begin; at < to;) {
-                                const size_t slot = at % layer.capacity;
-                                const size_t n = std::min(to - at, layer.capacity - slot);
-                                half* src = model->cache.p + layer.cache + (plane * layer.capacity + slot) * layer.k.rows;
-                                check(cudaMemcpy(result.state.data() + offset + slot * row, src, n * row,
-                                                 cudaMemcpyDeviceToHost));
-                                at += n;
-                            }
-                            offset += layer.capacity * row;
-                        }
-                    }
-                }
-            }
-            size_t bytes = 0;
-            global_planes(from, to, [&](half*, size_t n) { bytes += n; });
-            result.rows.resize(bytes);
-            size_t offset = 0;
-            global_planes(from, to, [&](half* device, size_t n) {
-                if (!n) return;
-                check(cudaMemcpy(result.rows.data() + offset, device, n, cudaMemcpyDeviceToHost));
-                offset += n;
-            });
-            return result;
-        };
-        saved.source = disk.save(prompt, pos, disk_pieces(), capture, saved.source);
+    // `earliest` is the first position the local rings still hold for this prompt. A block with a
+    // row missing would be shared with checkpoints that do see it.
+    void keep(const std::vector<int>& prompt, int length, int earliest, Store::Kind kind) {
+        if (!store || length % prefill || earliest > std::max(0, length - window)) return;
+        store->save(prompt, length, kind, [&](std::span<const Store::Piece> pieces) { capture(pieces); });
     }
 
     struct Reuse {
         int tokens = 0;
         const char* tier = "none";
+        int fork = 0;                  // where this prompt leaves a stored one
+        std::vector<int> stops;        // checkpoints to take on the way
     };
 
+    // After each chunk. The stop at the end of the prompt waits until the first token is out.
+    void keep_stop(const std::vector<int>& prompt, int pos, const Reuse& reuse) {
+        if (!store || !std::binary_search(reuse.stops.begin(), reuse.stops.end(), pos)) return;
+        keep(prompt, pos, std::max(reuse.tokens ? saved.earliest : 0, pos - (window + prefill)),
+             pos == reuse.fork ? Store::Kind::Fork : Store::Kind::Periodic);
+    }
+
+    // The last chunk only adds rows, so the checkpoint before it is still intact. Decoding is not
+    // that careful: call this first.
+    void keep_end(const std::vector<int>& prompt) {
+        keep(prompt, Store::end(prompt.size()), saved.earliest, Store::Kind::End);
+    }
+
     Reuse select_prompt(const std::vector<int>& prompt, int chunk) {
-        int best = saved.match(prompt, chunk);
-        auto hit = history.end();
-        for (auto it = history.begin(); it != history.end(); ++it) {
-            int n = it->match(prompt, chunk);
-            if (n > best) {
-                best = n;
-                hit = it;
-            }
-        }
-        Disk::Hit file;
-        if (disk && best < int((prompt.size() - 1) / chunk * chunk)) {
-            file = disk.load(prompt, best, disk_pieces());
-            if (file.length) best = int(file.length);
-        }
-        if (max_prefill && prompt.size() - best > max_prefill) return {};
-        const char* tier = best ? "gpu" : "none";
-        if (archive_limit && !saved.ids.empty()) {
-            const bool growing = saved.ids.size() <= prompt.size() &&
-                                 std::equal(saved.ids.begin(), saved.ids.end(), prompt.begin());
-            if (!growing || file.length || hit != history.end())
-                archive_prompt(file.length ? history.end() : hit);
-        }
-        if (file.length) {
-            tier = "disk";
-            size_t offset = saved.ring_count * sizeof(half);
-            check(cudaMemcpy(saved.rings->p, file.data.data(), offset, cudaMemcpyHostToDevice));
-            global_planes(0, file.length, [&](half* device, size_t bytes) {
-                if (!bytes) return;
-                check(cudaMemcpy(device, file.data.data() + offset, bytes, cudaMemcpyHostToDevice));
-                offset += bytes;
-            });
-            saved.ids.assign(prompt.begin(), prompt.begin() + best);
+        Reuse reuse;
+        reuse.tokens = saved.match(prompt, chunk);
+        if (reuse.tokens) reuse.tier = "gpu";
+        auto match = store ? store->find(prompt) : Store::Match{};
+        const auto too_long = [&](int n) { return max_prefill && prompt.size() - n > max_prefill; };
+        if (too_long(std::max(reuse.tokens, match.length))) return {};
+        while (match.length > reuse.tokens) {
+            // Global rows this slot already holds stay in place. In Q8 only the compressed ones do.
+            const int live = q8_kv ? std::min(saved.common(prompt), cold_rows(int(saved.ids.size()))) : saved.common(prompt);
+            // Nothing in this slot is valid until the whole checkpoint is in.
+            saved.ids.clear();
             saved.first = -1;
-            saved.earliest = std::max(0, best + 1 - window);
-            saved.source = std::move(file.source);
-        } else if (hit != history.end()) {
-            tier = "ram";
-            transfer_archive(*hit, true);
-            static_cast<Prefix&>(saved) = std::move(*hit);
-            archive_used -= hit->bytes;
-            history.erase(hit);
+            reuse.tokens = 0;
+            reuse.tier = "none";
+            if (restore(prompt, match.length, live)) {
+                saved.ids.assign(prompt.begin(), prompt.begin() + match.length);
+                saved.earliest = std::max(0, match.length - window);
+                saved.transfer(target, draft.get(), false);
+                reuse.tokens = match.length;
+                reuse.tier = match.ram ? "ram" : "disk";
+                break;
+            }
+            match = store->find(prompt);
         }
-        if (saved.source && saved.source->length > size_t(best)) saved.source.reset();
-        return {best, tier};
+        if (too_long(reuse.tokens)) return {};
+        if (store) {
+            reuse.fork = match.shared;
+            reuse.stops = store->plan(prompt, reuse.tokens, match.shared);
+        }
+        return reuse;
     }
 
     bool serving = false;
@@ -986,7 +1023,9 @@ struct Engine {
         const bool cache = serving && !dump && reuse_enabled() && saved.prepare(target, draft.get());
         const int chunk = tensor_cores ? prefill : batch;
         const auto key = images.key(prompt);
-        const auto [reused, tier] = cache ? select_prompt(key, chunk) : Reuse{};
+        const Reuse reuse = cache ? select_prompt(key, chunk) : Reuse{};
+        const int reused = reuse.tokens;
+        const char* tier = reuse.tier;
         if (serving && max_prefill && prompt.size() - reused > max_prefill) {
             std::cout << "ERR Glimmer prefill limit exceeded" << std::endl;
             return;
@@ -1002,19 +1041,22 @@ struct Engine {
             if (stopped()) {
                 // All earlier chunks are complete on the default stream.
                 // Save them before the next request can overwrite global KV.
-                if (cache && pos > reused) checkpoint(key, pos, reused);
+                if (cache && pos > reused) {
+                    checkpoint(key, pos, reused);
+                    keep(key, pos / prefill * prefill, saved.earliest, Store::Kind::End);
+                }
                 std::cout << "DONE 0 " << prompt.size() << " 0 0 cancel 0 0 " << reused << " tier=" << tier << std::endl;
                 return;
             }
             int n = std::min(chunk, end_prompt - pos);
             check(cudaMemcpy(ids.p, prompt.data() + (pos - prefix), n * sizeof(int), cudaMemcpyHostToDevice));
             const bool last = pos + n == end_prompt;
-            if (cache && last) persist(key, pos);
             if (images.spans.empty()) run_target(pos, n, last, nullptr, !last);
             else forward(target, pos, n, last, nullptr, nullptr, &images);
             advance_kv(target.cache.p, pos, n);
             if (draft) inject(pos, n);
             pos += n;
+            if (cache) keep_stop(key, pos, reuse);
         }
         if (cache && !repeat) checkpoint(key, pos, reused);
         Decode state;
@@ -1022,6 +1064,7 @@ struct Engine {
         tokens = repeat ? std::vector<int>{saved.first} : predict(1);
         if (cache && !repeat) saved.first = tokens.front();
         if (serving) std::cout << "T " << tokens.front() << std::endl;
+        if (cache && !repeat) keep_end(key);
         if (dump) {
             std::vector<float> values(vocab);
             check(cudaMemcpy(values.data(), logits.p, vocab * sizeof(float), cudaMemcpyDeviceToHost));
@@ -1099,9 +1142,9 @@ int main(int argc, char** argv) try {
     Engine engine(argv[1], context, argc == 5 ? argv[3] : nullptr);
     engine.serving = serving;
     if (serving) {
-        auto setting = [](const char* name, size_t limit) -> size_t {
+        auto setting = [](const char* name, size_t limit, size_t fallback = 0) -> size_t {
             const char* value = std::getenv(name);
-            if (!value) return 0;
+            if (!value) return fallback;
             const char* end = value + std::char_traits<char>::length(value);
             size_t n = 0;
             auto result = std::from_chars(value, end, n);
@@ -1109,8 +1152,10 @@ int main(int argc, char** argv) try {
                 throw std::runtime_error(std::string("invalid ") + name);
             return n;
         };
-        engine.open_disk(argv[1], argc == 5 ? argv[3] : nullptr);
-        engine.archive_limit = setting("TINTERO_GLIMMER_ARCHIVE_MIB", SIZE_MAX >> 20) << 20;
+        const size_t ram = setting("TINTERO_GLIMMER_ARCHIVE_MIB", SIZE_MAX >> 20) << 20;
+        const size_t interval = setting("TINTERO_GLIMMER_CHECKPOINT_STEP", 1048576, 16384);
+        if (interval % prefill) throw std::runtime_error("TINTERO_GLIMMER_CHECKPOINT_STEP must be a multiple of 128");
+        engine.open_store(argv[1], argc == 5 ? argv[3] : nullptr, ram, int(interval));
         engine.max_prefill = setting("TINTERO_GLIMMER_MAX_PREFILL", 1048576);
         if (engine.max_prefill) std::cout << "INFO max_prefill=" << engine.max_prefill << '\n';
         const size_t slots = setting("TINTERO_GLIMMER_PARALLEL", Engine::max_slots);

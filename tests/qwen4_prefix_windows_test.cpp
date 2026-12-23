@@ -2,7 +2,45 @@
 
 #include <stdexcept>
 
+static void test_tail_edits() {
+    qwen4::PrefixWindows windows;
+    int copies = 0;
+    const auto download = [&](size_t position) {
+        ++copies;
+        return std::vector<uint8_t>{static_cast<uint8_t>(position / 1024)};
+    };
+    using qwen4::backup_prefix_boundary;
+    using qwen4::trim_prefix_windows;
+    const auto cross = [&](size_t previous, size_t reused, size_t total, size_t shared, size_t next) {
+        const size_t boundary = (total - 1) / 1024 * 1024;
+        backup_prefix_boundary(windows, previous, reused, boundary, download);
+        trim_prefix_windows(windows, shared, next);
+        if (shared >= boundary || windows.size() != 1 || windows.begin()->first != previous ||
+            windows.begin()->second.at(0) != previous / 1024)
+            throw std::runtime_error("lost previous checkpoint after a tail edit");
+    };
+    backup_prefix_boundary(windows, 0, 0, 10240, download);
+    backup_prefix_boundary(windows, 10240, 10240, 10240, download);
+    cross(10240, 10240, 11280, 11160, 11562);
+    // Keep the backup after a rollback, then rotate it when a later turn advances.
+    backup_prefix_boundary(windows, 11264, 10240, 12288, download);
+    if (copies != 1 || !windows.contains(10240)) throw std::runtime_error("copied invalid checkpoint");
+    cross(21504, 22229, 22570, 22450, 22918);
+    backup_prefix_boundary(windows, 22528, 24000, 23552, download);
+    trim_prefix_windows(windows, 21504, 21505);
+    if (copies != 2 || !windows.contains(21504)) throw std::runtime_error("lost shared checkpoint");
+    trim_prefix_windows(windows, 21504, 21504);
+    if (!windows.empty()) throw std::runtime_error("checkpoint at the cut has no logits");
+    backup_prefix_boundary(windows, 21504, 21504, 22528, download);
+    trim_prefix_windows(windows, 21503, 22918);
+    if (!windows.empty()) throw std::runtime_error("reused a modified prefix");
+    backup_prefix_boundary(windows, 21504, 21504, 22528,
+                           [](size_t) -> std::vector<uint8_t> { throw std::bad_alloc(); });
+    if (!windows.empty()) throw std::runtime_error("incomplete backup");
+}
+
 int main() {
+    test_tail_edits();
     using qwen4::can_resume_prompt_end;
     static_assert(can_resume_prompt_end(1024, 1024, 4096, 1024, 128));
     static_assert(can_resume_prompt_end(896, 896, 1023, 1024, 128));

@@ -2,9 +2,34 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <map>
+#include <new>
 #include <vector>
 
 namespace qwen4 {
+
+using PrefixWindows = std::map<size_t, std::vector<uint8_t>>;
+
+// A window reuses live KV rows and has no logits for a prompt ending at that position.
+inline void trim_prefix_windows(PrefixWindows& windows, size_t shared, size_t total) {
+    windows.erase(shared < total ? windows.upper_bound(shared) : windows.lower_bound(total), windows.end());
+}
+
+// The final chunk can land inside a temporary reminder. Keep the previous device
+// checkpoint before trim invalidates it, but only if this prefill will replace it.
+template<class Download>
+void backup_prefix_boundary(PrefixWindows& windows, size_t previous, size_t reused, size_t boundary,
+                            Download download) {
+    if (!previous || previous > reused || previous >= boundary || reused > boundary ||
+        windows.contains(previous)) return;
+    windows.clear();
+    try {
+        windows.emplace(previous, download(previous));
+    } catch (const std::bad_alloc&) {
+        // This optional copy can be skipped under host memory pressure.
+    }
+}
 
 // A partial tile cannot be extended without changing the math kernel.
 // Once the chunk fills, cold prefill uses the original full chunk again.

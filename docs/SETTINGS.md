@@ -352,11 +352,11 @@ older files as soon as the engine opens the cache.
   most 4096 tokens (about 50 MB for Qwen4 35B): host memory holds one segment at a time, and the reply waits
   for all but the last write. Loading needs host memory for the whole prefix.
 
-**[Muse Glimmer](glimmer/README.md#persistent-glimmer-prefixes)** uses the same incremental archive
-and checkpoint interval as Qwen4. It saves global KV rows and the target and optional DFlash local
-rings. Resident reuse must be enabled (the default, `TINTERO_GLIMMER_NO_REUSE=1` turns both off).
-The host archive (`TINTERO_GLIMMER_ARCHIVE_MIB`) is optional. Disk restores require enough temporary
-host memory for the entire checkpoint. The API reports the selected tier in `timings.cache_tier`.
+**[Muse Glimmer](glimmer/README.md#checkpoints-in-ram-and-on-disk)** (Linux and Windows) stores shared
+128-token blocks instead of one file per conversation. It can resume at the end of a prompt, at regular
+intervals inside it (`TINTERO_GLIMMER_CHECKPOINT_STEP`, default 16384) and where prompts part. Resident
+reuse must be enabled. The RAM tier (`TINTERO_GLIMMER_ARCHIVE_MIB`) is optional. The API reports the
+selected tier in `timings.cache_tier`.
 
 **Inkling** (Linux) saves each completed text prompt, including its KV, recurrent state and final logits,
 before generating the reply. An exact match can use the saved logits; for an extended prompt it resumes
@@ -364,15 +364,19 @@ at the saved length. It requires a single GPU, `IK2_BATCH=1`, contiguous or VMM-
 (select `IK2_KV_SLABS=0` for the contiguous layout on HIP if needed). Allow RAM for one additional packed
 snapshot and disk bandwidth for each new prompt.
 
-All three engines share these rules.
+**NemoChonk** (Linux and Windows) uses the same files and checkpoint interval as Qwen4: rows and recurrent
+state at the last complete chunk before the prompt ends. It needs no other setting. See its
+[prompt cache](nemochonk/README.md#prompt-cache).
+
+All four engines share these rules.
 
 - The persistent budget is independent of temporary slot parking. A single slot works.
 - Files contain **unencrypted token IDs and model state**. Use a separate directory per trusted user and
   engine. One process holds the directory lock. A busy or unsafe directory disables persistence. To
   clear the cache, stop the engine and remove the dedicated directory. Unsetting the variables stops
   future use and leaves existing files on disk.
-- At most 64 files share the budget. The engine evicts the least recently used and removes files unused
-  for seven days. After an interruption Qwen4 and Glimmer discard unfinished appends back to the last complete
+- At most 64 files share the budget (Glimmer has no file limit). The engine evicts the least recently used and removes files unused
+  for seven days. After an interruption Qwen4, Glimmer and NemoChonk return to the last complete
   checkpoint. Inkling can lose the newest prompt.
 - Matching requires the same executable and GGUF files (file identity, size and timestamps), context size,
   compatible engine settings and matching token IDs. Changing builds or moving weights invalidates the
@@ -426,7 +430,7 @@ By default the native Qwen4 engine serves one active request at a time. Set `TIN
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `TINTERO_QWEN4_BATCH` | `1` | Requested concurrent active slots on one GPU (`1` to `32`, with or without MTP / DFlash2 drafters, block projection, or live LoRA). Actual `active_slots` is clamped to what fits in free VRAM plus shrinkable expert cache after reserving per-slot state and batch workspace scratch. |
-| `TINTERO_QWEN4_RDNA4_BATCH_VERIFY` | off | Experimental [grouped MTP verification](qwen4/FOUR_SESSIONS.md) on gfx1201 for two to four resident Qwen4 MoE requests with Q8 KV and compact candidates. Does not change admission or context limits. |
+| `TINTERO_QWEN4_RDNA4_BATCH_VERIFY` | off | Experimental [grouped MTP verification](qwen4/FOUR_SESSIONS.md) on gfx1201 for two to four resident Qwen4 MoE requests with Q8 KV and compact candidates. Replaces the default exact MTP verification with fast arithmetic, unless `TINTERO_QWEN4_VERIFY_DECODE_MATH=1`. Where it cannot run, the engine prints the reason at startup and ignores it. Does not change admission or context limits. |
 | `TINTERO_QWEN4_RDNA4_SHARED_HEAD` | off | Experimental [shared Q6_K output projection](qwen4/FOUR_SESSIONS.md#sharing-decoded-q6_k-weights) on gfx1201. Requires grouped verification and the K-quant GEMV path. Uses four Wave32s per pair of vocabulary rows for 12, 15 or 16 verified tokens. |
 | `TINTERO_QWEN4_RDNA4_BATCH_PLE` | off | On gfx1201, queue grouped MTP indices before the first block for a host PLE table in block 1. Also allow the optional packed PLE cache with two to four slots after budgeting for all contexts. See [measurements](qwen4/FOUR_SESSIONS.md#ple-and-recurrent-launches). |
 | `TINTERO_QWEN4_RDNA4_BATCH_RECURRENT` | off | For grouped verification on gfx1201, run one convolution and one DeltaNet update per supported recurrent layer across all requests. |

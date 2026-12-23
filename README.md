@@ -35,6 +35,8 @@ Open [Chat](http://127.0.0.1:8085/#chat) to try a prompt or [Monitor](http://127
 
 For an OpenAI-compatible client, set the **base URL** to `http://127.0.0.1:8085/v1` and the **model** to `qwen4` or `inkling-2-mini`. The [API guide](docs/API.md) includes examples for Chat Completions, Responses and Anthropic Messages.
 
+To send pictures, start Qwen4 or Inkling with a vision preset and the model's projector file. The Windows release archive includes the image encoder, so you only download the projector. See [Qwen4 images on Windows](docs/qwen4/README.md#images-on-windows) or [Inkling images on Windows](docs/INKLING2-MINI.md#native-windows-startup).
+
 ## Performance
 
 On an **RTX 4070 with 12 GB of VRAM**, Qwen4 generated **190.6 tokens/s** across four code completions and two chats with the [coding preset](docs/qwen4/README.md#ista-gsq-rco-iq3_xxs-on-cuda). This includes reasoning tokens. Prompts and settings vary across systems.

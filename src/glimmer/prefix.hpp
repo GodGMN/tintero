@@ -1,6 +1,6 @@
 #pragma once
 
-// Host-only prompt identity shared by the GPU slots, the RAM archive and the disk archive.
+// Host-only prompt identity shared by the GPU slots and the checkpoint store.
 #include "model.hpp"
 
 #include <algorithm>
@@ -80,13 +80,16 @@ struct PromptKey {
         return earliest <= std::max(0, aligned + 1 - window) ? aligned : 0;
     }
 
+    // Global rows of a common start survive any later prompt or rewind.
+    int common(const std::vector<int>& prompt) const {
+        return int(std::mismatch(ids.begin(), ids.end(), prompt.begin(), prompt.end()).first - ids.begin());
+    }
+
     // Tokens a slot saves by taking this prompt, less those it would discard.
     // Zero leaves the choice to recency, so a short shared start does not
     // replace a resident conversation while another slot is free.
-    int gain(const std::vector<int>& prompt, int chunk) const {
-        const int reused = match(prompt, chunk);
-        return std::max(0, 2 * reused - int(ids.size()));
-    }
+    int worth(int kept) const { return std::max(0, 2 * kept - int(ids.size())); }
+    int gain(const std::vector<int>& prompt, int chunk) const { return worth(match(prompt, chunk)); }
 };
 
 } // namespace glimmer

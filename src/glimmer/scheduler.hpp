@@ -45,6 +45,7 @@ class Scheduler {
         if (cancel && slot.cache && s.tokens.empty() && s.pos > slot.reuse.tokens) {
             Binding binding(engine, slot);
             engine.checkpoint(slot.key, s.pos, slot.reuse.tokens);
+            engine.keep(slot.key, s.pos / prefill * prefill, engine.saved.earliest, Engine::Store::Kind::End);
         }
         const auto now = Clock::now();
         if (s.tokens.empty()) slot.ready = now;
@@ -66,11 +67,14 @@ class Scheduler {
     void admit(long long rid, int limit, std::vector<int> prompt, ImageRows images) {
         auto key = images.key(prompt);
         Slot* best = nullptr;
-        int highest = -1;
+        std::pair<int, int> highest{-1, -1};
         for (auto& slot : slots) {
             if (slot.state.rid == rid) throw std::runtime_error("duplicate request id");
             if (slot.state.rid) continue;
-            const int gain = slot.saved.gain(key, chunk);
+            // An edited conversation cannot always resume from its slot, but its global KV can stay
+            // there while the local windows come from an earlier checkpoint.
+            const std::pair gain{slot.saved.gain(key, chunk),
+                                 engine.store ? slot.saved.worth(slot.saved.common(key)) : 0};
             if (gain > highest || (gain == highest && slot.idle < best->idle)) {
                 best = &slot;
                 highest = gain;
@@ -191,18 +195,19 @@ class Scheduler {
             Binding binding(engine, slot);
             const int n = std::min(chunk, int(slot.prompt.size()) - s.pos);
             const bool last = s.pos + n == int(slot.prompt.size());
-            if (slot.cache && last) engine.persist(slot.key, s.pos);
             check(cudaMemcpy(engine.ids.p, slot.prompt.data() + s.pos, n * sizeof(int), cudaMemcpyHostToDevice));
             engine.forward(engine.target, s.pos, n, last, nullptr, nullptr, &slot.images);
             engine.advance_kv(engine.target.cache.p, s.pos, n);
             if (engine.draft) engine.inject(s.pos, n);
             s.pos += n;
+            if (slot.cache) engine.keep_stop(slot.key, s.pos, slot.reuse);
             if (last) {
                 if (slot.cache) engine.checkpoint(slot.key, s.pos, slot.reuse.tokens);
                 int first = engine.predict(1).front();
                 if (slot.cache) engine.saved.first = first;
                 slot.ready = Clock::now();
                 s.emit(first, true);
+                if (slot.cache) engine.keep_end(slot.key);
                 if (s.done()) finish(slot, false);
             } else if ((s.pos - slot.reuse.tokens) % 1024 == 0) {
                 check(cudaStreamSynchronize(nullptr));

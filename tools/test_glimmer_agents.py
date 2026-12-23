@@ -85,7 +85,7 @@ class ArchiveTest(unittest.TestCase):
 
         first = request(10, 0)
         request(20, 0)
-        self.assertEqual(request(10, 3073), first)
+        self.assertEqual(request(10, 3072), first)
         extended = request(20, 3072, 3080)
         with self.assertRaisesRegex(ValueError, "prefill limit"):
             request(30, 0, 3080)

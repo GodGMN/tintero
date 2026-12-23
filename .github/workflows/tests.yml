@@ -61,6 +61,8 @@ jobs:
         run: |
           c++ -std=c++20 -O2 tests/nemochonk_cache_test.cpp -o build-check/nemochonk_cache_test
           build-check/nemochonk_cache_test
+          c++ -std=c++20 -O2 -pthread tests/nemochonk_prefix_test.cpp src/prefix_archive.cpp -o build-check/nemochonk_prefix_test
+          build-check/nemochonk_prefix_test
           c++ -std=c++20 -O2 tests/nemochonk_sparse_w2_test.cpp -o build-check/nemochonk_sparse_w2_test
           build-check/nemochonk_sparse_w2_test
       - name: Memory pre-check planner and GGUF page release
@@ -71,14 +73,20 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -Isrc/ik2 tests/ik2_coda_transcode_test.cpp -o build-check/ik2_coda_transcode_test
           build-check/ik2_coda_transcode_test
-      - name: RAM and disk prefix parking
+      - name: Prefix checkpoints and parking
         run: |
+          c++ -std=c++20 -O2 tests/qwen4_prefix_windows_test.cpp -o build-check/qwen4_prefix_windows_test
+          build-check/qwen4_prefix_windows_test
           c++ -std=c++20 -O2 -pthread tests/prefix_store_test.cpp src/prefix_store.cpp -o build-check/prefix_store_test
           build-check/prefix_store_test
           c++ -std=c++20 -O2 -pthread tests/persistent_prefix_test.cpp src/persistent_prefix.cpp -o build-check/persistent_prefix_test
           build-check/persistent_prefix_test
           c++ -std=c++20 -O2 -pthread tests/prefix_archive_test.cpp src/prefix_archive.cpp -o build-check/prefix_archive_test
           build-check/prefix_archive_test
+          c++ -std=c++20 -O2 -pthread tests/glimmer_kv_store_test.cpp src/glimmer/kv_store.cpp -o build-check/glimmer_kv_store_test
+          build-check/glimmer_kv_store_test
+          c++ -std=c++20 -O2 tests/utf8_path_test.cpp -o build-check/utf8_path_test
+          build-check/utf8_path_test
       - name: Q8_ROW loop-controller quantization and memory plan tests
         run: |
           c++ -std=c++20 -O2 -Isrc/ik2 tests/ik2_loop_q8_test.cpp -o build-check/ik2_loop_q8_test
@@ -193,12 +201,18 @@ jobs:
           prefix_store_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\prefix_archive_test.cpp src\prefix_archive.cpp /Fe:prefix_archive_test.exe || exit /b 1
           prefix_archive_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\glimmer_kv_store_test.cpp src\glimmer\kv_store.cpp /Fe:glimmer_kv_store_test.exe || exit /b 1
+          glimmer_kv_store_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\utf8_path_test.cpp /Fe:utf8_path_test.exe || exit /b 1
+          utf8_path_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_memory_plan_test.cpp /Fe:ik2_memory_plan_test.exe || exit /b 1
           ik2_memory_plan_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc tests\head_bitplane_test.cpp /Fe:head_bitplane_test.exe || exit /b 1
           head_bitplane_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\nemochonk_sparse_w2_test.cpp /Fe:nemochonk_sparse_w2_test.exe || exit /b 1
           nemochonk_sparse_w2_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\nemochonk_prefix_test.cpp src\prefix_archive.cpp /Fe:nemochonk_prefix_test.exe || exit /b 1
+          nemochonk_prefix_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_coda_transcode_test.cpp /Fe:ik2_coda_transcode_test.exe || exit /b 1
           ik2_coda_transcode_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_loop_q8_test.cpp /Fe:ik2_loop_q8_test.exe || exit /b 1
