@@ -209,6 +209,23 @@ target_link_libraries(tintero-glimmer PRIVATE Threads::Threads)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|MSVC")
   find_package(OpenMP QUIET COMPONENTS CXX)
   if(OpenMP_CXX_FOUND)
+    # FindOpenMP can pair Clang's -fopenmp=libomp with GNU libgomp (MSYS2 on PATH), which has no __kmpc_* symbols.
+    include(CheckCXXSourceCompiles)
+    set(CMAKE_REQUIRED_LIBRARIES OpenMP::OpenMP_CXX)
+    check_cxx_source_compiles("
+#include <omp.h>
+int main(int argc, char**) {
+  int n = 0;
+#pragma omp parallel for num_threads(argc + 1) reduction(+:n)
+  for (int i = 0; i < 8; ++i) n += omp_get_thread_num();
+  return n < 0;
+}" TINTERO_OPENMP_LINKS)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+    if(NOT TINTERO_OPENMP_LINKS)
+      message(WARNING "OpenMP was found but does not link (${OpenMP_CXX_LIBRARIES}). Building without the AVX2 host lane.")
+    endif()
+  endif()
+  if(OpenMP_CXX_FOUND AND TINTERO_OPENMP_LINKS)
     target_sources(tintero PRIVATE src/ik2/ik2_cpu_deep.cpp)
     if(MSVC)
       set_source_files_properties(src/ik2/ik2_cpu_deep.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:precise")
