@@ -25,6 +25,7 @@ constexpr int mask_token = 201818, eos = 200001, eot = 200008;
 constexpr float epsilon = 1e-5f, theta = 500000.f;
 constexpr int tap_layers[taps] = {2, 14, 26, 38, 50};
 
+constexpr uint32_t kTypeQ4_0   = 2;
 constexpr uint32_t kTypeQ4K    = 12;
 constexpr uint32_t kTypeQ5K    = 13;
 constexpr uint32_t kTypeQ6K    = 14;
@@ -37,6 +38,7 @@ constexpr uint32_t kTypeIQ4XS  = 23;
 
 inline constexpr bool is_supported_quant(uint32_t type) {
     switch (type) {
+        case kTypeQ4_0:
         case kTypeQ4K:
         case kTypeQ5K:
         case kTypeQ6K:
@@ -54,6 +56,7 @@ inline constexpr bool is_supported_quant(uint32_t type) {
 
 inline constexpr size_t quant_block_bytes(uint32_t type) {
     switch (type) {
+        case kTypeQ4_0:   return 144; // 8 x 18 bytes (32 weights per Q4_0 block)
         case kTypeQ4K:    return 144;
         case kTypeQ5K:    return 176;
         case kTypeQ6K:    return 210;

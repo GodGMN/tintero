@@ -31,7 +31,28 @@ __device__ __forceinline__ void decode32_i8(const uint8_t* __restrict__ blk, int
                                             int32_t w[8], float& db0, float& db1, float& dm) {
     using namespace qwen4::iq_lowbit;
     dm = 0.0f;
-    if constexpr (Type == kTypeQ4K) {
+    if constexpr (Type == kTypeQ4_0) {
+        const uint8_t* qblk = blk + ib32 * 18;
+        db0 = db1 = load_f16_unaligned(qblk);
+        const uint8_t* qs = qblk + 2;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t b0 = qs[k * 4 + 0];
+            const uint32_t b1 = qs[k * 4 + 1];
+            const uint32_t b2 = qs[k * 4 + 2];
+            const uint32_t b3 = qs[k * 4 + 3];
+            const uint32_t lo = uint32_t(uint8_t(int8_t(int(b0 & 15u) - 8)))
+                              | (uint32_t(uint8_t(int8_t(int(b1 & 15u) - 8))) << 8)
+                              | (uint32_t(uint8_t(int8_t(int(b2 & 15u) - 8))) << 16)
+                              | (uint32_t(uint8_t(int8_t(int(b3 & 15u) - 8))) << 24);
+            const uint32_t hi = uint32_t(uint8_t(int8_t(int(b0 >> 4) - 8)))
+                              | (uint32_t(uint8_t(int8_t(int(b1 >> 4) - 8))) << 8)
+                              | (uint32_t(uint8_t(int8_t(int(b2 >> 4) - 8))) << 16)
+                              | (uint32_t(uint8_t(int8_t(int(b3 >> 4) - 8))) << 24);
+            w[k + 0] = int32_t(lo);
+            w[k + 4] = int32_t(hi);
+        }
+    } else if constexpr (Type == kTypeQ4K) {
         const float d = load_f16_unaligned(blk);
         const float dmin = load_f16_unaligned(blk + 2);
         const uint8_t* s = blk + 4;
@@ -309,7 +330,9 @@ __global__ void gemv_quant_q8_1_kernel(const uint8_t* __restrict__ weights,
 }
 
 // LDS-tiled dp4a prefill GEMM for mixed-quant weights (no Wave32 MMA emulation, 0 spills on RDNA 2).
-// Block: 256 threads (8 warps), Tile: 64 rows x 64 tokens, K step: 32 (one Q8_1 group).
+// Block: 256 threads (8 warps), Tile: 64 rows x 64 tokens, K step: 128 (4 Q8_1 groups per barrier).
+// All 256 threads cooperatively decode 64 rows x 4 groups (4 adjacent lanes share one super-block in L1)
+// and load 64 tokens x 4 Q8_1 groups in parallel.
 template <uint32_t Type>
 __launch_bounds__(256)
 __global__ void gemm_quant_q8_1_prefill_kernel(const uint8_t* __restrict__ weights,
@@ -326,82 +349,85 @@ __global__ void gemm_quant_q8_1_prefill_kernel(const uint8_t* __restrict__ weigh
     const size_t row_stride = size_t(n_blocks) * bbytes;
     const int y_groups = cols / 32;
 
-    __shared__ int32_t s_w[64][9];
-    __shared__ float   s_db0[64];
-    __shared__ float   s_db1[64];
-    __shared__ float   s_dm[64];
-    __shared__ int32_t s_y[64][9];
-    __shared__ float2  s_ds[64];
+    __shared__ int32_t s_w[4][64][8];
+    __shared__ float   s_db0[4][64];
+    __shared__ float   s_db1[4][64];
+    __shared__ float   s_dm[4][64];
+    __shared__ int32_t s_y[4][64][8];
+    __shared__ float2  s_ds[4][64];
 
     // 8 warps cover 64x64 as 4x2 warps of 16x32.
-    // Within each 32-lane warp (16 rows x 32 cols):
-    //   r_lane = lane & 7  -> 2 rows: m_warp + r_lane + 8*{0,1}
-    //   c_lane = lane >> 3 -> 8 cols: n_warp + c_lane + 4*{0..7}
     const int m_warp = (warp >> 1) * 16;
     const int n_warp = (warp & 1) * 32;
     const int r_base = m_warp + (lane & 7);
     const int c_base = n_warp + (lane >> 3);
 
+    const int load_rc = tid >> 2;  // 0..63
+    const int load_sub = tid & 3;  // 0..3
+
     float acc[2][8] = {};
 
-    for (int g = 0; g < y_groups; ++g) {
+    for (int g0 = 0; g0 < y_groups; g0 += 4) {
+        const int g = g0 + load_sub;
         const int b = g >> 3;
         const int ib32 = g & 7;
 
-        if (tid < 64) {
-            const int row = row0 + tid;
-            if (row < rows) {
-                int32_t w[8];
-                float db0, db1, dm;
-                decode32_i8<Type>(weights + size_t(row) * row_stride + size_t(b) * bbytes, ib32, w, db0, db1, dm);
+        const int row = row0 + load_rc;
+        if (row < rows) {
+            int32_t w[8];
+            float db0, db1, dm;
+            decode32_i8<Type>(weights + size_t(row) * row_stride + size_t(b) * bbytes, ib32, w, db0, db1, dm);
 #pragma unroll
-                for (int k = 0; k < 8; ++k) s_w[tid][k] = w[k];
-                s_db0[tid] = db0;
-                s_db1[tid] = db1;
-                s_dm[tid] = dm;
-            }
-        } else if (tid < 128) {
-            const int tc = tid - 64;
-            const int col = col0 + tc;
-            if (col < n) {
-                const int yg = col * y_groups + g;
-                const int4* yp = reinterpret_cast<const int4*>(yq + size_t(yg) * 32);
-                const int4 u0 = yp[0];
-                const int4 u1 = yp[1];
-                s_y[tc][0] = u0.x; s_y[tc][1] = u0.y; s_y[tc][2] = u0.z; s_y[tc][3] = u0.w;
-                s_y[tc][4] = u1.x; s_y[tc][5] = u1.y; s_y[tc][6] = u1.z; s_y[tc][7] = u1.w;
-                s_ds[tc] = __half22float2(yds[yg]);
-            }
+            for (int k = 0; k < 8; ++k) s_w[load_sub][load_rc][k] = w[k];
+            s_db0[load_sub][load_rc] = db0;
+            s_db1[load_sub][load_rc] = db1;
+            s_dm[load_sub][load_rc] = dm;
+        }
+
+        const int col = col0 + load_rc;
+        if (col < n) {
+            const int yg = col * y_groups + g;
+            const int4* yp = reinterpret_cast<const int4*>(yq + size_t(yg) * 32);
+            const int4 u0 = yp[0];
+            const int4 u1 = yp[1];
+            s_y[load_sub][load_rc][0] = u0.x; s_y[load_sub][load_rc][1] = u0.y;
+            s_y[load_sub][load_rc][2] = u0.z; s_y[load_sub][load_rc][3] = u0.w;
+            s_y[load_sub][load_rc][4] = u1.x; s_y[load_sub][load_rc][5] = u1.y;
+            s_y[load_sub][load_rc][6] = u1.z; s_y[load_sub][load_rc][7] = u1.w;
+            s_ds[load_sub][load_rc] = __half22float2(yds[yg]);
         }
         __syncthreads();
 
 #pragma unroll
-        for (int ri = 0; ri < 2; ++ri) {
-            const int r = r_base + ri * 8;
-            const int32_t w0 = s_w[r][0], w1 = s_w[r][1], w2 = s_w[r][2], w3 = s_w[r][3];
-            const int32_t w4 = s_w[r][4], w5 = s_w[r][5], w6 = s_w[r][6], w7 = s_w[r][7];
-            const float db0 = s_db0[r];
-            const float db1 = s_db1[r];
-            const float dm  = s_dm[r];
+        for (int sub = 0; sub < 4; ++sub) {
 #pragma unroll
-            for (int ci = 0; ci < 8; ++ci) {
-                const int c = c_base + ci * 4;
-                int32_t s0 = 0, s1 = 0;
-                s0 = dp4a_i8(w0, s_y[c][0], s0);
-                s0 = dp4a_i8(w1, s_y[c][1], s0);
-                s0 = dp4a_i8(w2, s_y[c][2], s0);
-                s0 = dp4a_i8(w3, s_y[c][3], s0);
-                s1 = dp4a_i8(w4, s_y[c][4], s1);
-                s1 = dp4a_i8(w5, s_y[c][5], s1);
-                s1 = dp4a_i8(w6, s_y[c][6], s1);
-                s1 = dp4a_i8(w7, s_y[c][7], s1);
-                const float2 ds = s_ds[c];
-                if constexpr (Type == kTypeQ4K || Type == kTypeQ5K) {
-                    acc[ri][ci] += ds.x * db0 * float(s0 + s1) - dm * ds.y;
-                } else if constexpr (Type == kTypeIQ2XS || Type == kTypeIQ2S || Type == kTypeQ6K) {
-                    acc[ri][ci] += ds.x * (db0 * float(s0) + db1 * float(s1));
-                } else {
-                    acc[ri][ci] += ds.x * db0 * float(s0 + s1);
+            for (int ri = 0; ri < 2; ++ri) {
+                const int r = r_base + ri * 8;
+                const int32_t w0 = s_w[sub][r][0], w1 = s_w[sub][r][1], w2 = s_w[sub][r][2], w3 = s_w[sub][r][3];
+                const int32_t w4 = s_w[sub][r][4], w5 = s_w[sub][r][5], w6 = s_w[sub][r][6], w7 = s_w[sub][r][7];
+                const float db0 = s_db0[sub][r];
+                const float db1 = s_db1[sub][r];
+                const float dm  = s_dm[sub][r];
+#pragma unroll
+                for (int ci = 0; ci < 8; ++ci) {
+                    const int c = c_base + ci * 4;
+                    int32_t s0 = 0, s1 = 0;
+                    s0 = dp4a_i8(w0, s_y[sub][c][0], s0);
+                    s0 = dp4a_i8(w1, s_y[sub][c][1], s0);
+                    s0 = dp4a_i8(w2, s_y[sub][c][2], s0);
+                    s0 = dp4a_i8(w3, s_y[sub][c][3], s0);
+                    s1 = dp4a_i8(w4, s_y[sub][c][4], s1);
+                    s1 = dp4a_i8(w5, s_y[sub][c][5], s1);
+                    s1 = dp4a_i8(w6, s_y[sub][c][6], s1);
+                    s1 = dp4a_i8(w7, s_y[sub][c][7], s1);
+                    const float2 ds = s_ds[sub][c];
+                    if constexpr (Type == kTypeQ4K || Type == kTypeQ5K) {
+                        acc[ri][ci] += ds.x * db0 * float(s0 + s1) - dm * ds.y;
+                    } else if constexpr (Type == kTypeIQ2XS || Type == kTypeIQ2S || Type == kTypeQ6K) {
+                        acc[ri][ci] += ds.x * (db0 * float(s0) + db1 * float(s1));
+                    } else {
+                        acc[ri][ci] += ds.x * db0 * float(s0 + s1);
+                    }
                 }
             }
         }
@@ -420,7 +446,8 @@ __global__ void gemm_quant_q8_1_prefill_kernel(const uint8_t* __restrict__ weigh
     }
 }
 
-// LDS-tiled dp4a GEMM for DFlash-2 tree verification / draft (n = 9..16): 64 rows x 16 tokens, 128 threads, 0 wasted columns.
+// LDS-tiled dp4a GEMM for DFlash-2 tree verification / draft (n = 9..16): 64 rows x 16 tokens, 128 threads, K step 64.
+// All 128 threads decode 64 rows x 2 groups in parallel (2 adjacent lanes share one super-block in L1).
 template <uint32_t Type>
 __launch_bounds__(128)
 __global__ void gemm_quant_q8_1_tile16_kernel(const uint8_t* __restrict__ weights,
@@ -436,77 +463,82 @@ __global__ void gemm_quant_q8_1_tile16_kernel(const uint8_t* __restrict__ weight
     const size_t row_stride = size_t(n_blocks) * bbytes;
     const int y_groups = cols / 32;
 
-    __shared__ int32_t s_w[64][9];
-    __shared__ float   s_db0[64];
-    __shared__ float   s_db1[64];
-    __shared__ float   s_dm[64];
-    __shared__ int32_t s_y[16][9];
-    __shared__ float2  s_ds[16];
+    __shared__ int32_t s_w[2][64][8];
+    __shared__ float   s_db0[2][64];
+    __shared__ float   s_db1[2][64];
+    __shared__ float   s_dm[2][64];
+    __shared__ int32_t s_y[2][16][8];
+    __shared__ float2  s_ds[2][16];
 
-    // 4 warps cover 64 rows x 16 cols -> each warp owns 16 rows x 16 cols.
-    // Within each 32-lane warp: r_lane = lane & 7 -> 2 rows (+0, +8); c_lane = lane >> 3 -> 4 cols (+0, +4, +8, +12).
     const int r_base = warp * 16 + (lane & 7);
     const int c_base = lane >> 3;
 
+    const int load_r = tid >> 1;   // 0..63
+    const int load_sub = tid & 1;  // 0..1
+
     float acc[2][4] = {};
 
-    for (int g = 0; g < y_groups; ++g) {
+    for (int g0 = 0; g0 < y_groups; g0 += 2) {
+        const int g = g0 + load_sub;
         const int b = g >> 3;
         const int ib32 = g & 7;
 
-        if (tid < 64) {
-            const int row = row0 + tid;
-            if (row < rows) {
-                int32_t w[8];
-                float db0, db1, dm;
-                decode32_i8<Type>(weights + size_t(row) * row_stride + size_t(b) * bbytes, ib32, w, db0, db1, dm);
+        const int row = row0 + load_r;
+        if (row < rows) {
+            int32_t w[8];
+            float db0, db1, dm;
+            decode32_i8<Type>(weights + size_t(row) * row_stride + size_t(b) * bbytes, ib32, w, db0, db1, dm);
 #pragma unroll
-                for (int k = 0; k < 8; ++k) s_w[tid][k] = w[k];
-                s_db0[tid] = db0;
-                s_db1[tid] = db1;
-                s_dm[tid] = dm;
-            }
-        } else if (tid < 80) {
-            const int tc = tid - 64;
+            for (int k = 0; k < 8; ++k) s_w[load_sub][load_r][k] = w[k];
+            s_db0[load_sub][load_r] = db0;
+            s_db1[load_sub][load_r] = db1;
+            s_dm[load_sub][load_r] = dm;
+        }
+        if (tid < 32) {
+            const int tc = tid >> 1;
+            const int sub = tid & 1;
             if (tc < n) {
-                const int yg = tc * y_groups + g;
+                const int yg = tc * y_groups + (g0 + sub);
                 const int4* yp = reinterpret_cast<const int4*>(yq + size_t(yg) * 32);
                 const int4 u0 = yp[0];
                 const int4 u1 = yp[1];
-                s_y[tc][0] = u0.x; s_y[tc][1] = u0.y; s_y[tc][2] = u0.z; s_y[tc][3] = u0.w;
-                s_y[tc][4] = u1.x; s_y[tc][5] = u1.y; s_y[tc][6] = u1.z; s_y[tc][7] = u1.w;
-                s_ds[tc] = __half22float2(yds[yg]);
+                s_y[sub][tc][0] = u0.x; s_y[sub][tc][1] = u0.y; s_y[sub][tc][2] = u0.z; s_y[sub][tc][3] = u0.w;
+                s_y[sub][tc][4] = u1.x; s_y[sub][tc][5] = u1.y; s_y[sub][tc][6] = u1.z; s_y[sub][tc][7] = u1.w;
+                s_ds[sub][tc] = __half22float2(yds[yg]);
             }
         }
         __syncthreads();
 
 #pragma unroll
-        for (int ri = 0; ri < 2; ++ri) {
-            const int r = r_base + ri * 8;
-            const int32_t w0 = s_w[r][0], w1 = s_w[r][1], w2 = s_w[r][2], w3 = s_w[r][3];
-            const int32_t w4 = s_w[r][4], w5 = s_w[r][5], w6 = s_w[r][6], w7 = s_w[r][7];
-            const float db0 = s_db0[r];
-            const float db1 = s_db1[r];
-            const float dm  = s_dm[r];
+        for (int sub = 0; sub < 2; ++sub) {
 #pragma unroll
-            for (int ci = 0; ci < 4; ++ci) {
-                const int c = c_base + ci * 4;
-                int32_t s0 = 0, s1 = 0;
-                s0 = dp4a_i8(w0, s_y[c][0], s0);
-                s0 = dp4a_i8(w1, s_y[c][1], s0);
-                s0 = dp4a_i8(w2, s_y[c][2], s0);
-                s0 = dp4a_i8(w3, s_y[c][3], s0);
-                s1 = dp4a_i8(w4, s_y[c][4], s1);
-                s1 = dp4a_i8(w5, s_y[c][5], s1);
-                s1 = dp4a_i8(w6, s_y[c][6], s1);
-                s1 = dp4a_i8(w7, s_y[c][7], s1);
-                const float2 ds = s_ds[c];
-                if constexpr (Type == kTypeQ4K || Type == kTypeQ5K) {
-                    acc[ri][ci] += ds.x * db0 * float(s0 + s1) - dm * ds.y;
-                } else if constexpr (Type == kTypeIQ2XS || Type == kTypeIQ2S || Type == kTypeQ6K) {
-                    acc[ri][ci] += ds.x * (db0 * float(s0) + db1 * float(s1));
-                } else {
-                    acc[ri][ci] += ds.x * db0 * float(s0 + s1);
+            for (int ri = 0; ri < 2; ++ri) {
+                const int r = r_base + ri * 8;
+                const int32_t w0 = s_w[sub][r][0], w1 = s_w[sub][r][1], w2 = s_w[sub][r][2], w3 = s_w[sub][r][3];
+                const int32_t w4 = s_w[sub][r][4], w5 = s_w[sub][r][5], w6 = s_w[sub][r][6], w7 = s_w[sub][r][7];
+                const float db0 = s_db0[sub][r];
+                const float db1 = s_db1[sub][r];
+                const float dm  = s_dm[sub][r];
+#pragma unroll
+                for (int ci = 0; ci < 4; ++ci) {
+                    const int c = c_base + ci * 4;
+                    int32_t s0 = 0, s1 = 0;
+                    s0 = dp4a_i8(w0, s_y[sub][c][0], s0);
+                    s0 = dp4a_i8(w1, s_y[sub][c][1], s0);
+                    s0 = dp4a_i8(w2, s_y[sub][c][2], s0);
+                    s0 = dp4a_i8(w3, s_y[sub][c][3], s0);
+                    s1 = dp4a_i8(w4, s_y[sub][c][4], s1);
+                    s1 = dp4a_i8(w5, s_y[sub][c][5], s1);
+                    s1 = dp4a_i8(w6, s_y[sub][c][6], s1);
+                    s1 = dp4a_i8(w7, s_y[sub][c][7], s1);
+                    const float2 ds = s_ds[sub][c];
+                    if constexpr (Type == kTypeQ4K || Type == kTypeQ5K) {
+                        acc[ri][ci] += ds.x * db0 * float(s0 + s1) - dm * ds.y;
+                    } else if constexpr (Type == kTypeIQ2XS || Type == kTypeIQ2S || Type == kTypeQ6K) {
+                        acc[ri][ci] += ds.x * (db0 * float(s0) + db1 * float(s1));
+                    } else {
+                        acc[ri][ci] += ds.x * db0 * float(s0 + s1);
+                    }
                 }
             }
         }
@@ -535,19 +567,22 @@ inline void launch_quant_matmul_typed(const uint8_t* weights, const int8_t* yq, 
         gemv_quant_q8_1_kernel<Type, 1, rpb><<<blocks, dim3(32, warps), 0, stream>>>(
             weights, yq, yds, out, cols, rows, 1);
     } else if (n <= 4) {
-        constexpr int rpb = 4;
-        const int blocks = (rows + rpb - 1) / rpb;
-        gemv_quant_q8_1_kernel<Type, 4, rpb><<<blocks, dim3(32, 1), 0, stream>>>(
+        constexpr int rpb = 2;
+        constexpr int warps = 4;
+        const int blocks = (rows + warps * rpb - 1) / (warps * rpb);
+        gemv_quant_q8_1_kernel<Type, 4, rpb><<<blocks, dim3(32, warps), 0, stream>>>(
             weights, yq, yds, out, cols, rows, n);
     } else if (n <= 6) {
-        constexpr int rpb = 4;
-        const int blocks = (rows + rpb - 1) / rpb;
-        gemv_quant_q8_1_kernel<Type, 6, rpb><<<blocks, dim3(32, 1), 0, stream>>>(
+        constexpr int rpb = 2;
+        constexpr int warps = 4;
+        const int blocks = (rows + warps * rpb - 1) / (warps * rpb);
+        gemv_quant_q8_1_kernel<Type, 6, rpb><<<blocks, dim3(32, warps), 0, stream>>>(
             weights, yq, yds, out, cols, rows, n);
     } else if (n <= 8) {
-        constexpr int rpb = 4;
-        const int blocks = (rows + rpb - 1) / rpb;
-        gemv_quant_q8_1_kernel<Type, 8, rpb><<<blocks, dim3(32, 1), 0, stream>>>(
+        constexpr int rpb = 2;
+        constexpr int warps = 4;
+        const int blocks = (rows + warps * rpb - 1) / (warps * rpb);
+        gemv_quant_q8_1_kernel<Type, 8, rpb><<<blocks, dim3(32, warps), 0, stream>>>(
             weights, yq, yds, out, cols, rows, n);
     } else if (n <= 16) {
         const int blocks = (rows + 63) / 64;
@@ -563,6 +598,7 @@ inline void launch_quant_matmul_typed(const uint8_t* weights, const int8_t* yq, 
 inline void launch_quant_matmul(uint32_t type, const uint8_t* weights, const int8_t* yq, const half2* yds,
                                 float* out, int cols, int rows, int n, cudaStream_t stream) {
     switch (type) {
+        case kTypeQ4_0:   launch_quant_matmul_typed<kTypeQ4_0>  (weights, yq, yds, out, cols, rows, n, stream); break;
         case kTypeQ4K:    launch_quant_matmul_typed<kTypeQ4K>   (weights, yq, yds, out, cols, rows, n, stream); break;
         case kTypeQ5K:    launch_quant_matmul_typed<kTypeQ5K>   (weights, yq, yds, out, cols, rows, n, stream); break;
         case kTypeQ6K:    launch_quant_matmul_typed<kTypeQ6K>   (weights, yq, yds, out, cols, rows, n, stream); break;
@@ -580,6 +616,7 @@ inline void launch_embed_quant(uint32_t type, const uint8_t* weights, const int*
                                float* out, int n, cudaStream_t stream) {
     const dim3 grid(width / 256, n);
     switch (type) {
+        case kTypeQ4_0:   embed_quant_kernel<kTypeQ4_0>  <<<grid, 32, 0, stream>>>(weights, ids, out); break;
         case kTypeQ4K:    embed_quant_kernel<kTypeQ4K>   <<<grid, 32, 0, stream>>>(weights, ids, out); break;
         case kTypeQ5K:    embed_quant_kernel<kTypeQ5K>   <<<grid, 32, 0, stream>>>(weights, ids, out); break;
         case kTypeQ6K:    embed_quant_kernel<kTypeQ6K>   <<<grid, 32, 0, stream>>>(weights, ids, out); break;

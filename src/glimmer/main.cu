@@ -174,16 +174,17 @@ struct Engine {
 
     const bool rdna4 = (tensor_cores || local_flash || global_flash) && is_rdna4();
     const bool rdna2 = is_rdna2();
+    const bool rdna2_flash = rdna2 && !enabled("TINTERO_GLIMMER_NO_RDNA2_FLASH");
     const bool tiled_kv = rdna4 && global_flash && capacity >= 16384 && !enabled("TINTERO_GLIMMER_LINEAR_KV");
 #else
-    static constexpr bool rdna4 = false, rdna2 = false, tiled_kv = false;
+    static constexpr bool rdna4 = false, rdna2 = false, rdna2_flash = false, tiled_kv = false;
 #endif
 
     const bool q8_kv = [this] {
         const auto* mode = std::getenv("TINTERO_GLIMMER_Q8_KV");
         if (!mode || std::string_view(mode) == "0") return false;
-        if (std::string_view(mode) != "1" || !tiled_kv)
-            throw std::runtime_error("TINTERO_GLIMMER_Q8_KV=1 requires gfx1201, tiled global flash and context >= 16384");
+        if (std::string_view(mode) != "1" || (!tiled_kv && !(rdna2_flash && capacity >= 16384)))
+            throw std::runtime_error("TINTERO_GLIMMER_Q8_KV=1 requires gfx1201 tiled flash or RDNA2 flash with context >= 16384");
         return true;
     }();
 
@@ -222,7 +223,7 @@ struct Engine {
             map.tiled[i] = tiled_kv && !target.layout.blocks[i].local;
         }
 #ifdef STRATA_USE_HIP
-        if (rdna4 && (local_flash || (context > 1024 && global_flash)))
+        if ((rdna4 && (local_flash || (context > 1024 && global_flash))) || rdna2_flash)
             partial = std::make_unique<Buffer<float>>(prefill * 32 * std::max(32, global_splits(context, prefill)) *
                                                       partial_stride);
 #endif
@@ -249,6 +250,13 @@ struct Engine {
     // Round up to stable launch shapes for graph replay. For a fixed context
     // allow up to 4096 tiles for short prompts with a partial final chunk.
     int global_splits(int pos, int n) const {
+        if (rdna2_flash) {
+            if (pos < 512) return n >= 16 ? 1 : 4;
+            int splits = 8;
+            while (splits < max_splits && (splits * n < 512 || splits * 512 < pos)) splits *= 2;
+            while (splits > 1 && splits * n > prefill * 32) splits /= 2;
+            return splits;
+        }
         if (!global_flash || pos < 1024) return 0;
         int splits = 16;
         while (splits < max_splits && (splits * n < 2048 || splits * 512 < pos)) splits *= 2;
@@ -390,6 +398,21 @@ struct Engine {
         norm_rope<<<dim3(queries / head, n), head / 2, 0, stream>>>(q.p + offset, model.get(l.q_norm), pos, l.local,
                                                                     proposing, nullptr, 0, nullptr, tree, position);
 #ifdef STRATA_USE_HIP
+        if (rdna2_flash && !proposing && partial) {
+            const int splits = l.local ? (n >= 16 ? 4 : (n >= 4 ? 8 : 16)) : global_splits(pos, n);
+            if (l.local) {
+                attention_rdna2_tiles<true, false><<<dim3(2, n, splits), dim3(32, 4), 0, stream>>>(
+                    q.p + offset, cache + l.cache, partial->p, pos, l.capacity, tree, position);
+            } else if (q8_kv) {
+                attention_rdna2_tiles<false, true><<<dim3(2, n, splits), dim3(32, 4), 0, stream>>>(
+                    q.p + offset, cache + l.cache, partial->p, pos, l.capacity, tree, position);
+            } else {
+                attention_rdna2_tiles<false, false><<<dim3(2, n, splits), dim3(32, 4), 0, stream>>>(
+                    q.p + offset, cache + l.cache, partial->p, pos, l.capacity, tree, position);
+            }
+            merge_tiles<<<32 * n, head, 0, stream>>>(partial->p, gate.p + offset, attention.p + offset, splits);
+            return;
+        }
         // The local ring has at most 2048 entries. Its split count stays
         // independent of the total context and the global graph buckets.
         const int splits = l.local ? (local_flash && !proposing && n > batch ? 16 : 0) : global_splits(pos, n);

@@ -641,7 +641,7 @@ void test_mixed_quants() {
         x.p, nullptr, yq.p, yds.p, max_n * (cols / 32));
     check(cudaDeviceSynchronize());
 
-    const uint32_t types[] = {kTypeQ4K, kTypeQ5K, kTypeQ6K, kTypeIQ2XXS, kTypeIQ2XS,
+    const uint32_t types[] = {kTypeQ4_0, kTypeQ4K, kTypeQ5K, kTypeQ6K, kTypeIQ2XXS, kTypeIQ2XS,
                               kTypeIQ3XXS, kTypeIQ3S, kTypeIQ2S, kTypeIQ4XS};
     for (uint32_t ty : types) {
         const size_t bbytes = quant_block_bytes(ty);
@@ -657,7 +657,12 @@ void test_mixed_quants() {
         for (int r = 0; r < rows; ++r) {
             for (int b = 0; b < cols / 256; ++b) {
                 uint8_t* blk = w.p + (size_t(r) * (cols / 256) + b) * bbytes;
-                if (ty == kTypeQ6K) {
+                if (ty == kTypeQ4_0) {
+                    for (int g = 0; g < 8; ++g) {
+                        blk[g * 18 + 0] = f16_small & 0xFF;
+                        blk[g * 18 + 1] = f16_small >> 8;
+                    }
+                } else if (ty == kTypeQ6K) {
                     blk[208] = f16_small & 0xFF; blk[209] = f16_small >> 8;
                 } else {
                     blk[0] = f16_small & 0xFF; blk[1] = f16_small >> 8;
@@ -710,6 +715,70 @@ void test_mixed_quants() {
     }
 }
 
+#ifdef STRATA_USE_HIP
+void test_rdna2_attention() {
+    constexpr int kv = 256, n = 4, pos = 1031, capacity = 1200, splits = 16;
+    Managed<half> cache(size_t(2) * capacity * kv);
+    Managed<float> q(n * queries), gate(n * queries), ref(n * queries), got(n * queries);
+    Managed<float> partial(n * 32 * splits * partial_stride);
+    std::mt19937 gen(42);
+    auto val = [&]() { return (int(gen() % 2001) - 1000) * 0.002f; };
+    for (size_t i = 0; i < size_t(2) * capacity * kv; ++i) cache.p[i] = half(val());
+    for (int i = 0; i < n * queries; ++i) {
+        q.p[i] = val();
+        gate.p[i] = val();
+    }
+    attend<<<dim3(queries / head, n), dim3(32, 8)>>>(q.p, cache.p, gate.p, ref.p, pos, capacity, kv, false, false);
+    attention_rdna2_tiles<false, false><<<dim3(2, n, splits), dim3(32, 4)>>>(
+        q.p, cache.p, partial.p, pos, capacity, nullptr, nullptr);
+    merge_tiles<<<32 * n, head>>>(partial.p, gate.p, got.p, splits);
+    check(cudaDeviceSynchronize());
+    for (int i = 0; i < n * queries; ++i) {
+        if (!std::isfinite(got.p[i]) || std::fabs(got.p[i] - ref.p[i]) > 1e-4f)
+            throw std::runtime_error("attention_rdna2_tiles FP16 mismatch at " + std::to_string(i));
+    }
+
+    // Verify Q8 cold + Linear recent matches Linear FP16 within Q8 quantization tolerance.
+    constexpr int q8_pos = recent + 256 + 13;
+    constexpr int q8_ctx = q8_pos + n + 16;
+    Managed<half> lin_cache(size_t(2) * q8_ctx * kv);
+    const size_t q8_size = size_t(2) * recent_ring * kv + size_t(cold_rows(q8_ctx)) * q8_row_halves;
+    Managed<half> q8_cache(q8_size);
+    for (int p = 0; p < q8_pos + n; ++p) {
+        for (int c = 0; c < kv; ++c) {
+            const half kv_k = half(val()), kv_v = half(val());
+            lin_cache.p[size_t(p) * kv + c] = kv_k;
+            lin_cache.p[size_t(q8_ctx + p) * kv + c] = kv_v;
+        }
+    }
+    CacheMap map{};
+    for (int l = 0; l < layers; ++l) {
+        map.offsets[l] = 0;
+        map.capacities[l] = recent_ring;
+    }
+    // Feed linear history into recent_ring and compress cold chunks just like Engine::advance_kv.
+    for (int p = 0; p < q8_pos + n; ++p) {
+        const int rslot = p % recent_ring;
+        memcpy(q8_cache.p + size_t(rslot) * kv, lin_cache.p + size_t(p) * kv, kv * sizeof(half));
+        memcpy(q8_cache.p + size_t(recent_ring + rslot) * kv, lin_cache.p + size_t(q8_ctx + p) * kv, kv * sizeof(half));
+        if (cold_rows(p + 1) != cold_rows(p)) {
+            compress_history<<<dim3(2, prefill / 16, 1), 256>>>(q8_cache.p, map, cold_rows(p));
+            check(cudaDeviceSynchronize());
+        }
+    }
+    attend<<<dim3(queries / head, n), dim3(32, 8)>>>(q.p, lin_cache.p, gate.p, ref.p, q8_pos, q8_ctx, kv, false, false);
+    attention_rdna2_tiles<false, true><<<dim3(2, n, splits), dim3(32, 4)>>>(
+        q.p, q8_cache.p, partial.p, q8_pos, recent_ring, nullptr, nullptr);
+    merge_tiles<<<32 * n, head>>>(partial.p, gate.p, got.p, splits);
+    check(cudaDeviceSynchronize());
+    for (int i = 0; i < n * queries; ++i) {
+        if (!std::isfinite(got.p[i]) || std::fabs(got.p[i] - ref.p[i]) > 2e-3f)
+            throw std::runtime_error("attention_rdna2_tiles Q8 mismatch at " + std::to_string(i) +
+                                     " got=" + std::to_string(got.p[i]) + " ref=" + std::to_string(ref.p[i]));
+    }
+}
+#endif
+
 int main(int argc, char** argv) try {
     test_placement();
     int devices = 0;
@@ -755,6 +824,9 @@ int main(int argc, char** argv) try {
     test_tree();
     test_winners();
     test_mixed_quants();
+#ifdef STRATA_USE_HIP
+    test_rdna2_attention();
+#endif
     std::cout << "Glimmer projections, branch selection, KV compaction and attention passed\n";
     return 0;
 } catch (const std::exception& e) {
