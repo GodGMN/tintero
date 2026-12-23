@@ -776,6 +776,17 @@ void test_rdna2_attention() {
             throw std::runtime_error("attention_rdna2_tiles Q8 mismatch at " + std::to_string(i) +
                                      " got=" + std::to_string(got.p[i]) + " ref=" + std::to_string(ref.p[i]));
     }
+
+    // Verify attention_rdna2_prefill (4 tokens/block) matches attend on Q8 cold + Linear recent.
+    attention_rdna2_prefill<false, true><<<dim3(2, (n + 3) / 4, splits), dim3(32, 8)>>>(
+        q.p, q8_cache.p, partial.p, q8_pos, recent_ring, n);
+    merge_tiles<<<32 * n, head>>>(partial.p, gate.p, got.p, splits);
+    check(cudaDeviceSynchronize());
+    for (int i = 0; i < n * queries; ++i) {
+        if (!std::isfinite(got.p[i]) || std::fabs(got.p[i] - ref.p[i]) > 2e-3f)
+            throw std::runtime_error("attention_rdna2_prefill Q8 mismatch at " + std::to_string(i) +
+                                     " got=" + std::to_string(got.p[i]) + " ref=" + std::to_string(ref.p[i]));
+    }
 }
 #endif
 

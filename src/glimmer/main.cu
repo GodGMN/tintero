@@ -82,8 +82,8 @@ struct Model {
     Buffer<uint8_t> weights;
     Buffer<half> cache;
 
-    Model(const strata::GgufFile& file, bool draft, int context, bool q8 = false)
-        : placement(placement_for(file, draft)), layout(file, draft, context, placement, q8),
+    Model(const strata::GgufFile& file, bool draft, int context, bool q8 = false, int max_chunk = prefill)
+        : placement(placement_for(file, draft)), layout(file, draft, context, placement, q8, max_chunk),
           weights(placement.device_bytes()), cache(layout.cache_size) {
         const auto& first = *file.find("output_norm.weight");
         const auto* start = file.tensor_data(first) - first.offset;
@@ -192,21 +192,24 @@ struct Engine {
     // The logical context limit and token counts stay unpadded.
     size_t cache_rows(size_t n) const { return tiled_kv && !q8_kv ? (n + 15) / 16 * 16 : n; }
 
+    const int prefill_chunk = rdna2 ? rdna2_prefill : prefill;
     Model target;
     std::unique_ptr<Model> draft;
-    Buffer<int> ids{prefill}, winners{batch};
+    Buffer<int> ids{size_t(prefill_chunk)}, winners{batch};
     static constexpr int max_slots = 4;
     static_assert(max_slots * batch <= prefill);
     Buffer<Transitions> lattice{max_slots};
     Buffer<Paths> paths{max_slots};
     CacheMap map;
-    Buffer<float> x{prefill * width}, norm{prefill * width}, tmp{prefill * width}, conv{prefill * width};
-    Buffer<float> q{prefill * queries}, k{prefill * 1024}, v{prefill * 1024}, gate{prefill * queries},
-        attention{prefill * queries};
-    Buffer<float> up{prefill * ffn}, act{prefill * ffn}, logits{batch * vocab}, features{prefill * taps * width};
+    Buffer<float> x{size_t(prefill_chunk) * width}, norm{size_t(prefill_chunk) * width},
+        tmp{size_t(prefill_chunk) * width}, conv{size_t(prefill_chunk) * width};
+    Buffer<float> q{size_t(prefill_chunk) * queries}, k{size_t(prefill_chunk) * 1024}, v{size_t(prefill_chunk) * 1024},
+        gate{size_t(prefill_chunk) * queries}, attention{size_t(prefill_chunk) * queries};
+    Buffer<float> up{size_t(prefill_chunk) * ffn}, act{size_t(prefill_chunk) * ffn}, logits{batch * vocab},
+        features{size_t(prefill_chunk) * taps * width};
     Buffer<float> dynamic{max_slots * batch * 4 * width / group}, hidden{batch * rank};
-    Buffer<int8_t> quant{prefill * taps * width};
-    Buffer<float2> packed_scales{prefill * taps * width / 32};
+    Buffer<int8_t> quant{size_t(prefill_chunk) * taps * width};
+    Buffer<float2> packed_scales{size_t(prefill_chunk) * taps * width / 32};
     Buffer<half2> scales{batch * taps * width / 32};
     // The Wave32 shortlist merges groups of 16 tiles into a second buffer.
     // Each group writes 20 keys, including the final partial group.
@@ -216,7 +219,7 @@ struct Engine {
     Buffer<qwen4::RankedLogit> top{batch * qwen4::shortlist};
 
     Engine(const char* path, int context, const char* assistant)
-        : capacity(context), target(strata::GgufFile(path), false, int(cache_rows(context)), q8_kv) {
+        : capacity(context), target(strata::GgufFile(path), false, int(cache_rows(context)), q8_kv, prefill_chunk) {
         for (int i = 0; i < layers; ++i) {
             map.offsets[i] = target.layout.blocks[i].cache;
             map.capacities[i] = target.layout.blocks[i].capacity;
@@ -224,15 +227,16 @@ struct Engine {
         }
 #ifdef STRATA_USE_HIP
         if ((rdna4 && (local_flash || (context > 1024 && global_flash))) || rdna2_flash)
-            partial = std::make_unique<Buffer<float>>(prefill * 32 * std::max(32, global_splits(context, prefill)) *
+            partial = std::make_unique<Buffer<float>>(size_t(prefill_chunk) * 32 *
+                                                      std::max(32, global_splits(context, prefill_chunk)) *
                                                       partial_stride);
 #endif
         if (tensor_cores && !rdna2) target.pack(false);
-        if (assistant) draft = std::make_unique<Model>(strata::GgufFile(assistant), true, context);
+        if (assistant) draft = std::make_unique<Model>(strata::GgufFile(assistant), true, context, false, prefill_chunk);
         if (draft && tensor_cores && !rdna2) draft->pack(true);
         check(cudaMemset(lattice.p, 0, max_slots * sizeof(Transitions)));
-        check(cudaMemset(quant.p, 0, prefill * taps * width));
-        check(cudaMemset(packed_scales.p, 0, prefill * taps * width / 32 * sizeof(float2)));
+        check(cudaMemset(quant.p, 0, size_t(prefill_chunk) * taps * width));
+        check(cudaMemset(packed_scales.p, 0, size_t(prefill_chunk) * taps * width / 32 * sizeof(float2)));
         check(cudaMemset(scales.p, 0, batch * taps * width / 32 * sizeof(half2)));
     }
 
@@ -252,9 +256,9 @@ struct Engine {
     int global_splits(int pos, int n) const {
         if (rdna2_flash) {
             if (pos < 512) return n >= 16 ? 1 : 4;
-            int splits = 8;
+            int splits = (n >= 16) ? 4 : 8;
             while (splits < max_splits && (splits * n < 512 || splits * 512 < pos)) splits *= 2;
-            while (splits > 1 && splits * n > prefill * 32) splits /= 2;
+            while (splits > 1 && splits * n > prefill_chunk * 32) splits /= 2;
             return splits;
         }
         if (!global_flash || pos < 1024) return 0;
@@ -377,8 +381,9 @@ struct Engine {
     // A speculative branch never advances the compression boundary.
     void advance_kv(half* cache, int pos, int n) {
 #ifdef STRATA_USE_HIP
-        if (q8_kv && cold_rows(pos + n) != cold_rows(pos))
-            compress_history<<<dim3(2, prefill / 16, layers / 4), 256>>>(cache, map, cold_rows(pos));
+        const int old_cold = cold_rows(pos), new_cold = cold_rows(pos + n);
+        if (q8_kv && new_cold != old_cold)
+            compress_history<<<dim3(2, (new_cold - old_cold) / 16, layers / 4), 256>>>(cache, map, old_cold);
 #endif
     }
 
@@ -399,8 +404,20 @@ struct Engine {
                                                                     proposing, nullptr, 0, nullptr, tree, position);
 #ifdef STRATA_USE_HIP
         if (rdna2_flash && !proposing && partial) {
-            const int splits = l.local ? (n >= 16 ? 4 : (n >= 4 ? 8 : 16)) : global_splits(pos, n);
-            if (l.local) {
+            const int splits = l.local ? (n >= 16 ? 2 : (n >= 4 ? 8 : 16)) : global_splits(pos, n);
+            if (n >= 16 && !tree) {
+                const dim3 grid(2, (n + 3) / 4, splits);
+                if (l.local) {
+                    attention_rdna2_prefill<true, false><<<grid, dim3(32, 8), 0, stream>>>(
+                        q.p + offset, cache + l.cache, partial->p, pos, l.capacity, n);
+                } else if (q8_kv) {
+                    attention_rdna2_prefill<false, true><<<grid, dim3(32, 8), 0, stream>>>(
+                        q.p + offset, cache + l.cache, partial->p, pos, l.capacity, n);
+                } else {
+                    attention_rdna2_prefill<false, false><<<grid, dim3(32, 8), 0, stream>>>(
+                        q.p + offset, cache + l.cache, partial->p, pos, l.capacity, n);
+                }
+            } else if (l.local) {
                 attention_rdna2_tiles<true, false><<<dim3(2, n, splits), dim3(32, 4), 0, stream>>>(
                     q.p + offset, cache + l.cache, partial->p, pos, l.capacity, tree, position);
             } else if (q8_kv) {
@@ -1069,9 +1086,9 @@ struct Engine {
         }
         const auto begin = Clock::now();
         const bool cache = serving && !dump && reuse_enabled() && saved.prepare(target, draft.get());
-        const int chunk = tensor_cores ? prefill : batch;
+        const int chunk = rdna2 ? prefill_chunk : (tensor_cores ? prefill : batch);
         const auto key = images.key(prompt);
-        const Reuse reuse = cache ? select_prompt(key, chunk) : Reuse{};
+        const Reuse reuse = cache ? select_prompt(key, prefill) : Reuse{};
         const int reused = reuse.tokens;
         const char* tier = reuse.tier;
         if (serving && max_prefill && prompt.size() - reused > max_prefill) {

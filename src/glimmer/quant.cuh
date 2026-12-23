@@ -330,16 +330,16 @@ __global__ void gemv_quant_q8_1_kernel(const uint8_t* __restrict__ weights,
 }
 
 // LDS-tiled dp4a prefill GEMM for mixed-quant weights (no Wave32 MMA emulation, 0 spills on RDNA 2).
-// Block: 256 threads (8 warps), Tile: 64 rows x 64 tokens, K step: 128 (4 Q8_1 groups per barrier).
-// All 256 threads cooperatively decode 64 rows x 4 groups (4 adjacent lanes share one super-block in L1)
-// and load 64 tokens x 4 Q8_1 groups in parallel.
+// Block: 256 threads (8 warps), Tile: 128 rows x 64 tokens, K step: 64 (2 Q8_1 groups per barrier).
+// Each thread computes a 4x8 micro-tile (32 accumulators) using int4 (ds_read_b128) LDS loads
+// with bank-conflict-free [3] padding (10.7 dp4a instructions per ds_read_b128).
 template <uint32_t Type>
 __launch_bounds__(256)
 __global__ void gemm_quant_q8_1_prefill_kernel(const uint8_t* __restrict__ weights,
                                                const int8_t* __restrict__ yq, const half2* __restrict__ yds,
                                                float* __restrict__ out, int cols, int rows, int n) {
     constexpr size_t bbytes = quant_block_bytes(Type);
-    const int row0 = blockIdx.x * 64;
+    const int row0 = blockIdx.x * 128;
     const int col0 = blockIdx.y * 64;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -349,84 +349,95 @@ __global__ void gemm_quant_q8_1_prefill_kernel(const uint8_t* __restrict__ weigh
     const size_t row_stride = size_t(n_blocks) * bbytes;
     const int y_groups = cols / 32;
 
-    __shared__ int32_t s_w[4][64][8];
-    __shared__ float   s_db0[4][64];
-    __shared__ float   s_db1[4][64];
-    __shared__ float   s_dm[4][64];
-    __shared__ int32_t s_y[4][64][8];
-    __shared__ float2  s_ds[4][64];
+    // [3] int4 padding gives 48-byte (12-bank) row stride -> 0 bank conflicts on int4 reads.
+    __shared__ int4   s_w[2][128][3];
+    __shared__ float  s_db0[2][128];
+    __shared__ float  s_db1[2][128];
+    __shared__ float  s_dm[2][128];
+    __shared__ int4   s_y[2][64][3];
+    __shared__ float2 s_ds[2][64];
 
-    // 8 warps cover 64x64 as 4x2 warps of 16x32.
-    const int m_warp = (warp >> 1) * 16;
+    // 8 warps cover 128x64 as 4x2 warps of 32x32.
+    // Within each 32-lane warp (32 rows x 32 cols):
+    //   r_lane = lane & 7  -> 4 rows: m_warp + r_lane + 8*{0,1,2,3}
+    //   c_lane = lane >> 3 -> 8 cols: n_warp + c_lane + 4*{0..7}
+    const int m_warp = (warp >> 1) * 32;
     const int n_warp = (warp & 1) * 32;
     const int r_base = m_warp + (lane & 7);
     const int c_base = n_warp + (lane >> 3);
 
-    const int load_rc = tid >> 2;  // 0..63
-    const int load_sub = tid & 3;  // 0..3
+    const int load_r = tid >> 1;   // 0..127
+    const int load_sub = tid & 1;  // 0..1
 
-    float acc[2][8] = {};
+    float acc[4][8] = {};
 
-    for (int g0 = 0; g0 < y_groups; g0 += 4) {
+    for (int g0 = 0; g0 < y_groups; g0 += 2) {
         const int g = g0 + load_sub;
         const int b = g >> 3;
         const int ib32 = g & 7;
 
-        const int row = row0 + load_rc;
+        const int row = row0 + load_r;
         if (row < rows) {
             int32_t w[8];
             float db0, db1, dm;
             decode32_i8<Type>(weights + size_t(row) * row_stride + size_t(b) * bbytes, ib32, w, db0, db1, dm);
-#pragma unroll
-            for (int k = 0; k < 8; ++k) s_w[load_sub][load_rc][k] = w[k];
-            s_db0[load_sub][load_rc] = db0;
-            s_db1[load_sub][load_rc] = db1;
-            s_dm[load_sub][load_rc] = dm;
+            s_w[load_sub][load_r][0] = make_int4(w[0], w[1], w[2], w[3]);
+            s_w[load_sub][load_r][1] = make_int4(w[4], w[5], w[6], w[7]);
+            s_db0[load_sub][load_r] = db0;
+            s_db1[load_sub][load_r] = db1;
+            s_dm[load_sub][load_r] = dm;
         }
 
-        const int col = col0 + load_rc;
-        if (col < n) {
-            const int yg = col * y_groups + g;
-            const int4* yp = reinterpret_cast<const int4*>(yq + size_t(yg) * 32);
-            const int4 u0 = yp[0];
-            const int4 u1 = yp[1];
-            s_y[load_sub][load_rc][0] = u0.x; s_y[load_sub][load_rc][1] = u0.y;
-            s_y[load_sub][load_rc][2] = u0.z; s_y[load_sub][load_rc][3] = u0.w;
-            s_y[load_sub][load_rc][4] = u1.x; s_y[load_sub][load_rc][5] = u1.y;
-            s_y[load_sub][load_rc][6] = u1.z; s_y[load_sub][load_rc][7] = u1.w;
-            s_ds[load_sub][load_rc] = __half22float2(yds[yg]);
+        if (tid < 128) {
+            const int tc = tid >> 1;   // 0..63
+            const int sub = tid & 1;   // 0..1
+            const int col = col0 + tc;
+            if (col < n) {
+                const int yg = col * y_groups + (g0 + sub);
+                const int4* yp = reinterpret_cast<const int4*>(yq + size_t(yg) * 32);
+                s_y[sub][tc][0] = yp[0];
+                s_y[sub][tc][1] = yp[1];
+                s_ds[sub][tc] = __half22float2(yds[yg]);
+            }
         }
         __syncthreads();
 
 #pragma unroll
-        for (int sub = 0; sub < 4; ++sub) {
+        for (int sub = 0; sub < 2; ++sub) {
+            int4 w0[4], w1[4];
+            float db0[4], db1[4], dm[4];
 #pragma unroll
-            for (int ri = 0; ri < 2; ++ri) {
+            for (int ri = 0; ri < 4; ++ri) {
                 const int r = r_base + ri * 8;
-                const int32_t w0 = s_w[sub][r][0], w1 = s_w[sub][r][1], w2 = s_w[sub][r][2], w3 = s_w[sub][r][3];
-                const int32_t w4 = s_w[sub][r][4], w5 = s_w[sub][r][5], w6 = s_w[sub][r][6], w7 = s_w[sub][r][7];
-                const float db0 = s_db0[sub][r];
-                const float db1 = s_db1[sub][r];
-                const float dm  = s_dm[sub][r];
+                w0[ri] = s_w[sub][r][0];
+                w1[ri] = s_w[sub][r][1];
+                db0[ri] = s_db0[sub][r];
+                db1[ri] = s_db1[sub][r];
+                dm[ri]  = s_dm[sub][r];
+            }
 #pragma unroll
-                for (int ci = 0; ci < 8; ++ci) {
-                    const int c = c_base + ci * 4;
+            for (int ci = 0; ci < 8; ++ci) {
+                const int c = c_base + ci * 4;
+                const int4 y0 = s_y[sub][c][0];
+                const int4 y1 = s_y[sub][c][1];
+                const float2 ds = s_ds[sub][c];
+#pragma unroll
+                for (int ri = 0; ri < 4; ++ri) {
                     int32_t s0 = 0, s1 = 0;
-                    s0 = dp4a_i8(w0, s_y[sub][c][0], s0);
-                    s0 = dp4a_i8(w1, s_y[sub][c][1], s0);
-                    s0 = dp4a_i8(w2, s_y[sub][c][2], s0);
-                    s0 = dp4a_i8(w3, s_y[sub][c][3], s0);
-                    s1 = dp4a_i8(w4, s_y[sub][c][4], s1);
-                    s1 = dp4a_i8(w5, s_y[sub][c][5], s1);
-                    s1 = dp4a_i8(w6, s_y[sub][c][6], s1);
-                    s1 = dp4a_i8(w7, s_y[sub][c][7], s1);
-                    const float2 ds = s_ds[sub][c];
+                    s0 = dp4a_i8(w0[ri].x, y0.x, s0);
+                    s0 = dp4a_i8(w0[ri].y, y0.y, s0);
+                    s0 = dp4a_i8(w0[ri].z, y0.z, s0);
+                    s0 = dp4a_i8(w0[ri].w, y0.w, s0);
+                    s1 = dp4a_i8(w1[ri].x, y1.x, s1);
+                    s1 = dp4a_i8(w1[ri].y, y1.y, s1);
+                    s1 = dp4a_i8(w1[ri].z, y1.z, s1);
+                    s1 = dp4a_i8(w1[ri].w, y1.w, s1);
                     if constexpr (Type == kTypeQ4K || Type == kTypeQ5K) {
-                        acc[ri][ci] += ds.x * db0 * float(s0 + s1) - dm * ds.y;
+                        acc[ri][ci] += ds.x * db0[ri] * float(s0 + s1) - dm[ri] * ds.y;
                     } else if constexpr (Type == kTypeIQ2XS || Type == kTypeIQ2S || Type == kTypeQ6K) {
-                        acc[ri][ci] += ds.x * (db0 * float(s0) + db1 * float(s1));
+                        acc[ri][ci] += ds.x * (db0[ri] * float(s0) + db1[ri] * float(s1));
                     } else {
-                        acc[ri][ci] += ds.x * db0 * float(s0 + s1);
+                        acc[ri][ci] += ds.x * db0[ri] * float(s0 + s1);
                     }
                 }
             }
@@ -439,7 +450,7 @@ __global__ void gemm_quant_q8_1_prefill_kernel(const uint8_t* __restrict__ weigh
         const int col = col0 + c_base + ci * 4;
         if (col >= n) continue;
 #pragma unroll
-        for (int ri = 0; ri < 2; ++ri) {
+        for (int ri = 0; ri < 4; ++ri) {
             const int row = row0 + r_base + ri * 8;
             if (row < rows) out[size_t(col) * rows + row] = acc[ri][ci];
         }
@@ -589,7 +600,7 @@ inline void launch_quant_matmul_typed(const uint8_t* weights, const int8_t* yq, 
         gemm_quant_q8_1_tile16_kernel<Type><<<blocks, 128, 0, stream>>>(
             weights, yq, yds, out, cols, rows, n);
     } else {
-        const dim3 grid((rows + 63) / 64, (n + 63) / 64);
+        const dim3 grid((rows + 127) / 128, (n + 63) / 64);
         gemm_quant_q8_1_prefill_kernel<Type><<<grid, 256, 0, stream>>>(
             weights, yq, yds, out, cols, rows, n);
     }
