@@ -28,7 +28,7 @@ class InklingPre(unittest.TestCase):
               "tabs\tand\nnewlines\r\n  spaces   ", "emoji 👍🏽 and CJK 你好世界", "x = f(a)->b; // done"]
 
     def test_gguf_names(self):
-        self.assertEqual(O200K, ("gpt-4o", "inkling", "inkling2"))
+        self.assertEqual(O200K, ("gpt-4o", "inkling", "inkling2", "llama4"))
         tokens, merges = tiny_vocab()
         reference = Tokenizer(tokens, merges, pre="gpt-4o")
         for name in O200K:
