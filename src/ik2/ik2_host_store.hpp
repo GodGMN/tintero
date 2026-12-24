@@ -328,81 +328,247 @@ struct Win32DxgiVramInfo {
     size_t avail = 0;
 };
 
+struct DxgiAdapterCandidate {
+    unsigned int vendor_id = 0;
+    size_t dedicated_memory = 0;
+    bool is_software = false;
+    uint8_t luid[8] = {};
+};
+
+inline bool dxgi_luid_nonzero(const uint8_t* luid) {
+    if (!luid) return false;
+    for (int i = 0; i < 8; ++i) {
+        if (luid[i] != 0) return true;
+    }
+    return false;
+}
+
+inline unsigned int dxgi_node_index_from_mask(unsigned int node_mask) {
+    if (node_mask == 0) return 0;
+    unsigned int idx = 0;
+    while ((node_mask & 1u) == 0u) {
+        node_mask >>= 1u;
+        ++idx;
+    }
+    return idx;
+}
+
+// Select the best non-software DXGI adapter index: exact 8-byte LUID match first,
+// then preferred PCI vendor ID with the largest dedicated VRAM, then largest dedicated VRAM
+// unless `require_vendor` restricts fallback to the requested vendor.
+inline int select_dxgi_adapter_index(const DxgiAdapterCandidate* candidates, size_t count,
+                                     unsigned int preferred_vendor_id,
+                                     const uint8_t* adapter_luid = nullptr,
+                                     bool require_vendor = false) {
+    const bool have_luid = dxgi_luid_nonzero(adapter_luid);
+    int best = -1;
+    size_t best_mem = 0;
+    bool best_vendor = false;
+    for (size_t i = 0; i < count; ++i) {
+        const auto& c = candidates[i];
+        if (c.is_software) continue;
+        if (have_luid && std::memcmp(c.luid, adapter_luid, 8) == 0) {
+            return static_cast<int>(i);
+        }
+        const bool vendor_match = (preferred_vendor_id != 0 && c.vendor_id == preferred_vendor_id);
+        if (require_vendor && !vendor_match) continue;
+        const bool better =
+            (best < 0) || (vendor_match && !best_vendor) || (vendor_match == best_vendor && c.dedicated_memory > best_mem);
+        if (better) {
+            best = static_cast<int>(i);
+            best_mem = c.dedicated_memory;
+            best_vendor = vendor_match;
+        }
+    }
+    return best;
+}
+
+#ifdef _WIN32
+namespace detail {
+
+inline bool open_win32_dxgi_adapter(HMODULE lib, unsigned int preferred_vendor_id, const uint8_t* adapter_luid,
+                                    bool require_vendor, IDXGIAdapter3*& out_ad3, size_t& out_dedicated) {
+    out_ad3 = nullptr;
+    out_dedicated = 0;
+    if (!lib) return false;
+    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+    auto create_factory = reinterpret_cast<CreateFactoryFn>(GetProcAddress(lib, "CreateDXGIFactory1"));
+    if (!create_factory) return false;
+    static const GUID kIID_IDXGIFactory1 = {
+        0x770aae78u, 0xf26fu, 0x4dbau, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
+    static const GUID kIID_IDXGIAdapter3 = {
+        0x645967a4u, 0x1392u, 0x4310u, {0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd}};
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(create_factory(kIID_IDXGIFactory1, reinterpret_cast<void**>(&factory))) || !factory) {
+        return false;
+    }
+    std::vector<IDXGIAdapter1*> adapters;
+    std::vector<DxgiAdapterCandidate> candidates;
+    for (UINT i = 0;; ++i) {
+        IDXGIAdapter1* ad = nullptr;
+        if (factory->EnumAdapters1(i, &ad) == DXGI_ERROR_NOT_FOUND) break;
+        if (!ad) continue;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(ad->GetDesc1(&desc))) {
+            static_assert(sizeof(desc.AdapterLuid) == 8, "DXGI LUID must be 8 bytes");
+            DxgiAdapterCandidate cand{};
+            cand.vendor_id = static_cast<unsigned int>(desc.VendorId);
+            cand.dedicated_memory = static_cast<size_t>(desc.DedicatedVideoMemory);
+            cand.is_software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+            std::memcpy(cand.luid, &desc.AdapterLuid, 8);
+            adapters.push_back(ad);
+            candidates.push_back(cand);
+        } else {
+            ad->Release();
+        }
+    }
+    const int picked = select_dxgi_adapter_index(
+        candidates.data(), candidates.size(), preferred_vendor_id, adapter_luid, require_vendor);
+    bool ok = false;
+    if (picked >= 0) {
+        IDXGIAdapter3* ad3 = nullptr;
+        if (SUCCEEDED(adapters[picked]->QueryInterface(kIID_IDXGIAdapter3, reinterpret_cast<void**>(&ad3))) && ad3) {
+            out_ad3 = ad3;
+            out_dedicated = candidates[picked].dedicated_memory;
+            ok = true;
+        }
+    }
+    for (IDXGIAdapter1* ad : adapters) ad->Release();
+    factory->Release();
+    return ok;
+}
+
+} // namespace detail
+#endif
+
+// Per-instance handle for querying a GPU's local WDDM VRAM budget and process usage via DXGI.
+// Matches a CUDA/HIP device by its 8-byte Windows LUID when available and falls back to PCI vendor ID.
+class Win32DxgiVram {
+public:
+    Win32DxgiVram() = default;
+    Win32DxgiVram(const Win32DxgiVram&) = delete;
+    Win32DxgiVram& operator=(const Win32DxgiVram&) = delete;
+    ~Win32DxgiVram() { close(); }
+
+    bool open(unsigned int preferred_vendor_id = 0x10DEu, const void* adapter_luid = nullptr,
+              unsigned int luid_node_mask = 0, bool require_vendor = true) {
+#ifdef _WIN32
+        close();
+        lib_ = LoadLibraryA("dxgi.dll");
+        if (!lib_) return false;
+        const auto* luid_bytes = static_cast<const uint8_t*>(adapter_luid);
+        if (!detail::open_win32_dxgi_adapter(lib_, preferred_vendor_id, luid_bytes, require_vendor, ad3_, dedicated_)) {
+            close();
+            return false;
+        }
+        node_index_ = dxgi_node_index_from_mask(luid_node_mask);
+        return true;
+#else
+        (void)preferred_vendor_id;
+        (void)adapter_luid;
+        (void)luid_node_mask;
+        (void)require_vendor;
+        return false;
+#endif
+    }
+
+    bool query(Win32DxgiVramInfo& out) const {
+        out = {};
+#ifdef _WIN32
+        if (!ad3_) return false;
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (FAILED(ad3_->QueryVideoMemoryInfo(node_index_, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+            return false;
+        }
+        out.dedicated = dedicated_;
+        out.budget = static_cast<size_t>(info.Budget);
+        out.usage = static_cast<size_t>(info.CurrentUsage);
+        out.avail = info.Budget > info.CurrentUsage ? static_cast<size_t>(info.Budget - info.CurrentUsage) : 0;
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    void close() {
+#ifdef _WIN32
+        if (ad3_) {
+            ad3_->Release();
+            ad3_ = nullptr;
+        }
+        if (lib_) {
+            FreeLibrary(lib_);
+            lib_ = nullptr;
+        }
+        dedicated_ = 0;
+        node_index_ = 0;
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    HMODULE lib_ = nullptr;
+    IDXGIAdapter3* ad3_ = nullptr;
+    size_t dedicated_ = 0;
+    UINT node_index_ = 0;
+#endif
+};
+
 // Query real GPU-wide local VRAM budget and process usage via DXGI on Windows WDDM (where hipMemGetInfo
-// can omit VRAM held by dwm.exe, browsers, and other desktop apps). Uses dynamic LoadLibraryA("dxgi.dll")
-// so no extra link library is needed, and caches the IDXGIAdapter3 handle after first init (<10 us per call).
-inline Win32DxgiVramInfo query_win32_dxgi_vram(unsigned int preferred_vendor_id = 0x1002u) {
+// or cudaMemGetInfo can omit VRAM held by dwm.exe, browsers, and other desktop apps). Uses dynamic
+// LoadLibraryA("dxgi.dll") so no extra link library is needed, and caches the IDXGIAdapter3 handle after
+// first init (<10 us per call).
+inline Win32DxgiVramInfo query_win32_dxgi_vram(unsigned int preferred_vendor_id = 0x1002u,
+                                               const void* adapter_luid = nullptr,
+                                               unsigned int luid_node_mask = 0,
+                                               bool require_vendor = false) {
     Win32DxgiVramInfo out{};
 #ifdef _WIN32
     struct CachedAdapter {
+        HMODULE lib = nullptr;
         IDXGIAdapter3* ad3 = nullptr;
         size_t dedicated = 0;
+        UINT node_index = 0;
         bool initialized = false;
         unsigned int vendor_id = 0;
+        bool has_luid = false;
+        uint8_t luid[8] = {};
+        unsigned int node_mask = 0;
+        bool require_vendor = false;
     };
     static std::mutex mu;
     static CachedAdapter cache;
     std::lock_guard<std::mutex> lk(mu);
-    if (!cache.initialized || cache.vendor_id != preferred_vendor_id) {
+    const auto* luid_bytes = static_cast<const uint8_t*>(adapter_luid);
+    const bool has_luid = dxgi_luid_nonzero(luid_bytes);
+    const bool same_luid = (cache.has_luid == has_luid) && (!has_luid || std::memcmp(cache.luid, luid_bytes, 8) == 0);
+    if (!cache.initialized || cache.vendor_id != preferred_vendor_id || !same_luid ||
+        cache.node_mask != luid_node_mask || cache.require_vendor != require_vendor) {
         if (cache.ad3) {
             cache.ad3->Release();
             cache.ad3 = nullptr;
         }
         cache.dedicated = 0;
+        cache.node_index = dxgi_node_index_from_mask(luid_node_mask);
         cache.vendor_id = preferred_vendor_id;
+        cache.has_luid = has_luid;
+        if (has_luid) std::memcpy(cache.luid, luid_bytes, 8);
+        else std::memset(cache.luid, 0, 8);
+        cache.node_mask = luid_node_mask;
+        cache.require_vendor = require_vendor;
         cache.initialized = true;
-        HMODULE lib = LoadLibraryA("dxgi.dll");
-        if (lib) {
-            using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
-            auto create_factory = reinterpret_cast<CreateFactoryFn>(GetProcAddress(lib, "CreateDXGIFactory1"));
-            if (create_factory) {
-                static const GUID kIID_IDXGIFactory1 = {
-                    0x770aae78u, 0xf26fu, 0x4dbau, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
-                static const GUID kIID_IDXGIAdapter3 = {
-                    0x645967a4u, 0x1392u, 0x4310u, {0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd}};
-                IDXGIFactory1* factory = nullptr;
-                if (SUCCEEDED(create_factory(kIID_IDXGIFactory1, reinterpret_cast<void**>(&factory))) && factory) {
-                    IDXGIAdapter1* best = nullptr;
-                    size_t best_mem = 0;
-                    bool best_vendor = false;
-                    for (UINT i = 0;; ++i) {
-                        IDXGIAdapter1* ad = nullptr;
-                        if (factory->EnumAdapters1(i, &ad) == DXGI_ERROR_NOT_FOUND) break;
-                        if (!ad) continue;
-                        DXGI_ADAPTER_DESC1 desc{};
-                        if (SUCCEEDED(ad->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
-                            const bool match = (preferred_vendor_id != 0 && desc.VendorId == preferred_vendor_id);
-                            const size_t mem = static_cast<size_t>(desc.DedicatedVideoMemory);
-                            const bool better =
-                                !best || (match && !best_vendor) || (match == best_vendor && mem > best_mem);
-                            if (better) {
-                                if (best) best->Release();
-                                best = ad;
-                                best_mem = mem;
-                                best_vendor = match;
-                                ad = nullptr;
-                            }
-                        }
-                        if (ad) ad->Release();
-                    }
-                    if (best) {
-                        IDXGIAdapter3* ad3 = nullptr;
-                        if (SUCCEEDED(best->QueryInterface(kIID_IDXGIAdapter3, reinterpret_cast<void**>(&ad3))) && ad3) {
-                            cache.ad3 = ad3;
-                            cache.dedicated = best_mem;
-                        }
-                        best->Release();
-                    }
-                    factory->Release();
-                }
+        if (!cache.lib) cache.lib = LoadLibraryA("dxgi.dll");
+        if (cache.lib) {
+            if (!detail::open_win32_dxgi_adapter(cache.lib, preferred_vendor_id, has_luid ? cache.luid : nullptr,
+                                                 require_vendor, cache.ad3, cache.dedicated)) {
+                FreeLibrary(cache.lib);
+                cache.lib = nullptr;
             }
-            // Keep dxgi.dll loaded while cache.ad3 is alive (process lifetime).
-            if (!cache.ad3) FreeLibrary(lib);
         }
     }
     if (cache.ad3) {
         DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-        if (SUCCEEDED(cache.ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+        if (SUCCEEDED(cache.ad3->QueryVideoMemoryInfo(cache.node_index, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
             out.dedicated = cache.dedicated;
             out.budget = static_cast<size_t>(info.Budget);
             out.usage = static_cast<size_t>(info.CurrentUsage);
@@ -411,6 +577,9 @@ inline Win32DxgiVramInfo query_win32_dxgi_vram(unsigned int preferred_vendor_id 
     }
 #else
     (void)preferred_vendor_id;
+    (void)adapter_luid;
+    (void)luid_node_mask;
+    (void)require_vendor;
 #endif
     return out;
 }

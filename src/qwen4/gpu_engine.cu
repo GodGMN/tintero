@@ -13086,6 +13086,7 @@ struct GpuModel::Impl {
         using std::runtime_error::runtime_error;
     };
     bool doorbell_guard = false;
+    bool doorbell_round_active = false;
     int doorbell_stall_ms = []() {
         const char* v = std::getenv("TINTERO_QWEN4_DOORBELL_STALL_MS");
         return (v && *v) ? std::clamp(std::atoi(v), 200, 600000) : 3000;
@@ -13108,6 +13109,7 @@ struct GpuModel::Impl {
     std::chrono::steady_clock::time_point doorbell_vram_checked{};
     long doorbell_stalls = 0, doorbell_low_vram_rounds = 0, doorbell_vram_shrinks = 0;
     ik2::tier::Win32NvmlFreeVram nvml_vram;
+    ik2::tier::Win32DxgiVram dxgi_vram;
     // Test hook: MiB of VRAM to count as held by another process.
     size_t doorbell_test_held = []() {
         size_t b = 0;
@@ -13851,6 +13853,18 @@ struct GpuModel::Impl {
                 cudaGetLastError();
             }
             nvml_vram.open(pci_id, static_cast<unsigned int>(device_id));
+            cudaDeviceProp prop{};
+            const void* adapter_luid = nullptr;
+            unsigned int node_mask = 0;
+            if (cudaGetDeviceProperties(&prop, device_id) == cudaSuccess) {
+                if (prop.luidDeviceNodeMask != 0) {
+                    adapter_luid = prop.luid;
+                    node_mask = prop.luidDeviceNodeMask;
+                }
+            } else {
+                cudaGetLastError();
+            }
+            dxgi_vram.open(0x10DEu, adapter_luid, node_mask, /*require_vendor=*/true);
         }
 #endif
 #if !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
@@ -14764,7 +14778,8 @@ struct GpuModel::Impl {
         if (const int guard_env = env_tristate("TINTERO_QWEN4_DOORBELL_GUARD");
             can_use_cached_verify_graph && (guard_env < 0 ? windows_wddm : guard_env > 0)) {
             doorbell_guard = true;
-            doorbell_min_free = qwen4::doorbell_min_free_bytes(vram_headroom);
+            doorbell_min_free = qwen4::doorbell_min_free_bytes(
+                elastic_pool_keep_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve));
             if (size_t parsed = 0; parse_env_mib("TINTERO_QWEN4_DOORBELL_MIN_FREE_MIB", parsed)) doorbell_min_free = parsed;
             doorbell_watch.start(doorbell_stall_ms, [this](long long idle_ms, bool first) { on_doorbell_trip(idle_ms, first); });
             std::fprintf(stderr, "tintero: Qwen4 doorbell stall guard on (a round is released after %d ms without progress; "
@@ -15519,8 +15534,8 @@ struct GpuModel::Impl {
         const size_t pad = (W == M && M <= 64) ? (size_t(64) << 20) : (size_t(256) << 20);
         const size_t need_extra = need_win + updates + need_act + size_t(M) * (size_t(520) << 10) + pad;
         if (elastic_enabled && cache.total_rows > 0) {
-            size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            size_t free_b = 0;
+            if (device_free_bytes(free_b)) {
                 const size_t min_free = elastic_kv_min_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve);
                 if (free_b < need_extra + min_free) {
                     shrink_vram_pools((need_extra + min_free) - free_b, /*record_borrowed=*/true);
@@ -15625,9 +15640,9 @@ struct GpuModel::Impl {
         }
         check_cuda(cudaStreamSynchronize(stream), "sync before decode mode");
         flush_win_offs_to_prefill_freq();
-        size_t remain = 0, cap = 0;
+        size_t remain = 0;
         const bool retain = retain_short && alloc_scratch_M <= 64 &&
-            cudaMemGetInfo(&remain, &cap) == cudaSuccess && remain >= (size_t(448) << 20);
+            device_free_bytes(remain) && remain >= (size_t(448) << 20);
         retain_short = false;
         if (!retain) {
             if (stashed_decode_M > 0) {
@@ -15708,8 +15723,8 @@ struct GpuModel::Impl {
         const int target_ctx = std::min(max_ctx, std::max(needed_ctx, kv_mapped_ctx + grow_step));
         const size_t need = kv_short_bytes(target_ctx);
         if (need > 0 && cache.total_rows > 0) {
-            size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            size_t free_b = 0;
+            if (device_free_bytes(free_b)) {
                 const size_t min_free = elastic_kv_min_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve);
                 if (free_b < need + min_free) {
                     shrink_vram_pools((need + min_free) - free_b);
@@ -20754,14 +20769,20 @@ struct GpuModel::Impl {
     }
 
     // Free VRAM on the device. Under WDDM cudaMemGetInfo can leave out what other processes
-    // hold, and growing into that memory makes the driver page, so NVML's figure caps it there.
-    bool device_free_bytes(size_t& free_b) {
+    // hold and WDDM's local VidMm budget sits below physical VRAM, so NVML free and the DXGI
+    // local budget margin cap it there.
+    bool device_free_bytes(size_t& free_b) const {
         size_t total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
-        if (size_t physical = 0; windows_wddm && nvml_vram.free_bytes(physical) && physical < free_b) free_b = physical;
+        if (windows_wddm) {
+            if (size_t physical = 0; nvml_vram.free_bytes(physical) && physical < free_b) free_b = physical;
+            if (ik2::tier::Win32DxgiVramInfo dxgi{}; dxgi_vram.query(dxgi) && dxgi.budget > 0 && dxgi.avail < free_b) {
+                free_b = dxgi.avail;
+            }
+        }
         free_b -= std::min(free_b, doorbell_test_held);
         return true;
     }
@@ -21237,7 +21258,18 @@ struct GpuModel::Impl {
             };
             auto wait_fence = [this](uint64_t seq) {
                 if (seq == 0) return;
-                if (dma_fence_seq >= seq && (dma_fence_seq - seq) < static_cast<uint64_t>(kFenceSlots)) {
+                const bool have_ev = dma_fence_seq >= seq && (dma_fence_seq - seq) < static_cast<uint64_t>(kFenceSlots);
+                if (doorbell_round_active) {
+                    if (have_ev) {
+                        sync_doorbell_event(dma_fences[seq % kFenceSlots], "wait host dma fence",
+                                            "Qwen4 GPU: doorbell host DMA fence did not complete");
+                    } else {
+                        sync_doorbell_stream(copy_stream, "wait host copy stream",
+                                             "Qwen4 GPU: doorbell host copy stream did not complete");
+                    }
+                    return;
+                }
+                if (have_ev) {
                     check_cuda(cudaEventSynchronize(dma_fences[seq % kFenceSlots]), "wait host dma fence");
                 } else {
                     check_cuda(cudaStreamSynchronize(copy_stream), "wait host copy stream");
@@ -22667,6 +22699,7 @@ struct GpuModel::Impl {
                     P.owner[m.row] = -1;
                     P.score[m.row] = 0;
                     P.stamp[m.row] = 0;
+                    if (m.row < static_cast<int>(P.row_usage.size())) P.row_usage[m.row] = -1.0f;
                 }
             }
             rebuild_score_buckets(P);
@@ -23148,12 +23181,18 @@ struct GpuModel::Impl {
                                     /*init_freq=*/(dm.old_score > 0 ? uint8_t(4) : uint8_t(1)),
                                     /*allow_non_vram_evict=*/(dm.old_score > 0),
                                     batch_tick);
+                                if (res.dst) cache.reserved_demotes.push_back(res);
+                                if (doorbell_tripped()) {
+                                    throw DoorbellStall("Qwen4 GPU: doorbell demote fence wait did not complete");
+                                }
                                 if (res.dst) {
-                                    cache.reserved_demotes.push_back(res);
                                     const uint8_t* src = P.pool.as<uint8_t>() + size_t(dm.row) * P.row_bytes;
                                     check_cuda(cudaMemcpyAsync(res.dst, src, res.bytes, cudaMemcpyDeviceToHost, copy_stream),
                                                "demote doorbell evicted expert to host store");
                                 }
+                            }
+                            if (doorbell_tripped()) {
+                                throw DoorbellStall("Qwen4 GPU: doorbell round released by the stall guard");
                             }
                             if (!cache.reserved_demotes.empty()) {
                                 const uint64_t dseq = dma_fence_seq + 1;
@@ -23177,7 +23216,8 @@ struct GpuModel::Impl {
                             const int bank = cache.stage_buf_idx;
                             if (!host_store.all_in_ram && cache.stage_ev[bank]) {
                                 doorbell_touch(Phase::StageSync, layer_id);
-                                check_cuda(cudaEventSynchronize(cache.stage_ev[bank]), "sync host stage bank");
+                                sync_doorbell_event(cache.stage_ev[bank], "sync host stage bank",
+                                                    "Qwen4 GPU: doorbell host stage sync did not complete");
                             }
                             doorbell_touch(Phase::Fetch, layer_id);
                             const uint64_t seq = ++dma_fence_seq;
@@ -23201,6 +23241,9 @@ struct GpuModel::Impl {
                                 check_cuda(cudaEventRecord(cache.stage_ev[bank], copy_stream), "record host stage bank");
                                 cache.stage_buf_idx ^= 1;
                             }
+                            if (doorbell_tripped()) {
+                                throw DoorbellStall("Qwen4 GPU: doorbell round released by the stall guard");
+                            }
                         }
                     }
                 } else {
@@ -23212,7 +23255,8 @@ struct GpuModel::Impl {
                         const int buf_id = cache.stage_buf_idx;
                         cache.stage_buf_idx ^= 1;
                         doorbell_touch(Phase::StageSync, layer_id);
-                        check_cuda(cudaEventSynchronize(cache.stage_ev[buf_id]), "sync doorbell stage");
+                        sync_doorbell_event(cache.stage_ev[buf_id], "sync doorbell stage",
+                                            "Qwen4 GPU: doorbell stage sync did not complete");
                         doorbell_touch(Phase::Fetch, layer_id);
                         const size_t n = std::min(batch, cache.missed.size() - first);
                         constexpr size_t kPiece = size_t(256) << 10;
@@ -23240,6 +23284,9 @@ struct GpuModel::Impl {
                         }
                         cache.upload_bytes[1] += n * exact_bytes;
                         check_cuda(cudaEventRecord(cache.stage_ev[buf_id], copy_stream), "record doorbell stage_ev");
+                        if (doorbell_tripped()) {
+                            throw DoorbellStall("Qwen4 GPU: doorbell round released by the stall guard");
+                        }
                     }
                 }
             }
@@ -23260,17 +23307,8 @@ struct GpuModel::Impl {
             double cpu_run_us = 0.0;
             if (!cpu_jobs.empty()) {
                 doorbell_touch(Phase::HiddenD2H, layer_id);
-                if (doorbell_spin_sync && route_d2h_ev) {
-                    while (true) {
-                        const auto st = cudaEventQuery(route_d2h_ev);
-                        if (st == cudaSuccess) break;
-                        if (st != cudaErrorNotReady) check_cuda(st, "spin doorbell hidden D2H");
-                        if (doorbell_tripped()) throw DoorbellStall("Qwen4 GPU: doorbell hidden D2H did not complete");
-                        cpu_spin_pause();
-                    }
-                } else {
-                    check_cuda(cudaEventSynchronize(route_d2h_ev), "sync doorbell hidden D2H");
-                }
+                sync_doorbell_event(route_d2h_ev, "sync doorbell hidden D2H",
+                                    "Qwen4 GPU: doorbell hidden D2H did not complete");
                 doorbell_touch(Phase::CpuExperts, layer_id);
                 const auto t0 = std::chrono::steady_clock::now();
                 if (doorbell_stats) d2h_us = std::chrono::duration<double, std::micro>(t0 - t_overlap0).count();
@@ -23298,8 +23336,10 @@ struct GpuModel::Impl {
                         if (doorbell_tripped()) throw DoorbellStall("Qwen4 GPU: doorbell miss upload did not complete");
                         cpu_spin_pause();
                     }
+                    if (doorbell_tripped()) throw DoorbellStall("Qwen4 GPU: doorbell miss upload did not complete");
                 } else {
                     check_cuda(cudaStreamSynchronize(copy_stream), "sync doorbell miss upload");
+                    if (doorbell_tripped()) throw DoorbellStall("Qwen4 GPU: doorbell miss upload did not complete");
                 }
                 if (doorbell_stats) wait_end_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_wait0).count();
                 if (doorbell_pcie_auto && !cpu_jobs.empty()) {
@@ -23354,6 +23394,7 @@ struct GpuModel::Impl {
             // Keep the watch armed while the streams drain: if they never do, it keeps reporting.
             if (doorbell_guard) doorbell_watch.touch(Phase::Drain, layer_id);
             cudaStreamSynchronize(copy_stream);
+            if (d2h_stream) cudaStreamSynchronize(d2h_stream);
             cudaStreamSynchronize(stream);
             if (doorbell_guard) doorbell_watch.disarm();
             for (const auto& res : cache.reserved_demotes) {
@@ -23369,6 +23410,7 @@ struct GpuModel::Impl {
                     P.owner[m.row] = -1;
                     P.score[m.row] = 0;
                     P.stamp[m.row] = 0;
+                    if (m.row < static_cast<int>(P.row_usage.size())) P.row_usage[m.row] = -1.0f;
                 }
             }
             rebuild_score_buckets(P);
@@ -23388,6 +23430,11 @@ struct GpuModel::Impl {
         bool serviced[kMaxDoorbellLayers] = {};
         unsigned polls = 0;
         int scan_from = start_layer;
+        struct ActiveScope {
+            bool& flag;
+            explicit ActiveScope(bool& f) : flag(f) { flag = true; }
+            ~ActiveScope() { flag = false; }
+        } active_scope(doorbell_round_active);
         if (doorbell_guard) {
             doorbell_watch_round.store(round_seq, std::memory_order_relaxed);
             doorbell_watch_uploads.store(0, std::memory_order_relaxed);
@@ -23426,6 +23473,7 @@ struct GpuModel::Impl {
                 // The graph ran to its end, but a released kernel skipped its misses and the
                 // row updates the host had already made for that layer.
                 check_cuda(cudaStreamSynchronize(copy_stream), "drain copy stream after doorbell stall");
+                if (d2h_stream) check_cuda(cudaStreamSynchronize(d2h_stream), "drain d2h stream after doorbell stall");
                 check_cuda(cudaStreamSynchronize(stream), "drain stream after doorbell stall");
                 sync_d_row_of_full();
                 std::memset(h_doorbell, 0, sizeof(HostDoorbell));
@@ -23442,6 +23490,36 @@ struct GpuModel::Impl {
     }
 
     bool doorbell_tripped() const { return doorbell_guard && doorbell_watch.tripped(); }
+
+    void sync_doorbell_event(cudaEvent_t ev, const char* cuda_what, const char* stall_what) {
+        if (doorbell_spin_sync && ev) {
+            while (true) {
+                const auto st = cudaEventQuery(ev);
+                if (st == cudaSuccess) break;
+                if (st != cudaErrorNotReady) check_cuda(st, cuda_what);
+                if (doorbell_tripped()) throw DoorbellStall(stall_what);
+                cpu_spin_pause();
+            }
+        } else {
+            check_cuda(cudaEventSynchronize(ev), cuda_what);
+        }
+        if (doorbell_tripped()) throw DoorbellStall(stall_what);
+    }
+
+    void sync_doorbell_stream(cudaStream_t s, const char* cuda_what, const char* stall_what) {
+        if (doorbell_spin_sync) {
+            while (true) {
+                const auto st = cudaStreamQuery(s);
+                if (st == cudaSuccess) break;
+                if (st != cudaErrorNotReady) check_cuda(st, cuda_what);
+                if (doorbell_tripped()) throw DoorbellStall(stall_what);
+                cpu_spin_pause();
+            }
+        } else {
+            check_cuda(cudaStreamSynchronize(s), cuda_what);
+        }
+        if (doorbell_tripped()) throw DoorbellStall(stall_what);
+    }
 
     // Runs on the watch thread. No CUDA calls: the driver may be what is stuck.
     void on_doorbell_trip(long long idle_ms, bool first) {
@@ -27203,8 +27281,8 @@ struct GpuModel::Impl {
         if (cache.total_rows > 0 && window_supported() && prefill_window > prefill_chunk) {
             int w = prefill_window;
             if (elastic_enabled && w > prefill_chunk) {
-                size_t free_b = 0, total_b = 0;
-                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                size_t free_b = 0;
+                if (device_free_bytes(free_b)) {
                     const size_t row_bytes_f = size_t(streams) * size_t(width) * sizeof(float);
                     const size_t min_free = elastic_kv_min_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve);
                     const size_t need_act = (alloc_scratch_M < prefill_chunk)
