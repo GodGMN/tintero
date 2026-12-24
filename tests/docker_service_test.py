@@ -52,6 +52,16 @@ class ServiceConfigTests(unittest.TestCase):
         self.assertFalse(changed)
         self.assertEqual(cfg, PRESET)
 
+    def test_backend_override_turns_a_cuda_preset_into_a_hip_one(self):
+        changed, cfg = self.apply({"TINTERO_BACKEND": "hip"}, {**PRESET, "backend": "cuda"})
+        self.assertTrue(changed)
+        self.assertEqual(cfg["backend"], "hip")
+        self.assertFalse(self.apply({"TINTERO_BACKEND": "hip"})[0])
+        _, cfg = self.apply({"TINTERO_BACKEND": "hip"}, {"args": PRESET["args"]})
+        self.assertEqual(cfg["backend"], "hip")
+        with self.assertRaises(ValueError):
+            self.apply({"TINTERO_BACKEND": "opencl"})
+
     def test_warm_lifecycle_flags_reach_the_config(self):
         changed, cfg = self.apply({"TINTERO_START_UNLOADED": "true", "TINTERO_IDLE_UNLOAD_S": "300"})
         self.assertTrue(changed)

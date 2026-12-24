@@ -99,6 +99,33 @@ The container build compiles `gfx1100`, `gfx1151` and `gfx1201` and does not nee
 docker build -f docker/Dockerfile.hip -t tintero:hip .
 ```
 
+### Multi-container service
+
+One image runs on an RX 7900 XTX (`gfx1100`), a Strix Halo (`gfx1151`) and an R9700 (`gfx1201`), so a machine can run several Tintero containers from it, each on its own port. Add the image encoder with `--build-arg TINTERO_VISION=yes` (llama.cpp `b12600`; CPU and HIP-with-host-weights builds, CPU code at an AVX2 baseline). `--build-arg GPU_ARCHS="gfx1100"` shortens a build for one card. [`docker/compose.hip-service.yml`](../docker/compose.hip-service.yml) is a two-container example (Qwen4 and Inkling-2-Mini):
+
+```sh
+docker compose -f docker/compose.hip-service.yml up -d --build
+docker compose -f docker/compose.hip-service.yml ps      # healthy while the models are unloaded, too
+```
+
+The image holds `vision/tintero-vision-cpu` and `vision/tintero-vision-hip`, and links `build/tintero` and `build-vision/bin/tintero-vision` so the Qwen4 presets run unchanged. `prepare-config.py` turns these environment variables into the effective preset at start (a `--flag` on the command line still wins):
+
+| Variable | Effect |
+| --- | --- |
+| `TINTERO_INSTANCE` | Name (`[A-Za-z0-9._-]`, at most 64) appended to the three directories below, so containers can share one volume. |
+| `TINTERO_PREFIX_PERSIST_DIR`, `TINTERO_PREFIX_PERSIST_MIB` | Persistent text-prefix cache and its budget. The engine locks the directory, so two containers on the same one lose the second cache. |
+| `TINTERO_SLOT_DISK_DIR` | Where evicted prefix snapshots spill to disk. |
+| `TINTERO_VISION` | `cpu` or `hip` adds the image encoder to a preset without one (or switches the preset's); `off` removes it. `TINTERO_MMPROJ`, `TINTERO_VISION_THREADS` and `TINTERO_VISION_EXE` adjust it. |
+| `TINTERO_VISION_CACHE_DIR`, `TINTERO_VISION_CACHE_MIB` | Projection cache of the encoder (default 1024 MiB). Needs an encoder. |
+| `TINTERO_START_UNLOADED`, `TINTERO_IDLE_UNLOAD_S` | `start_unloaded` and `idle_unload_s`: [loading on demand](SETTINGS.md#loading-the-model-on-demand). |
+| `TINTERO_BACKEND` | `hip` in this image: a preset that says `cuda` (the Qwen4 ones) reads the card from sysfs. |
+
+Directories must be absolute and separate from each other (not equal, not nested); they are created private (`0700`) because the engine and the cache refuse anything else. A wrong value stops the container at start with the variable's name.
+
+The Docker health check passes when the model is ready, and also while a `start_unloaded` container waits unloaded with no load error. It fails when `load_error` is set, when `/health` is not answered with 200, and for an unloaded container that was not started with `start_unloaded` (a model-management or idle unload there still reads as not ready). Pair `TINTERO_IDLE_UNLOAD_S` with `TINTERO_START_UNLOADED` for a warm standby that stays healthy.
+
+On a Strix Halo the GPU memory is the machine's RAM: set `mem_limit` per container, and size `TINTERO_PREFIX_PERSIST_MIB` and the models so the resident ones fit together. The encoder and engine are compiled for `gfx1151`, but this change was not run on one.
+
 ## Verification
 
 Check the linked executable's code objects and runtime dependencies:

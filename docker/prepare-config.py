@@ -19,6 +19,7 @@ from strata_tokenizer import Tokenizer, extract  # noqa: E402
 INKLING_TOKENIZER = Path("ik2/tokenizer")
 INSTANCE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 VISION_EXES = {"cpu": "vision/tintero-vision-cpu", "hip": "vision/tintero-vision-hip"}
+BACKENDS = ("cuda", "hip")
 DEFAULT_MMPROJ = "models/mmproj-F16.gguf"
 DEFAULT_VISION_CACHE_MIB = 1024
 TRUE, FALSE = ("1", "true", "yes", "on"), ("0", "false", "no", "off")
@@ -127,6 +128,12 @@ def apply_service(cfg, environ=os.environ):
         raise ValueError(f"TINTERO_INSTANCE must match {INSTANCE_NAME.pattern}, not {instance!r}")
     changed = False
     env = dict(cfg.get("env") or {})
+
+    backend = (environ.get("TINTERO_BACKEND") or "").strip().lower()
+    if backend and cfg.get("backend") != backend:    # (a CUDA-named Qwen4 preset in the HIP image reads the card from sysfs)
+        if backend not in BACKENDS:
+            raise ValueError(f"TINTERO_BACKEND must be one of {', '.join(BACKENDS)}, not {backend!r}")
+        cfg["backend"], changed = backend, True
 
     state = {name: private_directory(environ, name, instance)
              for name in ("TINTERO_PREFIX_PERSIST_DIR", "TINTERO_SLOT_DISK_DIR", "TINTERO_VISION_CACHE_DIR")}

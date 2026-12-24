@@ -1,4 +1,12 @@
+# One image for every supported Radeon: the engine and the image encoder carry code objects for all of these.
+# --build-arg TINTERO_VISION=yes adds tintero-vision (docs/HIP-PORT.md#multi-container-service); the default stays
+# text-only so the release image and `docker compose --profile hip` build as they did.
+ARG GPU_ARCHS="gfx1100;gfx1151;gfx1201"
+ARG TINTERO_VISION=no
+ARG LLAMA_CPP_REF=b12600
+
 FROM rocm/dev-ubuntu-24.04:7.2-complete AS build
+ARG GPU_ARCHS
 RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build g++ && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY CMakeLists.txt ./
@@ -6,9 +14,33 @@ COPY src/ src/
 COPY include/ include/
 COPY third_party/ third_party/
 RUN cmake -S . -B /build -G Ninja -DTINTERO_BUILD_TESTS=OFF \
-      -DTINTERO_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES="gfx1100;gfx1151;gfx1201" -DGPU_TARGETS="gfx1100;gfx1151;gfx1201" \
+      -DTINTERO_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES="${GPU_ARCHS}" -DGPU_TARGETS="${GPU_ARCHS}" \
       -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm && \
     cmake --build /build --target tintero --parallel 2
+
+# The image encoder: llama.cpp's mtmd on the CPU (also the fallback when no GPU encoder is wanted) and on HIP with the
+# encoder weights staged from host RAM (b12600). STRATA_PORTABLE keeps the CPU code at an AVX2 baseline: one image
+# runs on the Ryzen of the Radeon PC and on the Strix Halo, not only on the machine that built it.
+FROM rocm/dev-ubuntu-24.04:7.2-complete AS vision-build
+ARG GPU_ARCHS
+ARG LLAMA_CPP_REF
+RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build g++ git patch && rm -rf /var/lib/apt/lists/*
+RUN git clone --depth 1 -b "$LLAMA_CPP_REF" https://github.com/ggml-org/llama.cpp /llama.cpp
+WORKDIR /src
+COPY tools/vision/ tools/vision/
+RUN cmake -S tools/vision -B /build-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=/llama.cpp -DSTRATA_PORTABLE=ON && \
+    cmake --build /build-cpu --target tintero-vision --parallel 2
+RUN cmake -S tools/vision -B /build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=/llama.cpp -DSTRATA_PORTABLE=ON \
+      -DSTRATA_VISION_HIP=ON -DSTRATA_VISION_HOST_WEIGHTS=ON -DSTRATA_VISION_HIP_TARGETS="${GPU_ARCHS}" \
+      -DCMAKE_HIP_ARCHITECTURES="${GPU_ARCHS}" -DGGML_HIP_NO_VMM=ON \
+      -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm && \
+    cmake --build /build-hip --target tintero-vision --parallel 2
+FROM scratch AS vision-yes
+COPY --from=vision-build /build-cpu/bin/tintero-vision /vision/tintero-vision-cpu
+COPY --from=vision-build /build-hip/bin/tintero-vision /vision/tintero-vision-hip
+FROM scratch AS vision-no
+WORKDIR /vision
+FROM vision-${TINTERO_VISION} AS vision
 
 FROM scratch AS bundle
 COPY --from=build /build/tintero /build-ik2/tintero
@@ -31,7 +63,12 @@ FROM rocm/dev-ubuntu-24.04:7.2
 RUN apt-get update && apt-get install -y --no-install-recommends python3-venv libgomp1 hipblas && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/tintero
 COPY --from=bundle / ./
+COPY --from=vision /vision/ ./vision/
+# The Qwen4 presets name build/tintero and build-vision/bin/tintero-vision; the Inkling ones build-ik2/tintero.
+RUN mkdir -p build build-vision/bin && ln -s ../build-ik2/tintero build/tintero && \
+    if [ -e vision/tintero-vision-cpu ]; then ln -s ../../vision/tintero-vision-cpu build-vision/bin/tintero-vision; fi
 ENV PATH="/opt/venv/bin:$PATH" \
+    TINTERO_BACKEND=hip \
     TINTERO_CONFIG=docs/inkling2-mini/ik2-mini-gfx1100.json
 RUN python3 -m venv /opt/venv && pip install --no-cache-dir -r requirements.txt && python3 serve/server.py --help >/dev/null
 EXPOSE 8080
