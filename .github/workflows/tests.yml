@@ -122,6 +122,7 @@ jobs:
       - name: Docker startup and Compose profiles
         run: |
           "$RUNNER_TEMP/venv/bin/python" tests/docker_startup_test.py
+          "$RUNNER_TEMP/venv/bin/python" tests/docker_service_test.py
           docker compose --profile cuda config --quiet
           docker compose --profile hip config --quiet
       - name: Decode comparison
