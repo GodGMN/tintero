@@ -616,12 +616,29 @@ struct Session {
             }
             if (!from_system && disk_source && disk_source->length <= reused)
                 prefix.disk_source = std::move(disk_source);
-            const bool keep_device_boundary = !from_system && (same_tail || from_turn || from_end);
+            const bool keep_device_boundary = !from_system && (
+                same_tail || from_turn || from_end || (from_boundary && prev_boundary > boundary));
             if (keep_device_boundary) saved_boundary = prev_boundary;
+            const size_t live_checkpoint = (cache && from_turn && !from_system)
+                ? live_turn_checkpoint(saved_boundary, reused, boundary) : 0;
+            const size_t next_boundary = live_checkpoint ? live_checkpoint : boundary;
             if (backup && !from_system) {
-                backup_prefix_boundary(windows, prev_boundary, reused, boundary, [&](size_t position) {
+                backup_prefix_boundary(windows, prev_boundary, reused, next_boundary, [&](size_t position) {
                     return gpu_model->download_prompt_state(static_cast<int>(position), Point::ChunkBoundary);
                 });
+            }
+            if (live_checkpoint) {
+                if (window_limit && prev_boundary && prev_boundary < live_checkpoint &&
+                    !windows.contains(prev_boundary) && env_flag("TINTERO_QWEN4_PREFIX_SPREAD")) {
+                    try {
+                        windows.emplace(prev_boundary, gpu_model->download_prompt_state(
+                            static_cast<int>(prev_boundary), Point::ChunkBoundary));
+                    } catch (const std::bad_alloc&) {
+                        // Optional host copy; the live device checkpoint still advances.
+                    }
+                }
+                gpu_model->save_prefix(Point::ChunkBoundary);
+                saved_boundary = live_checkpoint;
             }
             if (cache && rid.empty() && !live_lora && env_flag("TINTERO_QWEN4_PREFIX_TRIM"))
                 gpu_model->replace_prefix(static_cast<int>(total), keep_device_boundary);

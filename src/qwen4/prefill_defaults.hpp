@@ -114,4 +114,23 @@ constexpr int pick_reserve_step(std::size_t free_bytes, const std::size_t* reser
     return steps - 1;
 }
 
+// Largest populated context in [mapped_ctx, max_ctx] whose extra KV bytes fit inside
+// free VRAM plus reclaimable expert-cache pools after keeping `min_free_bytes`.
+template <class ShortBytes>
+constexpr int estimate_elastic_kv_ctx(int mapped_ctx, int max_ctx, std::size_t free_bytes,
+                                      std::size_t shrinkable_bytes, std::size_t min_free_bytes,
+                                      ShortBytes kv_short_bytes) {
+    if (mapped_ctx >= max_ctx) return max_ctx;
+    const std::size_t avail = free_bytes + shrinkable_bytes;
+    const std::size_t budget = avail > min_free_bytes ? avail - min_free_bytes : 0;
+    int lo = mapped_ctx;
+    int hi = max_ctx;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (kv_short_bytes(mid) <= budget) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
 } // namespace qwen4
