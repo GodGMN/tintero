@@ -31,6 +31,13 @@ void backup_prefix_boundary(PrefixWindows& windows, size_t previous, size_t reus
     }
 }
 
+// When multi-turn live resume crosses a chunk boundary during decode, prefill starts
+// past `boundary` and would otherwise leave the device checkpoint stuck at an older
+// chunk. Refresh it at `reused` (the end of the previous reply) when that happens.
+constexpr size_t live_turn_checkpoint(size_t saved_boundary, size_t reused, size_t boundary) {
+    return (boundary && saved_boundary < boundary && reused > boundary) ? reused : 0;
+}
+
 // A partial tile cannot be extended without changing the math kernel.
 // Once the chunk fills, cold prefill uses the original full chunk again.
 constexpr bool can_resume_prompt_end(size_t shared, size_t previous, size_t total,

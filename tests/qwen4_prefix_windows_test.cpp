@@ -37,10 +37,71 @@ static void test_tail_edits() {
     backup_prefix_boundary(windows, 21504, 21504, 22528,
                            [](size_t) -> std::vector<uint8_t> { throw std::bad_alloc(); });
     if (!windows.empty()) throw std::runtime_error("incomplete backup");
+
+    // Multi-chunk continuation (e.g. server-side thinking-budget close): backup preserves
+    // the pre-continuation boundary even when the continuation crosses several chunks.
+    windows.clear();
+    copies = 0;
+    backup_prefix_boundary(windows, 19456, 20479, 20480, download);
+    trim_prefix_windows(windows, 20479, 20479);
+    if (copies != 1 || !windows.contains(19456)) throw std::runtime_error("lost backup after short continuation");
+    windows.clear();
+    copies = 0;
+    backup_prefix_boundary(windows, 20480, 21500, 24576, download);
+    trim_prefix_windows(windows, 21500, 21500);
+    if (copies != 1 || !windows.contains(20480)) throw std::runtime_error("lost backup after multi-chunk continuation");
+}
+
+static void test_live_turn_checkpoint() {
+    using qwen4::backup_prefix_boundary;
+    using qwen4::live_turn_checkpoint;
+    using qwen4::trim_prefix_windows;
+
+    static_assert(live_turn_checkpoint(1024, 1660, 1024) == 0);
+    static_assert(live_turn_checkpoint(1024, 2048, 2048) == 0);
+    static_assert(live_turn_checkpoint(1024, 2160, 2048) == 2160);
+    static_assert(live_turn_checkpoint(0, 1100, 1024) == 1100);
+    static_assert(live_turn_checkpoint(2160, 2310, 2048) == 0);
+    static_assert(live_turn_checkpoint(2160, 2310, 3072) == 0);
+    static_assert(live_turn_checkpoint(2160, 3150, 3072) == 3150);
+    static_assert(live_turn_checkpoint(0, 500, 0) == 0);
+
+    // Reproduce a multi-turn append conversation that crosses 2048 during decode:
+    // Turn 1: 1350 -> boundary 1024; Turn 4 resumes at 2160 -> refreshes checkpoint to 2160
+    // and backs up 1024 in host windows before overwriting the device slot.
+    qwen4::PrefixWindows windows;
+    int copies = 0;
+    const auto download = [&](size_t position) {
+        ++copies;
+        return std::vector<uint8_t>{static_cast<uint8_t>(position / 1024)};
+    };
+    size_t saved_boundary = 1024;
+    const size_t reused_t4 = 2160;
+    const size_t boundary_t4 = (2194 - 1) / 1024 * 1024;
+    const size_t live_t4 = live_turn_checkpoint(saved_boundary, reused_t4, boundary_t4);
+    if (live_t4 != 2160) throw std::runtime_error("expected live checkpoint at 2160");
+    backup_prefix_boundary(windows, saved_boundary, reused_t4, live_t4, download);
+    saved_boundary = live_t4;
+    if (copies != 1 || windows.size() != 1 || !windows.contains(1024))
+        throw std::runtime_error("failed to back up prior boundary before live checkpoint");
+
+    // Turn 5 breaks live resume at shared=2170 (<2194) and restores from saved_boundary=2160
+    // while keeping the 1024 host backup intact.
+    trim_prefix_windows(windows, 2170, 2344);
+    const size_t boundary_t5 = (2344 - 1) / 1024 * 1024;
+    backup_prefix_boundary(windows, saved_boundary, 2160, boundary_t5, download);
+    if (saved_boundary != 2160 || copies != 1 || !windows.contains(1024))
+        throw std::runtime_error("unaligned live boundary clobbered backup on rollback");
+
+    // Turn 6 edits before 2160 (shared=2100): falls back to the 1024 host backup.
+    trim_prefix_windows(windows, 2100, 2200);
+    if (windows.size() != 1 || !windows.contains(1024))
+        throw std::runtime_error("lost 1024 host backup on earlier edit");
 }
 
 int main() {
     test_tail_edits();
+    test_live_turn_checkpoint();
     using qwen4::can_resume_prompt_end;
     static_assert(can_resume_prompt_end(1024, 1024, 4096, 1024, 128));
     static_assert(can_resume_prompt_end(896, 896, 1023, 1024, 128));

@@ -168,9 +168,12 @@ for line in sys.stdin:
     def test_iq3_code_preset_keeps_model_and_sampling(self):
         presets = ROOT / "docs/qwen4"
         stock = json.loads((presets / "native-iq3-xxs.json").read_text())
+        q4ks = json.loads((presets / "native-q4-k-s.json").read_text())
         coding = json.loads((presets / "native-iq3-xxs-code.json").read_text())
+        self.assertEqual(stock["env"]["TINTERO_QWEN4_MTP_MIN_P"], "0.75")
+        self.assertEqual(q4ks["env"]["TINTERO_QWEN4_MTP_MIN_P"], "0.75")
+        self.assertEqual(coding["env"]["TINTERO_QWEN4_MTP_MIN_P"], "0.75")
         extra = {
-            "TINTERO_QWEN4_MTP_MIN_P": "0.75",
             "TINTERO_QWEN4_SAMPLE_VICTIMS": "1",
             "TINTERO_QWEN4_RECENT_VICTIMS": "1",
             "TINTERO_QWEN4_COMPACT_MTP": "1",

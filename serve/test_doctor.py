@@ -691,6 +691,36 @@ class DoctorGgufAndLogTests(unittest.TestCase):
         self.assertNotIn("Alice", raw)
         self.assertNotIn("sk-1234567890", raw)
 
+    def test_parse_engine_log_extracts_elastic_kv_estimated_ctx(self):
+        diag = D.parse_engine_log([
+            "tintero: Qwen4 KV cache: q4_0 (0.09 GiB mapped for 4096/262144 ctx, elastic=vmm, ~81920 est. populated ctx)",
+            "tintero: Qwen4 elastic KV note: --max-context 262144 exceeds current VRAM headroom (~81920 populated ctx estimated with q4_0 KV)",
+        ])
+        self.assertTrue(diag["available"])
+        self.assertEqual(diag["kv_cache_mode"], "q4_0")
+        self.assertEqual(diag["kv_mapped_ctx"], 4096)
+        self.assertEqual(diag["kv_max_ctx"], 262144)
+        self.assertEqual(diag["kv_elastic_mode"], "vmm")
+        self.assertEqual(diag["kv_estimated_ctx"], 81920)
+        report = {
+            "schema_version": D.SCHEMA_VERSION,
+            "tool": {"name": "tintero doctor", "version": "0.4.1"},
+            "generated_at_utc": "2026-12-24T00:00:00Z",
+            "mode": "attach",
+            "environment": {},
+            "hardware": {"cpu": {}, "memory": {}, "drivers": {}, "gpus": []},
+            "build": {},
+            "gguf": {"available": False},
+            "engine_config": {},
+            "benchmark": {"enabled": False},
+            "engine_diagnostics": diag,
+            "availability": {},
+            "comparability_notes": [],
+        }
+        D.validate_report_schema(report)
+        md = D.render_markdown(report)
+        self.assertIn("est. populated ~`81920` ctx", md)
+
     def test_parse_engine_log_surfaces_pinned_host_store_fallback_and_backoff(self):
         # 1. Windows WDDM bad allocation fallback to mmap staging
         diag = D.parse_engine_log([

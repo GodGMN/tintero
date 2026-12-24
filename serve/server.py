@@ -4480,7 +4480,7 @@ class Service:
         key = self._answer_key(content, calls)
         if not key or not reasoning:
             return
-        tail = self.tok.decode(ids[-160:])
+        tail = self.tok.decode(ids[-512:])
         with self._reasoning_lock:
             written = self.recent_reasoning.setdefault(key, [])
             written.append((tail, reasoning))
@@ -4500,11 +4500,17 @@ class Service:
         tail = text.strip()[-48:] if isinstance(text, str) else ""
         if not tail:
             return None
+        best_gap, best = 2049, None
         for ctx, r in reversed(written):
             at = ctx.rfind(tail)
-            if at >= 0 and len(ctx) - at - len(tail) <= 80:
+            if at < 0:
+                continue
+            gap = len(ctx) - at - len(tail)
+            if gap <= 80:
                 return r
-        return None
+            if gap < best_gap:
+                best_gap, best = gap, r
+        return best
 
     def _restore_reasoning(self, messages):
         """Restore server-generated reasoning_content dropped by clients so follow-up prompts keep KV prefix hits."""

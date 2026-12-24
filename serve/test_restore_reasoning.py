@@ -75,6 +75,19 @@ class RestoreReasoning(unittest.TestCase):
         )
         self.assertIn("<think>\n\n</think>\n\nanother answer", prompt)
 
+    def test_dropped_thinking_survives_ephemeral_tail_reminder(self):
+        anchor = "<live_anchor>" + ("remember the current goal and constraints; " * 8) + "</live_anchor>"
+        self.chat([
+            {"role": "user", "content": "actual user question"},
+            {"role": "user", "content": anchor},
+        ])
+        prompt = self.chat([
+            {"role": "user", "content": "actual user question"},
+            {"role": "assistant", "content": "the answer"},
+            {"role": "user", "content": "follow-up"},
+        ])
+        self.assertIn("<think>\nmy private plan\n</think>\n\nthe answer", prompt)
+
 
 class RestoreReasoningSameAnswer(unittest.TestCase):
     """Two replies with the same answer and different thinking: each turn gets its own back."""
@@ -127,6 +140,18 @@ class RestoreReasoningSameAnswer(unittest.TestCase):
         self.chat([u("question x")])
         prompt = self.chat([u("question y"), ok, u("question z")])
         self.assertNotIn("plan", prompt)
+
+    def test_each_turn_with_ephemeral_tail_gets_its_own_thinking(self):
+        u = lambda s: {"role": "user", "content": s}
+        ok = {"role": "assistant", "content": "ok"}
+        anchor = u("<live_anchor>" + ("keep focused on the task; " * 8) + "</live_anchor>")
+        self.chat([u("first question"), anchor])
+        self.chat([u("first question"), ok, u("second question"), anchor])
+        prompt = self.chat([u("first question"), ok, u("second question"), ok, u("third question")])
+        one, two = prompt.index("plan one"), prompt.index("plan two")
+        self.assertLess(prompt.index("first question"), one)
+        self.assertLess(one, prompt.index("second question"))
+        self.assertLess(prompt.index("second question"), two)
 
 
 class RestoreReasoningToolCall(unittest.TestCase):

@@ -288,7 +288,7 @@ ALLOWED_DIAGNOSTICS_KEYS = frozenset({
     "source", "available", "unavailable_reason",
     "gpu_weights_gib", "gpu_resident_moe_layers", "total_moe_layers",
     "embd_device", "ple_device",
-    "kv_cache_mode", "kv_mapped_gib", "kv_mapped_ctx", "kv_max_ctx", "kv_elastic_mode",
+    "kv_cache_mode", "kv_mapped_gib", "kv_mapped_ctx", "kv_max_ctx", "kv_elastic_mode", "kv_estimated_ctx",
     "expert_cache_gpu_experts", "expert_cache_total_experts", "expert_cache_gib", "expert_cache_overlap",
     "host_pool_experts", "host_pool_total_experts", "host_pool_gib", "host_pool_tier",
     "host_pool_fallback_reason", "host_pool_requested_gib", "host_pool_backed_off_gib",
@@ -1353,7 +1353,7 @@ _RE_WEIGHTS = re.compile(
     r"\s+embd on\s+([^,]+),\s+PLE on\s+([^),]+)"
 )
 _RE_KV = re.compile(
-    r"tintero:\s+Qwen4 KV cache:\s+([^\s(]+)\s+\(([0-9.]+)\s+GiB mapped for\s+(\d+)/(\d+)\s+ctx,\s+elastic=([^\s)]+)\)"
+    r"tintero:\s+Qwen4 KV cache:\s+([^\s(]+)\s+\(([0-9.]+)\s+GiB mapped for\s+(\d+)/(\d+)\s+ctx,\s+elastic=([^\s),]+)(?:,\s+~(\d+)\s+est\.\s+populated ctx)?\)"
 )
 _RE_ECACHE = re.compile(
     r"tintero:\s+Qwen4 expert cache:\s+(\d+)\s+of\s+(\d+)\s+experts,\s+([0-9.]+)\s+GiB\s+\([^)]*overlap=([^\s)]+)\)"
@@ -1447,6 +1447,8 @@ def parse_engine_log(lines: list[str], source: str = "engine_log") -> dict[str, 
             out["kv_mapped_ctx"] = int(m.group(3))
             out["kv_max_ctx"] = int(m.group(4))
             out["kv_elastic_mode"] = m.group(5).strip()[:32]
+            if m.group(6) is not None:
+                out["kv_estimated_ctx"] = int(m.group(6))
             out["available"] = True
             continue
         m = _RE_ECACHE.search(line)
@@ -3040,8 +3042,9 @@ def render_markdown(report: dict[str, Any]) -> str:
                 f"allocated `{_fmt(diag.get('host_pool_backed_off_gib'), ' GiB', 2)}` (pinned allocation limit)"
             )
         if diag.get("kv_cache_mode") is not None:
+            est = f", est. populated ~`{diag['kv_estimated_ctx']}` ctx" if diag.get("kv_estimated_ctx") is not None else ""
             lines.append(
-                f"- KV cache: `{diag['kv_cache_mode']}`, mapped `{_fmt(diag.get('kv_mapped_gib'), ' GiB', 2)}` for `{_fmt(diag.get('kv_mapped_ctx'))}/{_fmt(diag.get('kv_max_ctx'))}` ctx, elastic=`{_fmt(diag.get('kv_elastic_mode'))}`"
+                f"- KV cache: `{diag['kv_cache_mode']}`, mapped `{_fmt(diag.get('kv_mapped_gib'), ' GiB', 2)}` for `{_fmt(diag.get('kv_mapped_ctx'))}/{_fmt(diag.get('kv_max_ctx'))}` ctx, elastic=`{_fmt(diag.get('kv_elastic_mode'))}`{est}"
             )
         ecs = diag.get("expert_cache_summary")
         if isinstance(ecs, dict):

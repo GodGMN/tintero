@@ -14792,9 +14792,40 @@ struct GpuModel::Impl {
                     kv_b += L.d_recent_kv.bytes + L.d_k_cache.mapped + L.d_v_cache.mapped + L.d_k_scales.mapped + L.d_v_scales.mapped;
                 }
             }
-            std::fprintf(stderr, "tintero: Qwen4 KV cache: %s (%.2f GiB mapped for %d/%d ctx, elastic=%s)\n",
-                         recent_kv ? "Q8_0+FP16-4096" : kv_mode_name(kv_mode), double(kv_b) / double(size_t(1) << 30),
-                         kv_mapped_ctx, max_ctx, elastic_enabled ? "vmm" : "off");
+            const char* kv_label = recent_kv ? "Q8_0+FP16-4096" : kv_mode_name(kv_mode);
+            int est_ctx = 0;
+            if (elastic_enabled) {
+                size_t free_b = 0;
+                if (device_free_bytes(free_b)) {
+                    if (size_t vcap = 0; parse_env_mib("TINTERO_QWEN4_VRAM_CAP_MIB", vcap) && vcap > 0) {
+                        const size_t used = initial_free > free_b ? initial_free - free_b : 0;
+                        free_b = std::min(free_b, vcap > used ? vcap - used : 0);
+                    }
+                    size_t shrinkable = 0;
+                    for (const auto& P : cache.pools) {
+                        if (!P.pool.vmm) continue;
+                        const size_t min_b = P.pool.rounded_size(size_t(n_experts + P.bypass_rows) * P.row_bytes);
+                        if (P.pool.mapped > min_b) shrinkable += (P.pool.mapped - min_b);
+                    }
+                    const size_t min_free = elastic_kv_min_free_bytes(vram_headroom, windows_wddm, explicit_vram_reserve)
+                                          + borrow_bytes[reserve_idx];
+                    est_ctx = estimate_elastic_kv_ctx(kv_mapped_ctx, max_ctx, free_b, shrinkable, min_free,
+                                                      [&](int ctx) { return kv_short_bytes(ctx); });
+                }
+            }
+            if (elastic_enabled && est_ctx > 0) {
+                std::fprintf(stderr, "tintero: Qwen4 KV cache: %s (%.2f GiB mapped for %d/%d ctx, elastic=vmm, ~%d est. populated ctx)\n",
+                             kv_label, double(kv_b) / double(size_t(1) << 30), kv_mapped_ctx, max_ctx, est_ctx);
+                if (est_ctx < max_ctx) {
+                    std::fprintf(stderr, "tintero: Qwen4 elastic KV note: --max-context %d exceeds current VRAM headroom "
+                                         "(~%d populated ctx estimated with %s KV)\n",
+                                 max_ctx, est_ctx, kv_label);
+                }
+            } else {
+                std::fprintf(stderr, "tintero: Qwen4 KV cache: %s (%.2f GiB mapped for %d/%d ctx, elastic=%s)\n",
+                             kv_label, double(kv_b) / double(size_t(1) << 30),
+                             kv_mapped_ctx, max_ctx, elastic_enabled ? "vmm" : "off");
+            }
         }
 
         if (!token_embd.on_gpu) {
