@@ -23,6 +23,7 @@
 #include "mixer.cuh"
 #include "moe_down.cuh"
 #include "moe_route.cuh"
+#include "pk_moe.hpp"
 #include "ple_file_rows.hpp"
 #include "ple_prefill.cuh"
 #include "qsa_topk.cuh"
@@ -13354,7 +13355,7 @@ struct GpuModel::Impl {
     GpuBuf d_hidden_half, d_moe_mid_half, d_moe_slot_out;
     GpuBuf d_hidden_q8, d_hidden_ds, d_moe_mid_q8, d_moe_mid_ds;
     GpuBuf d_small_q8, d_small_ds;
-    GpuBuf d_hit_rows, d_moe_down_parts, d_row_of, d_row_updates;
+    GpuBuf d_hit_rows, d_moe_down_parts, d_pk_moe_sync, d_row_of, d_row_updates;
     GpuBuf d_wy_W, d_wy_U, d_wy_Qs, d_wy_Ks, d_wy_M, d_wy_g_end;
     GpuBuf d_qsa_raw_dots;
     int cc_major = 0;
@@ -13388,6 +13389,8 @@ struct GpuModel::Impl {
     bool rdna4_moe_down = false;
     bool rdna4_moe_route = false;
     bool cuda_moe_route = false;
+    bool cuda_pk_moe = false;
+    bool cuda_pk_moe_m1 = false;
     bool rdna4_decode = false;
     bool reuse_attention_scratch = false;
     int qsa_prompt_end = 0;
@@ -13732,6 +13735,8 @@ struct GpuModel::Impl {
         }
 #else
         cuda_moe_route = env_flag_default_on("TINTERO_QWEN4_CUDA_MOE_ROUTE");
+        cuda_pk_moe = (cc_major >= 8) && env_flag_default_on("TINTERO_QWEN4_PK_MOE");
+        cuda_pk_moe_m1 = cuda_pk_moe && env_flag("TINTERO_QWEN4_PK_MOE_M1");
 #endif
         {
             const int hhs = env_tristate("TINTERO_QWEN4_RDNA2_HHS");
@@ -14993,6 +14998,15 @@ struct GpuModel::Impl {
             d_moe_down_parts.alloc(size_t(kMaxVerifyTokens) * k_used * width * sizeof(float));
             d_row_updates.alloc(size_t(2) * n_experts * sizeof(int2));
         }
+#ifndef STRATA_USE_HIP
+        if (cuda_pk_moe && arch.moe && k_used > 0 && width > 0) {
+            d_pk_moe_sync.alloc(size_t(kPkMoeSyncWords) * sizeof(uint32_t));
+            d_pk_moe_sync.zero(stream);
+            if (!d_moe_down_parts.ptr) {
+                d_moe_down_parts.alloc(size_t(kMaxVerifyTokens) * k_used * width * sizeof(float));
+            }
+        }
+#endif
 
         alloc_activation_scratch(M_init);
     }
@@ -19417,8 +19431,54 @@ struct GpuModel::Impl {
             tick(kExpertUpload);
         }
 
+        bool pk_moe_ran = false;
+#ifndef STRATA_USE_HIP
+        if (!per_tensor_experts && !prefill_mma && !batch_decode && !batch_verify &&
+            !exact_rows && allow_moe_q8 && allow_adapter_q8() && tensor_cores && (cc_major >= 8) && cuda_pk_moe &&
+            ((M >= 2 && M <= kPkMoeMaxTokens) || (M == 1 && cuda_pk_moe_m1)) &&
+            d_pk_moe_sync.ptr != nullptr && d_moe_down_parts.ptr != nullptr &&
+            d_moe_mid_q8.ptr != nullptr && d_moe_mid_ds.ptr != nullptr &&
+            gate_tv.type == up_tv.type &&
+            pk_moe_shapes_ok(width, ff_dim, width, k_used, M) &&
+            pk_moe_supported_pair(gate_tv.type, L.down_exps.type)) {
+            ensure_hidden_q8(M);
+            PkMoeArgs pk{};
+            pk.gate_exps = gate_tv.data;
+            pk.g_row_bytes = gate_tv.row_bytes;
+            pk.g_exp_bytes = gate_tv.expert_bytes;
+            pk.up_exps = up_exps_data;
+            pk.u_row_bytes = up_tv.row_bytes;
+            pk.u_exp_bytes = up_tv.expert_bytes;
+            pk.down_exps = L.down_exps.data;
+            pk.d_row_bytes = L.down_exps.row_bytes;
+            pk.d_exp_bytes = L.down_exps.expert_bytes;
+            pk.hidden_q8 = d_hidden_q8.as<int8_t>();
+            pk.hidden_ds = d_hidden_ds.ptr;
+            pk.exp_ids = d_exp_ids.as<int>();
+            pk.exp_w = d_exp_w.as<float>();
+            pk.slot_of = slots_of;
+            pk.shexp_out = d_shexp_out.as<float>();
+            pk.shexp_logit = d_shexp_logit.as<float>();
+            pk.mid_q8 = d_moe_mid_q8.as<int8_t>();
+            pk.mid_ds = d_moe_mid_ds.ptr;
+            pk.down_parts = d_moe_down_parts.as<float>();
+            pk.block_out = d_block_out.as<float>();
+            pk.sync = d_pk_moe_sync.as<uint32_t>();
+            pk.K = width;
+            pk.ff_dim = ff_dim;
+            pk.width = width;
+            pk.k_used = k_used;
+            pk.M = M;
+            pk.gate_type = gate_tv.type;
+            pk.down_type = L.down_exps.type;
+            pk_moe_ran = launch_pk_moe(pk, stream);
+        }
+#endif
+
         if (per_tensor_experts && !mixed_tiles) {
             run_adapted_experts(L, M, slots_of);
+        } else if (pk_moe_ran) {
+            // Completed routing plan + gate/up + SwiGLU->Q8_1 + down + combine in one cooperative launch.
         } else if (M == 1) {
             if (L.moe_fused) {
                 dispatch_quant(L.gate_up_exps.type, [&](auto tag) {
