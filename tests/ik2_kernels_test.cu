@@ -1113,7 +1113,16 @@ void test_iq4nl_gate_cancellation() {
     std::vector<float> activations;
     for (uint16_t bits : result) activations.push_back(h2f_host(bits));
     expect("IQ4_NL cancelling gate vs FP64", activations, std::vector<double>(F, expected), 5e-4, 1e-7);
-    release({hidden, input, tokens, blobs, pool});
+    auto* counts = dev(std::vector<int>{1});
+    std::vector<int> gtok(k::kGroupMax, 0), grow(k::kGroupMax, 0);
+    auto* dgtok = dev(gtok);
+    auto* dgrow = dev(grow);
+    auto* grouped_hidden = dev_n<uint16_t>(F);
+    k::experts_gate_up_swiglu_g(blobs, counts, dgtok, dgrow, 1, k::kIQ4_NL, k::kIQ4_NL, gate_bytes, input, C, F,
+                                nullptr, nullptr, 12.f, 19.f, grouped_hidden, 0);
+    const auto grouped_result = host(grouped_hidden, F);
+    expect_true("IQ4_NL grouped cancelling gate matches flat bits", grouped_result == result);
+    release({grouped_hidden, dgrow, dgtok, counts, hidden, input, tokens, blobs, pool});
 }
 #endif
 
@@ -5396,6 +5405,7 @@ int main(int argc, char** argv) {
         return g_fail ? 1 : 0;
     }
     if (argc == 2 && !std::strcmp(argv[1], "--batch-group")) {
+        test_iq4nl_gate_cancellation();
         for (int T : {2, 4, 16, 32, 64})
             for (int ty : {k::kIQ4_NL, k::kQ8_0, k::kNVFP4}) {
                 test_batch_groups(T, ty);
