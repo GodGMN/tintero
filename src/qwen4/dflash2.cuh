@@ -172,7 +172,8 @@ __global__ void rmsnorm_rows_kernel(const float* __restrict__ x, const float* __
 // Per-head RMSNorm + NeoX split-half RoPE (all dims rotated, pairs (i, i + head_dim/2)).
 __global__ void head_norm_rope_neox_kernel(float* __restrict__ x, const float* __restrict__ norm_w,
                                            int rows, int heads, int head_dim, int rope_dim,
-                                           int start_pos, float freq_base, float eps) {
+                                           int start_pos, float freq_base, float eps,
+                                           const int* __restrict__ start_pos_ptr = nullptr) {
     const int h = blockIdx.x;
     const int m = blockIdx.y;
     if (h >= heads || m >= rows) return;
@@ -192,7 +193,8 @@ __global__ void head_norm_rope_neox_kernel(float* __restrict__ x, const float* _
     __syncwarp();
 
     const int pairs = rope_dim >> 1;
-    const float pos = float(start_pos + m);
+    const int pos0 = start_pos_ptr ? *start_pos_ptr : start_pos;
+    const float pos = float(pos0 + m);
     for (int i = lane; i < pairs; i += 32) {
         const float freq = powf(freq_base, -2.0f * float(i) / float(rope_dim));
         const float theta = pos * freq;
@@ -261,7 +263,8 @@ __global__ void dflash2_attn_kernel(const float* __restrict__ q,
                                     const float* __restrict__ v_blk,
                                     float* __restrict__ out,
                                     int B, int heads, int kv_heads, int head_dim,
-                                    int ctx_len, int cap, int window, bool causal) {
+                                    int ctx_len, int cap, int window, bool causal,
+                                    const int* __restrict__ ctx_len_ptr = nullptr) {
     const int head = blockIdx.x;
     const int t = blockIdx.y;
     if (head >= heads || t >= B) return;
@@ -284,9 +287,10 @@ __global__ void dflash2_attn_kernel(const float* __restrict__ q,
         acc[e] = 0.0f;
     }
 
-    const int pos_q = ctx_len + t;
+    const int cur_ctx = ctx_len_ptr ? *ctx_len_ptr : ctx_len;
+    const int pos_q = cur_ctx + t;
     const int k_begin = (window > 0 && pos_q >= window) ? (pos_q - window + 1) : 0;
-    const int ctx_vis = max(0, ctx_len - k_begin);
+    const int ctx_vis = max(0, cur_ctx - k_begin);
     const int blk_vis = causal ? (t + 1) : B;
     const int total_k = ctx_vis + blk_vis;
 
@@ -375,7 +379,9 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
                                      int anchor_token, int n_draft, int top_k, int rank,
                                      float logit_scale, float softcap, bool softcap_post,
                                      double temperature, const double* __restrict__ uniforms,
-                                     SelectorStepOut* __restrict__ out) {
+                                     SelectorStepOut* __restrict__ out,
+                                     const int* __restrict__ anchor_token_ptr = nullptr,
+                                     const double* __restrict__ temperature_ptr = nullptr) {
     const int k = threadIdx.x >> 5;   // 0..15
     const int lane = threadIdx.x & 31;
 
@@ -383,7 +389,7 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
     __shared__ int s_ids[16];
     __shared__ float s_scores[16];
 
-    if (threadIdx.x == 0) s_prev = anchor_token;
+    if (threadIdx.x == 0) s_prev = anchor_token_ptr ? *anchor_token_ptr : anchor_token;
     __syncthreads();
 
     for (int r = 0; r < n_draft; ++r) {
@@ -419,12 +425,13 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
                 }
             }
             SelectorStepOut res{};
-            if (temperature > 0.0 && uniforms != nullptr) {
+            const double cur_temp = temperature_ptr ? *temperature_ptr : temperature;
+            if (cur_temp > 0.0 && uniforms != nullptr) {
                 double probs[16];
                 double sum = 0.0;
                 const double smax = double(s_scores[best]);
                 for (int i = 0; i < top_k; ++i) {
-                    probs[i] = exp((double(s_scores[i]) - smax) / temperature);
+                    probs[i] = exp((double(s_scores[i]) - smax) / cur_temp);
                     sum += probs[i];
                 }
                 for (int i = 0; i < top_k; ++i) probs[i] /= sum;

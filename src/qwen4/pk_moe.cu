@@ -21,7 +21,7 @@ namespace qwen4 {
 namespace {
 
 constexpr int kPkThreads = 256;
-constexpr int kPkTileSlots = 16;
+constexpr int kPkTileSlots = 8;
 constexpr int kPkSyncArrive = 0;
 constexpr int kPkSyncGroups = 1;
 constexpr int kPkSyncSpans = 1 + kPkMoeCap;
@@ -320,13 +320,13 @@ __device__ __forceinline__ void pk_dot_iq_q8_1_rows_contig(
     for (int t = 0; t < NT; ++t) out[t] = tintero::q4k::warp_reduce_sum(sum[t]);
 }
 
-// ---- Shared memory layout (~22 KiB -> 2+ CTAs/SM in default 48 KiB SMEM carveout) ----
+// ---- Shared memory layout (~8.8 KiB -> 3-4+ CTAs/SM in default 48 KiB SMEM carveout) ----
 
 struct PkShared {
-    alignas(16) int32_t start[kPkMoeCap + 1];
     alignas(16) int32_t gexp[kPkMoeCap];
-    alignas(16) int32_t tok[kPkMoeCap];
-    alignas(16) int32_t dst[kPkMoeCap];
+    alignas(16) uint16_t start[kPkMoeCap + 1];
+    alignas(16) uint8_t tok[kPkMoeCap];
+    alignas(16) uint8_t dst[kPkMoeCap];
     int32_t ng;
     int32_t ne;
     int32_t last;
@@ -334,10 +334,10 @@ struct PkShared {
     union {
         struct {
             alignas(16) int32_t ids[kPkMoeCap];
-            int32_t first[kPkMoeCap];
-            int32_t cnt[kPkMoeCap];
-            int32_t gstart[kPkMoeCap];
-            int32_t gidx[kPkMoeCap];
+            uint16_t first[kPkMoeCap];
+            uint16_t cnt[kPkMoeCap];
+            uint16_t gstart[kPkMoeCap];
+            uint16_t gidx[kPkMoeCap];
         } plan;
         struct {
             alignas(16) float mid[4][32];
@@ -378,8 +378,8 @@ __device__ __forceinline__ void pk_plan(PkShared& sm, const PkMoeArgs& a, int ti
         }
     }
     const bool is_first = mine && (first == tid);
-    sm.stage.plan.first[tid] = is_first ? 1 : 0;
-    sm.stage.plan.cnt[tid] = is_first ? cnt : 0;
+    sm.stage.plan.first[tid] = static_cast<uint16_t>(is_first ? 1 : 0);
+    sm.stage.plan.cnt[tid] = static_cast<uint16_t>(is_first ? cnt : 0);
     __syncthreads();
 
     static_assert(kPkMoeCap % 32 == 0);
@@ -408,15 +408,15 @@ __device__ __forceinline__ void pk_plan(PkShared& sm, const PkMoeArgs& a, int ti
         #pragma unroll
         for (int q = 0; q < kPerLane; ++q) {
             if (f[q]) {
-                sm.stage.plan.gidx[kPerLane * tid + q] = gi;
-                sm.stage.plan.gstart[kPerLane * tid + q] = es;
-                sm.start[gi] = es;
+                sm.stage.plan.gidx[kPerLane * tid + q] = static_cast<uint16_t>(gi);
+                sm.stage.plan.gstart[kPerLane * tid + q] = static_cast<uint16_t>(es);
+                sm.start[gi] = static_cast<uint16_t>(es);
             }
             gi += f[q];
             es += c[q];
         }
         if (tid == 0) {
-            sm.start[ng] = ne;
+            sm.start[ng] = static_cast<uint16_t>(ne);
             sm.ng = ng;
             sm.ne = ne;
         }
@@ -425,8 +425,8 @@ __device__ __forceinline__ void pk_plan(PkShared& sm, const PkMoeArgs& a, int ti
 
     if (mine) {
         const int pos = sm.stage.plan.gstart[first] + rank;
-        sm.tok[pos] = tid / a.k_used;
-        sm.dst[pos] = tid;
+        sm.tok[pos] = static_cast<uint8_t>(tid / a.k_used);
+        sm.dst[pos] = static_cast<uint8_t>(tid);
         if (is_first) {
             sm.gexp[sm.stage.plan.gidx[tid]] = a.slot_of ? a.slot_of[e] : e;
         }
@@ -490,8 +490,6 @@ __global__ void __launch_bounds__(kPkThreads) pk_moe_kernel(PkMoeArgs a) {
     }
 
     // ---- Phase 1: Fused Gate + Up + SwiGLU -> Q8_1 ----
-    // Each work item computes 32 rows (1 Q8_1 block) for all slots of group g and writes
-    // contiguous packed mid_q8/mid_ds indexed by [e0..e1).
     const int total_p1 = ng * n_row_blks;
     for (int it = static_cast<int>(blockIdx.x); it < total_p1; it += static_cast<int>(gridDim.x)) {
         const int g = it / n_row_blks;

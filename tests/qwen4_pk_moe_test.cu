@@ -182,8 +182,8 @@ void fill_quant_buffer(std::vector<uint8_t>& buf, qwen4::Quant q, int rows, int 
     std::uniform_int_distribution<int> byte_dist(0, 255);
     for (uint8_t& b : buf) b = static_cast<uint8_t>(byte_dist(rng));
 
-    // Set safe, small FP16 scales on every 256-weight block.
-    std::uniform_real_distribution<float> scale_dist(0.002f, 0.015f);
+    // Set realistic, bounded FP16 scales so gate/up/SwiGLU stay well inside FP16 Q8_1 range.
+    std::uniform_real_distribution<float> scale_dist(0.0002f, 0.0015f);
     for (int e = 0; e < n_exp; ++e) {
         for (int r = 0; r < rows; ++r) {
             for (int b = 0; b < nb; ++b) {
@@ -194,11 +194,11 @@ void fill_quant_buffer(std::vector<uint8_t>& buf, qwen4::Quant q, int rows, int 
                     std::memcpy(blk, &d, 2);
                     std::memcpy(blk + 2, &dmin, 2);
                 } else if (q == qwen4::QUANT_IQ1_M) {
-                    // IQ1_M stores its 12-bit FP16 scale bits in scales[0..3] high nibbles.
+                    // IQ1_M stores its 16-bit FP16 scale across the high nibbles of scales[1,3,5,7].
                     const uint16_t db = *reinterpret_cast<const uint16_t*>(&d);
                     for (int ib = 0; ib < 4; ++ib) {
                         const uint8_t nib = static_cast<uint8_t>((db >> (4 * ib)) & 0xFu);
-                        blk[48 + 2 * ib] = static_cast<uint8_t>((blk[48 + 2 * ib] & 0x0Fu) | (nib << 4));
+                        blk[49 + 2 * ib] = static_cast<uint8_t>((blk[49 + 2 * ib] & 0x0Fu) | (nib << 4));
                     }
                 } else {
                     std::memcpy(blk, &d, 2);
@@ -377,7 +377,11 @@ void run_pair_case(const char* name, int M, bool use_slot_of, bool fused_gate_up
 
     float max_diff = 0.0f;
     for (size_t i = 0; i < h_ref.size(); ++i) {
-        require(std::isfinite(h_pk[i]), "pk_moe output is finite");
+        if (!std::isfinite(h_pk[i]) || !std::isfinite(h_ref[i])) {
+            std::fprintf(stderr, "qwen4_pk_moe_test FAILED (%s M=%d slot=%d fused=%d sh=%d i=%zu): pk=%g ref=%g\n",
+                         name, M, int(use_slot_of), int(fused_gate_up), int(with_shexp), i, h_pk[i], h_ref[i]);
+            std::exit(1);
+        }
         max_diff = std::max(max_diff, std::fabs(h_ref[i] - h_pk[i]));
     }
     if (max_diff > 1e-5f) {

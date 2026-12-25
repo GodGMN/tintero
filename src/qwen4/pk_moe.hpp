@@ -22,7 +22,7 @@ constexpr int kPkMoeMaxK = 16;
 constexpr int kPkMoeCap = kPkMoeMaxTokens * kPkMoeMaxK; // 256
 constexpr int kPkMoeSpan = 64;
 constexpr int kPkMoeMaxSpans = 128; // up to width = 8192
-constexpr int kPkMoeMaxFfDim = 768; // covers ff_dim = 256, 512, 768
+constexpr int kPkMoeMaxFfDim = 512; // covers ff_dim = 256, 512 (keeps SMEM < 9 KiB for 3-4 CTAs/SM)
 constexpr int kPkMoeSyncWords = 512; // 1 arrive + 256 group counters + 128 span counters (+ pad)
 
 struct PkMoeArgs {
