@@ -654,6 +654,26 @@ void test_mixed_quants() {
         x.p, nullptr, yq.p, yds.p, max_n * (cols / 32));
     check(cudaDeviceSynchronize());
 
+    // Activations for the CPU reference. The kernels read scale * sum rounded to FP16, so keep it exact here:
+    // a power-of-two scale and |sum| < 2048. Any remaining difference then comes from the weight decoder.
+    constexpr int ref_n = 4;
+    constexpr float ref_scale = 1.0f / 64;
+    Managed<int8_t> ref_q(ref_n * cols);
+    Managed<half2> ref_ds(ref_n * (cols / 32));
+    Managed<float> out_cpu(ref_n * rows);
+    std::mt19937 gen(344);
+    for (int g = 0; g < ref_n * (cols / 32); ++g) {
+        int sum = 0;
+        for (int j = 0; j < 32; ++j) {
+            int v = int(gen() % 255) - 127;
+            if (std::abs(sum + v) > 2047) v = -v;
+            ref_q.p[g * 32 + j] = int8_t(v);
+            sum += v;
+        }
+        ref_ds.p[g].x = half(ref_scale);
+        ref_ds.p[g].y = half(ref_scale * float(sum));
+    }
+
     const uint32_t types[] = {kTypeQ4_0, kTypeQ4K, kTypeQ5K, kTypeQ6K, kTypeIQ2XXS, kTypeIQ2XS,
                               kTypeIQ3XXS, kTypeIQ3S, kTypeIQ2S, kTypeIQ4XS};
     for (uint32_t ty : types) {
@@ -685,26 +705,29 @@ void test_mixed_quants() {
                 }
             }
         }
-        // Reference: run n=1 for each column independently and verify against independent CPU dequantizer.
+        // Reference: run n=1 for each column independently.
         for (int c = 0; c < max_n; ++c) {
             launch_quant_matmul(ty, w.p, yq.p + size_t(c) * cols, yds.p + size_t(c) * (cols / 32),
                                 out_ref.p + size_t(c) * rows, cols, rows, 1, nullptr);
         }
+        // Verify n=1 against an independent CPU dequantizer.
+        for (int c = 0; c < ref_n; ++c) {
+            launch_quant_matmul(ty, w.p, ref_q.p + size_t(c) * cols, ref_ds.p + size_t(c) * (cols / 32),
+                                out_cpu.p + size_t(c) * rows, cols, rows, 1, nullptr);
+        }
         check(cudaDeviceSynchronize());
 
         const size_t row_bytes = size_t(cols / 256) * bbytes;
-        for (int c = 0; c < 4; ++c) {
+        for (int c = 0; c < ref_n; ++c) {
             for (int r = 0; r < rows; ++r) {
                 const uint8_t* w_row = w.p + size_t(r) * row_bytes;
                 double acc = 0.0;
                 for (int k = 0; k < cols; ++k) {
-                    uint16_t d_bits;
-                    std::memcpy(&d_bits, &yds.p[c * (cols / 32) + k / 32], sizeof(d_bits));
-                    const float xk = float(yq.p[c * cols + k]) * qwen4::iq_lowbit::half_bits_to_float(d_bits);
+                    const float xk = float(ref_q.p[c * cols + k]) * ref_scale;
                     acc += double(cpu_dequant_elem(ty, w_row, k)) * double(xk);
                 }
-                const float cpu_ref = float(acc), got = out_ref.p[c * rows + r];
-                if (!std::isfinite(got) || std::fabs(got - cpu_ref) > 1e-3f * (1.0f + std::fabs(cpu_ref))) {
+                const float cpu_ref = float(acc), got = out_cpu.p[c * rows + r];
+                if (!std::isfinite(got) || std::fabs(got - cpu_ref) > 1e-4f * (1.0f + std::fabs(cpu_ref))) {
                     throw std::runtime_error("CPU reference mismatch for type " + std::to_string(ty) +
                                              " c=" + std::to_string(c) + " r=" + std::to_string(r) +
                                              " got=" + std::to_string(got) + " cpu_ref=" + std::to_string(cpu_ref));
@@ -937,7 +960,7 @@ template <bool Local, bool Q8 = false> void test_rdna2_prefill(int n, int pos, i
     constexpr int kv = 256;
     // Neither logical slots past the prompt nor stale ring slots may be read.
     const int capacity = Local ? window + rdna2_prefill : pos + n;
-    const int stored = Q8 ? recent_ring : capacity;
+    const int stored = Q8 ? recent_ring_for(rdna2_prefill) : capacity;
     const int cold = Q8 ? cold_rows(pos) : 0;
     const size_t plane = size_t(capacity) * kv, ring = size_t(stored) * kv;
     Managed<half> linear(2 * plane), mixed(2 * ring + size_t(cold) * q8_row_halves);
@@ -959,10 +982,11 @@ template <bool Local, bool Q8 = false> void test_rdna2_prefill(int n, int pos, i
     std::fill_n(mixed.p, 2 * ring, half(NAN));
     if constexpr (Q8) {
         CacheMap map{};
+        for (int& c : map.capacities) c = stored;
         for (int p = 0; p < cold; p += prefill) {
             for (int side : {0, 1})
                 std::copy_n(linear.p + side * plane + size_t(p) * kv, prefill * kv,
-                            mixed.p + side * ring + size_t(p % recent_ring) * kv);
+                            mixed.p + side * ring + size_t(p % stored) * kv);
             compress_history<<<dim3(2, prefill / 16, 1), 256>>>(mixed.p, map, p);
             check(cudaDeviceSynchronize());
         }
@@ -1069,7 +1093,7 @@ void test_rdna2_prefill() {
                 test_rdna2_prefill<true>(n, pos, splits);
             for (int pos : {0, 7, 1031, 4096}) test_rdna2_prefill<false>(n, pos, splits);
             // No cold rows, one cold chunk, an unaligned position and a wrap.
-            for (int pos : {1031, recent + prefill, recent + 256 + 13, 2 * recent_ring - 2})
+            for (int pos : {1031, recent + prefill, recent + 256 + 13, 2 * recent_ring_for(rdna2_prefill) - 2})
                 test_rdna2_prefill<false, true>(n, pos, splits);
         }
     }
