@@ -1,0 +1,118 @@
+129 tile lengths, 32768 reductions OK. Masked vs K16: 9644.189453125 vs 9644.1904296875
+674352 B per row, 374224 B spare
+27 checks passed
+PR 248 | 4096 | input steps pp_ms tg_ms pp_tok/s tg_tok/s
+base all 19646 1062 70851.456 16528.008 277.28 64.25
+base no-warm 19624 1051 70761.492 16375.516 277.33 64.18
+after all 19646 1062 16016.922 10439.309 1226.58 101.73
+after no-warm 19624 1051 15948.673 10324.220 1230.45 101.80
+ram0 all 19646 1062 16131.871 10513.127 1217.84 101.02
+ram0 no-warm 19624 1051 16061.295 10393.911 1221.82 101.12
+
+MTP | 8192 | mode pp_ms tg_ms pp_tok/s tg_tok/s total_s hits/offers [tok/s] code json retrieval checks stress
+0 None 16142.920 10427.025 1217.00 101.85 26.570 0/0 104.52 104.37 99.62 99.63 97.86
+1 always 16332.479 8756.327 1202.88 121.28 25.089 446/617 131.50 133.46 97.45 88.77 76.03
+1 auto 16364.992 8915.193 1200.49 119.12 25.280 398/547 127.92 133.53 95.91 98.19 94.39
+3 always 16268.218 14476.541 1207.63 73.36 30.745 641/1261 80.01 74.78 55.03 45.39 38.36
+3 auto 16314.477 13807.382 1204.21 76.92 30.122 451/943 85.40 74.64 58.89 72.05 71.70
+
+65536 | case mode runs pp_ms first_tg_ms first_total_s pp_tok/s all_tg_tok/s hits/offers
+code off 3 51789.787 2035.524 53.825 1265.42 94.16 0/0
+code always 3 51995.983 1858.908 53.855 1260.41 103.02 246/327
+code auto 3 51943.620 1863.034 53.807 1261.68 102.91 246/327
+retrieval off 11 51946.863 303.387 52.250 1261.60 93.69 0/0
+retrieval always 11 51608.458 324.830 51.933 1269.87 88.08 110/198
+retrieval auto 11 51706.256 318.401 52.025 1267.47 89.69 44/88
+
+PR 290 | 32768 | run input reused pp_ms tg_tok/s
+original7 270181 64673 165743.446 96.99
+nuevo7 270181 225920 37592.836 97.02
+nuevo8 270181 225920 37615.845 97.02
+TTFT median_ms | case before after_pooled
+chat_full 472.08 358.87
+chat_noreason 421.29 427.87
+edit_last 6079.23 380.00
+edit_after_reply 5995.17 293.23
+same_system 3596.67 728.92
+alternate 6901.24 290.72
+
+prefill | 65536 tokens, 225443 dispatches | control 51764.311 ms, traced 52206.891 ms, kernels 51306.827 ms
+ 22083.785 ms 43.043% dense Q6_K
+  5251.733 ms 10.236% expert up IQ2_XS
+  4234.211 ms  8.253% expert down IQ2_XXS
+  4079.344 ms  7.951% recurrent
+  2496.926 ms  4.867% expert down IQ3_XXS
+  2449.528 ms  4.774% expert up IQ2_XXS
+  1602.215 ms  3.123% index_scores_tile<6>
+  1265.644 ms  2.467% attention_prefill_scores
+  1138.906 ms  2.220% pack_q6_weights
+  1082.398 ms  2.110% relu_quantize
+   819.035 ms  1.596% convolution
+   757.380 ms  1.476% attention_prefill_values
+   597.562 ms  1.165% write_streams
+   530.665 ms  1.034% dense Q8_0
+   296.836 ms  0.579% pack_q6_input
+Top shape 3072x9216 | 4096 calls, 6004.538 ms
+Sum dense Q6_K | 22083.785 ms 43.043%
+Sum pack_q6 | 1435.742 ms 2.798%
+Sum expert | 14432.398 ms 28.130%
+Sum index | 2148.805 ms 4.188%
+Sum attention | 2234.675 ms 4.356%
+16 Ki ending at 16384 | 12506.549 ms, index 136.418 ms
+16 Ki ending at 32768 | 12656.394 ms, index 386.074 ms
+16 Ki ending at 49152 | 12982.068 ms, index 718.269 ms
+16 Ki ending at 65536 | 13161.816 ms, index 908.044 ms
+
+decode | 308 tokens, 199276 dispatches | control 3269.573 ms, traced 3669.450 ms, kernels 2768.792 ms
+   810.577 ms 29.275% dense Q6_K + Q8_0
+   318.347 ms 11.498% head Q6_K + argmax
+   280.823 ms 10.142% dense Q6_K + router logits
+   237.459 ms  8.576% dense Q6_K + residual
+   157.105 ms  5.674% dense Q6_K + route selection
+   108.498 ms  3.919% expert up IQ2_XS
+   102.079 ms  3.687% expert down IQ2_XXS
+    98.196 ms  3.547% read_decode_quantize
+    90.249 ms  3.260% split_kv
+    75.887 ms  2.741% expert down IQ3_XXS
+    73.412 ms  2.651% index_scores_decode
+    65.019 ms  2.348% dense Q6_K
+    46.901 ms  1.694% expert up IQ2_XXS
+    41.876 ms  1.512% recurrent
+    41.651 ms  1.504% split_kv_merge
+    37.151 ms  1.342% read_decode
+Top shape 3072x18528 (includes Q8_0) | 9856 calls, 748.240 ms
+Sum dense Q6_K | 1550.982 ms 56.017%
+Sum expert | 333.364 ms 12.040%
+Sum index | 136.954 ms 4.946%
+Sum split_kv | 131.900 ms 4.764%
+
+CPU coverage | workload steps rows static +IDs0..999 +last128 max_Q8_MiB
+suite 1062 16384 934 952 978 54.511
+suite 1062 32768 957 975 1001 105.511
+suite 1062 49152 996 1014 1026 156.511
+suite 1062 65536 1006 1024 1034 207.511
+turns 3224 16384 2696 2696 2809 54.511
+turns 3224 32768 2857 2857 2944 105.511
+turns 3224 49152 2987 2987 3028 156.511
+turns 3224 65536 3063 3063 3088 207.511
+
+CPU replay | case iter n steps pp_ms tg_ms reuse0 reuse512 proposed/matched/saved (6 then 4)
+warm 0 22 11 68.249 115.089 0 0 0 0 0 0 0 0
+arith 0 35 36 52.661 347.707 0 0 0 0 0 0 0 0
+json 0 41 99 57.307 946.136 0 0 13 12 12 15 14 14
+code 0 42 191 57.116 1823.798 0 0 16 14 14 22 19 19
+long 0 870 21 718.549 207.597 0 0 0 0 0 0 0 0
+sparse 0 2713 21 2190.653 217.81 0 0 0 0 0 0 0 0
+ctx2046 0 2046 63 1657.498 643.104 0 0 11 10 10 12 11 11
+ctx2047 0 2047 63 1659.25 642.185 0 0 11 10 10 12 11 11
+ctx2048 0 2048 63 1662.214 647.354 0 1536 11 10 10 12 11 11
+ctx2049 0 2049 63 1671.717 642.452 0 1536 11 10 10 12 11 11
+ctx4032 0 4032 63 3134.159 670.711 0 1536 11 10 10 12 11 11
+arith 1 35 36 51.731 344.475 0 0 0 0 0 0 0 0
+json 1 41 99 55.69 945.947 0 0 13 12 12 15 14 14
+code 1 42 191 57.675 1825.386 0 0 16 14 14 22 19 19
+long 1 870 21 714.165 204.551 0 512 0 0 0 0 0 0
+sparse 1 2713 21 2208.288 215.007 0 2713 0 0 0 0 0 0
+totals 0 7833 113 102 102 134 121 121
+match 6 | replaced_ms 2132.904 break_even_ms 18.875
+match 4 | replaced_ms 2522.556 break_even_ms 18.825
