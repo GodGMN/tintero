@@ -1897,6 +1897,8 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
             // Older split snapshots may contain states continued from decode.
             if (gpu_model->split_prompt_gemm())
                 layout += prefix_turn_enabled(*gpu_model) ? "/split1024" : "/split1024-replay";
+            // The slot sizes are not in the fingerprint, but they choose between the two serving paths.
+            if (batch_enabled) layout += "/batch";
             persistent.open(weights.shard_paths(), layout, context, gpu_model->checkpoint_bytes(0),
                             env_flag("TINTERO_QWEN4_PREFIX") && !live_lora && lora_args.empty() &&
                             !gpu_model->has_dflash());   // (ablated requests are left out one by one)

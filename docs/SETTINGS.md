@@ -381,6 +381,11 @@ All four engines share these rules.
 - Matching requires the same executable and GGUF files (file identity, size and timestamps), context size,
   compatible engine settings and matching token IDs. Changing builds or moving weights invalidates the
   entries. A missing, incompatible or damaged entry falls back to prompt processing.
+- Qwen4 entries still match after a change to `TINTERO_QWEN4_VRAM_RESERVE_MIB`,
+  `TINTERO_QWEN4_HOST_CACHE_MIB`, `TINTERO_QWEN4_SLOT_PARK_MIB`, `TINTERO_QWEN4_SLOT_DISK_MIB`,
+  `TINTERO_QWEN4_CACHE_SLOTS` or `TINTERO_QWEN4_BATCH_TRACE`. The exceptions are a reserve that makes the
+  engine lower its prefill chunk (logged as `Qwen4 low VRAM`) and turning slot parking on or off. After any
+  other `TINTERO_QWEN4_*` change the entries do not match. They stay on disk until evicted.
 
 To test with synthetic prompts, add `--restart` to the benchmark. It uses a private temporary directory,
 starts a new engine for each request and checks greedy output for the original prompt and a four-token
