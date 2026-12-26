@@ -1069,18 +1069,19 @@ struct ExpertMappingFailure {
     int layer = -1;
 
     std::string message() const {
+#ifdef STRATA_USE_HIP
+        const char* backend = "HIP";
+#else
+        const char* backend = "CUDA";
+#endif
         return std::string(operation) + " failed for expert layer " + std::to_string(layer) + ": " +
-               cudaGetErrorString(status) + " (CUDA status " + std::to_string(status) + ")";
+               cudaGetErrorString(status) + " (" + backend + " status " + std::to_string(status) + ")";
     }
 
     bool can_use_mmap() const {
-#ifdef STRATA_USE_HIP
-        return false;
-#else
         return status == cudaErrorMemoryAllocation || status == cudaErrorNotSupported ||
                status == cudaErrorOperatingSystem ||
                (status == cudaErrorInvalidValue && std::strcmp(operation, "cudaHostGetDevicePointer") == 0);
-#endif
     }
 };
 
@@ -2174,9 +2175,6 @@ int main(int argc, char** argv) {
         die("IK2_GPU_SERVED requires one GPU, pinned experts and a partial cache");
     if (gpu_served && batch_width > 1)
         die("IK2_GPU_SERVED requires IK2_BATCH=1 (batched serving requires resident experts)");
-#ifdef STRATA_USE_HIP
-    if (gpu_served) die("IK2_GPU_SERVED requires CUDA");
-#endif
     if (resident_only && n_gpu != 1) die("IK2_RESIDENT_ONLY requires one GPU");
     g_graph = !(getenv("IK2_GRAPH") && !std::atoi(getenv("IK2_GRAPH")));
     g_block = !(getenv("IK2_BLOCK") && !std::atoi(getenv("IK2_BLOCK")));
@@ -2459,7 +2457,7 @@ int main(int argc, char** argv) {
     const bool flash_only = g_flash && (!getenv("IK2_RELB") || atoi(getenv("IK2_RELB")));
     const bool use_relb = !getenv("IK2_RELB") || std::atoi(getenv("IK2_RELB"));
     const bool served_arena = !(getenv("IK2_SERVED_ARENA") && !std::atoi(getenv("IK2_SERVED_ARENA")));
-    const bool served_overlap = !(getenv("IK2_SERVED_OVERLAP") && !std::atoi(getenv("IK2_SERVED_OVERLAP")));
+    const bool served_overlap = ServedExperts::overlap_enabled();
     const bool served_core_want = c.n_pass > 1 && getenv("IK2_SERVED_CORE") && std::atoi(getenv("IK2_SERVED_CORE"));
     const char* fast_load_env = getenv("IK2_FAST_LOAD");
 #ifdef STRATA_USE_HIP

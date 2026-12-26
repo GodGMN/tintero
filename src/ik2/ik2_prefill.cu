@@ -1153,7 +1153,7 @@ bool resident_expert_prefill(const Config& c, const Layer& ly, int T, Work& w, d
     const int tile_rows = fixed_rows ? fixed_rows : S <= 8 * c.E ? 16 : S <= 16 * c.E ? 32 : 64;
     const int capacity = k::expert_tile_capacity(S, c.E, tile_rows);
     const int block = ly.ty[0] == k::kNVFP4 ? 64 : 32;
-    if (g_prof || !enabled || !g_fast || T < 2 || !ly.tab_blob || c.E > 1024 ||
+    if (g_prof || !enabled || !g_fast || gpu_served || T < 2 || !ly.tab_blob || c.E > 1024 ||
         ly.ty[0] != ly.ty[1] || ly.ty[0] != ly.ty[2] || (ly.ty[0] != k::kIQ4_NL && ly.ty[0] != k::kQ8_0 && ly.ty[0] != k::kNVFP4) ||
         C % block || F % block || (size_t)capacity * sizeof(k::ExpertTile) > (size_t)T * F * sizeof(uint16_t) ||
         (size_t)S * std::max(C, F) * sizeof(uint16_t) > w.lg_cap * sizeof(float) ||
