@@ -5,6 +5,8 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+- One multi-arch HIP image (`gfx1100`, `gfx1151`, `gfx1201`) for several containers per machine: `--build-arg TINTERO_VISION=yes` adds `tintero-vision` (CPU and HIP), `TINTERO_INSTANCE` gives each container its own prefix-cache, slot-spill and vision-cache directories, `TINTERO_VISION`, `TINTERO_START_UNLOADED`, `TINTERO_IDLE_UNLOAD_S` and `TINTERO_BACKEND` set the preset from the environment, and the Docker health check accepts a `start_unloaded` container waiting unloaded. [Multi-container service](docs/HIP-PORT.md#multi-container-service).
+
 - CMake now checks that the OpenMP it finds links. On Windows HIP with MSYS2 on `PATH`, Clang was paired with GNU libgomp and the build failed at link time with undefined `__kmpc_*` symbols; it now builds without the AVX2 host lane and warns (#286).
 
 - NemoChonk Nano reuses prompts across edits, turns and alternating conversations. It keeps recurrent states at selected positions and displaced conversations in up to 512 MiB of host RAM, and supports persistent text prefixes on disk. `TINTERO_NANO_PREFIX_MIB=0` restores the single checkpoint. [Prompt cache](docs/nemochonk/README.md#prompt-cache).

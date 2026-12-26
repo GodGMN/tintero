@@ -2,8 +2,10 @@
 import argparse
 import fcntl
 import hashlib
+import itertools
 import json
 import os
+import re
 import shutil
 import struct
 import sys
@@ -15,6 +17,12 @@ sys.path.insert(0, str(ROOT / "tools"))
 from strata_tokenizer import Tokenizer, extract  # noqa: E402
 
 INKLING_TOKENIZER = Path("ik2/tokenizer")
+INSTANCE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+VISION_EXES = {"cpu": "vision/tintero-vision-cpu", "hip": "vision/tintero-vision-hip"}
+BACKENDS = ("cuda", "hip")
+DEFAULT_MMPROJ = "models/mmproj-F16.gguf"
+DEFAULT_VISION_CACHE_MIB = 1024
+TRUE, FALSE = ("1", "true", "yes", "on"), ("0", "false", "no", "off")
 INKLING_TEMPLATE = ROOT / "tools/ik2/chat_template.jinja"
 EXPORT_FILES = ("tokenizer.json", "token_type.json")
 
@@ -72,11 +80,118 @@ def cached_tokenizer(model, template):
     return target / "tokenizer"
 
 
-def prepare(config, export=True, tokenizer_path=None):
+def flag(environ, name):
+    """True or False when `name` is set to a boolean word, None when it is unset or empty."""
+    value = (environ.get(name) or "").strip().lower()
+    if not value:
+        return None
+    if value not in TRUE + FALSE:
+        raise ValueError(f"{name} must be one of {', '.join(TRUE + FALSE)}, not {value!r}")
+    return value in TRUE
+
+
+def positive(environ, name, kind=int, minimum=1):
+    value = (environ.get(name) or "").strip()
+    if not value:
+        return None
+    try:
+        number = kind(value)
+    except ValueError:
+        number = None
+    if number is None or number != number or number < minimum:
+        raise ValueError(f"{name} must be a number >= {minimum}, not {value!r}")
+    return number
+
+
+def private_directory(environ, name, instance):
+    """The directory `name` points at, below the instance's own subdirectory when TINTERO_INSTANCE is set, created
+    private (0700) because the engine and the vision cache refuse anything else."""
+    base = (environ.get(name) or "").strip()
+    if not base:
+        return None
+    path = Path(base)
+    if not path.is_absolute():
+        raise ValueError(f"{name} must be an absolute path, not {base!r}")
+    path = Path(os.path.normpath(path / instance if instance else path))
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.chmod(0o700)
+    return path
+
+
+def apply_service(cfg, environ=os.environ):
+    """Per-container settings of a multi-instance deployment. Returns True when the config changed.
+
+    TINTERO_INSTANCE gives each container its own subdirectory below the shared state directories, so containers can
+    mount one volume without taking each other's prefix-cache lock or vision projections."""
+    instance = (environ.get("TINTERO_INSTANCE") or "").strip()
+    if instance and not INSTANCE_NAME.fullmatch(instance):
+        raise ValueError(f"TINTERO_INSTANCE must match {INSTANCE_NAME.pattern}, not {instance!r}")
+    changed = False
+    env = dict(cfg.get("env") or {})
+
+    backend = (environ.get("TINTERO_BACKEND") or "").strip().lower()
+    if backend and cfg.get("backend") != backend:    # (a CUDA-named Qwen4 preset in the HIP image reads the card from sysfs)
+        if backend not in BACKENDS:
+            raise ValueError(f"TINTERO_BACKEND must be one of {', '.join(BACKENDS)}, not {backend!r}")
+        cfg["backend"], changed = backend, True
+
+    state = {name: private_directory(environ, name, instance)
+             for name in ("TINTERO_PREFIX_PERSIST_DIR", "TINTERO_SLOT_DISK_DIR", "TINTERO_VISION_CACHE_DIR")}
+    set_dirs = {name: path for name, path in state.items() if path}
+    for (a, one), (b, other) in itertools.combinations(set_dirs.items(), 2):
+        if one == other or one in other.parents or other in one.parents:
+            raise ValueError(f"{a} and {b} must be separate directories, got {one} and {other}")
+    if "TINTERO_PREFIX_PERSIST_DIR" in set_dirs:
+        mib = positive(environ, "TINTERO_PREFIX_PERSIST_MIB")
+        if mib is None:
+            raise ValueError("TINTERO_PREFIX_PERSIST_DIR needs TINTERO_PREFIX_PERSIST_MIB (the budget in MiB)")
+        env["TINTERO_PREFIX_PERSIST_MIB"] = str(mib)
+    for name in ("TINTERO_PREFIX_PERSIST_DIR", "TINTERO_SLOT_DISK_DIR"):
+        if name in set_dirs:
+            env[name] = str(set_dirs[name])
+    if env != (cfg.get("env") or {}):
+        cfg["env"], changed = env, True
+
+    mode = (environ.get("TINTERO_VISION") or "").strip().lower()
+    if mode not in ("", "off", *VISION_EXES):
+        raise ValueError(f"TINTERO_VISION must be off, cpu or hip, not {mode!r}")
+    if mode == "off":
+        changed |= cfg.pop("vision", None) is not None
+    elif mode:
+        args = cfg.get("args") or []
+        if "--model" not in args[:-1]:
+            raise ValueError("TINTERO_VISION needs a preset with a --model argument")
+        vision = dict(cfg.get("vision") or {})
+        vision.setdefault("model", args[args.index("--model") + 1])
+        vision["mmproj"] = environ.get("TINTERO_MMPROJ") or vision.get("mmproj") or DEFAULT_MMPROJ
+        vision.setdefault("threads", positive(environ, "TINTERO_VISION_THREADS") or 4)
+        vision.setdefault("max_tokens", 1024)
+        vision.setdefault("resident", True)
+        vision["exe"] = environ.get("TINTERO_VISION_EXE") or VISION_EXES[mode]
+        vision["gpu"] = mode == "hip"
+        cfg["vision"], changed = vision, True
+    cache = state["TINTERO_VISION_CACHE_DIR"]
+    if cache:
+        if not cfg.get("vision"):
+            raise ValueError("TINTERO_VISION_CACHE_DIR needs an image encoder: set TINTERO_VISION=cpu or hip")
+        mib = positive(environ, "TINTERO_VISION_CACHE_MIB") or DEFAULT_VISION_CACHE_MIB
+        cfg["vision"] = {**cfg["vision"], "cache": {"directory": str(cache), "max_bytes": mib << 20}}
+        changed = True
+
+    start_unloaded = flag(environ, "TINTERO_START_UNLOADED")
+    if start_unloaded is not None:
+        cfg["start_unloaded"], changed = start_unloaded, True
+    idle = positive(environ, "TINTERO_IDLE_UNLOAD_S", float, 0.0)
+    if idle is not None:
+        cfg["idle_unload_s"], changed = idle, True
+    return changed
+
+
+def prepare(config, export=True, tokenizer_path=None, environ=os.environ):
     cfg = json.loads(config.read_text(encoding="utf-8-sig"))
     env = cfg.get("env") or {}
-    overrides = {k: os.environ[k] for k in env if k.startswith("IK2_") and k in os.environ}
-    model = os.getenv("TINTERO_MODEL")
+    overrides = {k: environ[k] for k in env if k.startswith("IK2_") and k in environ}
+    model = environ.get("TINTERO_MODEL")
     args = cfg.get("args") or []
     model_index = args.index("--model") + 1 if "--model" in args[:-1] else None
     if model:
@@ -87,6 +202,7 @@ def prepare(config, export=True, tokenizer_path=None):
             cfg["vision"]["model"] = model
     if overrides:
         cfg["env"] = {**env, **overrides}
+    service = apply_service(cfg, environ)
 
     tokenizer = None
     if export and cfg.get("tokenizer_from_model") is not True:
@@ -94,7 +210,7 @@ def prepare(config, export=True, tokenizer_path=None):
     if tokenizer is not None:
         cfg["tokenizer"] = str(tokenizer)
 
-    if not (model or overrides or tokenizer):
+    if not (model or overrides or tokenizer or service):
         return config
     effective = Path(tempfile.mkdtemp(prefix="tintero-")) / config.name
     effective.write_text(json.dumps(cfg), encoding="utf-8")

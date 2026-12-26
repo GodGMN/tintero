@@ -1,0 +1,72 @@
+# Several Tintero containers from one multi-arch HIP image (RX 7900 XTX gfx1100, Strix Halo gfx1151, R9700 gfx1201).
+# docs/HIP-PORT.md#multi-container-service explains the settings.
+#
+#   docker compose -f docker/compose.hip-service.yml up -d --build
+#
+# Every container starts without its model (TINTERO_START_UNLOADED), loads it on the first request and gives the GPU
+# memory back after TINTERO_IDLE_UNLOAD_S seconds without requests. They share one state volume; TINTERO_INSTANCE keeps
+# each container's prefix cache, slot spill and vision projections in its own subdirectory.
+name: tintero-hip
+
+x-tintero-hip: &tintero-hip
+  image: tintero:hip-service
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile.hip
+    args:
+      TINTERO_VISION: "yes"
+  init: true
+  restart: unless-stopped
+  devices:
+    - /dev/kfd:/dev/kfd
+    - /dev/dri:/dev/dri
+  environment: &tintero-hip-env
+    TINTERO_API_KEY:
+    TINTERO_START_UNLOADED: "1"
+    TINTERO_IDLE_UNLOAD_S: ${TINTERO_IDLE_UNLOAD_S:-900}
+    TINTERO_PREFIX_PERSIST_DIR: /var/lib/tintero/prefix
+    TINTERO_PREFIX_PERSIST_MIB: ${TINTERO_PREFIX_PERSIST_MIB:-4096}
+    TINTERO_SLOT_DISK_DIR: /var/lib/tintero/slots
+    TINTERO_VISION_CACHE_DIR: /var/lib/tintero/vision
+  volumes:
+    - type: bind
+      source: ${TINTERO_MODELS_DIR:-../models}
+      target: /opt/tintero/models
+      read_only: true
+      bind:
+        create_host_path: false
+    - state:/var/lib/tintero
+    - tokenizer-cache:/opt/tintero/.cache/tokenizers
+
+services:
+  qwen4:
+    <<: *tintero-hip
+    container_name: tintero-qwen4
+    environment:
+      <<: *tintero-hip-env
+      TINTERO_INSTANCE: qwen4
+      TINTERO_CONFIG: ${QWEN4_CONFIG:-docs/qwen4/native-q4-k-m.json}
+      TINTERO_MODEL: ${QWEN4_MODEL:-}
+      TINTERO_VISION: ${QWEN4_VISION:-off}
+      IK2_ABLATE_MODE:
+      QWEN4_ABLATE_VEC:
+    ports:
+      - "127.0.0.1:${QWEN4_PORT:-8081}:8080"
+
+  inkling:
+    <<: *tintero-hip
+    container_name: tintero-inkling
+    environment:
+      <<: *tintero-hip-env
+      TINTERO_INSTANCE: inkling
+      TINTERO_CONFIG: ${INKLING_CONFIG:-docs/inkling2-mini/ik2-mini-gfx1100.json}
+      TINTERO_MODEL: ${INKLING_MODEL:-}
+      TINTERO_VISION: ${INKLING_VISION:-hip}
+      IK2_ABLATE_MODE:
+      QWEN4_ABLATE_VEC:
+    ports:
+      - "127.0.0.1:${INKLING_PORT:-8082}:8080"
+
+volumes:
+  state:
+  tokenizer-cache:
