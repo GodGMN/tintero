@@ -2,11 +2,13 @@
 
 26 de diciembre de 2026 · [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · código revisado en `42a4c0eb`.
 
-**Para una lectura nueva de 65.536 tokens, empezaría por las proyecciones Q6_K. Para generar código, probaría un borrador de un token.** En la prueba larga de código, leer la entrada consumió 51,79 de los 53,83 s de la primera respuesta. Ahorrar un 5 % de esa lectura supondría 2,59 s. El borrador B50 ahorró 0,17 s de generación, casi todo absorbido por el coste adicional del prefill. En ediciones con historial compartido, la mayor mejora ya disponible proviene de restaurar prefijos.
+**[Validación del 26 de diciembre en la R9700](GPU.md).** El sufijo local de un token aceleró el decode un 9,86 % en los 16 casos históricos y un 2,72 % en seis casos nuevos. En búsqueda de registros perdió un 1,05 %. La proyección Q6_K secuencial de cuatro ondas mejoró el prefill completo un 0,65–0,67 %. Coincidieron los IDs y las razones de parada. Los cambios siguen aislados del motor de producción.
 
-## Qué se pudo confirmar
+Para una lectura nueva de 65.536 tokens sigue siendo prioritario reducir el prefill. En la prueba larga de código, leer la entrada consumió 51,79 de los 53,83 s de la primera respuesta. El borrador B50 ahorró 0,17 s de generación, casi todo absorbido por el coste adicional del prefill. En ediciones con historial compartido, la mayor mejora ya disponible proviene de restaurar prefijos.
 
-[Resultados recalculados](results.txt) con [audit.py](audit.py) sobre registros del servidor .121 de los días 19 a 22 de diciembre. Las tasas de GPU proceden de ejecuciones históricas. Las nuevas pruebas usan CPU, análisis de traza y compilación estática para `gfx1201`. Ningún prototipo se ejecutó en GPU en esta fase ni está conectado al motor de producción.
+## Mediciones históricas y pruebas en CPU
+
+[Resultados recalculados](results.txt) con [audit.py](audit.py) sobre registros del servidor .121 de los días 19 a 22 de diciembre. Esta primera fase combinó ejecuciones históricas, simulación en CPU, análisis de traza y compilación estática para `gfx1201`. La [validación posterior en GPU](GPU.md) se hizo en una copia aislada.
 
 **Condiciones.** Una Radeon AI PRO R9700 de 32 GB a 250 W, Ryzen 9 9900X, 32 GB DDR5, ROCm 10.0, HIP 7.15. [DMix-Q2_K](../../docs/nemochonk/README.md) de 30.691.576.064 bytes, SHA-256 `36835681435f94ff1dc879b1078487678ce806b7394929ab64fad53eda565bc0` según el registro de carga. Bloques de 512, 14.336 pares de expertos residentes, una solicitud a la vez. El formato combina densas Q6_K, auxiliares Q8_0 y expertos IQ2/IQ3. El nombre del fichero no describe todas sus matrices.
 
@@ -98,9 +100,9 @@ El [kernel actual](../../src/nemochonk/projections.cuh#L598) ya usa INT8 WMMA, e
 | 4 ondas intercaladas | 16 KiB | 192 | 112 B | 8 |
 | 4 ondas secuenciales | 16 KiB | 145 | 0 B | 9 |
 
-**Descarto la variante intercalada como primera opción.** El compilador generó accesos a memoria privada. La secuencial evita esos volcados y reduce el tráfico lógico de LDS de 64 a 32 KiB por baldosa. Todavía aumenta los registros y reduce la ocupación estimada. Solo una comparación cronometrada podrá decidir si compensa.
+**Descarto la variante intercalada como primera opción.** El compilador generó accesos a memoria privada. La secuencial evita esos volcados y reduce el tráfico lógico de LDS de 64 a 32 KiB por baldosa. Todavía aumenta los registros y reduce la ocupación estimada. La [comparación cronometrada](GPU.md#prefill) mide el efecto en el kernel y en el modelo completo.
 
-[Prueba CPU](check_q6.cpp) de las 129 longitudes de 384 a 512 con una escritura por elemento y de 32.768 reducciones con igualdad bit a bit. La prueba cubre la indexación de salida y el árbol de sumas. Falta validar cargas, intrínsecos y logits del kernel. Sustituir los cuatro productos por un único K16 escalado dio 9644,1904296875 frente a 9644,189453125 en un ejemplo de una sola partición. Se conserva el enmascarado.
+[Prueba CPU](check_q6.cpp) de las 129 longitudes de 384 a 512 con una escritura por elemento y de 32.768 reducciones con igualdad bit a bit. La prueba cubre la indexación de salida y el árbol de sumas. El ensayo posterior en la R9700 comprobó también las salidas FP32 y los logits finales. Sustituir los cuatro productos por un único K16 escalado dio 9644,1904296875 frente a 9644,189453125 en un ejemplo de una sola partición. Se conserva el enmascarado.
 
 ### 2. Expertos y recurrencia
 
@@ -126,7 +128,7 @@ La cabeza lee lógicamente `3072 × 262144 × 210 / 256 = 660.602.880` bytes de 
 
 El 90,3 % de acierto con mínimo 4 cubre 255 de 1.062 pasos. Los 121 aciertos se reparten entre JSON (28), código (38) y las cinco variantes de la misma instrucción de código con relleno (55). En aritmética y búsqueda de registros no hubo propuestas. La muestra contiene repeticiones.
 
-Estimación del umbral con los tiempos medios por petición. Sumar `TG_ms_i × (propuestas_i + pasos_ahorrados_i) / pasos_i` da 2.522,556 ms para las 134 ventanas. Dividir entre 134 incluye en el presupuesto cualquier coste extra de búsqueda, verificación, rechazo y mantenimiento del índice. A 14 ms efectivos por ventana la simulación daría 108,45 tok/s, a 20 ms daría 100,22 frente a 101,73. Los [11,49 ms históricos](../../docs/nemochonk/B50_MTP.md#two-row-verification-on-gfx1201) proceden de parejas forzadas tras 512 tokens. Falta medir el coste efectivo por contexto.
+Estimación del umbral con los tiempos medios por petición. Sumar `TG_ms_i × (propuestas_i + pasos_ahorrados_i) / pasos_i` da 2.522,556 ms para las 134 ventanas. Dividir entre 134 incluye en el presupuesto cualquier coste extra de búsqueda, verificación, rechazo y mantenimiento del índice. A 14 ms efectivos por ventana la simulación daría 108,45 tok/s, a 20 ms daría 100,22 frente a 101,73. Los [11,49 ms históricos](../../docs/nemochonk/B50_MTP.md#two-row-verification-on-gfx1201) proceden de parejas forzadas tras 512 tokens. La [medición en HIP](GPU.md#decode-con-una-propuesta-local) contrasta esta predicción con propuestas reales.
 
 [bench_suffix.cpp](bench_suffix.cpp) prepara ese A/B fuera del servidor HTTP, reservando una sola ancla de 30,19 MiB y sin trabajador B50. Comparte el bucle con la simulación. Antes de integrar habría que separar la reserva de anclas de la política de prefijos, sincronizar `prefix.decoded` tras cada rechazo y probar cancelación, cambio de turno y restauración. Mantener el modo experimental restringido a greedy residente hasta validar el resto.
 
@@ -174,9 +176,9 @@ flags=(-O3 -std=gnu++20 -DNDEBUG -DSTRATA_USE_HIP=1 -I. -Isrc/ik2
 /opt/rocm/llvm/bin/clang++ "${flags[@]}" -DINTERLEAVE "$study/q6_waves.hip" -o "$out/interleaved.s"
 ```
 
-### Protocolo A/B pendiente de GPU
+### Diseño de la prueba A/B en GPU
 
-Compilación aislada de [bench_q6.hip](bench_q6.hip) con ROCm y el mismo directorio temporal. La compilación y el enlace se comprobaron con los dispositivos ocultos. Ejecutar los binarios requiere disponibilidad exclusiva de la tarjeta y autorización para la ventana de medida.
+La [receta de validación](GPU.md#reproducción) compila ambos ensayos y reproduce las medidas de la R9700. Para compilar solo [bench_q6.hip](bench_q6.hip) se puede usar ROCm y el mismo directorio temporal. La compilación y el enlace se comprobaron con los dispositivos ocultos. Ejecutar los binarios requiere disponibilidad exclusiva de la tarjeta y autorización para la ventana de medida.
 
 ```bash
 /opt/rocm/llvm/bin/clang++ -O3 -std=gnu++20 -DNDEBUG -DSTRATA_USE_HIP=1 \
@@ -186,5 +188,5 @@ Compilación aislada de [bench_q6.hip](bench_q6.hip) con ROCm y el mismo directo
 ```
 
 1. **Prefill.** El binario acepta como único argumento el GGUF. Toma la primera matriz Q6_K de cada forma (3.072 × 9.216, 3.072 × 4.608, 3.072 × 4.096 y 4.096 × 3.072) con activaciones sintéticas reproducibles. Para 384, 385, 511 y 512 tokens, comprueba valores finitos, paridad FP32 bit a bit y el margen sin escribir. Cronometra con eventos HIP el empaquetado conjunto de entrada y pesos (P), el control `project_q6_wmma<true>` (A) y la variante secuencial (B) con idénticos buffers y rejilla. Tras un calentamiento, emite cinco rondas PABBA a CSV, ocho lanzamientos por media. La reutilización de datos calientes limita la extrapolación al modelo completo. Si gana, validar en una compilación aislada con [pruebas numéricas](../../tests/nemochonk_cuda_test.cu), [logits forzados](../../tools/nemochonk/logits.cpp) y entradas frías de 4 y 64 Ki.
-2. **Decode.** `python3 research/mistral-nano/audit.py --fixtures after.jsonl > casos.txt` prepara el stdin de `bench_suffix.cpp`. En una copia aislada, seguir el [objetivo de CMake `nemochonk_mtp_check`](../../CMakeLists.txt#L417) con [bench_suffix.cpp](bench_suffix.cpp) en lugar de `check_mtp.cpp`, añadir `-Isrc` y enlazar con `ik2_kernels`. Acepta como único argumento el GGUF. Usa la salida grabada como referencia y comprueba IDs, posición final y ausencia de subidas. Excluye prefill y restauración. Descartar pasadas −2 y −1 y sumar pasos y tiempos por mínimo en las pasadas 0–3 (orden ABBA, 0 serial y 4 con propuesta). Registrar también rechazos, paridad de logits en verificación y sensibilidad al cruce de 2.048. El ejecutable aislado no evalúa HTTP ni cambios de conversación.
+2. **Decode.** `python3 research/mistral-nano/audit.py --fixtures after.jsonl > casos.txt` prepara el stdin de `bench_suffix.cpp`. [stage.py](stage.py) prepara una copia con el motor instrumentado para compilar [bench_suffix.cpp](bench_suffix.cpp). Acepta como único argumento el GGUF. Usa la salida grabada como referencia y comprueba IDs, posición final y ausencia de subidas. Excluye prefill y restauración. Descartar pasadas −2 y −1 y sumar pasos y tiempos por mínimo en las pasadas 0–3 (orden ABBA, 0 serial y 4 con propuesta). Registrar también rechazos, paridad de logits en verificación y sensibilidad al cruce de 2.048. El ejecutable aislado no evalúa HTTP ni cambios de conversación. Los [resultados](GPU.md) incluyen seis casos nuevos y dos controles de prefill.
 3. **Decisión.** Comparar en el mismo binario cuando se pueda, calentar y alternar el orden durante varias rondas. Separar carga, PP frío, restauración, TG y total. Añadir tareas de código, recuperación y conversación nuevas en español e inglés. Publicar dispersión y diferencias de exactitud. Conservar el comportamiento actual ante divergencia de IDs, cambios de residencia o ganancias dentro de la variabilidad.
