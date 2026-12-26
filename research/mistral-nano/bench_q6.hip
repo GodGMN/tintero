@@ -1,6 +1,10 @@
 // Isolated GPU experiment. Requires one visible gfx1201 and a Nano DMix GGUF.
 // Use the production Q6_K packing code and grid, varying only the projection.
 #include "q6_waves.hip"
+#ifdef STUDY_K16
+#include "q6_k16.hip"
+#include "q6_cpu.hpp"
+#endif
 
 #include <bit>
 #include <cstdio>
@@ -20,6 +24,28 @@ template<class T> struct Buffer {
     Buffer& operator=(const Buffer&) = delete;
     ~Buffer() { (void)hipFree(ptr); }
 };
+
+#ifdef STUDY_K16
+// Independent scalar check from unpacked inputs. The old kernel is not a
+// bitwise reference for this test: K16 scales one integer dot per 16 values.
+static float scalar(const nemo::Weight& w, const int8_t* x, const uint16_t* scales, int row) {
+    float sum = 0;
+    for (int b = 0; b < w.cols; b += 256) {
+        const auto* p = w.data + (w.stride/w.rows)*row + 210*(b/256);
+        for (int s = 0; s < 8; ++s) {
+            const int start = (s/4)*128 + (s/2%2)*32 + (s%2)*16;
+            for (int k : {start, start+64}) {
+                int dot = 0;
+                for (int l = 0; l < 16; ++l) dot += trial::q6(p, k+l)*x[b+k+l];
+                const float d = trial::fp16(p+208)*int8_t(p[192+k/16]);
+                const float scale = float(std::bit_cast<_Float16>(scales[(b+k)/32]));
+                sum = std::fma(d*scale, float(dot), sum);
+            }
+        }
+    }
+    return sum;
+}
+#endif
 
 static void run(const nemo::Weight& w) {
     const int cols = w.cols, rows = w.rows;
@@ -54,8 +80,13 @@ static void run(const nemo::Weight& w) {
                 nemo::project_q6_wmma<true><<<grid,dim3(32,8)>>>(
                     packed.ptr, cols, rows, 0, x.ptr, ds.ptr, y.ptr, n, factors.ptr);
             } else {
+#ifdef STUDY_K16
+                nemo::q6_k16<<<dim3((n+63)/64,(rows+63)/64),dim3(32,4)>>>(
+                    packed.ptr, cols, rows, x.ptr, ds.ptr, y.ptr, n, factors.ptr);
+#else
                 nemo::q6_paired<<<grid,dim3(32,4)>>>(
                     packed.ptr, cols, rows, 0, x.ptr, ds.ptr, y.ptr, n, factors.ptr);
+#endif
             }
             check(hipGetLastError());
         };
@@ -67,12 +98,36 @@ static void run(const nemo::Weight& w) {
             check(hipMemcpy(out.data(), y.ptr, out.size()*4, hipMemcpyDeviceToHost));
             for (int i = 0; i < int(out.size()); ++i) {
                 const bool valid = i < n*rows ? std::isfinite(std::bit_cast<float>(out[i])) : out[i] == 0xffffffffu;
-                if (!valid || (which == 'B' && reference[i] != out[i])) {
+                bool failed = !valid;
+#ifndef STUDY_K16
+                failed |= which == 'B' && reference[i] != out[i];
+#endif
+                if (failed) {
                     std::fprintf(stderr, "%dx%d n=%d %c at %d: %08x\n", cols, rows, n, which, i, out[i]);
                     throw std::runtime_error("invalid output, tail overwrite or FP32 mismatch");
                 }
             }
             if (which == 'A') reference = out;
+#ifdef STUDY_K16
+            else {
+                for (int t : {0, 15, 16, 31, 32, 63, 64, n-1}) {
+                    for (int r : {0, 15, 16, 31, 32, 63, 64, rows-1}) {
+                        const float value = scalar(w, activations.data()+t*cols, fp16.data()+t*(cols/32), r);
+                        if (std::bit_cast<uint32_t>(value) != out[t*rows+r])
+                            throw std::runtime_error("K16 scalar mismatch");
+                    }
+                }
+                double error = 0, norm = 0;
+                for (int i = 0; i < n*rows; ++i) {
+                    const double ref = std::bit_cast<float>(reference[i]);
+                    const double diff = ref - std::bit_cast<float>(out[i]);
+                    norm += ref*ref;
+                    error += diff*diff;
+                }
+                if (!(norm > 0) || error > norm*1e-10) throw std::runtime_error("K16 relative L2 > 1e-5");
+                std::fprintf(stderr, "K16 %dx%d n=%d relative L2 %.9g\n", cols, rows, n, std::sqrt(error/norm));
+            }
+#endif
         }
         for (int pass = -1; pass < 5; ++pass) {
             int order = 0;
@@ -104,6 +159,9 @@ int main(int argc, char** argv) try {
     hipDeviceProp_t info{};
     check(hipGetDeviceProperties(&info, 0));
     if (!std::string_view(info.gcnArchName).starts_with("gfx1201")) return 2;
+#ifdef STUDY_K16
+    std::fprintf(stderr, "B = experimental K16, FP32 rounding differs from control\n");
+#endif
     std::puts("cols,rows,tokens,pass,order,kernel,mean_ms");
     for (auto [cols, rows] : {std::pair{3072,9216}, {3072,4608}, {3072,4096}, {4096,3072}}) {
         nemo::Weight first;

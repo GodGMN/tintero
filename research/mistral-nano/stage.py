@@ -35,6 +35,13 @@ __global__ void q6_paired(const uint8_t*, int, int, int, const int8_t*, const ha
 #include "research/mistral-nano/q6_waves.hip"
 #endif
 """)
+    # Change only the constructor guard, in a separate translation unit.
+    engine = dest / "src/nemochonk/engine_hip.cu"
+    guard = "batch < 1 || batch > 512"
+    original = engine.read_text()
+    if original.count(guard) != 1:
+        raise ValueError("Check batch validation before staging the chunk trial")
+    engine.with_name("engine_chunk.hip").write_text(original.replace(guard, "batch < 1 || batch > 4096"))
     (dest / "CMakeLists.txt").write_text((root / "CMakeLists.txt").read_text() + """
 add_executable(bench_q6 research/mistral-nano/bench_q6.hip src/nemochonk/model.cpp)
 target_include_directories(bench_q6 PRIVATE .)
@@ -43,6 +50,10 @@ add_executable(bench_suffix research/mistral-nano/bench_suffix.cpp src/nemochonk
 target_compile_definitions(bench_suffix PRIVATE NANO_Q6_AB=1)
 target_include_directories(bench_suffix PRIVATE src .)
 target_link_libraries(bench_suffix PRIVATE ik2_kernels)
+add_executable(bench_chunk EXCLUDE_FROM_ALL research/mistral-nano/bench_chunk.cpp
+               src/nemochonk/engine_chunk.hip src/nemochonk/model.cpp)
+target_include_directories(bench_chunk PRIVATE src .)
+target_link_libraries(bench_chunk PRIVATE ik2_kernels)
 """)
 
 
