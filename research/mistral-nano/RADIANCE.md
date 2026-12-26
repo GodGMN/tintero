@@ -2,9 +2,9 @@
 
 26 de diciembre de 2026 · [Estudio de Tintero](README.md) · [Mediciones previas en la R9700](GPU.md)
 
-**Sí podemos probar la misma estrategia de agrupar trabajo y reutilizar pesos.** Empezaría con lotes de 1.024 y 2.048 tokens sobre DMix y mediría los expertos junto con las proyecciones densas. La traza histórica de Tintero a 64.000 tokens pone un límite a una optimización aislada. Aunque todo el Q6 denso y su empaquetado fueran gratis, el resto de kernels consumiría 27,10 s. Para alcanzar 3.222 tok/s todo el prefill tendría que caber en 19,86 s.
+**[Resultados en la R9700 del .121](R9700_RAD.md).** Los lotes de 2.048 mejoraron el prefill entre el 5,82 y el 6,51 % en la primera serie, conservando logits, estado, KV e IDs. K16 aceleró más y cambió las secuencias. Las pruebas nuevas de GPU se hicieron en una copia aislada tras recibir autorización. Los cálculos de esta página corresponden al estudio previo de código, traza histórica, CPU y compilación cruzada.
 
-En esta investigación se leyó código, se reprocesó una traza y se hicieron pruebas de CPU y compilación cruzada para `gfx1201`. La ventana de GPU del [ensayo anterior](GPU.md) ya había terminado. Los prototipos nuevos siguen sin tiempos de GPU. No se modificaron el motor, los pesos ni el servicio.
+La traza histórica de Tintero a 64.000 tokens pone un límite a una optimización aislada. Aunque todo el Q6 denso y su empaquetado fueran gratis, el resto de kernels consumiría 27,10 s. Para alcanzar 3.222 tok/s todo el prefill tendría que caber en 19,86 s.
 
 ## Qué se publicó
 
@@ -96,7 +96,7 @@ El binario calienta ambos modos y cronometra ABBA hasta disponer de los logits e
 | 3.072 × 4.608 | 11.840 | 14.423 | 2,33 × 10⁻⁷ | 1,19 × 10⁻⁷ |
 | 3.072 × 4.096 | 12.942 | 14.606 | 2,71 × 10⁻⁷ | 4,47 × 10⁻⁸ |
 
-Cambian 43.428 de 49.152 resultados con K16 secuencial. Incluso reteniendo las ocho particiones cambian 36.978. **Descartado como sustitución exacta.** Si se considera un modo de prefill con tolerancia numérica, falta medir el kernel en GPU, logits bajo secuencias forzadas, decisiones del enrutador, divergencias de IDs, calidad en tareas largas y compatibilidad de prefijos guardados. La ocupación estimada por el compilador no demuestra una ganancia de velocidad. El experimento previo de cuatro ondas, con paridad exacta, mejoró el prefill completo solo un 0,65–0,67 %.
+Cambian 43.428 de 49.152 resultados con K16 secuencial. Incluso reteniendo las ocho particiones cambian 36.978. **Descartado como sustitución exacta.** La [prueba posterior en GPU](R9700_RAD.md) midió el kernel, los logits finales y las divergencias de IDs. Para un modo de prefill con tolerancia numérica quedarían por evaluar las decisiones del enrutador, la calidad en un corpus amplio y la compatibilidad de prefijos guardados. La ocupación estimada por el compilador no demuestra una ganancia de velocidad. El experimento previo de cuatro ondas, con paridad exacta, mejoró el prefill completo solo un 0,65–0,67 %.
 
 ## Reproducción
 
@@ -127,4 +127,4 @@ for n in (2047, 2048, 2049, 8192, 47616, 64000):
 PY
 ```
 
-En una futura ventana autorizada de GPU, la invocación por candidato sería `"$out/bin/bench_chunk" "$GGUF" 1024 < "$out/inputs.txt"`, sustituyendo el último argumento por 2048 o 4096. Descartar pasadas −2 y −1. Empezar por las entradas cortas y repetir con código y conversación. Registrar potencia, memoria libre tras carga, distribución de rutas, tiempos por fase, dispersión y rendimiento de decode posterior. Separar PP interno y TTFT por HTTP. Para comparar con Radiance guardar los mismos IDs y su huella, la plantilla, el número real de tokens, los fallos de caché y el tiempo a la primera salida en ambos motores. Validar la paridad contra el control de cada formato.
+Para repetir un único candidato en una ventana autorizada de GPU, la invocación sería `"$out/bin/bench_chunk" "$GGUF" 1024 < "$out/inputs.txt"`, sustituyendo el último argumento por 2048 o 4096. Descartar pasadas −2 y −1. Empezar por las entradas cortas y repetir con código y conversación. Registrar potencia, memoria libre tras carga, distribución de rutas, tiempos por fase, dispersión y rendimiento de decode posterior. Separar PP interno y TTFT por HTTP. Para comparar con Radiance guardar los mismos IDs y su huella, la plantilla, el número real de tokens, los fallos de caché y el tiempo a la primera salida en ambos motores. Validar la paridad contra el control de cada formato.

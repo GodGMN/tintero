@@ -4,7 +4,7 @@
 
 **[Validación del 26 de diciembre en la R9700](GPU.md).** El sufijo local de un token aceleró el decode un 9,86 % en los 16 casos históricos y un 2,72 % en seis casos nuevos. En búsqueda de registros perdió un 1,05 %. La proyección Q6_K secuencial de cuatro ondas mejoró el prefill completo un 0,65–0,67 %. Coincidieron los IDs y las razones de parada. Los cambios siguen aislados del motor de producción.
 
-**[Cómo trabaja Radiance y qué probar en Tintero](RADIANCE.md).** La traza a 64.000 tokens indica que acelerar solo Q6 deja fuera de alcance los 3.222 tok/s. Quedan preparados un ensayo con lotes de hasta 4.096 y una variante de acumulación K16 que cambia el redondeo en CPU. Ambos se compilaron sin ejecutar la GPU.
+**[Validación de los lotes grandes, la fusión y K16](R9700_RAD.md).** Con 64.000 tokens, el lote de 2.048 ganó un 6,36 % con paridad exacta frente a 512. K16 con lote de 4.096 pasó de 1.264 a 1.929 tok/s y cambió las secuencias de salida. La fusión de proyecciones no aceleró las dos entradas de 8.192. [Comparación con Radiance](RADIANCE.md).
 
 Para una lectura nueva de 65.536 tokens sigue siendo prioritario reducir el prefill. En la prueba larga de código, leer la entrada consumió 51,79 de los 53,83 s de la primera respuesta. El borrador B50 ahorró 0,17 s de generación, casi todo absorbido por el coste adicional del prefill. En ediciones con historial compartido, la mayor mejora ya disponible proviene de restaurar prefijos.
 
