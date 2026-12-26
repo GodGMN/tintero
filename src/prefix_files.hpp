@@ -194,6 +194,17 @@ inline fs::path executable() {
 #endif
 }
 
+// Settings that size caches or print diagnostics. None of them changes the format of the saved state. They can
+// move experts between VRAM, RAM and disk, which already varies with the memory free at startup. What they can
+// change beyond that (prefill chunk, split kernel, serial or batch serving) is part of the caller's layout.
+inline bool sizing_setting(std::string_view s) {
+    for (std::string_view name : {"TINTERO_QWEN4_VRAM_RESERVE_MIB=", "TINTERO_QWEN4_HOST_CACHE_MIB=",
+                                  "TINTERO_QWEN4_SLOT_PARK_MIB=", "TINTERO_QWEN4_SLOT_DISK_MIB=",
+                                  "TINTERO_QWEN4_CACHE_SLOTS=", "TINTERO_QWEN4_BATCH_TRACE="})
+        if (s.starts_with(name)) return true;
+    return false;
+}
+
 // The engine, the weights and the settings that shape the saved state.
 inline uint64_t fingerprint(const std::vector<std::string>& shards, std::string config) {
     auto add_file = [&](const fs::path& path) {
@@ -235,7 +246,7 @@ inline uint64_t fingerprint(const std::vector<std::string>& shards, std::string 
     std::vector<std::string_view> settings;
     for (char** p = env; p && *p; ++p) {
         std::string_view s(*p);
-        if (s.starts_with("IK2_POP_OUT=") || s.starts_with("IK2_WARM=")) continue;
+        if (s.starts_with("IK2_POP_OUT=") || s.starts_with("IK2_WARM=") || sizing_setting(s)) continue;
         if (s.starts_with("IK2_") || s.starts_with("TINTERO_IK2_") || s.starts_with("TINTERO_QWEN4_"))
             settings.push_back(s);
     }

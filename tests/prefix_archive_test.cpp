@@ -290,6 +290,26 @@ int main() {
             open(a);
             CHECK(a.load(probe, 0, pieces).length == 40);
         }
+        // Settings that size caches or print diagnostics keep the saved conversations.
+        for (const char* name : {"TINTERO_QWEN4_VRAM_RESERVE_MIB", "TINTERO_QWEN4_HOST_CACHE_MIB",
+                                 "TINTERO_QWEN4_SLOT_PARK_MIB", "TINTERO_QWEN4_SLOT_DISK_MIB",
+                                 "TINTERO_QWEN4_CACHE_SLOTS", "TINTERO_QWEN4_BATCH_TRACE"}) {
+            set_env(name, "1");
+            {
+                Archive a;
+                open(a);
+                CHECK(a.load(probe, 0, pieces).length == 40);
+            }
+            // A longer name is another setting.
+            set_env(name, "");
+            set_env((std::string(name) + "_X").c_str(), "1");
+            {
+                Archive a;
+                open(a);
+                CHECK(a && !a.load(probe, 0, pieces).length);
+            }
+            set_env((std::string(name) + "_X").c_str(), "");
+        }
         // Replace a shard without changing path, size or modification time.
         const auto mtime = fs::last_write_time(model);
         const auto replacement = dir / "replacement";
