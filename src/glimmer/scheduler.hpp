@@ -221,7 +221,8 @@ class Scheduler {
     }
 
 public:
-    Scheduler(Engine& e, size_t count) : engine(e), slots(count), chunk(e.tensor_cores ? prefill : batch) {
+    Scheduler(Engine& e, size_t count)
+        : engine(e), slots(count), chunk(e.rdna2 ? e.prefill_chunk : (e.tensor_cores ? prefill : batch)) {
         slots.front().saved = std::move(engine.saved);
         for (size_t i = 1; i < count; ++i) {
             slots[i].target = std::make_unique<Buffer<half>>(e.target.layout.cache_size);

@@ -96,7 +96,7 @@ O200K_PATTERN = (
 # Inkling 2's pre-tokenizer under the names its GGUFs carry: "gpt-4o" (the conversion as unsloth's UD-Q4_K_XL was
 # made), "inkling" (as their UD-Q3_K_XL was, later) and "inkling2" (llama.cpp master's: Inkling-2-Mini's files) - the
 # same split, the same vocabulary and merges
-O200K = ("gpt-4o", "inkling", "inkling2")
+O200K = ("gpt-4o", "inkling", "inkling2", "llama4")
 
 
 class Tokenizer:

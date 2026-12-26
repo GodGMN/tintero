@@ -28,7 +28,7 @@ __global__ void rms(const float* x, const float* w, float* y, float eps, const f
     __shared__ float factor;
     const int start = blockIdx.x * width;
     float sum = 0;
-#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+#if defined(STRATA_USE_HIP) && (defined(__gfx1201__) || defined(__GFX10__))
     // Two groups of 13 independent loads keep the 26-term sum in lane order.
 #pragma unroll 13
 #endif
@@ -36,7 +36,7 @@ __global__ void rms(const float* x, const float* w, float* y, float eps, const f
     sum = Sum(storage).Sum(sum);
     if (!threadIdx.x) factor = rsqrtf(sum / width + eps);
     __syncthreads();
-#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+#if defined(STRATA_USE_HIP) && (defined(__gfx1201__) || defined(__GFX10__))
     // Both x and residual can alias y. Stage each lane's columns before
     // storing so in-place updates don't serialize the next column's loads.
     static_assert(width % 256 == 0);
@@ -71,14 +71,13 @@ template <bool Value> __host__ __device__ inline int tile_index(int token, int c
     return base + (col / 8 * 16 + row) * 8 + col % 8;
 }
 
-__global__ void norm_rope(float* x, const float* w, int pos, bool local, bool draft, half* cache, int capacity,
-                          const float* v, const Paths* paths = nullptr, const int* position = nullptr,
-                          bool tiled = false) {
-    if (position) pos = *position;
+__device__ __forceinline__ void norm_rope_head(float* x, const float* w, int pos, bool local, bool draft, half* cache,
+                                               int capacity, const float* v, const Paths* paths, bool tiled, int h,
+                                               int heads) {
     const int t = blockIdx.y, j = threadIdx.x;
     const int a = draft ? j : 2 * j, b = draft ? j + head / 2 : 2 * j + 1;
-    const int stride = gridDim.x * head;
-    const int start = t * stride + blockIdx.x * head;
+    const int stride = heads * head;
+    const int start = t * stride + h * head;
     float u = x[start + a], z = x[start + b];
     using Sum = cub::BlockReduce<float, head / 2>;
     __shared__ typename Sum::TempStorage storage;
@@ -96,14 +95,14 @@ __global__ void norm_rope(float* x, const float* w, int pos, bool local, bool dr
         u = temp;
     }
     if (tiled) {
-        const int col = blockIdx.x * head;
+        const int col = h * head;
         const int row = (pos + t) % capacity;
         cache[tile_index<false>(row, col + a)] = u;
         cache[tile_index<false>(row, col + b)] = z;
         cache[capacity * stride + tile_index<true>(row, col + a)] = v[start + a];
         cache[capacity * stride + tile_index<true>(row, col + b)] = v[start + b];
     } else if (cache) {
-        const int row = ((pos + t) % capacity) * stride + blockIdx.x * head;
+        const int row = ((pos + t) % capacity) * stride + h * head;
         cache[row + a] = u;
         cache[row + b] = z;
         cache[row + a + capacity * stride] = v[start + a];
@@ -112,6 +111,25 @@ __global__ void norm_rope(float* x, const float* w, int pos, bool local, bool dr
         x[start + a] = u;
         x[start + b] = z;
     }
+}
+
+__global__ void norm_rope(float* x, const float* w, int pos, bool local, bool draft, half* cache, int capacity,
+                          const float* v, const Paths* paths = nullptr, const int* position = nullptr,
+                          bool tiled = false) {
+    if (position) pos = *position;
+    norm_rope_head(x, w, pos, local, draft, cache, capacity, v, paths, tiled, blockIdx.x, gridDim.x);
+}
+
+// Keys and queries of one group in a single launch: the first `kv_heads` blocks
+// of each token write K and V to the cache, the others normalize Q in place.
+__global__ void norm_rope_pair(float* k, const float* k_norm, const float* v, float* q, const float* q_norm, int pos,
+                               bool local, bool draft, half* cache, int capacity, int kv_heads, const Paths* paths,
+                               const int* position) {
+    if (position) pos = *position;
+    const int h = blockIdx.x;
+    const bool key = h < kv_heads;
+    norm_rope_head(key ? k : q, key ? k_norm : q_norm, pos, local, draft, key ? cache : nullptr, capacity, v, paths,
+                   false, key ? h : h - kv_heads, key ? kv_heads : int(gridDim.x) - kv_heads);
 }
 
 // Each warp accumulates one eighth of the sequence with its own online softmax.
