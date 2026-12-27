@@ -146,6 +146,41 @@ void check_q8_mixer(sycl::queue& queue) {
     for (size_t i = 0; i < actual.size(); ++i) {
         if (expected[i] != actual[i]) throw std::runtime_error("Mismatched Q8 mixer at " + std::to_string(i));
     }
+    if (supports_q8_mixer_tiles(queue.get_device())) {
+        DeviceBuffer<uint8_t> wd(queue, down.size()), wu(queue, up.size());
+        pack_q8_mixer(queue, down, wd, channels);
+        pack_q8_mixer(queue, up, wu, rank);
+        queue.fill(fused.data(), 0.0f, fused.size());
+        mix_q8(queue, wd.data(), wu.data(), x.data(), fused.data(), fused.data() + rank,
+               fused.data() + rank + 4, true);
+        queue.copy(fused.data(), actual.data(), actual.size()).wait_and_throw();
+        if (std::memcmp(expected.data(), actual.data(), actual.size() * sizeof(float)))
+            throw std::runtime_error("Mismatched interleaved Q8 mixer");
+        // Exercise both the cold single-token fallback and every prompt
+        // width. Compare all raw dots before sigmoid or stream reduction.
+        auto verify = [&](const auto& raw, const auto& packed, size_t cols, size_t rows) {
+            constexpr size_t limit = qwen4::Weights::prompt_batch;
+            DeviceBuffer<float> in(queue, limit * cols), dots(queue, limit * rows);
+            std::vector<float> inputs(in.size()), original(dots.size()), tiled(dots.size());
+            for (float& v : inputs) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+            queue.copy(inputs.data(), in.data(), in.size());
+            for (size_t n = 1; n <= limit; n *= 2) {
+                Routes routes{.count = n, .separate_inputs = n > 1, .subgroup32 = true,
+                              .tokens = n, .prompt = n > 1};
+                project(queue, qwen4::QUANT_Q8_0, cols, {raw.data(), raw.size()}, in, dots, rows, routes);
+                queue.copy(dots.data(), original.data(), n * rows);
+                queue.fill(dots.data(), 0.0f, n * rows);
+                routes.packed_q8 = true;
+                project(queue, qwen4::QUANT_Q8_0, cols, {packed.data(), packed.size()}, in, dots, rows, routes);
+                queue.copy(dots.data(), tiled.data(), n * rows).wait_and_throw();
+                if (std::memcmp(original.data(), tiled.data(), n * rows * sizeof(float)))
+                    throw std::runtime_error("Packed Q8 projection mismatch for " +
+                                             std::to_string(cols) + " inputs and batch " + std::to_string(n));
+            }
+        };
+        verify(down, wd, channels, rank + 4);
+        verify(up, wu, rank, channels);
+    }
     std::cout << "Q8 mixer PASS\n";
 }
 

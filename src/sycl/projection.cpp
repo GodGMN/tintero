@@ -142,6 +142,53 @@ void pack_iq4_xs(sycl::queue& queue, DeviceBuffer<uint8_t>& weights) {
     }).wait_and_throw();
 }
 
+bool supports_q8_mixer_tiles(sycl::device device) {
+#ifdef SYCL_EXT_INTEL_GRF_SIZE
+    namespace ex = sycl::ext::oneapi::experimental;
+    return device.is_gpu() && device.ext_oneapi_architecture_is(ex::architecture::intel_gpu_bmg_g21);
+#else
+    return false;
+#endif
+}
+
+// Four adjacent down rows or one channel from each of the four up
+// streams. A lane reads four signed bytes and four half scales.
+void pack_q8_mixer(sycl::queue& queue, const DeviceBuffer<uint8_t>& input,
+                   DeviceBuffer<uint8_t>& output, unsigned width) {
+    const auto* src = input.data();
+    auto* dst = output.data();
+    auto submit = [&]<unsigned cols, unsigned rows>() {
+        constexpr unsigned bytes = rows * (cols / 32 * 34);
+        if (input.size() < bytes || output.size() != bytes || src == dst)
+            throw std::invalid_argument("Invalid SYCL Q8 mixer storage");
+        constexpr unsigned span = cols * 4;
+        constexpr unsigned stride = cols / 32 * 34;
+        constexpr unsigned step = cols == 256 ? 2048 : 1;
+        return queue.parallel_for(sycl::range<1>(rows / 4 * cols), [=](sycl::id<1> id) {
+            const unsigned j = id[0] % cols, tile = id[0] / cols;
+            const unsigned row = tile * (step == 1 ? 4 : 1);
+            auto* p = dst + tile * 4 * stride;
+            uint32_t codes = 0;
+            uint64_t scales = 0;
+#pragma unroll
+            for (unsigned r = 0; r < 4; ++r) {
+                const auto* block = src + (row + r * step) * stride + j / 32 * 34;
+                codes |= uint32_t(block[2 + j % 32]) << (8 * r);
+                if (j % 32 == 0) {
+                    uint16_t scale;
+                    std::memcpy(&scale, block, 2);
+                    scales |= uint64_t(scale) << (16 * r);
+                }
+            }
+            std::memcpy(p + 4 * j, &codes, 4);
+            if (j % 32 == 0) std::memcpy(p + span + 8 * (j / 32), &scales, 8);
+        });
+    };
+    if (width == 8192) submit.template operator()<8192, 260>().wait_and_throw();
+    else if (width == 256) submit.template operator()<256, 8192>().wait_and_throw();
+    else throw std::invalid_argument("Invalid SYCL Q8 mixer width");
+}
+
 namespace {
 
 // Decode a weight once for all prompt columns. Each accumulator follows
@@ -569,10 +616,21 @@ sycl::event k_prompt(sycl::queue& queue, const uint8_t* data, const float* input
 }
 #endif
 
+template<unsigned width>
+std::array<float, 4> mixer_values(const uint8_t* p, unsigned j) {
+    uint64_t scales;
+    uint32_t codes;
+    std::memcpy(&scales, p + 4 * width + 8 * (j / 32), 8);
+    std::memcpy(&codes, p + 4 * j, 4);
+    const auto v = sycl::bit_cast<sycl::vec<int8_t, 4>>(codes).convert<float>();
+    const auto d = sycl::bit_cast<sycl::vec<sycl::half, 4>>(scales).convert<float>();
+    return {d[0] * v[0], d[1] * v[1], d[2] * v[2], d[3] * v[3]};
+}
+
 // Wide mixers, expert routers and recurrent controls split each dot
 // across 256 lanes. Reuse each activation across four rows without
 // changing channel order or the BMG G21 single-token reduction tree.
-template<qwen4::Quant quant, size_t N>
+template<qwen4::Quant quant, size_t N, bool packed_q8 = false>
 sycl::event wide_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, float* y,
                         size_t width, size_t rows, size_t stride, size_t tiles) {
     constexpr size_t height = 4, lanes = 256;
@@ -585,10 +643,13 @@ sycl::event wide_prompt(sycl::queue& queue, const uint8_t* data, const float* in
             Dots<N> acc[height];
 #pragma unroll 2
             for (size_t j = lane; j < width; j += lanes) {
-                float w[height];
+                std::array<float, height> w;
+                if constexpr (packed_q8) w = mixer_values<8192>(data + row * stride, j);
+                else {
 #pragma unroll
-                for (size_t r = 0; r < height; ++r)
-                    w[r] = qwen4::unpack<quant>(data + (row + r) * stride, int(j));
+                    for (size_t r = 0; r < height; ++r)
+                        w[r] = qwen4::unpack<quant>(data + (row + r) * stride, int(j));
+                }
 #pragma unroll
                 for (size_t t = 0; t < N; ++t) {
                     const float x = inputs[(start + t) * width + j];
@@ -658,22 +719,30 @@ enum class MixStage { none, down, up };
 // The wide mixer uses eight subgroups per dot product. Share each
 // activation across four outputs without changing that reduction tree.
 // Narrow mixers and shared experts use one subgroup for a pair of rows.
-template<unsigned width, unsigned lanes, unsigned height, MixStage stage = MixStage::none>
+template<unsigned width, unsigned lanes, unsigned height, MixStage stage = MixStage::none, bool packed = false>
 sycl::event q8_rows(sycl::queue& queue, const uint8_t* data, const float* x, float* y, size_t rows,
                     float* factors = nullptr, const float* residual = nullptr) {
     // The up projection owns the same channel in all four streams.
-    constexpr unsigned step = stage == MixStage::up ? 2048 : 1;
+    constexpr unsigned step = stage == MixStage::up || (packed && width == 256) ? 2048 : 1;
     constexpr unsigned stride = width / 32 * 34;
     return queue.parallel_for(sycl::nd_range<1>(rows / height * lanes, lanes),
                               [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
         const unsigned lane = it.get_local_id(0), row = it.get_group(0) * (step == 1 ? height : 1);
         float sums[height] = {};
-#pragma unroll 8
+        constexpr unsigned steps = packed && width == 256 ? 4 : 8;
+#pragma unroll steps
         for (unsigned j = lane; j < width; j += lanes) {
             const float v = x[j];
+            if constexpr (packed) {
+                static_assert(height == 4 && (width == 256 || width == 8192));
+                const auto w = mixer_values<width>(data + it.get_group(0) * (4 * stride), j);
 #pragma unroll
-            for (unsigned r = 0; r < height; ++r)
-                sums[r] += qwen4::unpack<qwen4::QUANT_Q8_0>(data + (row + r * step) * stride, j) * v;
+                for (unsigned r = 0; r < 4; ++r) sums[r] += w[r] * v;
+            } else {
+#pragma unroll
+                for (unsigned r = 0; r < height; ++r)
+                    sums[r] += qwen4::unpack<qwen4::QUANT_Q8_0>(data + (row + r * step) * stride, j) * v;
+            }
         }
         float hidden = 0;
 #pragma unroll
@@ -692,7 +761,7 @@ sycl::event q8_rows(sycl::queue& queue, const uint8_t* data, const float* x, flo
                 } else if constexpr (stage == MixStage::up) {
                     hidden += residual[row + r * step] * (1.0f / (1.0f + sycl::exp(-dot)));
                 } else {
-                    y[row + r] = dot;
+                    y[row + r * step] = dot;
                 }
             }
         }
@@ -776,13 +845,18 @@ bool dense_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, 
         if (rows % height) return false;
         const sycl::nd_range<2> range({tiles, rows / height * 32}, {1, 32});
         auto kernel = [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
-            const size_t row = it.get_group(1) * height, lane = it.get_local_id(1), start = it.get_group(0) * n;
+            constexpr bool interleaved = mixer_up && packed;
+            const size_t row = it.get_group(1) * (interleaved ? 1 : height);
+            const size_t lane = it.get_local_id(1), start = it.get_group(0) * n;
             Dots<n> acc[height];
             for (size_t j = lane; j < width; j += 32) {
-                float w[height];
+                std::array<float, height> w;
+                if constexpr (interleaved) w = mixer_values<256>(data + row * 4 * stride, j);
+                else {
 #pragma unroll
-                for (size_t r = 0; r < height; ++r)
-                    w[r] = qwen4::unpack<quant>(data + (row + r) * stride, int(j));
+                    for (size_t r = 0; r < height; ++r)
+                        w[r] = qwen4::unpack<quant>(data + (row + r) * stride, int(j));
+                }
 #pragma unroll
                 for (size_t t = 0; t < n; ++t) {
                     const float x = inputs[(start + t) * width + j];
@@ -795,7 +869,7 @@ bool dense_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, 
 #pragma unroll
                 for (size_t t = 0; t < n; ++t) {
                     float v = sycl::reduce_over_group(it.get_sub_group(), acc[r].sums[t], sycl::plus<float>());
-                    if (!lane) y[(start + t) * rows + row + r] = v;
+                    if (!lane) y[(start + t) * rows + row + r * (interleaved ? 2048 : 1)] = v;
                 }
             }
         };
@@ -835,7 +909,12 @@ bool dense_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, 
 } // namespace
 
 void mix_q8(sycl::queue& queue, const uint8_t* down, const uint8_t* up, const float* x,
-            float* active, float* factors, float* hidden) {
+            float* active, float* factors, float* hidden, bool packed) {
+    if (packed) {
+        q8_rows<8192, 256, 4, MixStage::down, true>(queue, down, x, active, 260, factors);
+        q8_rows<256, 32, 4, MixStage::up, true>(queue, up, active, hidden, 8192, nullptr, x);
+        return;
+    }
     // The last down group produces the four injection factors. The up
     // kernel combines matching channels in the original stream order.
     q8_rows<8192, 256, 4, MixStage::down>(queue, down, x, active, 260, factors);
@@ -909,6 +988,32 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
     const float* inputs = input.data();
     float* y = output.data();
     sycl::event done;
+    if (routes.packed_q8) {
+        constexpr auto q8 = qwen4::QUANT_Q8_0;
+        const size_t n = routes.tokens;
+        const bool down = width == 8192 && rows == 260;
+        const bool up = width == 256 && rows == 8192;
+        if (type != q8 || !routes.subgroup32 || routes.interleaved_iq || routes.packed_iq4_xs ||
+            matrices != 1 || routes.count != n || (!down && !up))
+            throw std::invalid_argument("Invalid packed SYCL Q8 mixer");
+        if (!routes.prompt && n == 1) {
+            if (down) return q8_rows<8192, 256, 4, MixStage::none, true>(queue, data, inputs, y, rows);
+            return q8_rows<256, 32, 4, MixStage::none, true>(queue, data, inputs, y, rows);
+        }
+        if (!routes.prompt || !routes.separate_inputs || !qwen4::Weights::is_prompt_batch(n))
+            throw std::invalid_argument("Invalid packed SYCL Q8 prompt");
+        auto submit = [&]<size_t N>() {
+            if constexpr (N <= 8) {
+                if (down) return wide_prompt<q8, N, true>(queue, data, inputs, y, width, rows, stride, n / N);
+            }
+            dense_prompt<q8, N, true, true>(queue, data, inputs, y, width, rows, stride, n / N, done);
+            return done;
+        };
+        if (n == 2) return submit.template operator()<2>();
+        if (n == 4) return submit.template operator()<4>();
+        if (up && n >= 16) return submit.template operator()<16>();
+        return submit.template operator()<8>();
+    }
     if (routes.packed_iq4_xs) {
         constexpr auto iq4 = qwen4::QUANT_IQ4_XS;
         if (type != iq4 || !routes.subgroup32 || routes.interleaved_iq || matrices != 1 ||

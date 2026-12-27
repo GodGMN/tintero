@@ -53,10 +53,16 @@ constexpr unsigned iq_tile_rows(uint32_t type) {
 
 void interleave_iq(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, size_t width, uint32_t type);
 
+// Four-stream Q8 mixers keep the exact GGUF byte count. Both decode
+// and prompt kernels consume the same cached permutation.
+bool supports_q8_mixer_tiles(sycl::device device);
+void pack_q8_mixer(sycl::queue& queue, const DeviceBuffer<uint8_t>& input,
+                   DeviceBuffer<uint8_t>& output, unsigned width);
+
 // Single token, four 2,048-channel residual streams, rank 256.
 // Both Q8_0 projections and the activation use the same in-order queue.
 void mix_q8(sycl::queue& queue, const uint8_t* down, const uint8_t* up, const float* x,
-            float* active, float* factors, float* hidden);
+            float* active, float* factors, float* hidden, bool packed = false);
 
 // Place the eight nibbles consumed by each lane in a single word.
 void pack_iq4_xs(sycl::queue& queue, DeviceBuffer<uint8_t>& weights);
@@ -72,6 +78,7 @@ struct Routes {
     bool prompt = false;  // Dense projection shared across a full input batch.
     bool interleaved_iq = false;
     bool packed_iq4_xs = false;
+    bool packed_q8 = false;
     std::span<const ExpertGroup> grouped{};
     bool four_slot_groups = false;
 };
