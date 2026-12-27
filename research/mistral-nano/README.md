@@ -2,6 +2,8 @@
 
 26 de diciembre de 2026 · [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · código revisado en `42a4c0eb`.
 
+**[Reutilización de pesos IQ3_XXS en la R9700](IQ3.md).** Con 64.000 tokens, compartir los pesos entre hasta cuatro bloques del mismo experto redujo el tiempo de las diez proyecciones IQ3 un 36,93 % y el tiempo activo del prefill un 2,08 % frente al prototipo con reutilización IQ2. En 8.192 tokens mejoró en registros y quedó casi igual en código. Se conservaron las salidas del prototipo anterior. Las pruebas incluyeron perfilado y pausas térmicas.
+
 **[Reutilización de pesos IQ2 entre bloques del mismo experto](REUSE.md).** En entradas de 8.192 tokens, procesar hasta cuatro bloques por onda mejoró el rendimiento activo entre un 7,89 % y un 9,02 % sobre K16 por forma e índice disperso. Las pausas térmicas impiden comparar estos tiempos con las tasas sostenidas de los ensayos anteriores.
 
 **[K16 por forma e índice disperso en la R9700](TILES.md).** Con 64.000 tokens, el prefill pasó de 2.565 a 2.606 tok/s (+1,58 %) en el mismo binario. Ajustar el trabajo por onda aportó un 1,05 % y seleccionar las claves en tres pasadas un 0,50 % por separado. Se conservó la puntuación original. Las salidas coincidieron con el prototipo rápido anterior.

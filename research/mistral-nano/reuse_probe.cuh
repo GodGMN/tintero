@@ -1,8 +1,15 @@
-// Instrumentation for the private IQ2 experiment, on the engine's stream.
+// Instrumentation for the private IQ reuse experiments, on the engine's stream.
 #pragma once
 #include "reuse.cuh"
 
 namespace nemo::reuse {
+#ifdef NANO_REUSE_IQ3
+constexpr bool iq3 = true;
+#else
+constexpr bool iq3 = false;
+#endif
+constexpr int iq3_flag = 16384;
+constexpr int plan_size = iq3 ? 8 : 6;
 using Key = std::tuple<int,int,int>; // batch, input width, GGUF type
 std::map<Key,std::array<double,methods>> costs;
 std::map<Key,std::array<int,3>> plan;
@@ -13,22 +20,33 @@ std::array<int, max_calls> batch_size, up_type, down_type;
 bool replay = false;
 std::string task;
 
+void read_plan(const char* file, int expected) {
+    std::ifstream in(file);
+    int n, cols, type, p, q, b;
+    while (in >> n >> cols >> type >> p >> q >> b) {
+        if (p<1 || p>3 || q<4 || q>6 || (b && b!=p && b!=q) || plan.contains({n,cols,type}))
+            throw std::runtime_error("invalid or duplicate variant");
+        plan[{n,cols,type}] = {p,q,b};
+    }
+    if (!in.eof() || int(plan.size())!=expected) throw std::runtime_error("invalid reuse plan");
+}
+
 void setup(bool trace) {
-    replay = trace;
-    if (trace) {
-        std::ifstream in("reuse.txt");
-        int n, cols, type, p, q, b;
-        while (in >> n >> cols >> type >> p >> q >> b)
-            plan[{n,cols,type}] = {p,q,b};
-        if (!in.eof() || plan.size()!=6) throw std::runtime_error("invalid reuse plan");
+    // IQ3 always uses the locked IQ2 plan, even while calibrating IQ3.
+    replay = trace || iq3;
+    if (replay) {
+        read_plan("reuse.txt",6);
+        if (trace && iq3) read_plan("iq3.txt",plan_size);
         ok(hipMalloc(&counts, max_calls*experts*sizeof(int)));
         coverage.open("coverage.csv");
         coverage << "case,chunk,layer,batch,up,down,active,tiles,pairs,quads,left2,left1,paired_routes,quad_routes\n";
-    } else {
-        ok(hipMalloc(&tiles::reference, size_t(tiles::capacity)*4));
+    }
+    if (!trace) {
+        const size_t items = iq3 ? 2048*selected*latent : tiles::capacity;
+        ok(hipMalloc(&tiles::reference, items*4));
         ok(hipMalloc(&tiles::errors, 4));
         ok(hipEventCreate(&tiles::start)); ok(hipEventCreate(&tiles::stop));
-        log.open("reuse.csv");
+        log.open(iq3 ? "iq3.csv" : "reuse.csv");
         log.precision(10);
         log << "batch,layer,cols,type,tiles,pairs,quads,items,id,mismatch,t0,t1,t2,t3,t4,t5\n";
     }
@@ -39,7 +57,7 @@ void freeze() {
     ok(hipFree(tiles::reference)); ok(hipFree(tiles::errors));
     ok(hipEventDestroy(tiles::start)); ok(hipEventDestroy(tiles::stop));
     log.close();
-    std::ofstream out("reuse.txt");
+    std::ofstream out(iq3 ? "iq3.txt" : "reuse.txt");
     for (const auto& [key, ms] : costs) {
         auto best = [&](int a, int b) {
             return int(std::min_element(ms.begin()+a,ms.begin()+b)-ms.begin());
@@ -51,7 +69,7 @@ void freeze() {
         out << batch << ' ' << cols << ' ' << type << ' ' << p << ' ' << q << ' ' << b << '\n';
     }
     out.close();
-    if (!log || !out || plan.size()!=6) throw std::runtime_error("missing calibration");
+    if (!log || !out || plan.size()!=plan_size) throw std::runtime_error("missing calibration");
 }
 
 void begin(const std::string& tag) { task = tag; calls = 0; }
@@ -135,7 +153,7 @@ void schedule(const int* ids, int count, int* groups, int up, int down, hipStrea
     batch_size[calls] = count/selected;
     up_type[calls] = up;
     down_type[calls] = down;
-    // Counts are captured only in the instrumented B replay.
+    // Both IQ3 arms use the same IQ2 grouping and count collection.
     group_shared<<<1,experts,0,stream>>>(ids,count,groups,counts ? counts+calls*experts : nullptr);
     if (profile_mask & probe_flag) check(ids,groups,count,stream);
     ++calls;
@@ -146,7 +164,8 @@ void project(const Projections& mv, int type, float* y, int count,
              const uint8_t* const* routes, const int* groups) {
     constexpr int rows = Cols == latent ? hidden : latent;
     const int batch = count/selected;
-    if (type==18 || (batch!=512 && batch!=2048) ||
+    if ((type==18 && (!iq3 || !(profile_mask & (iq3_flag|probe_flag)))) ||
+        (batch!=512 && batch!=2048) ||
         !(profile_mask & (probe_flag|pair_flag|quad_flag|best_flag))) {
         iq_trial::project<Cols>(mv,type,y,count,routes,groups);
         return;
@@ -162,15 +181,19 @@ void project(const Projections& mv, int type, float* y, int count,
         else if (type==17) {
             if constexpr (Cols==latent) launch<17,Cols>(id,mv,dst,count,routes,groups);
             else throw std::runtime_error("unexpected IQ2_XS down");
-        } else throw std::runtime_error("unexpected IQ2 type");
+        } else if (type==18) {
+            if constexpr (iq3 && Cols==hidden) launch<18,Cols>(id,mv,dst,count,routes,groups);
+            else throw std::runtime_error("unexpected IQ3 direction");
+        } else throw std::runtime_error("unexpected IQ type");
     };
-    if (!(profile_mask & probe_flag)) {
+    if (!(profile_mask & probe_flag) || (iq3 && type!=18)) {
         const int col = profile_mask & pair_flag ? 0 : profile_mask & quad_flag ? 1 : 2;
         run(plan.at(key)[col],y);
         return;
     }
     const int items = rows*count;
-    if (items>tiles::capacity) throw std::runtime_error("IQ2 reference capacity");
+    if (items>(iq3 ? 2048*selected*latent : tiles::capacity))
+        throw std::runtime_error("IQ reference capacity");
     const int layer = (calls-1)%layers;
     run(0,static_cast<float*>(tiles::reference));
     for (int i=0; i<methods; ++i) {
@@ -182,7 +205,7 @@ void project(const Projections& mv, int type, float* y, int count,
         unsigned changed = 0;
         ok(hipMemcpyAsync(&changed,tiles::errors,4,hipMemcpyDeviceToHost,mv.stream));
         ok(hipStreamSynchronize(mv.stream));
-        if (changed) throw std::runtime_error("IQ2 output differs");
+        if (changed) throw std::runtime_error("IQ output differs");
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
     float ms[methods][rounds];

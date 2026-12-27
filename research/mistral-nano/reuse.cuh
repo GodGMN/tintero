@@ -1,4 +1,4 @@
-// Private gfx1201 experiment. Reuse an IQ2 fragment over 1, 2 or 4
+// Private gfx1201 experiment. Reuse an IQ fragment over 1, 2 or 4
 // consecutive route tiles of the SAME expert. No change to weight storage.
 #pragma once
 
@@ -10,7 +10,7 @@ using iq_trial::ok;
 // group_routes already knows the first tile and length for every expert.
 // Append two compact job lists after the largest possible padded schedule.
 // A job encodes (first tile << 3) | number of tiles. The original slot
-// array stays intact for gather, relu_pack, IQ3 and the final scatter.
+// array stays intact for gather, relu_pack and the final scatter.
 __host__ __device__ inline int bound(int count) { return (count+experts*15)/16; }
 __host__ __device__ inline int offset(int count, int width) {
     return 1+16*bound(count)+(width == 4 ? 1+bound(count) : 0);
@@ -35,7 +35,7 @@ template<int Type, int Cols, int N, int Unroll>
 __device__ __forceinline__ void dot(const int* groups, const uint8_t* const* routes,
                                   const int8_t* x, const half* scales, float* y, int first) {
 #if defined(__gfx1201__)
-    static_assert(Type==16 || Type==17);
+    static_assert(Type==16 || Type==17 || (Type==18 && Cols==hidden));
     constexpr int rows = Cols == latent ? hidden : latent;
     constexpr int stride = Cols/256*expert_block<Type>, width = Type==17 ? 16 : 32;
     const int lane = threadIdx.x, upper = lane/16;
