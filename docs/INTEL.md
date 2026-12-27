@@ -2647,3 +2647,50 @@ The Intel workspace retains the previous engine and checker in
 the profiles, test logs, recorded tokens and experimental builds. The
 validated engine SHA-256 is
 `714d94e0d9a7b1a39a132d415152e2fc592f06ea7089c6f215d5e5cd52865921`.
+
+### B50 single-token bandwidth calibration
+
+The standalone read check sweeps a 16, 128 or 512 MiB working set with
+one to sixteen 16-byte vectors per lane. Each sample reads 4 GiB. The
+program checks an XOR reduction against the host before taking nine
+wall-clock samples on the in-order queue. The rates count input bytes
+only. Run it on an idle Intel GPU with the same oneAPI environment as
+the engine.
+
+```bash
+icpx -O3 -std=c++20 -fsycl -DTINTERO_SYCL -Isrc tests/sycl_b50_bandwidth.cpp -o /tmp/b50-read
+ONEAPI_DEVICE_SELECTOR=level_zero:gpu /tmp/b50-read
+```
+
+On the 70 W B50, eight vectors per lane reached median rates of
+219.46 GB/s for 128 MiB and 220.11 GB/s for 512 MiB. The 16 MiB case
+reached 1,713.21 GB/s with substantial cache reuse. Use the larger
+working sets to estimate the cost of streaming the weights.
+
+For the 41-token prompt on `72bf4c78`, we counted matrix dimensions
+and formats in a separate event trace of twelve decode steps. The
+following counts include the shared expert, router and all vocabulary
+tiles. Each active expert reads one of 256 slices in each projection.
+
+| Data per decode step | Bytes |
+| --- | ---: |
+| Dense and shared weights | 1,886,265,344 |
+| Routed weights, 8 of 256 experts | 378,404,864 |
+| Recurrent FP32 state, read and write | 125,829,120 |
+| Total for these operations | 2,390,499,328 |
+
+Streaming those bytes once at 220.11 GB/s would take 10.86 ms per
+step, equivalent to 92.1 tok/s. This estimate assumes negligible reuse
+between steps, the same speed for writes as reads and no other work.
+It omits activation and KV traffic, dequantization, arithmetic, launches
+and host synchronization. The byte counts describe logical accesses.
+Physical DRAM traffic can differ due to caching and transaction sizes.
+
+With event profiling disabled the stable engine reached 50.962 and
+50.221 tok/s in two rounds of three warm 512-output requests. All IDs
+matched. The corresponding runs reached 51.629 and 50.664 tok/s on
+the 41-token input. The card reported the PL2 power limit in 214 of 216
+and 186 of 186 active samples respectively (250 ms polling, at least
+65 W and a nonzero GPU clock). The median active clocks were 2,017
+and 1,950 MHz. Compare builds in alternating order after warm-up.
+The host keeps the scripts and logs in `benchmarks/b50-limit-72bf4c78/`.
