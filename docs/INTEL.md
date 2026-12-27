@@ -3156,3 +3156,65 @@ routed gate/up activation across two or four inputs. Neither produced
 a consistent enough gain to keep. Logs and scripts on the B50 host
 are in `benchmarks/b50-limit-72bf4c78/` (`iqodd`, `iq3xor*`, `ha-*`,
 `vas-*`, `vplist-*`, `audit-auditVP.log`).
+
+### Shared expert scheduling, cache planning and IQ4_XS
+
+Commit `ddc3b263` submits the shared Q8_0 gate and up, SiLU product and
+shared down projection immediately after the router. For one, two or four
+inputs, the CPU only waits for the scores needed to select the experts.
+The shared branch uses separate scratch until the final sum completes.
+A fallback or exception drains outstanding work before releasing the
+borrowed mixed input.
+
+In separate A/B/B/A tests on `867f1c94`, each process generated 48
+warm-up outputs and two 512-token lists. Overlapping the shared branch
+raised direct decode from 58.028 to 58.358 tok/s and MTP from 89.258
+to 89.871 tok/s (four-run medians). A second direct test including the
+odd IQ3_S sign change measured 58.249 and 58.624 tok/s. All IDs agreed
+with the direct reference.
+
+#### Exact router storage for long-context MTP
+
+The two original GGUF files contain 41 routers of 2048 × 256 FP32
+weights. In this model, all 21,495,808 low 16-bit words are zero.
+When the MTP plan exceeds the B50 cache, `f243f8e0` checks each eligible
+router and stops when the plan fits. Upload rechecks every word and
+stores the high half only. The BF16 reader reconstructs the original
+FP32 bit pattern. Any nonzero low word excludes the whole tensor.
+The scalar gate of the shared expert retains its own FP32 row.
+The projection checker includes signed zero, subnormal and normal
+patterns, and rejects a single changed low bit.
+
+At a 32,768-position limit and 13,824 MiB cache, seven eligible routers
+save 7,340,032 bytes. This keeps the predictor on the GPU. The plan
+uses 1,933,561,856 of the remaining 1,933,574,144 bytes after expert
+preload. The log shows 539 misses and identical staged and cached bytes
+after warm-up and generation. The original plan placed 7,602,176 bytes
+in pinned host memory. No cache size or model file changed.
+
+On a 4,096-token padded prompt with 512 outputs, the A/B/B/A medians
+were 87.838 and 90.585 tok/s with MTP. Prefill measured 309.88 and
+313.69 tok/s. Every run accepted 320 of 361 proposals and reproduced
+all 512 direct IDs. These timings use a 32K allocation with 4K of
+actual input. Longer document measurements are reported separately.
+
+#### IQ4_XS factors in the original 136-byte blocks
+
+Commit `aff8c2f0` collects each six-bit factor into one field except
+for the third, split across the two header words. The FP16 scale
+stays in place. The 1,024 precomputed signed products are exact in
+FP32. Four-block unrolling reduced instruction overhead in the dense
+two-row kernel. The 2048→12288 projection fell from 106.88 to 95.47 µs
+and 4096→2048 from 34.76 to 30.87 µs.
+
+The in-place format reached 58.898 tok/s, a layout with separate
+planes reached 58.755, and the original reached 58.029 in a six-process
+A/B/C/C/B/A direct test. We kept the in-place version. All twelve
+512-output requests and six short logit comparisons matched. The
+combined build measured 59.526, 59.730 and 59.075 tok/s for the
+41-token question, 256-token padded question and 512-output list
+respectively (three warm runs each). The CPU suite, SYCL projection
+and GGUF tests passed, with all 7,946,240 diagnostic logits equal to
+`72bf4c78`. Logs are in `benchmarks/b50-limit-72bf4c78/` on the host
+(`es-ab-*`, `es-mt-*`, `joinab-*`, `rtc.py`, `half7mt*`, `i4b.log`,
+`iq4check-*`, `i4prod1*`, `pgprod1-cpu.log`).
