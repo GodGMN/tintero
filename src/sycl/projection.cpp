@@ -751,18 +751,31 @@ std::array<float, 4> mixer_values(const uint8_t* p, unsigned j) {
 // Wide mixers, expert routers and recurrent controls split each dot
 // across 256 lanes. Reuse each activation across four rows without
 // changing channel order or the BMG G21 single-token reduction tree.
-template<qwen4::Quant quant, size_t N, bool packed_q8 = false>
+template<qwen4::Quant quant, size_t N, bool packed_q8 = false, bool router = false>
 sycl::event wide_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, float* y,
-                        size_t width, size_t rows, size_t stride, size_t tiles) {
+                        size_t width, size_t rows, size_t stride, size_t tiles,
+                        const uint8_t* shared = nullptr, float* shared_score = nullptr) {
     constexpr size_t height = 4, lanes = 256;
-    const sycl::nd_range<2> range({tiles, rows / height * lanes}, {1, lanes});
+    const sycl::nd_range<2> range({tiles, (rows / height + router) * lanes}, {1, lanes});
     constexpr size_t groups = lanes / 32;
     return queue.submit([&](sycl::handler& cgh) {
         sycl::local_accessor<float, 1> partials(height * N * groups, cgh);
         cgh.parallel_for(range, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
             const size_t row = it.get_group(1) * height, start = it.get_group(0) * N, lane = it.get_local_id(1);
+            if constexpr (router) {
+                if (row == rows) {
+                    float sum = 0;
+#pragma unroll
+                    for (unsigned j = lane; j < 2048; j += lanes)
+                        sum += qwen4::unpack<qwen4::QUANT_F32>(shared, j) * inputs[j];
+                    const float dot = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
+                    if (!lane) *shared_score = dot;
+                    return;
+                }
+            }
             Dots<N> acc[height];
-#pragma unroll 2
+            constexpr unsigned steps = router ? 8 : 2;
+#pragma unroll steps
             for (size_t j = lane; j < width; j += lanes) {
                 std::array<float, height> w;
                 if constexpr (packed_q8) w = mixer_values<8192>(data + row * stride, j);
@@ -1047,6 +1060,12 @@ std::vector<int> select_draft_pages(std::span<const int> recent, size_t prefix,
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     if (pages.size() > max_draft_pages) pages.resize(max_draft_pages);
     return pages;
+}
+
+sycl::event project_compact_router(sycl::queue& queue, const uint8_t* weights, const uint8_t* gate,
+                                   const float* input, float* scores, float* gate_score) {
+    return wide_prompt<qwen4::QUANT_BF16, 1, false, true>(
+        queue, weights, input, scores, 2048, 256, 4096, 1, gate, gate_score);
 }
 
 void project_draft_pages(sycl::queue& queue, const uint8_t* const* pages, size_t count,

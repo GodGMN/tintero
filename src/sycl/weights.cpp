@@ -174,6 +174,19 @@ struct Weights::Impl {
         return compact(t) ? t.total_bytes / 2 : t.total_bytes;
     }
 
+    // Scan each eligible router once. A nonzero low word anywhere in a
+    // matrix keeps that entire router on the ordinary FP32 path.
+    void plan_routers() {
+        if (!bmg_tiles) return;
+        for (const auto& [name, t] : tensors) {
+            if (name.ends_with(".ffn_gate_inp.weight") && t.info->type == QUANT_F32 &&
+                t.info->shape.size() == 2 && t.width == 2048 && t.rows == 256 &&
+                t.total_bytes <= std::min(budget, chunk) && tintero::intel::router_words({t.data, t.total_bytes}))
+                compact_routers.insert(t.data);
+        }
+        if (!compact_routers.empty()) std::cerr << "SYCL compact_routers=" << compact_routers.size() << '\n';
+    }
+
     // Keep every target projection resident even when sparse attention
     // starts to use its index queries. Only the optional prediction layer
     // can spill to pinned USM. Its matrices retain their original precision.
@@ -186,23 +199,9 @@ struct Weights::Impl {
             if (name == "per_layer_token_embd.weight" || name.ends_with("_conv1d.weight") ||
                 (name == "token_embd.weight" && tensors.contains("output.weight")) ||
                 (dense && name.ends_with("indexer.q_proj.weight"))) continue;
-            if (t.total_bytes > SIZE_MAX - required) throw std::runtime_error("SYCL projection size overflow");
-            required += t.total_bytes;
-        }
-        // Try exact high-word storage before spilling any predictor
-        // matrices to host memory. Stop as soon as the cache fits.
-        if (bmg_tiles && required > budget) {
-            for (int i = 0; i <= layer && required > budget; ++i) {
-                const auto it = tensors.find("blk." + std::to_string(i) + ".ffn_gate_inp.weight");
-                if (it == tensors.end()) continue;
-                const auto& t = it->second;
-                if (t.info->type == QUANT_F32 && t.info->shape.size() == 2 &&
-                    t.width == 2048 && t.rows == 256 && t.total_bytes <= std::min(budget, chunk) &&
-                    tintero::intel::router_words({t.data, t.total_bytes}) &&
-                    compact_routers.insert(t.data).second)
-                    required -= t.total_bytes / 2;
-            }
-            if (!compact_routers.empty()) std::cerr << "SYCL compact_routers=" << compact_routers.size() << '\n';
+            const auto bytes = device_size(t);
+            if (bytes > SIZE_MAX - required) throw std::runtime_error("SYCL projection size overflow");
+            required += bytes;
         }
         if (required <= budget) return;
         const auto prefix = "blk." + std::to_string(layer) + ".";
@@ -257,6 +256,7 @@ struct Weights::Impl {
         }
         if (selected.empty()) throw std::runtime_error("No routed expert tensors found");
         budget -= required;
+        plan_routers();
         if (mtp) plan_draft(int(blocks - drafts), context);
         const auto max_group = queue->get_device().get_info<sycl::info::device::max_work_group_size>();
         for (const auto* t : selected) {
@@ -443,18 +443,17 @@ struct Weights::Impl {
     // Append the shared expert gate to the router projection. Only the
     // routed scores cross PCIe. The extra row stays on the device until
     // the final mixture consumes it, with fixed_dot's exact reduction.
-    template<Quant type>
     sycl::event project_router(const uint8_t* weights, const uint8_t* shared, const float* x, float* scores) {
         auto* scalar = shared_logit->data();
         return queue->parallel_for(sycl::nd_range<1>(257 * 256, 256),
                             [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const unsigned lane = it.get_local_id(0), row = it.get_group(0);
-            constexpr unsigned stride = 2048 * (type == QUANT_F32 ? 4 : 2);
+            constexpr unsigned stride = 2048 * sizeof(float);
             const auto* p = row == 256 ? shared : weights + row * stride;
             float sum = 0;
 #pragma unroll 8
             for (unsigned j = lane; j < 2048; j += 256) {
-                const float v = row == 256 ? unpack<QUANT_F32>(p, j) : unpack<type>(p, j);
+                const float v = unpack<QUANT_F32>(p, j);
                 sum += v * x[j];
             }
             const float dot = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
@@ -981,10 +980,11 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
             const auto& w = impl_->cached_weights(*gate);
             if (shared) {
                 const auto* scalar = impl_->cached_weights(*shared).data();
+                auto* shared_score = impl_->shared_logit->data();
                 auto ready = impl_->compact(*gate)
-                    ? impl_->project_router<QUANT_BF16>(w.data(), scalar, dst, logits)
-                    : impl_->project_router<QUANT_F32>(w.data(), scalar, dst, logits);
-                router->shared_logit = impl_->shared_logit->data();
+                    ? tintero::intel::project_compact_router(q, w.data(), scalar, dst, logits, shared_score)
+                    : impl_->project_router(w.data(), scalar, dst, logits);
+                router->shared_logit = shared_score;
                 impl_->start_shared(*router, 1);
                 ready.wait_and_throw();
                 std::copy_n(logits, router->logits.size(), router->logits.data());

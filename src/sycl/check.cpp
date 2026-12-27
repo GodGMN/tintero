@@ -30,6 +30,39 @@ void check_router_words() {
     std::cout << "FP32 router high words PASS\n";
 }
 
+void check_compact_router(sycl::queue& queue) {
+    using namespace tintero::intel;
+    if (!supports_bmg_tiles(queue.get_device()) || !supports_subgroup32(queue.get_device()) ||
+        queue.get_device().get_info<sycl::info::device::max_work_group_size>() < 256) return;
+    constexpr size_t width = 2048, rows = 256, count = rows * width;
+    std::mt19937 rng(1729);
+    std::uniform_real_distribution<float> random(-1, 1);
+    std::vector<float> x(width), raw(count + width), expected(rows + 1), actual(rows + 1);
+    for (auto& v : x) v = random(rng);
+    for (size_t j = 0; j < count; ++j)
+        raw[j] = std::bit_cast<float>(std::bit_cast<uint32_t>(random(rng)) & 0xffff0000u);
+    for (size_t j = count; j < raw.size(); ++j) raw[j] = random(rng);
+    std::vector<uint16_t> high(count);
+    const auto* bytes = reinterpret_cast<const uint8_t*>(raw.data());
+    if (!router_words({bytes, count * sizeof(float)}, high)) throw std::runtime_error("Invalid router fixture");
+    DeviceBuffer<float> input(queue, width), output(queue, rows + 1);
+    DeviceBuffer<uint8_t> weights(queue, raw.size() * sizeof(float)), packed(queue, count * sizeof(uint16_t));
+    queue.copy(x.data(), input.data(), width);
+    queue.memcpy(weights.data(), bytes, weights.size());
+    queue.memcpy(packed.data(), high.data(), packed.size());
+    const auto* shared = weights.data() + count * sizeof(float);
+    project(queue, qwen4::QUANT_F32, width, {weights.data(), count * sizeof(float)},
+            input, {output.data(), rows}, rows, {.subgroup32 = true});
+    project(queue, qwen4::QUANT_F32, width, {shared, width * sizeof(float)},
+            input, {output.data() + rows, 1}, 1, {.subgroup32 = true});
+    queue.copy(output.data(), expected.data(), rows + 1);
+    project_compact_router(queue, packed.data(), shared, input.data(), output.data(), output.data() + rows);
+    queue.copy(output.data(), actual.data(), rows + 1).wait_and_throw();
+    if (std::memcmp(expected.data(), actual.data(), actual.size() * sizeof(float)))
+        throw std::runtime_error("Mismatched compact router or shared gate");
+    std::cout << "Compact FP32 router and shared gate PASS\n";
+}
+
 void check_pool_scores() {
     using namespace tintero::intel;
     constexpr size_t dim = 128, heads = 4;
@@ -667,6 +700,7 @@ int main(int argc, char** argv) try {
               << " memory_bytes=" << device.get_info<sycl::info::device::global_mem_size>() << '\n';
     if (argc == first) {
         check_router_words();
+        check_compact_router(queue);
         check_pool_scores();
         check_recurrence(queue);
         check_q8_mixer(queue);
