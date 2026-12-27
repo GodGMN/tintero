@@ -130,9 +130,13 @@ def check_cancelled_prefill(engine, ids, chunk):
                 tokens.append(int(fields[1]))
             elif fields[0] == "DONE":
                 expected = "cancel" if interrupt else "length"
-                if fields[5] != expected or (interrupt and (not stopped or tokens)):
+                # This GEN is untagged. After the reason and the two draft counters
+                # comes reused, followed by optional expert/traffic counters.
+                if len(fields) < 9 or fields[5] != expected or (interrupt and (not stopped or tokens)):
                     raise RuntimeError(f"expected {expected}, got {line.strip()}")
-                return tokens, int(fields[-1])
+                if int(fields[1]) != len(tokens) or (not interrupt and len(tokens) != limit):
+                    raise RuntimeError(f"incomplete token stream: {line.strip()}")
+                return tokens, int(fields[8])
         raise RuntimeError("engine exited during the prefill cancellation check")
 
     a, b = list(dict.fromkeys(ids))[:2]
