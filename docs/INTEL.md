@@ -2776,8 +2776,10 @@ The prompt produces the first output. The 511 subsequent decode steps
 fill the remaining positions at the maximum length. Remove `--mtp`
 for a direct control. To isolate the vocabulary cost of the predictor,
 use `--mtp-vocab 0` for all rows or `--mtp-vocab N` for the first N.
-The default is 32,768 proposal rows. The target always evaluates all
-248,320 rows with its original weights.
+Use `--mtp-vocab 32768` to reproduce the fixed vocabulary in this
+experiment. Since `2154dbde`, omitting the option on the B50 adapts
+the proposal vocabulary to the request. The target always evaluates
+all 248,320 rows with its original weights.
 
 The predictor consumes token embeddings and the previous target
 residual. During prefill only its KV history is needed. During greedy
@@ -2880,7 +2882,7 @@ use the ordinary in-order queue.
 
 The stock preset keeps direct decoding. To enable the extra layer on
 this model, append `--mtp` to the resident engine arguments. The
-auxiliary vocabulary limit remains 32,768 by default. Every accepted
+measurements in this section used 32,768 proposal rows. Every accepted
 token and every correction comes from a full target vocabulary search.
 Only greedy generation without penalties uses this path.
 
@@ -3101,3 +3103,56 @@ CPU CTest, the SYCL projection and GGUF tests passed. All 7,946,240
 logits from a 32-output diagnostic run matched `72bf4c78` byte for
 byte. Logs are under `benchmarks/b50-limit-72bf4c78/` on the B50 host
 (`kpack`, `kplane`, `q6new`, `kdab*`, `ixkd*`).
+
+### Odd IQ3_S magnitudes and local MTP vocabulary
+
+All magnitudes in the IQ3_S grid are odd. For an odd byte `v`,
+`v ^ 0xfe` gives the byte representation of `-v`. Commit `7406944e`
+checks that property at compile time and uses one sign XOR without
+the additional per-byte increment. Across eight routes the median
+2048→512 projection fell from 30.24 to 28.62 µs and 512→2048 from
+32.46 to 31.02 µs. A direct A/B/B/A test with two warm 512-output
+requests per process measured 57.977 versus 58.275 tok/s. All eight
+sequences were identical.
+
+With `--mtp`, commit `2154dbde` offers the predictor the first 24,576
+rows of the B50 resident 2,048-wide Q6_K head and up to 128 additional
+pages of 256 rows each. Recent IDs come from the last 256 tokens of
+the current prompt and emitted text combined. Pages are aligned within
+each cached chunk, sorted and deduplicated. Incomplete pages are
+skipped. A proposal can miss a good token, so every target search
+still uses the full vocabulary. The stock preset uses direct decode.
+
+The first tile winner must beat the temperature-scaled log-sum-exp
+of the other tile winners by at least 1 to try a two-input check.
+A first margin of at least 5 and a second of at least 2 allow four
+inputs. The temperature is 1.25. An explicit `--mtp-vocab N` retains
+the previous fixed search and confidence rule, including `0` for all
+rows. Prompt lookup still uses the target to verify copied spans.
+
+We compared fixed 32,768 against the adaptive algorithm on `867f1c94`,
+before combining it with the IQ3_S change. Each process warmed up with
+48 outputs. The independent set included Japanese, Russian, French,
+C++, Catalan, SQL, Spanish, Chinese and YAML tasks, each with 512
+outputs. We ran fixed, adaptive, adaptive, fixed. All 18,432 IDs
+matched direct reference runs. For each task we took the median rate
+then divided total decode steps by the sum of the corresponding times.
+
+| Workload | Fixed, tok/s | Adaptive, tok/s | Change |
+| --- | ---: | ---: | ---: |
+| Nine independent tasks | 67.11 | 70.96 | +5.7% |
+| Seven earlier tasks, one run each | 71.55 | 74.47 | +4.1% |
+| List, four warm runs per mode | 89.619 | 89.721 | +0.1% |
+
+The list difference is within run-to-run variation. An instrumented
+build compared every emitted target logit with direct `72bf4c78` for
+512 list, 256 copy and 256 editing outputs. All 254,279,680 float
+values matched bit for bit, including 56 blocks with rejections.
+CPU, SYCL projection, GGUF and miniature XMX generation tests passed.
+Projection tests cover nonadjacent pages, chunk boundaries and caps.
+
+We also tried moving residual normalization onto the GPU and combining
+routed gate/up activation across two or four inputs. Neither produced
+a consistent enough gain to keep. Logs and scripts on the B50 host
+are in `benchmarks/b50-limit-72bf4c78/` (`iqodd`, `iq3xor*`, `ha-*`,
+`vas-*`, `vplist-*`, `audit-auditVP.log`).
