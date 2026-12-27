@@ -28,7 +28,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -155,8 +155,13 @@ ALLOWED_CPU_KEYS = frozenset({
 ALLOWED_MEMORY_KEYS = frozenset({
     "ram_total_gib", "ram_used_gib", "ram_available_gib",
     "pagefile_or_swap_total_gib", "pagefile_or_swap_used_gib",
-    "psutil_available",
+    "psutil_available", "cgroup_v2",
 })
+
+CGROUP_BYTE_KEYS = frozenset({
+    "host_available_bytes", "max_headroom_bytes", "high_headroom_bytes", "available_bytes",
+})
+CGROUP_STATUSES = ("limited", "no_visible_limit", "partial", "unavailable", "unsupported")
 
 ALLOWED_DRIVER_KEYS = frozenset({
     "nvidia_driver_version", "cuda_driver_version", "amdgpu_driver_version",
@@ -694,7 +699,102 @@ def _windows_memory_fallback() -> tuple[float | None, float | None, float | None
     return None, None, None, None, None
 
 
-def probe_memory() -> dict[str, Any]:
+def _cgroup_mount(membership: str, mounts: str) -> tuple[PurePosixPath, PurePosixPath, bool]:
+    """Map the v2 membership to the mount exposing the most ancestors."""
+    def absolute(name: str) -> PurePosixPath:
+        path = PurePosixPath(name)
+        if path.anchor != "/" or ".." in path.parts or str(path) != name:
+            raise ValueError("unresolved cgroup path")
+        return path
+
+    def unescape(name: str) -> str:
+        return re.sub(r"\\(040|011|012|134)", lambda m: chr(int(m[1], 8)), name)
+
+    (name,) = [line[3:] for line in membership.split("\n") if line.startswith("0::")]
+    group = absolute(name)
+    candidates = []
+    for line in mounts.split("\n"):
+        before, _, after = line.partition(" - ")
+        if not after.startswith("cgroup2 "):
+            continue
+        _, _, _, root, target, *_ = before.split()
+        root = absolute(unescape(root))
+        if group.is_relative_to(root):
+            candidates.append((len(root.parts), root, absolute(unescape(target))))
+    _, root, mount = min(candidates)
+    return mount / group.relative_to(root), mount, root != PurePosixPath("/")
+
+
+def _read_cgroup_file(name: str) -> str:
+    return Path(name).read_text(encoding="utf-8")
+
+
+def _cgroup_limits(host: int | None, *, read=_read_cgroup_file) -> dict[str, Any]:
+    """Read only visible v2 limits for this process. Never report names or error strings."""
+    result = dict(status="unsupported", host_available_bytes=host, max_headroom_bytes=None,
+                  high_headroom_bytes=None, available_bytes=None)
+    if sys.platform != "linux":
+        return result
+    result["status"] = "unavailable"
+    try:
+        group, mount, partial = _cgroup_mount(read("/proc/self/cgroup"), read("/proc/self/mountinfo"))
+    except (OSError, ValueError):
+        return result
+
+    def counter(path, *, limit=False):
+        value = read(str(path)).strip()
+        if limit and value == "max":
+            return None
+        if not re.fullmatch(r"[0-9]{1,20}", value) or int(value) >= (1 << 64):
+            raise ValueError("invalid memory counter")
+        return int(value)
+
+    hard, high = [], []
+    seen = False
+    while True:
+        try:
+            # A subtree or namespace mount can expose a non-root cgroup at its top.
+            try:
+                maximum = counter(group / "memory.max", limit=True)
+            except FileNotFoundError:
+                # The hierarchy root has no memory.max file.
+                if group == mount and not partial:
+                    if "memory" in read(str(group / "cgroup.controllers")).split():
+                        seen = True
+                        break
+                raise
+            if group == mount:
+                partial = True
+            # A parent's current includes siblings. Never subtract the leaf's
+            # usage from a parent's limit, or treat memory.high as a hard cap.
+            current = counter(group / "memory.current")
+            if maximum is not None:
+                hard.append(max(0, maximum - current))
+            seen = True
+            threshold = counter(group / "memory.high", limit=True)
+            if threshold is not None:
+                high.append(max(0, threshold - current))
+        except (OSError, ValueError):
+            partial = True
+        if group == mount:
+            break
+        group = group.parent
+
+    if seen:
+        result["status"] = "partial" if partial else ("limited" if hard else "no_visible_limit")
+        result["max_headroom_bytes"] = min(hard, default=None)
+        result["high_headroom_bytes"] = min(high, default=None)
+        if host is not None and (hard or not partial):
+            result["available_bytes"] = min([host, *hard])
+    return result
+
+
+def probe_memory(*, memory_limits: bool = False) -> dict[str, Any]:
+    def report(values, available):
+        if memory_limits:
+            values["cgroup_v2"] = _cgroup_limits(available)
+        return _allow_dict(values, ALLOWED_MEMORY_KEYS)
+
     gib = float(1 << 30)
     try:
         import psutil
@@ -705,24 +805,24 @@ def probe_memory() -> dict[str, Any]:
             swap_used = round(sm.used / gib, 2)
         except (OSError, RuntimeError):
             swap_total = swap_used = None
-        return _allow_dict({
+        return report({
             "ram_total_gib": round(vm.total / gib, 2),
             "ram_used_gib": round((vm.total - vm.available) / gib, 2),
             "ram_available_gib": round(vm.available / gib, 2),
             "pagefile_or_swap_total_gib": swap_total,
             "pagefile_or_swap_used_gib": swap_used,
             "psutil_available": True,
-        }, ALLOWED_MEMORY_KEYS)
+        }, vm.available)
     except ImportError:
         pass
 
     if os.name == "nt":
         rt, ru, ra, pt, pu = _windows_memory_fallback()
-        return _allow_dict({
+        return report({
             "ram_total_gib": rt, "ram_used_gib": ru, "ram_available_gib": ra,
             "pagefile_or_swap_total_gib": pt, "pagefile_or_swap_used_gib": pu,
             "psutil_available": False,
-        }, ALLOWED_MEMORY_KEYS)
+        }, None)
 
     used, total = T._CpuRamFallback.ram()
     swap_total = swap_used = None
@@ -736,14 +836,15 @@ def probe_memory() -> dict[str, Any]:
             swap_used = round((st - sf) / gib, 2)
     except (OSError, ValueError, KeyError):
         pass
-    return _allow_dict({
+    available = total - used if total is not None and used is not None else None
+    return report({
         "ram_total_gib": round(total / gib, 2) if total is not None else None,
         "ram_used_gib": round(used / gib, 2) if used is not None else None,
-        "ram_available_gib": round((total - used) / gib, 2) if total is not None and used is not None else None,
+        "ram_available_gib": round(available / gib, 2) if available is not None else None,
         "pagefile_or_swap_total_gib": swap_total,
         "pagefile_or_swap_used_gib": swap_used,
         "psutil_available": False,
-    }, ALLOWED_MEMORY_KEYS)
+    }, available)
 
 
 def _clean_arch(val: Any) -> str | None:
@@ -857,7 +958,7 @@ def _pcie_warnings(gpus: list[dict[str, Any]]) -> list[str]:
 
 def probe_hardware(nvml_reader: T._Reader | None = None,
                    server_metrics: dict[str, Any] | None = None,
-                   allow_nvidia_smi: bool = True) -> dict[str, Any]:
+                   allow_nvidia_smi: bool = True, *, memory_limits: bool = False) -> dict[str, Any]:
     """Probe CPU, RAM/swap, drivers, and GPUs safely via serve/telemetry.py."""
     try:
         import psutil
@@ -870,7 +971,7 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
         "physical_cores": phys_cores,
         "logical_threads": os.cpu_count(),
     }, ALLOWED_CPU_KEYS)
-    memory = probe_memory()
+    memory = probe_memory(memory_limits=memory_limits)
 
     gpus: list[dict[str, Any]] = []
     nvidia_driver = None
@@ -2811,6 +2912,16 @@ def validate_report_schema(report: dict[str, Any]) -> None:
         extra = set(val.keys()) - allowed
         if extra:
             raise ValueError(f"Disallowed keys in {section}: {sorted(extra)}")
+    memory = report["hardware"].get("memory", {})
+    if not isinstance(memory, dict) or set(memory) - ALLOWED_MEMORY_KEYS:
+        raise ValueError("Invalid hardware.memory")
+    if "cgroup_v2" in memory:
+        limits = memory["cgroup_v2"]
+        if (report.get("mode") != "probe_only" or not isinstance(limits, dict)
+                or set(limits) != CGROUP_BYTE_KEYS | {"status"} or limits["status"] not in CGROUP_STATUSES
+                or any(v is not None and (type(v) is not int or not 0 <= v < 1 << 64)
+                       for v in (limits[k] for k in CGROUP_BYTE_KEYS))):
+            raise ValueError("Invalid hardware.memory.cgroup_v2")
     for gpu in (report.get("hardware") or {}).get("gpus") or []:
         extra = set(gpu.keys()) - ALLOWED_GPU_KEYS
         if extra:
@@ -2969,6 +3080,17 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- RAM: `{_fmt(mem.get('ram_used_gib'), ' GiB', 2)}` used / `{_fmt(mem.get('ram_total_gib'), ' GiB', 2)}` total (`{_fmt(mem.get('ram_available_gib'), ' GiB', 2)}` available) | Pagefile/Swap: `{_fmt(mem.get('pagefile_or_swap_used_gib'), ' GiB', 2)}` / `{_fmt(mem.get('pagefile_or_swap_total_gib'), ' GiB', 2)}`",
         f"- Drivers: NVIDIA `{_fmt(drv.get('nvidia_driver_version'))}` | CUDA driver `{_fmt(drv.get('cuda_driver_version'))}` | AMDGPU `{_fmt(drv.get('amdgpu_driver_version'))}` (probe: `{drv.get('probe_source')}`)",
     ]
+
+    if "cgroup_v2" in mem:
+        limits = mem["cgroup_v2"]
+        lines.append(
+            f"- Local doctor cgroup v2 (`{limits['status']}`), bytes: "
+            f"available estimate `{_fmt(limits['available_bytes'])}`, "
+            f"host available `{_fmt(limits['host_available_bytes'])}`, "
+            f"headroom to memory.max `{_fmt(limits['max_headroom_bytes'])}`, "
+            f"to memory.high (pressure only) `{_fmt(limits['high_headroom_bytes'])}`. "
+            "Visible limits only. Partial estimates can overstate available memory."
+        )
 
     if hw["gpus"]:
         lines += [
@@ -3290,6 +3412,7 @@ def run_doctor(
     warmup_runs: int = 1,
     run_prefix_reuse: bool = True,
     no_bench: bool = False,
+    memory_limits: bool = False,
     temperature: float = 0.0,
     reasoning_effort: str = "server-default",
     gpu_index: int = 0,
@@ -3303,6 +3426,8 @@ def run_doctor(
     log=lambda s: None,
 ) -> dict[str, Any]:
     """Run hardware/config/GGUF probes and (optionally) the reproducible benchmark."""
+    if memory_limits and (not no_bench or url):
+        raise ValueError("--memory-limits requires local --no-bench without --url")
     cfg_p = Path(config_path) if config_path else None
     config_data: dict[str, Any] | None = None
     if cfg_p is not None:
@@ -3405,7 +3530,7 @@ def run_doctor(
                 resolved_model = cand
 
         hardware = probe_hardware(nvml_reader=reader, server_metrics=server_metrics,
-                                  allow_nvidia_smi=allow_nvidia_smi)
+                                  allow_nvidia_smi=allow_nvidia_smi, memory_limits=memory_limits)
         build = probe_build(
             root=root, config=config_data, server_metrics=server_metrics,
             server_health=server_health, server_props=server_props,
@@ -3607,6 +3732,8 @@ def build_parser(prog: str = "tintero.py doctor") -> argparse.ArgumentParser:
                     help="skip the prefix-reuse follow-up phase")
     ap.add_argument("--no-bench", action="store_true",
                     help="collect hardware, driver, PCIe, build, GGUF, and config info without running inference")
+    ap.add_argument("--memory-limits", action="store_true",
+                    help="include local Linux cgroup v2 RAM headroom with --no-bench (without --url)")
     ap.add_argument("--temperature", type=float, default=0.0,
                     help="sampling temperature for benchmark requests (default: 0 for deterministic greedy decode)")
     ap.add_argument("--reasoning-effort", default="server-default",
@@ -3681,6 +3808,7 @@ def main(argv: list[str] | None = None, *, prog: str = "tintero.py doctor") -> i
             warmup_runs=args.warmup,
             run_prefix_reuse=not args.no_prefix_reuse,
             no_bench=args.no_bench,
+            memory_limits=args.memory_limits,
             temperature=args.temperature,
             reasoning_effort=args.reasoning_effort,
             gpu_index=args.gpu,
