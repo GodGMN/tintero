@@ -29,7 +29,9 @@ static void pack_quartets(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, si
         const unsigned block = item.get_local_id(0) / 32, lane = item.get_local_id(0) % 32;
         auto* rows = data + item.get_group(0) * (4 * bytes * blocks);
         uint64_t codes = 0, scales = 0;
-        uint32_t signs = 0, high = 0, factors = 0;
+        uint32_t signs = 0;
+        uint16_t factors = 0;
+        uint8_t high = 0;
 #pragma unroll
         for (unsigned r = 0; r < 4; ++r) {
             const auto* p = rows + (r * blocks + block) * bytes;
@@ -38,24 +40,26 @@ static void pack_quartets(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, si
             if constexpr (three) {
                 std::memcpy(&code, p + 2 + 2 * lane, 2);
                 signs |= uint32_t(p[74 + lane]) << (8 * r);
-                factors |= uint32_t(p[106 + lane / 8]) << (8 * r);
+                factors |= ((p[106 + lane / 8] >> (4 * (lane / 4 % 2))) & 15) << (4 * r);
             } else {
                 code = p[2 + lane] | (uint16_t(p[34 + lane]) << 8);
-                factors |= uint32_t(p[74 + lane / 4]) << (8 * r);
+                factors |= ((p[74 + lane / 4] >> (4 * (lane / 2 % 2))) & 15) << (4 * r);
             }
             std::memcpy(&d, p, 2);
             codes |= uint64_t(code) << (16 * r);
             scales |= uint64_t(d) << (16 * r);
-            high |= uint32_t(p[66 + lane / 4]) << (8 * r);
+            high |= ((p[66 + lane / 4] >> (2 * (lane % 4))) & 3) << (2 * r);
         }
         sycl::group_barrier(item.get_group());
         auto* dst = rows + block * (4 * bytes);
         std::memcpy(dst + 8 * lane, &codes, 8);
         constexpr unsigned aux = three ? 384 : 256;
         if constexpr (three) std::memcpy(dst + 256 + 4 * lane, &signs, 4);
-        if (lane % 4 == 0) std::memcpy(dst + aux + lane, &high, 4);
-        if (lane % (three ? 8 : 4) == 0)
-            std::memcpy(dst + aux + 32 + (three ? lane / 2 : lane), &factors, 4);
+        // Combine the high bits for four rows in one byte per lane and
+        // their four scale nibbles in one short per 32 or 16 channels.
+        dst[aux + lane] = high;
+        if (lane % (three ? 4 : 2) == 0)
+            std::memcpy(dst + aux + 32 + (three ? lane / 2 : lane), &factors, 2);
         if (!lane) std::memcpy(dst + (bytes - 2) * 4, &scales, 8);
     }).wait_and_throw();
 }
@@ -284,20 +288,20 @@ std::array<std::array<float, 8>, 4> iq_s_quartet(const uint8_t* p, unsigned lane
     using namespace qwen4::iq_lowbit;
     constexpr bool three = quant == qwen4::QUANT_IQ3_S;
     constexpr unsigned aux = three ? 384 : 256;
-    const unsigned group = lane / 4, sub = lane % 4;
     uint64_t codes, scales;
-    uint32_t signs = 0, high, factors;
+    uint32_t signs = 0;
+    uint16_t factors;
+    const unsigned high = p[aux + lane];
     std::memcpy(&codes, p + 8 * lane, 8);
     if constexpr (three) std::memcpy(&signs, p + 256 + 4 * lane, 4);
-    std::memcpy(&high, p + aux + 4 * group, 4);
-    std::memcpy(&factors, p + aux + 32 + 4 * (three ? group / 2 : group), 4);
+    std::memcpy(&factors, p + aux + 32 + 2 * (three ? lane / 4 : lane / 2), 2);
     std::memcpy(&scales, p + (block_bytes(quant) - 2) * 4, 8);
     std::array<std::array<float, 8>, 4> values;
 #pragma unroll
     for (unsigned r = 0; r < 4; ++r) {
-        const unsigned h = high >> (8 * r + 2 * sub);
+        const unsigned h = high >> (2 * r);
         const uint16_t code = codes >> (16 * r);
-        const unsigned sc = (factors >> (8 * r + 4 * (three ? group % 2 : sub / 2))) & 15;
+        const unsigned sc = (factors >> (4 * r)) & 15;
         const float scale = half_bits_to_float(uint16_t(scales >> (16 * r)));
         uint32_t lo, hi;
         float d;
@@ -315,8 +319,9 @@ std::array<std::array<float, 8>, 4> iq_s_quartet(const uint8_t* p, unsigned lane
 #pragma unroll
         for (unsigned k = 0; k < 2; ++k) {
             const auto word = signed_grid(k ? hi : lo, mask >> (4 * k));
+            const auto v = sycl::bit_cast<sycl::vec<int8_t, 4>>(word).template convert<float>();
 #pragma unroll
-            for (unsigned j = 0; j < 4; ++j) values[r][4 * k + j] = d * float(int8_t(word >> (8 * j)));
+            for (unsigned j = 0; j < 4; ++j) values[r][4 * k + j] = d * v[j];
         }
     }
     return values;
@@ -388,6 +393,7 @@ std::array<Dots<N>, Rows> iq_dot(const uint8_t* p, size_t stride,
     constexpr int bytes = quant == qwen4::QUANT_IQ3_XXS ? 98 : qwen4::iq_lowbit::block_bytes(quant);
     std::array<Dots<N>, Rows> sums;
     static_assert(!interleaved || Rows == iq_tile_rows(quant));
+#pragma unroll 1
     for (unsigned base = 0; base < width; base += 256, p += interleaved ? Rows * bytes : bytes) {
         std::array<std::array<float, 8>, Rows> weights;
         if constexpr (interleaved) weights = iq_tile<quant>(p, lane);
@@ -401,9 +407,11 @@ std::array<Dots<N>, Rows> iq_dot(const uint8_t* p, size_t stride,
             // by every row. Individual routes can have unaligned inputs.
             const float* src = inputs[t] + base + lane * 8;
             sycl::float8 xs;
-            if constexpr (Rows == 1 || interleaved) {
+            if constexpr (Rows == 1 || (interleaved && Rows == 2)) {
 #pragma unroll
                 for (size_t j = 0; j < 8; ++j) xs[j] = src[j];
+            } else if constexpr (interleaved) {
+                std::memcpy(&xs, src, sizeof(xs));
             } else {
                 // Tiled IQ inputs start on a float8 boundary. Blocks
                 // contain 256 channels and each lane advances by eight.
