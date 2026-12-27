@@ -364,6 +364,13 @@ at the saved length. It requires a single GPU, `IK2_BATCH=1`, contiguous or VMM-
 (select `IK2_KV_SLABS=0` for the contiguous layout on HIP if needed). Allow RAM for one additional packed
 snapshot and disk bandwidth for each new prompt.
 
+For Inkling-2-Mini through the HTTP server, set `IK2_ABLATE_MODE=off` in the engine environment
+before startup. The default `auto` can load a direction even when a request sets `ablate: false`.
+A loaded direction, startup `--lora` or live LoRA (`lora_directory`) disables persistence.
+If the startup log says `persistent prefix disabled`, check the reason it gives. To verify a disk hit,
+wait for `persistent prefix: saved_tokens`, restart with the same files, settings and cache directory,
+then repeat the prompt and check for `persistent prefix: loaded_tokens`.
+
 **NemoChonk** (Linux and Windows) uses the same files and checkpoint interval as Qwen4: rows and recurrent
 state at the last complete chunk before the prompt ends. It needs no other setting. See its
 [prompt cache](nemochonk/README.md#prompt-cache).
