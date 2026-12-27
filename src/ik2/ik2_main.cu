@@ -5406,6 +5406,10 @@ int main(int argc, char** argv) {
                     if (L == ids.size() && !checkpoint.logits.empty()) empty->last = checkpoint.logits;
                     else empty->last.clear();
                     for (auto& sn : empty->snaps) { sn.pos = -1; sn.logits.clear(); sn.draft_rnn.clear(); }
+                    // An older exact endpoint can fork without running prefill. Keep it
+                    // selectable here so a repeat won't rewind the longer source.
+                    if (point_step && L == ids.size() && !empty->last.empty())
+                        save_snapshot(*empty, (int) L, &empty->last);
                     if (!slot_storage.kept(selected)) clear_meta(source);
                     active_slot = target;
                 }

@@ -172,6 +172,16 @@ def check_cancelled_prefill(engine, ids, chunk, *, points=False):
                 request([b, marker], 1)
             if check(prompt, 0) != expected:
                 raise RuntimeError("checkpoint output differs from cold replay")
+        # Both slots are full. Extend the last cold prompt in place, then
+        # free its sibling so replaying the old endpoint forks into it.
+        if check(original, len(shorter)) != first:
+            raise RuntimeError("extension differs from cold replay")
+        request([b] + base, 8, interrupt=True)
+        for _ in range(2):
+            if check(shorter, len(shorter)) != truncated:
+                raise RuntimeError("old endpoint differs from cold replay")
+        if check(original, len(original)) != first:
+            raise RuntimeError("return to the longer prompt changed its answer")
         print("Interior checkpoints, repeat, fork, cancellation and cold replay passed", flush=True)
         return
     reply, _ = request(base, 4)
