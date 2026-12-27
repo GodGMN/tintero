@@ -14,14 +14,39 @@ struct SyclDeltaState {
     Buffer memory;
     std::optional<Buffer> history, parameters;
     size_t channels = 0, slot = 0;
-    // For four-token verification the final matrix stays in memory. Keep
-    // the other three prefixes on the device so rejection is a pointer change.
+    // A verified row update is state = state * decay + delta * key.
+    // Keep these FP32 operands until we know the accepted prefix. Replay
+    // them on the next read, preserving both operations in their original
+    // order. This avoids copying an entire matrix for every proposal.
     std::optional<Buffer> prefixes;
-    float* matrix;
     float* taps = nullptr;
     float* window = nullptr;
+    static constexpr size_t capacity = Weights::verification_limit;
 
-    SyclDeltaState(sycl::queue& q, size_t cells) : memory(q, cells), matrix(memory.data()) {
+    struct Updates {
+        float* keys = nullptr;
+        float* decay = nullptr;
+        float* delta = nullptr;
+        size_t length = 0;
+
+        template<size_t N>
+        void replay(float (&values)[N], size_t row, size_t lane, size_t heads, size_t key_heads) const {
+            static_assert(N * 32 == dim);
+            const size_t h = row / dim;
+#pragma unroll 1
+            for (unsigned t = 0; t < length; ++t) {
+                const auto* key = keys + (t * key_heads + h % key_heads) * dim;
+                const float a = decay[t * heads + h], d = delta[t * heads * dim + row];
+#pragma unroll
+                for (unsigned j = 0; j < N; ++j) {
+                    values[j] *= a;
+                    values[j] += d * key[lane + j * 32];
+                }
+            }
+        }
+    } pending;
+
+    SyclDeltaState(sycl::queue& q, size_t cells) : memory(q, cells) {
         q.fill(memory.data(), 0.0f, cells).wait_and_throw();
     }
 
@@ -78,12 +103,12 @@ struct SyclDeltaState {
         });
     }
 
-    // A window holds the previous three raw projections and four new
-    // ones. Any accepted prefix ends in a complete four-tap ring.
+    // Keep the preceding three raw projections and all new projections.
+    // Each accepted prefix ends in a complete four-tap ring.
     void select_prefix(size_t keep) {
-        if (!window || !keep || keep > 4)
+        if (!window || !keep || keep > pending.length)
             throw std::logic_error("Invalid SYCL recurrent prefix");
-        matrix = keep == 4 ? memory.data() : prefixes->data() + (keep - 1) * memory.size();
+        pending.length = keep;
         taps = window + (keep - 1) * channels;
         slot = 0;
     }
@@ -97,20 +122,25 @@ struct SyclDeltaState {
         const size_t n = channels, width = heads * dim, stride = n + width;
         const size_t current = slot;
         auto* past = taps;
-        auto* initial = matrix;
-        auto* final = memory.data();
-        float* saved = nullptr;
+        auto* state_data = memory.data();
+        const auto previous = pending;
+        pending.length = 0;
         if constexpr (verify) {
-            if (batch != 4) throw std::logic_error("Expected four SYCL verification inputs");
-            if (!prefixes) prefixes.emplace(q, 3 * memory.size() + 14 * n);
-            saved = prefixes->data();
-            // Ping-pong windows so reading an earlier prefix never races its replacement.
-            auto* first = saved + 3 * memory.size();
-            window = window == first ? first + 7 * n : first;
-            select_prefix(4);
-        } else {
-            matrix = final;
+            if (batch > capacity || !Weights::is_prompt_batch(batch))
+                throw std::logic_error("Invalid SYCL verification length");
+            // Alternate buffers. The convolution can write the new keys
+            // while the preceding set of updates is still awaiting replay.
+            const size_t size = (capacity + 3) * n + capacity * (key_heads * dim + width + heads);
+            if (!prefixes) prefixes.emplace(q, 2 * size);
+            auto* first = prefixes->data();
+            window = window == first ? first + size : first;
+            pending.keys = window + (capacity + 3) * n;
+            pending.decay = pending.keys + capacity * key_heads * dim;
+            pending.delta = pending.decay + capacity * heads;
+            pending.length = batch;
+            select_prefix(batch);
         }
+        const auto current_updates = pending;
         auto* next = window;
         const auto* kernel = parameters->data();
         const auto* dt = kernel + 4 * n;
@@ -137,14 +167,19 @@ struct SyclDeltaState {
                 v *= 1.0f / sycl::sqrt(energy + eps);
             }
             filtered[index] = v;
+            if constexpr (verify) {
+                if (i >= key_heads * dim && i < 2 * key_heads * dim)
+                    current_updates.keys[pos * key_heads * dim + (i - key_heads * dim)] = v;
+            }
             if (i < heads) {
                 const size_t j = pos * 2 * heads + i;
                 const float u = alpha[j] + dt[i];
                 alpha[j] = sycl::exp(a[i] * (sycl::fmax(u, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(u)))));
+                if constexpr (verify) current_updates.decay[pos * heads + i] = alpha[j];
                 beta[j] = 1.0f / (1.0f + sycl::exp(-beta[j]));
             }
         });
-        q.parallel_for(sycl::range<1>(4 * n), [=](sycl::id<1> id) {
+        q.parallel_for(sycl::range<1>((verify ? batch : 4) * n), [=](sycl::id<1> id) {
             const size_t pos = id[0] / n, i = id[0] % n;
             if constexpr (verify) {
                 if (pos < 3) next[pos * n + i] = past[((current + pos + 1) % 4) * n + i];
@@ -160,9 +195,16 @@ struct SyclDeltaState {
         q.parallel_for(sycl::nd_range<1>(width * lanes, lanes),
                        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
             const size_t row = item.get_group(0), lane = item.get_local_id(0), h = row / dim;
-            const auto* values = initial + row * dim;
+            auto* values = state_data + row * dim;
             float state[dim / lanes];
             for (size_t j = 0; j < dim / lanes; ++j) state[j] = values[lane + j * lanes];
+            if (previous.length) {
+                previous.replay(state, row, lane, heads, key_heads);
+                // The next speculative pass starts here. Normal prompt
+                // chunks and scalar steps commit their own final state.
+                if constexpr (verify)
+                    for (size_t j = 0; j < dim / lanes; ++j) values[lane + j * lanes] = state[j];
+            }
 #pragma unroll 1
             for (size_t pos = 0; pos < batch; ++pos) {
                 const auto* input = filtered + pos * n;
@@ -185,13 +227,11 @@ struct SyclDeltaState {
                 sum = sycl::reduce_over_group(item.get_sub_group(), sum, sycl::plus<float>());
                 if (!lane) output[pos * width + row] = sum;
                 if constexpr (verify) {
-                    if (pos < 3) {
-                        auto* prefix = saved + (pos * width + row) * dim;
-                        for (size_t j = 0; j < dim / lanes; ++j) prefix[lane + j * lanes] = state[j];
-                    }
+                    if (!lane) current_updates.delta[pos * width + row] = delta;
                 }
             }
-            for (size_t j = 0; j < dim / lanes; ++j) final[row * dim + lane + j * lanes] = state[j];
+            if constexpr (!verify)
+                for (size_t j = 0; j < dim / lanes; ++j) values[lane + j * lanes] = state[j];
         });
 
         q.parallel_for(sycl::nd_range<1>(batch * width, dim), [=](sycl::nd_item<1> item) {
@@ -207,7 +247,9 @@ struct SyclDeltaState {
     void update(sycl::queue& q, size_t key_heads, size_t width, const float* x,
                 const float* d, const float* u, float* y) {
         constexpr size_t lanes = 32;
-        auto* active = matrix;
+        const auto previous = pending;
+        pending.length = 0;
+        auto* active = memory.data();
         // A group owns a full state row and retains the decayed values across
         // both reductions. Each lane loads four entries and writes them once.
         q.parallel_for(sycl::nd_range<1>(width * lanes, lanes), [=](sycl::nd_item<1> item) {
@@ -218,10 +260,12 @@ struct SyclDeltaState {
             const auto* key = query + key_heads * dim;
             auto* values = active + row * dim;
             float local[dim / lanes];
+            for (size_t j = 0; j < dim / lanes; ++j) local[j] = values[lane + j * lanes];
+            if (previous.length) previous.replay(local, row, lane, width / dim, key_heads);
             float prediction = 0;
             for (size_t j = 0; j < dim / lanes; ++j) {
                 const size_t i = lane + j * lanes;
-                local[j] = values[i] * d[h];
+                local[j] *= d[h];
                 prediction += local[j] * key[i];
             }
             prediction = sycl::reduce_over_group(item.get_group(), prediction, sycl::plus<float>());

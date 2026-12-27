@@ -81,25 +81,26 @@ void check_recurrence(sycl::queue& queue) {
         queue.copy(controls.data(), b.data(), controls.size());
         size_t pos = 0;
         if (verify) {
-            // Start at a nonzero ring position, reject every suffix length,
-            // then resume normal prompt and decode kernels. Rejected controls
-            // are overwritten by the kernel, so reload them before reuse.
+            // Start at a nonzero ring position. Alternate short and long
+            // verifications, then resume normal decode and prompt kernels.
             state.step(queue, keys, heads, 1e-6f, x.data(), b.data(), y.data());
             pos = 1;
-            for (size_t keep : {1, 3, 2, 4, 2, 2, 1}) {
-                queue.copy(controls.data() + pos * 2 * heads, b.data() + pos * 2 * heads, 8 * heads);
-                state.prefill<true>(queue, keys, heads, 1e-6f, 4, x.data() + pos * stride,
+            constexpr size_t cases[][2] = {{4, 1}, {4, 3}, {4, 2}, {4, 4}, {8, 1}, {8, 8},
+                                           {16, 2}, {16, 7}, {16, 16}, {32, 2}, {32, 17}, {32, 32}};
+            for (auto [batch, keep] : cases) {
+                // Restore controls overwritten by rejected proposals.
+                queue.copy(controls.data() + pos * 2 * heads, b.data() + pos * 2 * heads, batch * 2 * heads);
+                state.prefill<true>(queue, keys, heads, 1e-6f, batch, x.data() + pos * stride,
                                     b.data() + pos * 2 * heads, scratch.data(), y.data() + pos * width);
                 state.select_prefix(keep);
                 pos += keep;
             }
-            queue.copy(controls.data() + pos * 2 * heads, b.data() + pos * 2 * heads, 8 * heads);
             state.step(queue, keys, heads, 1e-6f, x.data() + pos * stride,
                        b.data() + pos * 2 * heads, y.data() + pos * width);
             ++pos;
         }
-        // Verification above covers the first token and 16 following tokens.
-        const auto chunks = verify ? std::array{0, 64, 32, 0, 8, 4, 1} : std::array{1, 64, 32, 16, 8, 4, 1};
+        // Verification consumes the first 97 inputs, including two scalar steps.
+        const auto chunks = verify ? std::array{0, 0, 0, 16, 8, 4, 1} : std::array{1, 64, 32, 16, 8, 4, 1};
         for (size_t chunk : chunks) {
             if (batched && chunk > 1) {
                 state.prefill(queue, keys, heads, 1e-6f, chunk, x.data() + pos * stride,
@@ -114,7 +115,7 @@ void check_recurrence(sycl::queue& queue) {
         if (pos != tokens) throw std::logic_error("Invalid recurrence test length");
         std::vector<float> result(y.size() + cells + 4 * channels);
         queue.copy(y.data(), result.data(), y.size());
-        queue.copy(state.matrix, result.data() + y.size(), cells);
+        queue.copy(state.memory.data(), result.data() + y.size(), cells);
         for (size_t i = 0; i < 4; ++i)
             queue.copy(state.taps + (state.slot + i) % 4 * channels,
                        result.data() + y.size() + cells + i * channels, channels);
