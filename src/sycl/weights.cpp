@@ -48,7 +48,12 @@ struct Weights::Impl {
     struct Candidate { float score; int id; };
     std::optional<DeviceBuffer<Candidate>> maxima;
     std::optional<DeviceBuffer<uint8_t>> transient;
-    std::unordered_map<const uint8_t*, DeviceBuffer<uint8_t>> resident;
+    struct Resident {
+        DeviceBuffer<uint8_t> buffer;
+        bool interleaved_iq3_s = false;
+        Resident(sycl::queue& queue, size_t bytes) : buffer(queue, bytes) {}
+    };
+    std::unordered_map<const uint8_t*, Resident> resident;
     std::list<Entry> cache;
     std::unordered_map<const uint8_t*, std::list<Entry>::iterator> index;
     size_t budget = 0, cached = 0, chunk = 0;
@@ -164,13 +169,22 @@ struct Weights::Impl {
             });
         }
         if (selected.empty()) throw std::runtime_error("No routed expert tensors found");
+        const auto max_group = queue->get_device().get_info<sycl::info::device::max_work_group_size>();
         for (const auto* t : selected) {
-            auto& dst = resident.try_emplace(t->data, *queue, t->total_bytes).first->second;
+            auto& entry = resident.try_emplace(t->data, *queue, t->total_bytes).first->second;
+            auto& dst = entry.buffer;
             if (dst.size() != t->total_bytes) throw std::runtime_error("Conflicting expert lengths");
             for (size_t offset = 0; offset < t->total_bytes; offset += chunk) {
                 queue->memcpy(dst.data() + offset, t->data + offset,
                               std::min(chunk, t->total_bytes - offset)).wait_and_throw();
             }
+            // Keep each expert intact even when mul() selects just one of
+            // them. Other shapes retain their original GGUF layout.
+            const auto rows = t->info->shape[1];
+            entry.interleaved_iq3_s = subgroup32 && max_group >= 256 && t->info->type == QUANT_IQ3_S &&
+                (t->width == 512 || t->width == 2048) && rows % 4 == 0 &&
+                rows * t->row_bytes <= chunk && t->total_bytes <= UINT32_MAX;
+            if (entry.interleaved_iq3_s) tintero::intel::interleave_iq3_s(*queue, dst, t->width);
         }
         budget -= required;
         std::cerr << "SYCL resident_expert_bytes=" << required << " remaining_cache_bytes=" << budget << '\n';
@@ -802,7 +816,9 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
         impl_->reserve(impl_->activated, batch * shared_width);
     }
     auto project = [&](const Tensor& t, const auto& input, auto& output) {
-        const auto& w = impl_->resident.at(t.data);
+        const auto& entry = impl_->resident.at(t.data);
+        routes.interleaved_iq3_s = entry.interleaved_iq3_s;
+        const auto& w = entry.buffer;
         tintero::intel::project(q, t.info->type, t.width, {w.data(), w.size()},
                                 *input, *output, t.info->shape[1], routes);
     };
@@ -1000,10 +1016,11 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
             const auto* src = data + start * t.row_bytes;
             const auto* device = fixed == impl_->resident.end()
                 ? impl_->matrix(src, bytes).data()
-                : fixed->second.data() + (src - t.data);
+                : fixed->second.buffer.data() + (src - t.data);
+            const bool interleaved = fixed != impl_->resident.end() && fixed->second.interleaved_iq3_s;
             tintero::intel::project(queue, t.info->type, x.size(), {device, bytes}, *input,
                                      {host ? host : output->data(), n}, n,
-                                     {.subgroup32 = impl_->subgroup32});
+                                     {.subgroup32 = impl_->subgroup32, .interleaved_iq3_s = interleaved});
             if (host) impl_->read_result(result, host, true);
             else queue.memcpy(result.data() + start, output->data(), n * sizeof(float)).wait_and_throw();
         }

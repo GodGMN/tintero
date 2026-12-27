@@ -37,6 +37,10 @@ struct ExpertGroup {
     uint32_t id;
 };
 
+// Each quartet still occupies exactly four GGUF rows. The permutation
+// applies only to resident expert matrices, never to the mapped file.
+void interleave_iq3_s(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, size_t width);
+
 struct Routes {
     static constexpr size_t max_active = 8;
     static constexpr size_t capacity = max_active * qwen4::Weights::prompt_batch;
@@ -46,6 +50,7 @@ struct Routes {
     bool subgroup32 = false;
     size_t tokens = 1;    // Contiguous groups of routes, one per input token.
     bool prompt = false;  // Dense projection shared across a full input batch.
+    bool interleaved_iq3_s = false;
     std::span<const ExpertGroup> grouped{};
 };
 

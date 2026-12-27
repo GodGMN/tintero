@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <random>
 #include <string_view>
 
@@ -212,6 +213,25 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
             constexpr size_t count = 44;
             const size_t height = rows / 8;
             const std::span<const uint8_t> matrices(weights.data(), height * 8 * stride);
+            const bool interleave = type == qwen4::QUANT_IQ3_S && height % 4 == 0 &&
+                                    (width == 512 || width == 2048);
+            std::optional<DeviceBuffer<uint8_t>> packed;
+            if (interleave) {
+                packed.emplace(queue, matrices.size());
+                queue.copy(matrices.data(), packed->data(), matrices.size()).wait_and_throw();
+                interleave_iq3_s(queue, *packed, width);
+            }
+            auto check_packed = [&](Routes current, const auto& input, auto& result, const auto& reference) {
+                if (!packed) return;
+                current.interleaved_iq3_s = true;
+                std::vector<float> actual(current.count * height);
+                queue.fill(result.data(), 0.0f, result.size()).wait_and_throw();
+                project(queue, type, width, {packed->data(), packed->size()}, input, result, height, current)
+                    .wait_and_throw();
+                queue.copy(result.data(), actual.data(), actual.size()).wait_and_throw();
+                if (std::memcmp(reference.data(), actual.data(), actual.size() * sizeof(float)))
+                    throw std::runtime_error("Interleaved IQ3_S result differs from GGUF projection");
+            };
             DeviceBuffer<float> xs(queue, count * width), ys(queue, count * height);
             inputs.resize(count * width);
             for (size_t i = 0; i < inputs.size(); ++i) inputs[i] = std::sin(float(i + 1) * 0.37f);
@@ -232,6 +252,7 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
                     current.separate_inputs = separate;
                     project(queue, type, width, matrices, xs, ys, height, current).wait_and_throw();
                     queue.copy(ys.data(), outputs.data(), ys.size()).wait_and_throw();
+                    check_packed(current, xs, ys, outputs);
                     for (size_t slot = 0; slot < current.count; ++slot) {
                         const size_t index = separate ? slot : slot / (current.count / current.tokens);
                         queue.copy(inputs.data() + index * width, input.data(), width).wait_and_throw();
@@ -247,6 +268,10 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
                 // One token, all eight routes, with a different expert order.
                 Routes decode{.ids = {7, 0, 3, 5, 1, 6, 2, 4}, .count = 8, .subgroup32 = true};
                 compare(decode);
+                if (packed) {
+                    Routes one{.ids = {5}, .subgroup32 = true};
+                    compare(one);
+                }
             }
             // Compare all 2,048 route slots, including indices above 255, to
             // the generic projection split across several submissions.
@@ -257,10 +282,12 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
                 DeviceBuffer<float> all(queue, generic.size());
                 project(queue, type, width, matrices, batch_input, all, height, full).wait_and_throw();
                 queue.copy(all.data(), generic.data(), generic.size()).wait_and_throw();
+                check_packed(full, batch_input, all, generic);
                 queue.fill(all.data(), 0.0f, all.size()).wait_and_throw();
                 groups.upload(queue, full, table);
                 project(queue, type, width, matrices, batch_input, all, height, full).wait_and_throw();
                 queue.copy(all.data(), grouped.data(), grouped.size()).wait_and_throw();
+                check_packed(full, batch_input, all, grouped);
                 if (generic != grouped) throw std::runtime_error("Mismatched full IQ routing table");
             }
         }
