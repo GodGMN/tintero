@@ -2,6 +2,8 @@
 #include "ik2/ik2_metal_dispatch.h"
 #include "ik2/ik2_sampler.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <fstream>
@@ -35,6 +37,35 @@ struct Request {
     std::vector<int> prompt, stops;
     ik2::engine::SampleCfg sampling;
     std::mt19937_64 rng{std::random_device{}()};
+};
+
+// A span from this request's prompt can replace the auxiliary proposals.
+// Only the target model can accept those tokens, including after a long run.
+struct PromptLookup {
+    size_t next = 0, matched = 0;
+
+    std::span<const int> propose(std::span<const int> prompt, std::span<const int> out, size_t remaining) {
+        constexpr size_t order = 8;
+        if (out.size() < order || prompt.size() < order + 3 || remaining < 4) return {};
+        const auto key = out.last(order);
+        // Continue a verified run only when its bonus token also matched.
+        if (!matched || next + 3 > prompt.size() || prompt[next - 1] != out.back()) {
+            matched = 0;
+            const auto end = prompt.end() - 3;
+            const auto it = std::search(prompt.begin(), end, key.begin(), key.end());
+            if (it == end) return {};
+            next = size_t(it - prompt.begin()) + order;
+        }
+        const size_t limit = matched >= 40 ? qwen4::Weights::verification_limit : matched >= 8 ? 16 : 8;
+        const size_t n = std::bit_floor(std::min({limit, remaining, prompt.size() - next + 1}));
+        const auto suffix = prompt.subspan(next, n - 1);
+        next += n;
+        return suffix;
+    }
+
+    void commit(const qwen4::Model::Block& block) {
+        matched = block.count == block.offered + 1 ? matched + block.count : 0;
+    }
 };
 
 struct Session {
@@ -90,15 +121,24 @@ struct Session {
         const char* reason = "length";
         qwen4::Model::Block block;
         size_t next = 0, accepted = 0, offered = 0;
+        PromptLookup lookup;
+        size_t draft_hits = 0, draft_checks = 0;
         for (int i = 0; i < req.limit && !stop; ++i) {
             if (i && drafting && next == block.count) {
                 // A verification costs about two direct steps on the B50.
                 // Leave low-acceptance requests on the direct path after warm-up.
-                if (req.limit - i < 4 || (offered >= 24 && accepted * 3 < offered)) {
+                if (req.limit - i < 4 || (draft_checks >= 24 && draft_hits * 3 < draft_checks)) {
                     model.stop_draft();
                     drafting = false;
                 } else {
-                    block = model.verified_step(out.back(), draft_vocab);
+                    const auto suffix = lookup.propose(req.prompt, out, req.limit - i);
+                    block = model.verified_step(out.back(), draft_vocab, suffix);
+                    if (suffix.empty()) {
+                        draft_checks += block.offered;
+                        draft_hits += block.count - 1;
+                    } else {
+                        lookup.commit(block);
+                    }
                     offered += block.offered;
                     next = 0;
                 }

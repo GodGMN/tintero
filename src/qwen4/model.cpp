@@ -231,7 +231,7 @@ struct Draft {
     std::string projection;
     AttentionState kv;
     Vec previous;
-    std::vector<std::array<Vec, 3>> target_pools;
+    std::vector<std::array<Vec, Weights::verification_limit - 1>> target_pools;
     bool active = false;
 
     Draft(Weights& w, int index, const Mixer& target, const std::string& p)
@@ -595,7 +595,7 @@ size_t Model::advance_batch(std::span<const int> tokens, std::vector<Vec>* verif
         apply(layer.attention_mixer, layer.is_recurrent, [&](Weights::PromptInput x) {
             if (layer.is_recurrent)
                 return recurrent_batch(m.weights, i, x, layer.recurrence, n, verified != nullptr);
-            const auto pools = verified ? std::span<Vec>(m.draft->target_pools[i]) : std::span<Vec>();
+            const auto pools = verified ? std::span<Vec>(m.draft->target_pools[i]).first(n - 1) : std::span<Vec>();
             return attention_batch(m.weights, i, x.host, m.position, layer.kv, n, pools);
         }, [&](const Vec& x, size_t t) {
             if (verified) throw std::runtime_error("SYCL MTP requires device attention and recurrence");
@@ -635,31 +635,42 @@ void Model::stop_draft() {
     }
 }
 
-Model::Block Model::verified_step(int token, size_t draft_vocab) {
+Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const int> continuation) {
     auto& m = *impl_;
+    const size_t n = continuation.empty() ? 4 : continuation.size() + 1;
     if (!m.draft || !m.draft->active || m.draft->kv.positions != m.position ||
-        !m.position || m.context_length - m.position < 4)
+        !m.position || n > Weights::verification_limit || !Weights::is_prompt_batch(n) ||
+        m.context_length - m.position < int(n))
         throw std::logic_error("Invalid SYCL MTP position");
     auto& d = *m.draft;
     auto& w = m.weights;
-    std::array<int, 4> inputs{token};
-    Vec y, z;
-    auto propose = [&](size_t i, const Vec& hidden, Vec& residual, float* gap = nullptr) {
-        if (m.ple_state) prefetch_ple(w, *m.ple_state, inputs[i], std::span(inputs).first(i));
-        inputs[i + 1] = d.advance(w, inputs[i], hidden, residual, m.output, draft_vocab, gap);
+    std::array<int, Weights::verification_limit> storage{token};
+    auto inputs = std::span(storage).first(n);
+    auto prefetch = [&](size_t i) {
+        if (m.ple_state) prefetch_ple(w, *m.ple_state, inputs[i], inputs.first(i));
     };
-    float gap;
-    propose(0, d.previous, y, &gap);
-    // At low confidence the remaining proposals and four target rows
-    // often cost more than a single step. The draft already consumed the seed.
-    if (gap < 4.0f) return {{w.greedy(m.output, m.advance(token, true, true))}, 1, 0};
-    // Only the seed is guaranteed to have the correct preceding residual.
-    Vec pool = d.kv.pool_sum;
-    propose(1, y, z);
-    propose(2, z, y);
-    d.kv.positions = m.position + 1;
-    d.kv.pool_sum.swap(pool);
-    if (m.ple_state) prefetch_ple(w, *m.ple_state, inputs[3], std::span(inputs).first(3));
+    Vec y;
+    if (continuation.empty()) {
+        auto propose = [&](size_t i, const Vec& hidden, Vec& residual, float* gap = nullptr) {
+            prefetch(i);
+            inputs[i + 1] = d.advance(w, inputs[i], hidden, residual, m.output, draft_vocab, gap);
+        };
+        float gap;
+        propose(0, d.previous, y, &gap);
+        // The draft already consumed the seed. At low confidence only
+        // run that seed through the target.
+        if (gap < 4.0f) return {{w.greedy(m.output, m.advance(token, true, true))}, 1, 0};
+        // Only the seed has the correct preceding residual.
+        Vec pool = d.kv.pool_sum, z;
+        propose(1, y, z);
+        propose(2, z, y);
+        d.kv.positions = m.position + 1;
+        d.kv.pool_sum.swap(pool);
+        prefetch(3);
+    } else {
+        std::copy(continuation.begin(), continuation.end(), inputs.begin() + 1);
+        for (size_t i = 0; i < n; ++i) prefetch(i);
+    }
 
     std::vector<Vec> residuals;
     advance_batch(inputs, &residuals);
@@ -670,7 +681,7 @@ Model::Block Model::verified_step(int token, size_t draft_vocab) {
         folded.insert(folded.end(), hidden.begin(), hidden.end());
     }
     Block result;
-    w.greedy_batch(m.output, folded, result.ids);
+    w.greedy_batch(m.output, folded, std::span(result.ids).first(inputs.size()));
     size_t keep = 1;
     while (keep < inputs.size() && result.ids[keep - 1] == inputs[keep]) ++keep;
     const auto rejected = inputs.size() - keep;
@@ -685,8 +696,14 @@ Model::Block Model::verified_step(int token, size_t draft_vocab) {
         }
     }
     m.position -= int(rejected);
-    // Restore the auxiliary KV with true hidden states for accepted inputs.
-    for (size_t i = 1; i < keep; ++i) d.advance(w, inputs[i], residuals[i - 1], y);
+    // Prompt continuations bypassed the auxiliary model, including its
+    // seed. Restore only accepted entries, using the true target states.
+    if (!continuation.empty() && !rejected) {
+        d.prime(w, inputs, residuals);
+    } else {
+        for (size_t i = continuation.empty() ? 1 : 0; i < keep; ++i)
+            d.advance(w, inputs[i], i ? residuals[i - 1] : d.previous, y);
+    }
     d.previous = std::move(residuals[keep - 1]);
     result.count = keep;
     result.offered = inputs.size() - 1;

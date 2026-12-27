@@ -238,7 +238,8 @@ bool ple_batch(Weights& w, int layer, std::vector<Vec>& hidden, std::span<const 
 
 void commit_ple(PleState& s, size_t rejected) {
     // Both histories kept their old tails while the target checked the draft.
-    require(rejected <= 3 && s.previous_tokens.size() >= rejected && s.previous_conv.size() >= rejected &&
+    require(rejected < Weights::verification_limit && s.previous_tokens.size() >= rejected &&
+            s.previous_conv.size() >= rejected &&
             !s.multipliers.empty(), "invalid verification suffix");
     for (size_t i = 0; i < rejected; ++i) {
         s.previous_tokens.pop_front();

@@ -28,10 +28,10 @@ public:
     void start_draft();
     void stop_draft();
     struct Block {
-        std::array<int, 4> ids{};
+        std::array<int, Weights::verification_limit> ids{};
         size_t count = 0, offered = 0;
     };
-    Block verified_step(int token, size_t draft_vocab);
+    Block verified_step(int token, size_t draft_vocab, std::span<const int> continuation);
 #endif
     void reset();
 

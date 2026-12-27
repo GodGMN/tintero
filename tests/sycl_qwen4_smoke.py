@@ -218,6 +218,26 @@ def check_mtp(directory):
             print("MTP", "ties" if tied else "rejection", accepted, offered, flush=True)
         finally:
             engine.close()
+        if tied:
+            # The target always picks zero. Two ordinary blocks provide the
+            # first match, then verify 8, 16, 16 and 32 positions in sequence.
+            args[args.index("--max-context") + 1] = "192"
+            engine = StrataEngine(ENGINE, [*args, "--mtp"])
+            try:
+                for mismatch in (None, 56, 71, 86):
+                    source = [0] * 97
+                    if mismatch is not None:
+                        source[mismatch] = 23
+                    stream = engine.generate(source, 96, {"temperature": 0}, threading.Event())
+                    actual = [t for t in stream if t is not None]
+                    hits = engine.last["drafts_accepted"]
+                    checks = engine.last["drafts_offered"]
+                    if actual != [0] * 96 or (mismatch is None and (hits, checks) != (84, 84)):
+                        raise AssertionError(f"Incorrect prompt continuation {actual} {engine.last}")
+                    if mismatch is not None and not 0 < hits < checks:
+                        raise AssertionError(f"Expected a rejected prompt suffix at {mismatch} {engine.last}")
+            finally:
+                engine.close()
 
 
 def main():

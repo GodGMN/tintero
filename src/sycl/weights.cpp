@@ -1068,7 +1068,8 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
     if (tile_gap) *tile_gap = std::numeric_limits<float>::infinity();
     const auto& t = impl_->get(name);
     const size_t tokens = ids.size();
-    if ((tokens != 1 && tokens != 4) || t.info->shape.size() != 2 || !t.rows || t.rows > INT32_MAX ||
+    if ((tokens != 1 && (!is_prompt_batch(tokens) || tokens > verification_limit)) ||
+        t.info->shape.size() != 2 || !t.rows || t.rows > INT32_MAX ||
         x.size() != tokens * size_t(t.width))
         throw std::runtime_error("Invalid vocabulary projection: " + name);
     const size_t rows = draft_vocab ? std::min(t.rows, draft_vocab) : t.rows;
