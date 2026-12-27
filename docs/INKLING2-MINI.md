@@ -133,6 +133,21 @@ With one active request the engine decides every step whether to draft. A window
 
 The tensor core expert kernels are on by default; `IK2_EXPERT_MMA=0` in `env` switches back to the scalar ones, which give the same logits bit for bit as the older builds. Every setting is listed in [SETTINGS.md](SETTINGS.md).
 
+### HIP grouped attention and KV slabs
+
+The grouped kernel accepts caller-supplied K and V pointer tables for global
+FP8 and FP4 slabs. Each slot has a row of pointers. Append and attention select
+the same row, even when the input rows arrive out of slot order. The tables
+stay at fixed addresses during graph replay. Only read-only slabs can be
+aliased across slots. Callers must provide private storage for each write.
+
+The engine still allocates on-demand slabs only for one GPU, one slot and
+batch width one. It does not allocate shared tables for ordinary batched
+requests. To exercise the kernel contract on HIP, build `ik2_kernels_test`
+with tests enabled and run `ik2_kernels_test --batch-slabs`. The test compares
+a replayed graph with separate contiguous attention calls before and after
+replacing the table entries.
+
 ## Numbers
 
 One RTX 3090 (GPU 3 of 4, the others idle) at a 300 W power limit, driver 610.43, the `gpu-unlock` kernel module loaded, AMD EPYC 7642, Ubuntu 22.04. Unsloth `UD-Q4_K_XL`, FP8 KV, context 344,064, greedy. Each row is a cold start: the prompt is read from scratch, then the engine generates.
