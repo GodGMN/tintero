@@ -351,22 +351,24 @@ struct Weights::Impl {
             throw std::runtime_error("Invalid SYCL projection: " + t.info->name);
     }
 
+    sycl::event project_to(const Tensor& t, const DeviceBuffer<uint8_t>& w,
+                           const DeviceBuffer<float>& src, std::span<float> dst, size_t batch = 1) {
+        return tintero::intel::project(*queue, t.info->type, t.width, {w.data(), w.size()}, src, dst, t.rows,
+                                        {.count = batch, .separate_inputs = batch > 1,
+                                         .subgroup32 = subgroup32, .tokens = batch,
+                                         .prompt = batch > 1, .packed_iq4_xs = pack_iq4(t),
+                                         .packed_q8 = packed_mixer(t)});
+    }
+
     void project(const Tensor& t, const DeviceBuffer<uint8_t>& w,
                  const DeviceBuffer<float>& src, DeviceBuffer<float>& dst, size_t batch = 1) {
-        tintero::intel::project(*queue, t.info->type, t.width, {w.data(), w.size()},
-                                src, dst, t.rows, {.count = batch, .separate_inputs = batch > 1,
-                                                   .subgroup32 = subgroup32, .tokens = batch,
-                                                   .prompt = batch > 1, .packed_iq4_xs = pack_iq4(t),
-                                                   .packed_q8 = packed_mixer(t)});
+        project_to(t, w, src, {dst.data(), dst.size()}, batch);
     }
 
     void project_result(const Tensor& t, const DeviceBuffer<uint8_t>& w,
                         const DeviceBuffer<float>& src, Vec& result, size_t batch) {
         if (auto* host = decode_target(batch, result.size())) {
-            tintero::intel::project(*queue, t.info->type, t.width, {w.data(), w.size()},
-                                    src, {host, result.size()}, t.rows,
-                                    {.subgroup32 = subgroup32, .packed_iq4_xs = pack_iq4(t),
-                                     .packed_q8 = packed_mixer(t)});
+            project_to(t, w, src, {host, result.size()});
             read_result(result, host, true);
         } else {
             project(t, w, src, *output, batch);
@@ -520,9 +522,9 @@ void Weights::append_kv(const std::string& prefix, const Vec& x, AttentionState&
     }
 }
 
-bool Weights::attention_block(const std::string& prefix, const Vec& x,
-                              std::span<const std::vector<int>> selections, AttentionState& state, Vec& output,
-                              const std::function<void()>& prepare_selections) {
+bool Weights::attention_block(const std::string& prefix, PromptInput x,
+                              std::span<std::vector<int>> selections, AttentionState& state, Vec& output,
+                              std::span<Vec> partial_pools) {
     constexpr size_t dim = SyclAttentionState::dim;
     if (!impl_->half_attention || state.head_dim != dim) return false;
     const size_t batch = selections.size();
@@ -538,8 +540,44 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
     Impl::check_projection(value, x.size() / batch, kv_width);
     Impl::check_projection(out, width, x.size() / batch);
 
+    const size_t index_dim = state.index_k_norm.size();
+    const auto* ik = state.pool_size ? &impl_->get(prefix + "indexer.k_proj.weight") : nullptr;
+    const auto* iq = ik && (state.positions + int(batch)) / state.pool_size > state.top_pools
+        ? &impl_->get(prefix + "indexer.q_proj.weight") : nullptr;
+    if (ik) Impl::check_projection(*ik, x.size() / batch, index_dim);
+    if (iq) Impl::check_projection(*iq, x.size() / batch, index_dim * state.index_heads);
+    const size_t nkeys = ik ? index_dim * batch : 0;
+    const size_t nqueries = iq ? nkeys * state.index_heads : 0;
+    const size_t count = nkeys + nqueries;
+    // A cold chain must fit before borrowing any cached buffers. Smaller
+    // caches retain the two independent indexer projections.
+    const bool paired = ik && (iq ? impl_->fits({ik, iq, &query, &key, &value, &out})
+                                  : impl_->fits({ik, &query, &key, &value, &out}));
+    if (x.resident && ((!paired && ik && batch == 1) || !impl_->input ||
+                        impl_->input->size() < std::max(x.size(), width * batch))) return false;
+    Vec index, single_keys, single_queries;
+    float* host = nullptr;
+    if (paired) {
+        if (batch <= 4) host = impl_->decode_target(1, count);
+        if (!host) {
+            index.resize(count);
+            impl_->reserve(impl_->output, count);
+        }
+    } else if (ik) {
+        auto get = [&](const Tensor& t, Vec& y) {
+            if (batch == 1) {
+                y = mul(t.info->name, x.host);
+                return true;
+            }
+            return mul_batch(t.info->name, x, y);
+        };
+        if (!get(*ik, single_keys) || (iq && !get(*iq, single_queries))) return false;
+    }
+
     auto& q = *impl_->queue;
     if (!state.device) state.device = std::make_shared<SyclAttentionState>(q, state);
+    const auto* wik = paired ? &impl_->matrix(*ik) : nullptr;
+    const auto* wiq = paired && iq ? &impl_->matrix(*iq) : nullptr;
     const auto& wq = impl_->matrix(query);
     const auto& wk = impl_->matrix(key);
     const auto& wv = impl_->matrix(value);
@@ -552,13 +590,27 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
     std::vector<int> packed;
     output.resize(x.size());
     try {
-        q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
+        if (!x.resident) q.memcpy(impl_->input->data(), x.host.data(), x.size() * sizeof(float));
+        std::optional<sycl::event> ready;
+        if (paired) {
+            auto* dst = host ? host : impl_->output->data();
+            ready = impl_->project_to(*ik, *wik, *impl_->input, {dst, nkeys}, batch);
+            if (iq) ready = impl_->project_to(*iq, *wiq, *impl_->input, {dst + nkeys, nqueries}, batch);
+            if (!host) ready = q.copy(dst, index.data(), count);
+        }
         impl_->project(query, wq, *impl_->input, *impl_->gate, batch);
         impl_->project(key, wk, *impl_->input, *impl_->up, batch);
         impl_->project(value, wv, *impl_->input, *impl_->activated, batch);
 
-        // The CPU indexer can run while the in-order queue projects Q, K and V.
-        if (prepare_selections) prepare_selections();
+        // Wait just for the indexer, then update the host pools while
+        // the in-order queue computes the full Q, K and V projections.
+        if (ready) {
+            ready->wait_and_throw();
+            auto* dst = host ? host : index.data();
+            index_positions(state, {dst, nkeys}, {dst + nkeys, nqueries}, selections, partial_pools);
+        } else if (ik) {
+            index_positions(state, single_keys, single_queries, selections, partial_pools);
+        }
         size_t max_selected = 0, visible = 0;
         for (size_t t = 0; t < batch; ++t) {
             const size_t n = selections[t].size();
@@ -793,7 +845,8 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
     impl_->reserve(low, batch * a.rows);
     impl_->reserve(impl_->activated, batch * rank);
     impl_->reserve(gates, x.size());
-    impl_->reserve(output, batch * stride);
+    // Attention also reuses this buffer for the unprojected head outputs.
+    impl_->reserve(output, batch * (keep_hidden ? std::max(channels, stride) : stride));
     result.resize(batch * (keep_hidden ? streams : stride));
     const float mean = 1.0f / streams;
     const auto* src = input->data();
@@ -802,8 +855,11 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
     const auto* g = gates->data();
     auto* host = keep_hidden ? nullptr : impl_->decode_target(batch, batch * stride);
     auto* dst = host ? host : output->data();
+    auto* host_factors = keep_hidden && !gate && !deferred_factors ? impl_->decode_target(batch, streams) : nullptr;
     auto* logits = gate ? impl_->decode_target(1, gate->rows + streams) : nullptr;
-    auto* factors = deferred_factors ? deferred_factors : gate ? logits + gate->rows : dst + batch * width;
+    auto* factors = host_factors ? host_factors : dst + batch * width;
+    if (deferred_factors) factors = deferred_factors;
+    else if (gate) factors = logits + gate->rows;
     try {
         q.memcpy(input->data(), x.data(), x.size() * sizeof(float));
         if (batch == 1 && impl_->subgroup32 && impl_->half_attention && streams == 4 && width == 2048 &&
@@ -846,7 +902,7 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
             impl_->read_result(router->logits, logits, true);
             std::copy_n(factors, streams, result.data());
         } else {
-            impl_->read_result(result, keep_hidden ? factors : dst, host != nullptr);
+            impl_->read_result(result, keep_hidden ? factors : dst, host || host_factors);
         }
     } catch (...) {
         q.wait();

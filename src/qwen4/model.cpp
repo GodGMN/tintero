@@ -457,17 +457,23 @@ struct Model::Impl {
             }
 #ifdef TINTERO_SYCL
             const auto& a = layer.attention_mixer;
-            auto run_recurrent = [&] {
-                if (!layer.is_recurrent || !a.merged || !weights.can_batch()) return false;
+            auto run_resident = [&] {
+                if (!a.merged || !weights.can_batch() || (!layer.is_recurrent && !layer.kv.device)) return false;
                 auto input = weights.mixer_input(residual.size());
                 a.normalize(residual, input.data());
-                Vec inject;
-                Vec output = weights.mix_recurrent(i, a.down, a.up, input, width, layer.recurrence, inject);
+                Vec inject, output;
+                if (layer.is_recurrent) {
+                    output = weights.mix_recurrent(i, a.down, a.up, input, width, layer.recurrence, inject);
+                } else {
+                    if (!weights.mix_streams(a.down, a.up, input, width, 1, inject, true)) return false;
+                    const Vec empty;
+                    output = attention_batch(weights, i, Weights::PromptInput(empty, width), position, layer.kv, 1);
+                }
                 if (output.empty()) return false;
                 combine(residual, output, inject);
                 return true;
             };
-            if (!run_recurrent())
+            if (!run_resident())
 #endif
             {
                 const Mix mixer = layer.attention_mixer.read(weights, residual);
@@ -592,11 +598,11 @@ size_t Model::advance_batch(std::span<const int> tokens, std::vector<Vec>* verif
                         factors.subspan(t * m.streams, m.streams));
             });
         };
-        apply(layer.attention_mixer, layer.is_recurrent, [&](Weights::PromptInput x) {
+        apply(layer.attention_mixer, true, [&](Weights::PromptInput x) {
             if (layer.is_recurrent)
                 return recurrent_batch(m.weights, i, x, layer.recurrence, n, verified != nullptr);
             const auto pools = verified ? std::span<Vec>(m.draft->target_pools[i]).first(n - 1) : std::span<Vec>();
-            return attention_batch(m.weights, i, x.host, m.position, layer.kv, n, pools);
+            return attention_batch(m.weights, i, x, m.position, layer.kv, n, pools);
         }, [&](const Vec& x, size_t t) {
             if (verified) throw std::runtime_error("SYCL MTP requires device attention and recurrence");
             return layer.is_recurrent ? recurrent(m.weights, i, x, layer.recurrence)

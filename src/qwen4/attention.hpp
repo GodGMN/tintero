@@ -27,8 +27,12 @@ struct AttentionState {
 };
 
 #ifdef TINTERO_SYCL
+// Run the causal host indexer after its projections finish, while the
+// in-order queue computes the full attention projections.
+void index_positions(AttentionState& state, std::span<const float> keys, std::span<float> queries,
+                     std::span<std::vector<int>> selections, std::span<Vec> partial_pools);
 void prime_attention(Weights& weights, int layer, const Vec& hidden, AttentionState& state, size_t n);
-Vec attention_batch(Weights& weights, int layer, const Vec& hidden, int position, AttentionState& state,
+Vec attention_batch(Weights& weights, int layer, Weights::PromptInput hidden, int position, AttentionState& state,
                     size_t n, std::span<Vec> partial_pools = {});
 #endif
 Vec attention(Weights& weights, int layer, const Vec& hidden, int position, AttentionState& state);

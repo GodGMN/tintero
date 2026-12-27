@@ -4,7 +4,6 @@
 
 #include <cstddef>
 #ifdef TINTERO_SYCL
-#include <functional>
 #include <span>
 #endif
 #include <cstdint>
@@ -85,9 +84,6 @@ public:
     void prefetch_ple_row(int64_t index) const;
     int greedy(const std::string& name, const Vec& x, size_t draft_vocab = 0, float* tile_gap = nullptr);
     void greedy_batch(const std::string& name, const Vec& x, std::span<int> ids);
-    bool attention_block(const std::string& prefix, const Vec& x,
-                         std::span<const std::vector<int>> selections, AttentionState& state, Vec& output,
-                         const std::function<void()>& prepare_selections = {});
     // A resident prompt input borrows the mixer's device output until
     // the next projection. A scalar fallback can still download it.
     struct PromptInput {
@@ -96,6 +92,9 @@ public:
         PromptInput(const Vec& v, size_t count = 0) : host(v), resident(count) {}
         size_t size() const { return resident ? resident : host.size(); }
     };
+    bool attention_block(const std::string& prefix, PromptInput x,
+                         std::span<std::vector<int>> selections, AttentionState& state, Vec& output,
+                         std::span<Vec> partial_pools = {});
     Vec mix_recurrent(int layer, const std::string& down, const std::string& up,
                       std::span<const float> normalized, size_t width, struct RecurrentState& state, Vec& inject);
     void download_mixer(Vec& hidden, size_t count);
