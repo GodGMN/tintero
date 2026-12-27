@@ -3385,3 +3385,44 @@ was output 247. The warm direct run matched its warm reference. The
 logs are under `benchmarks/b50-limit-72bf4c78/` on the B50 host
 (`cal2.log`, `caldiag.log`, `perf5-direct.summary`, `pengine.log`,
 `audit-coldmath.log`, `costall.series`).
+
+### Short Q8 mixer batches on the B50
+
+Commit `453125ac` specializes the 8,192-channel, rank-256 Q8_0 down
+projection for one, two and four inputs. Eight 32-lane subgroups share
+the four-row tile. A single work-group barrier precedes the original
+4, 2, 1 FP32 reduction tree. For two and four inputs, writing the
+activated values and the four residual factors directly removes a
+separate kernel from each of the 80 mixers. A separate path still
+handles other shapes. The resident weight format and size are unchanged.
+
+The same process alternated the reference and the new kernel. Each
+mode ran six warm 512-token lists after short warm-ups. Both modes
+used the 62-token question, a 2,048-position context, XMX and the
+13,824 MiB resident cache. Rates below are medians, in generated
+tokens per second after the first token.
+
+| Mode | Previous | Specialized | Mean paired difference |
+| --- | ---: | ---: | ---: |
+| Direct | 59.558 | 59.865 | +0.311 |
+| MTP | 92.958 | 94.027 | +0.963 |
+
+Each MTP run accepted 296 of 354 proposals. Reusing the generic wide
+prompt kernel for all three batch sizes hurt direct throughput
+(58.730 tok/s in the separate build). We discarded it. Fusing the
+routed gate/up and activation for multi-input batches also slowed
+MTP. Single-input expert fusion remains enabled.
+
+A clean build measured 60.149 and 59.847 tok/s on the 41- and
+256-token questions and 60.026 tok/s over three 512-output lists.
+All IDs matched. The short direct logit check and all 254,279,680
+emitted FP32 scores across the list, copy and editing requests matched
+`72bf4c78` byte for byte. The latter covered 56 partially rejected
+blocks and batch sizes 1, 2, 4, 8, 16 and 32. The CPU suite, SYCL
+projection and GGUF tests and miniature XMX generation passed. The
+projection check now compares every activated value and residual
+factor of the two- and four-input mixers with separate kernels.
+
+See `ifd2-d.log`, `ifd2-m.log`, `fdprod2*.log`, `audit-auditFD2.log`,
+`tiny-fdprod2.log`, `cwprod1512.log` and `isgiq.log` under
+`benchmarks/b50-limit-72bf4c78/` on the B50 host.
