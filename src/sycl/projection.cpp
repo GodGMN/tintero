@@ -297,8 +297,12 @@ uint32_t xxs_aux(const uint8_t* p) {
 
 // Expand four sign bits to the low bit of each byte. The magnitudes
 // are nonzero, so negating a byte this way cannot carry into its neighbour.
+template<bool odd = false>
 uint32_t signed_grid(uint32_t grid, uint32_t signs) {
     const uint32_t mask = ((signs & 15u) * 0x00204081u) & 0x01010101u;
+    // For odd magnitudes the low bit stays set under negation.
+    // XOR flips the other seven bits without a separate increment.
+    if constexpr (odd) return grid ^ (mask * 254u);
     return (grid ^ (mask * 255u)) + mask;
 }
 
@@ -386,6 +390,11 @@ std::array<float, 8> iq_values(const uint8_t* p, unsigned lane) {
 template<qwen4::Quant quant>
 std::array<std::array<float, 8>, 4> iq_s_quartet(const uint8_t* p, unsigned lane) {
     using namespace qwen4::iq_lowbit;
+    static_assert([] {
+        for (auto v : h_iq3s_grid)
+            if ((v & 0x01010101u) != 0x01010101u) return false;
+        return true;
+    }());
     constexpr bool three = quant == qwen4::QUANT_IQ3_S;
     constexpr unsigned aux = three ? 384 : 256;
     uint64_t codes, scales;
@@ -418,7 +427,7 @@ std::array<std::array<float, 8>, 4> iq_s_quartet(const uint8_t* p, unsigned lane
         const unsigned mask = three ? signs >> (8 * r) : code >> 8;
 #pragma unroll
         for (unsigned k = 0; k < 2; ++k) {
-            const auto word = signed_grid(k ? hi : lo, mask >> (4 * k));
+            const auto word = signed_grid<three>(k ? hi : lo, mask >> (4 * k));
             const auto v = sycl::bit_cast<sycl::vec<int8_t, 4>>(word).template convert<float>();
 #pragma unroll
             for (unsigned j = 0; j < 4; ++j) values[r][4 * k + j] = d * v[j];
