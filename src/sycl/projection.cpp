@@ -991,6 +991,38 @@ bool dense_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, 
 
 } // namespace
 
+std::vector<int> select_draft_pages(std::span<const int> recent, size_t prefix,
+                                    size_t rows, size_t chunk) {
+    std::vector<int> pages;
+    if (chunk < draft_page || prefix > chunk || prefix % draft_page) return pages;
+    pages.reserve(recent.size());
+    for (int id : recent) {
+        if (id < 0 || size_t(id) < prefix || size_t(id) >= rows) continue;
+        // A 64 MiB cache entry ends partway through a 256-row page.
+        // Align to its own start and skip incomplete pages at either end.
+        const size_t start = size_t(id) / chunk * chunk;
+        const size_t row = start + (id - start) / draft_page * draft_page;
+        if (row + draft_page <= std::min(rows, start + chunk)) pages.push_back(int(row));
+    }
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    if (pages.size() > max_draft_pages) pages.resize(max_draft_pages);
+    return pages;
+}
+
+void project_draft_pages(sycl::queue& queue, const uint8_t* const* pages, size_t count,
+                         const float* input, float* logits) {
+    constexpr unsigned width = 2048, stride = width / 256 * 210;
+    queue.parallel_for(sycl::nd_range<1>(count * draft_page * 32, 32),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const unsigned row = it.get_group(0), lane = it.get_local_id(0);
+        const auto* p = pages[row / draft_page] + (row % draft_page) * stride;
+        const float sum = q6_dot(p, input, width, lane).sums[0];
+        const float result = sycl::reduce_over_group(it.get_sub_group(), sum, sycl::plus<float>());
+        if (!lane) logits[row] = result;
+    });
+}
+
 void mix_q8(sycl::queue& queue, const uint8_t* down, const uint8_t* up, const float* x,
             float* active, float* factors, float* hidden, bool packed) {
     if (packed) {

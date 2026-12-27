@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace tintero::intel {
 
@@ -112,6 +113,14 @@ struct ExpertGroups {
         routes.grouped = {buffer.data(), jobs};
     }
 };
+
+// Additional 256-row spans of the cached Q6_K vocabulary for draft
+// logits only. The target still projects every row in the original order.
+constexpr size_t draft_page = 256, max_draft_pages = 128;
+std::vector<int> select_draft_pages(std::span<const int> recent, size_t prefix,
+                                    size_t rows, size_t chunk);
+void project_draft_pages(sycl::queue& queue, const uint8_t* const* pages, size_t count,
+                         const float* input, float* logits);
 
 // One input and eight 2,048 x 512 gate/up pairs. Both resident matrices
 // must use the same interleaved IQ layout and validated expert IDs.

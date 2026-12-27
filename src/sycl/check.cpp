@@ -55,6 +55,50 @@ void check_pool_scores() {
     std::cout << "QSA pool scores PASS\n";
 }
 
+void check_draft_pages(sycl::queue& queue) {
+    using namespace tintero::intel;
+    constexpr size_t prefix = 24576, chunk = 39945, vocab = 248320;
+    const int recent[] = {-1, 0, 24575, 24576, 24831, 39944, 39945, 40001,
+                          40201, 79889, 79890, 248319, 248320, 24576};
+    if (select_draft_pages(recent, prefix, vocab, chunk) != std::vector<int>{24576, 39945, 40201, 79890})
+        throw std::runtime_error("Mismatched SYCL draft page boundaries");
+    std::vector<int> many(max_draft_pages + 1);
+    for (size_t i = 0; i < many.size(); ++i) many[i] = int((many.size() - i) * draft_page);
+    const auto capped = select_draft_pages(many, 0, vocab, chunk);
+    if (capped.size() != max_draft_pages || capped.front() != int(draft_page) ||
+        capped.back() != int(max_draft_pages * draft_page))
+        throw std::runtime_error("Mismatched SYCL draft page limit");
+    if (!supports_subgroup32(queue.get_device())) return;
+
+    constexpr size_t width = 2048, rows = 4 * draft_page, stride = width / 256 * 210;
+    std::mt19937 rng(308);
+    std::vector<uint8_t> data(rows * stride);
+    for (size_t i = 0; i < data.size(); i += 210) {
+        for (size_t k = 0; k < 209; ++k) data[i + k] = uint8_t(rng());
+        data[i + 209] = 0x1b;
+    }
+    std::vector<float> x(width), full(rows), selected(2 * draft_page);
+    for (auto& v : x) v = float(int(rng() % 8192) - 4096) / 4096.0f;
+    DeviceBuffer<uint8_t> weights(queue, data.size());
+    DeviceBuffer<float> input(queue, width), output(queue, rows);
+    DeviceBuffer<const uint8_t*> pages(queue, 2);
+    const uint8_t* spans[] = {weights.data() + draft_page * stride, weights.data() + 3 * draft_page * stride};
+    queue.copy(data.data(), weights.data(), data.size());
+    queue.copy(x.data(), input.data(), width);
+    queue.copy(spans, pages.data(), 2);
+    project(queue, qwen4::QUANT_Q6_K, width, {weights.data(), weights.size()},
+            input, output, rows, {.subgroup32 = true});
+    queue.copy(output.data(), full.data(), full.size());
+    project_draft_pages(queue, pages.data(), 2, input.data(), output.data());
+    queue.copy(output.data(), selected.data(), selected.size()).wait_and_throw();
+    for (size_t i = 0; i < selected.size(); ++i) {
+        const size_t row = i + (i < draft_page ? 1 : 2) * draft_page;
+        if (!std::isfinite(selected[i]) || selected[i] != full[row])
+            throw std::runtime_error("Mismatched SYCL draft projection");
+    }
+    std::cout << "Q6_K draft pages PASS\n";
+}
+
 void check_iq_swiglu(sycl::queue& queue) {
     using namespace tintero::intel;
     if (!supports_subgroup32(queue.get_device()) ||
@@ -604,6 +648,7 @@ int main(int argc, char** argv) try {
         check_pool_scores();
         check_recurrence(queue);
         check_q8_mixer(queue);
+        check_draft_pages(queue);
         check_iq_swiglu(queue);
         check_half_scales(queue);
         check_routes(queue);

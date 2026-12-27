@@ -286,7 +286,8 @@ struct Draft {
     }
 
     int advance(Weights& w, int token, const Vec& hidden, Vec& residual,
-                const std::string& output = {}, size_t draft_vocab = 0, float* tile_gap = nullptr) {
+                const std::string& output = {}, const Weights::DraftVocabulary* draft = nullptr,
+                float* tile_gap = nullptr) {
         Vec x(2 * hidden.size());
         input(w, token, hidden, x.data());
         if (!w.mul_batch(projection, x, residual)) throw std::runtime_error("SYCL MTP projection");
@@ -309,7 +310,7 @@ struct Draft {
             inject = std::move(mix.inject);
         }
         combine(residual, ff, inject);
-        return w.greedy(output, head.read(w, residual).hidden, draft_vocab, tile_gap);
+        return w.greedy(output, head.read(w, residual).hidden, draft, tile_gap);
     }
 };
 #endif
@@ -641,7 +642,8 @@ void Model::stop_draft() {
     }
 }
 
-Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const int> continuation) {
+Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const int> continuation,
+                                  std::span<const int> recent) {
     auto& m = *impl_;
     const size_t n = continuation.empty() ? 4 : continuation.size() + 1;
     if (!m.draft || !m.draft->active || m.draft->kv.positions != m.position ||
@@ -657,15 +659,17 @@ Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const
     };
     Vec y;
     if (continuation.empty()) {
+        const auto vocab = w.draft_vocabulary(m.output, draft_vocab, recent);
         auto propose = [&](size_t i, const Vec& hidden, Vec& residual, float* gap = nullptr) {
             prefetch(i);
-            inputs[i + 1] = d.advance(w, inputs[i], hidden, residual, m.output, draft_vocab, gap);
+            inputs[i + 1] = d.advance(w, inputs[i], hidden, residual, m.output, &vocab, gap);
         };
         float gap;
         propose(0, d.previous, y, &gap);
         // The gap between vocabulary tiles estimates confidence. A
         // marginal proposal is cheaper to check with two target rows.
-        if (gap < 3.5f) return {{w.greedy(m.output, m.advance(token, true, true))}, 1, 0};
+        if (gap < (vocab.adaptive ? 1.0f : 3.5f))
+            return {{w.greedy(m.output, m.advance(token, true, true))}, 1, 0};
         if (gap < 5.0f) {
             inputs = inputs.first(2);
             prefetch(1);
@@ -673,7 +677,7 @@ Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const
             // Only the seed has the correct preceding residual.
             Vec pool = d.kv.pool_sum, z;
             propose(1, y, z, &gap);
-            if (gap < 3.0f) {
+            if (gap < (vocab.adaptive ? 2.0f : 3.0f)) {
                 inputs = inputs.first(2);
             } else {
                 propose(2, z, y);

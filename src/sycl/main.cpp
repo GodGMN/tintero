@@ -3,11 +3,13 @@
 #include "ik2/ik2_sampler.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 
@@ -72,7 +74,7 @@ struct Session {
     qwen4::Model model;
     int context, eos;
     bool gpu, mtp;
-    size_t draft_vocab;
+    std::optional<size_t> draft_vocab;
 
     void ready() const {
         std::cout << "INFO engine=qwen4-sycl engine_kind=qwen4 model=Qwen4 gpus=" << int(gpu)
@@ -132,7 +134,19 @@ struct Session {
                     drafting = false;
                 } else {
                     const auto suffix = lookup.propose(req.prompt, out, req.limit - i);
-                    block = model.verified_step(out.back(), draft_vocab, suffix);
+                    // A fixed --mtp-vocab always selects the first N rows.
+                    // Automatic proposals can also use recent prompt and output IDs.
+                    std::array<int, 256> history;
+                    size_t recent = 0;
+                    if (!draft_vocab && suffix.empty()) {
+                        const size_t generated = std::min(history.size(), out.size());
+                        const size_t prompt = std::min(history.size() - generated, req.prompt.size());
+                        std::copy_n(req.prompt.end() - prompt, prompt, history.begin());
+                        std::copy_n(out.end() - generated, generated, history.begin() + prompt);
+                        recent = prompt + generated;
+                    }
+                    block = model.verified_step(out.back(), draft_vocab.value_or(32768), suffix,
+                                                std::span(history).first(recent));
                     if (suffix.empty()) {
                         draft_checks += block.offered;
                         draft_hits += block.count - 1;
@@ -212,7 +226,7 @@ int main(int argc, char** argv) try {
     qwen4::Weights::SyclOptions options;
     bool serve = false;
     int context = 0;
-    size_t draft_vocab = 32768;
+    std::optional<size_t> draft_vocab;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         auto next = [&]() {

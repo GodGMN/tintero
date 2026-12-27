@@ -53,6 +53,7 @@ struct Weights::Impl {
     std::optional<DeviceBuffer<float>> input, output, gate, up, activated;
     struct Candidate { float score; int id; };
     std::optional<DeviceBuffer<Candidate>> maxima;
+    std::optional<DeviceBuffer<const uint8_t*>> draft_pages;
     std::optional<DeviceBuffer<uint8_t>> transient;
     struct Resident {
         DeviceBuffer<uint8_t> buffer;
@@ -1136,21 +1137,35 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
     return shared ? ExpertBatch::complete : ExpertBatch::routed;
 }
 
+// Host-side page IDs are valid for one speculative block. Resolve
+// device addresses separately each time, after checking the cache.
+Weights::DraftVocabulary Weights::draft_vocabulary(const std::string& name, size_t limit,
+                                                    std::span<const int> recent) const {
+    DraftVocabulary result{limit, {}};
+    if (recent.empty()) return result;
+    const auto& t = impl_->get(name);
+    constexpr size_t prefix = 24576;
+    const auto chunk = impl_->chunk / t.row_bytes;
+    if (t.info->type != QUANT_Q6_K || t.width != 2048 || t.rows <= limit ||
+        !impl_->bmg_tiles || chunk < prefix || limit < prefix) return result;
+    return {prefix, tintero::intel::select_draft_pages(recent, prefix, t.rows, chunk), true};
+}
+
 // A cached vocabulary projection can reduce each tile on the GPU and
 // return all partial maxima in one copy. Cold and streaming projections
 // retain the regular chunked path so no in-flight weights can be evicted.
-int Weights::greedy(const std::string& name, const Vec& x, size_t draft_vocab, float* tile_gap) {
+int Weights::greedy(const std::string& name, const Vec& x, const DraftVocabulary* draft, float* tile_gap) {
     int id;
-    project_greedy(name, x, {&id, 1}, draft_vocab, tile_gap);
+    project_greedy(name, x, {&id, 1}, draft, tile_gap);
     return id;
 }
 
 void Weights::greedy_batch(const std::string& name, const Vec& x, std::span<int> ids) {
     // The target always checks the entire vocabulary, including rejected drafts.
-    project_greedy(name, x, ids, 0);
+    project_greedy(name, x, ids, nullptr);
 }
 
-void Weights::project_greedy(const std::string& name, const Vec& x, std::span<int> ids, size_t draft_vocab,
+void Weights::project_greedy(const std::string& name, const Vec& x, std::span<int> ids, const DraftVocabulary* draft,
                              float* tile_gap) {
     if (tile_gap) *tile_gap = std::numeric_limits<float>::infinity();
     const auto& t = impl_->get(name);
@@ -1159,6 +1174,7 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
         t.info->shape.size() != 2 || !t.rows || t.rows > INT32_MAX ||
         x.size() != tokens * size_t(t.width))
         throw std::runtime_error("Invalid vocabulary projection: " + name);
+    const size_t draft_vocab = draft ? draft->rows : 0;
     const size_t rows = draft_vocab ? std::min(t.rows, draft_vocab) : t.rows;
     const size_t batch = impl_->chunk / t.row_bytes;
     const auto cached = [&] {
@@ -1179,11 +1195,34 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
         return;
     }
 
+    constexpr size_t page = tintero::intel::draft_page;
+    std::vector<const uint8_t*> pages;
+    if (draft && !draft->pages.empty()) {
+        if (tokens != 1 || rows > batch || t.info->type != QUANT_Q6_K || t.width != 2048 ||
+            draft->pages.size() > tintero::intel::max_draft_pages)
+            throw std::invalid_argument("Invalid SYCL draft vocabulary");
+        pages.reserve(draft->pages.size());
+        for (const int row : draft->pages) {
+            if (row < 0 || size_t(row) < rows || size_t(row) + page > t.rows)
+                throw std::invalid_argument("Invalid SYCL draft page");
+            const size_t start = size_t(row) / batch * batch;
+            const auto it = impl_->index.find(t.data + start * t.row_bytes);
+            if (it == impl_->index.end()) break;
+            const auto& buffer = it->second->buffer;
+            if ((row - start + page) * t.row_bytes > buffer.size())
+                throw std::invalid_argument("Split SYCL draft page");
+            pages.push_back(buffer.data() + (row - start) * t.row_bytes);
+        }
+        if (!pages.empty() && !impl_->draft_pages)
+            impl_->draft_pages.emplace(*impl_->queue, tintero::intel::max_draft_pages);
+    }
+    const size_t extra = pages.size() * page;
     constexpr size_t lanes = 128, tile = lanes * 8;
     auto& q = *impl_->queue;
     impl_->reserve(impl_->input, x.size());
-    impl_->reserve(impl_->output, tokens * std::min(batch, t.rows));
-    const size_t capacity = tokens * (rows / tile + rows / batch + 1);
+    const size_t available = std::min(batch, t.rows);
+    impl_->reserve(impl_->output, tokens * std::max(available, std::min(batch, rows) + extra));
+    const size_t capacity = tokens * ((rows + extra) / tile + rows / batch + 1);
     if (!impl_->maxima || impl_->maxima->size() < capacity) impl_->maxima.emplace(q, capacity);
     auto* partial = impl_->maxima->data();
     const auto* logits = impl_->output->data();
@@ -1195,13 +1234,23 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
             // Keep cache keys and allocation sizes identical to a full projection.
             const size_t count = std::min(batch, t.rows - start);
             const auto& w = impl_->matrix(t, t.data + start * t.row_bytes, count * t.row_bytes);
-            const size_t n = std::min(batch, rows - start);
+            const size_t count_rows = std::min(batch, rows - start);
+            // Extra pages apply only to a single input and a single prefix
+            // chunk. The compact order is ascending, so ties still favor
+            // the lowest token ID. Convert the winning row back on the host.
+            const size_t n = count_rows + extra;
             const bool packed = impl_->pack_dense(t);
-            const size_t pitch = packed ? (n + 3) / 4 * 4 : n;
+            const size_t pitch = packed ? (count_rows + 3) / 4 * 4 : count_rows;
             tintero::intel::project(q, t.info->type, t.width, {w.data(), pitch * t.row_bytes}, *impl_->input,
                                     *impl_->output, pitch, {.count = tokens, .separate_inputs = tokens > 1,
                                                            .subgroup32 = impl_->subgroup32, .tokens = tokens,
                                                            .prompt = tokens > 1, .packed_dense = packed});
+            if (extra) {
+                auto* ptrs = impl_->draft_pages->data();
+                q.copy(pages.data(), ptrs, pages.size());
+                tintero::intel::project_draft_pages(q, ptrs, pages.size(), impl_->input->data(),
+                                                     impl_->output->data() + count_rows);
+            }
             const size_t groups = (n + tile - 1) / tile;
             const sycl::nd_range<2> tasks({tokens, groups * lanes}, {1, lanes});
             q.parallel_for(tasks, [=](sycl::nd_item<2> it) {
@@ -1239,6 +1288,10 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
             if (candidate.score > winner.score) winner = candidate;
         }
         ids[token] = winner.id;
+        if (extra && size_t(winner.id) >= rows) {
+            const size_t row = size_t(winner.id) - rows;
+            ids[token] = draft->pages[row / page] + int(row % page);
+        }
         if (tile_gap) {
             // A cheap confidence signal for scheduling only. Another strong
             // candidate in the winning tile can make this an overestimate.
@@ -1246,6 +1299,17 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
             for (size_t i = 0; i < offset; ++i) {
                 const auto entry = best[i * tokens + token];
                 if (entry.id != winner.id) other = std::max(other, entry.score);
+            }
+            if (draft && draft->adaptive && offset > 1) {
+                // With a varying number of tiles, several close runners-up
+                // should lower confidence more than one isolated competitor.
+                constexpr float temperature = 1.25f;
+                float sum = 0;
+                for (size_t i = 0; i < offset; ++i) {
+                    const auto e = best[i * tokens + token];
+                    if (e.id != winner.id) sum += std::exp((e.score - other) / temperature);
+                }
+                other += temperature * std::log(sum);
             }
             *tile_gap = winner.score - other;
         }

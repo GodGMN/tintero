@@ -82,7 +82,13 @@ public:
     bool mtp_enabled() const;
     void append_kv(const std::string& prefix, const Vec& x, AttentionState& state, size_t batch);
     void prefetch_ple_row(int64_t index) const;
-    int greedy(const std::string& name, const Vec& x, size_t draft_vocab = 0, float* tile_gap = nullptr);
+    struct DraftVocabulary {
+        size_t rows;
+        std::vector<int> pages;
+        bool adaptive = false;
+    };
+    DraftVocabulary draft_vocabulary(const std::string& name, size_t limit, std::span<const int> recent) const;
+    int greedy(const std::string& name, const Vec& x, const DraftVocabulary* draft = nullptr, float* tile_gap = nullptr);
     void greedy_batch(const std::string& name, const Vec& x, std::span<int> ids);
     // A resident prompt input borrows the mixer's device output until
     // the next projection. A scalar fallback can still download it.
@@ -179,7 +185,7 @@ public:
 
 private:
 #ifdef TINTERO_SYCL
-    void project_greedy(const std::string& name, const Vec& x, std::span<int> ids, size_t draft_vocab,
+    void project_greedy(const std::string& name, const Vec& x, std::span<int> ids, const DraftVocabulary* draft,
                         float* tile_gap = nullptr);
     // A cached single-token router can consume the hidden vector before
     // the mixer synchronizes, returning its logits and the injection factors.
