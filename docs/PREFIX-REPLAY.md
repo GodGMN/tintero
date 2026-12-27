@@ -1,8 +1,8 @@
 # Reusing edited prompts on Inkling-2-Mini
 
 This experimental setting defaults to off. Use a dedicated worker for requests
-in one trust domain. A cache slot is not an authorization boundary. Leave
-`TINTERO_PREFIX_PERSIST_DIR` unset. To disable the option, restart with
+in one trust domain. A cache slot is not an authorization boundary. For RAM
+only, leave `TINTERO_PREFIX_PERSIST_DIR` unset. To disable checkpoints, restart with
 `IK2_PREFIX_STEP=0` or remove it from the environment.
 
 ## Interior checkpoints on Inkling-2-Mini
@@ -55,6 +55,50 @@ Frequent checkpoints add synchronization and transfers to cold prefill. For
 short prompts, edits near the beginning, or sessions with no edits, leave the
 option off. Failed optional window allocations skip a checkpoint. A cancelled
 prefill clears the affected slot, including any points saved during that fill.
+
+## Restarting after an edit
+
+For a dedicated Linux worker with 1,024-token chunks, use the following
+settings in addition to the model's normal flags. See the [common persistence
+rules](SETTINGS.md#persistent-text-prefixes). Use a new directory per trusted
+user and configuration. Files contain **unencrypted token IDs and model state**.
+
+```sh
+export IK2_BATCH=1 IK2_PREFIX_STEP=4096 IK2_KV_SLABS=0 IK2_ABLATE_MODE=off
+export TINTERO_PREFIX_PERSIST_DIR="$(mktemp -d)"
+export TINTERO_PREFIX_PERSIST_MIB=4096
+# Required on gfx1201 for this feature, on both runs
+export ROCBLAS_USE_HIPBLASLT=0
+```
+
+With both options enabled, the worker stores interior checkpoints in the
+segmented archive. Only marks from a completed prefill are submitted. A
+cancelled prefill discards its new marks. Each write includes a full set of
+convolution histories and sliding windows from that mark. Holding the last
+saved state also lets the worker append just the additional global rows.
+Saving can delay the first token. Loading needs host RAM for the entire hit.
+Temporary files and replacements can require extra space.
+
+The step must cover a full sliding window and, for paged KV, a whole number
+of 16-token pages. Use contiguous or VMM-backed KV without a loaded ablation
+direction. Images and ablated requests bypass the archive. A larger
+`TINTERO_PREFIX_PERSIST_STEP` can skip writes but never creates extra marks.
+If the directory is unsafe or busy, or the disk profile is unsupported,
+check stderr for the reason. RAM checkpoints remain available.
+
+The archive uses the executable and model file identities, context, KV
+format, prefill chunk, device profile and arithmetic settings. With the
+default BLAS profile on gfx1201, logits have differed between processes
+even with matching greedy IDs. There, disk replay requires
+`ROCBLAS_USE_HIPBLASLT=0`. This can change performance. See [RDNA4](RDNA4.md).
+Use fresh storage after changing drivers, libraries or tuning files.
+
+Restart with the same files, settings and directory. Check for
+`prefix archive: loaded_tokens=` and compare against a cold worker. Only
+a matching checkpoint beyond the in-memory hit and strictly inside the
+new prompt qualifies. The final logits stay in the live worker. To roll
+back, stop the worker and unset both the step and the persistence directory.
+Keep old files separate until they can be removed safely.
 
 ## Check on a dedicated Mini worker
 

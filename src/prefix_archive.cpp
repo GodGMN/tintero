@@ -499,7 +499,7 @@ PrefixArchive::PrefixArchive() = default;
 PrefixArchive::~PrefixArchive() = default;
 
 void PrefixArchive::open(const std::vector<std::string>& shards, const std::string& layout, size_t context,
-                         size_t state_bytes, bool supported) {
+                         size_t state_bytes, bool supported, size_t default_step) {
     const char* path = std::getenv("TINTERO_PREFIX_PERSIST_DIR");
     if (!path || !*path) return;
 #if defined(_WIN32) || defined(__linux__)
@@ -509,7 +509,8 @@ void PrefixArchive::open(const std::vector<std::string>& shards, const std::stri
         const size_t mib = setting("TINTERO_PREFIX_PERSIST_MIB", 0);
         if (!mib || mib > (SIZE_MAX >> 20)) throw std::runtime_error("set a positive TINTERO_PREFIX_PERSIST_MIB");
         p->budget = uint64_t(mib) << 20;
-        p->step = setting("TINTERO_PREFIX_PERSIST_STEP", 16384);
+        p->step = setting("TINTERO_PREFIX_PERSIST_STEP", default_step);
+        if (!p->step) throw std::runtime_error("expected a positive checkpoint interval");
         p->context = context;
         p->state_bytes = state_bytes;
         p->dir = fs::path(path);
@@ -527,7 +528,7 @@ void PrefixArchive::open(const std::vector<std::string>& shards, const std::stri
         std::fprintf(stderr, "prefix archive disabled: %s\n", e.what());
     }
 #else
-    (void)shards, (void)layout, (void)context, (void)state_bytes, (void)supported;
+    (void)shards, (void)layout, (void)context, (void)state_bytes, (void)supported, (void)default_step;
     std::fprintf(stderr, "prefix archive disabled: requires Linux or Windows\n");
 #endif
 }

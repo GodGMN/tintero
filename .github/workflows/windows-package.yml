@@ -20,6 +20,7 @@ on:
       - serve/doctor.py
       - docs/DOCTOR.md
       - docs/PREFIX-REPLAY.md
+      - src/ik2/ik2_prefix_archive.hpp
       - src/ik2/ik2_prefix_points.hpp
       - CMakeLists.txt
       - src/qwen4/**
