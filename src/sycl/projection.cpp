@@ -122,23 +122,44 @@ void interleave_iq(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, size_t wi
     });
 }
 
+static unsigned iq4_factor(uint32_t first, uint32_t second, unsigned group) {
+    return ((second >> (4 * group)) & 15) | (((first >> (16 + 2 * group)) & 3) << 4);
+}
+
 static void pack_iq4_xs(sycl::queue& queue, DeviceBuffer<uint8_t>& weights) {
     constexpr unsigned bytes = 136;
     if (weights.size() % bytes) throw std::invalid_argument("Incomplete IQ4_XS block");
     auto* data = weights.data();
     queue.parallel_for(sycl::nd_range<1>(weights.size() / bytes * 32, 32),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-        // The two FP16 scale bytes and six bytes of factors stay in place.
-        auto* codes = data + it.get_group(0) * bytes + 8;
+        auto* p = data + it.get_group(0) * bytes;
         const unsigned lane = it.get_local_id(0);
         uint32_t word = 0;
 #pragma unroll
         for (unsigned j = 0; j < 8; ++j) {
-            const unsigned v = (codes[16 * j + lane % 16] >> (4 * (lane / 16))) & 15;
+            const unsigned v = (p[8 + 16 * j + lane % 16] >> (4 * (lane / 16))) & 15;
             word |= v << (4 * j);
         }
+        // Keep d in the low 16 bits. Factors 0 and 1 follow it, and
+        // factors 3..7 start at bit 0 of the second word. The two
+        // high ends hold the remaining 4 + 2 bits of factor 2.
+        uint32_t first, second;
+        std::memcpy(&first, p, 4);
+        std::memcpy(&second, p + 4, 4);
+        uint32_t low = first & 0xffff, high = 0;
+#pragma unroll
+        for (unsigned g = 0; g < 8; ++g) {
+            const unsigned s = iq4_factor(first, second, g);
+            if (g < 3) low |= s << (16 + 6 * g);
+            if (g > 2) high |= s << (6 * (g - 3));
+            if (g == 2) high |= (s >> 4) << 30;
+        }
         sycl::group_barrier(it.get_group());
-        std::memcpy(codes + 4 * lane, &word, sizeof(word));
+        if (!lane) {
+            std::memcpy(p, &low, 4);
+            std::memcpy(p + 4, &high, 4);
+        }
+        std::memcpy(p + 8 + 4 * lane, &word, 4);
     }).wait_and_throw();
 }
 
@@ -554,7 +575,7 @@ std::array<Dots<N>, Rows> iq_dot(const uint8_t* p, size_t stride,
 constexpr auto scaled_iq4 = [] {
     constexpr int grid[] = {-127, -104, -83, -65, -49, -35, -22, -10,
                               1,   13,  25,  38,  53,  69,  89, 113};
-    std::array<int16_t, 64 * 16> table;
+    std::array<float, 64 * 16> table;
     for (int i = 0; i < 64 * 16; ++i) table[i] = (i / 16 - 32) * grid[i % 16];
     return table;
 }();
@@ -574,17 +595,21 @@ std::array<float, 8> k_values(const uint8_t* p, size_t lane) {
             w[g] = d * scale * ((lo | (hi << 4)) - 32);
         }
     } else if constexpr (quant == qwen4::QUANT_IQ4_XS) {
-        uint16_t high;
-        uint32_t low, codes;
-        std::memcpy(&high, p + 2, 2);
-        std::memcpy(&low, p + 4, 4);
+        uint32_t first, second, codes;
+        std::memcpy(&first, p, 4);
+        std::memcpy(&second, p + 4, 4);
         if constexpr (packed) std::memcpy(&codes, p + 8 + 4 * lane, 4);
 #pragma unroll
         for (unsigned g = 0; g < 8; ++g) {
-            const unsigned s = ((low >> (4 * g)) & 15) | (((high >> (2 * g)) & 3) << 4);
+            unsigned s;
+            if constexpr (packed) {
+                if (g == 2) s = (first >> 28) | ((second >> 30) << 4);
+                else if (g < 2) s = (first >> (16 + 6 * g)) & 63;
+                else s = (second >> (6 * (g - 3))) & 63;
+            } else s = iq4_factor(first, second, g);
             const unsigned v = packed ? (codes >> (4 * g)) & 15
                                       : (p[8 + 16 * g + lane % 16] >> (4 * (lane / 16))) & 15;
-            w[g] = d * int(scaled_iq4[s * 16 + v]);
+            w[g] = d * scaled_iq4[s * 16 + v];
         }
     } else if constexpr (packed) {
         constexpr bool q5 = quant == qwen4::QUANT_Q5_K;
@@ -789,7 +814,8 @@ sycl::event dense_rows(sycl::queue& queue, const uint8_t* data, const float* x, 
                               [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
         const unsigned lane = it.get_local_id(0), row = it.get_group(0) * height;
         float sums[height] = {};
-#pragma unroll 1
+        constexpr unsigned blocks_per_step = quant == qwen4::QUANT_IQ4_XS && packed ? 4 : 1;
+#pragma unroll blocks_per_step
         for (unsigned b = 0; b < width / 256; ++b) {
             float xs[8];
 #pragma unroll
