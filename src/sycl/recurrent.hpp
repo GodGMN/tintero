@@ -14,8 +14,14 @@ struct SyclDeltaState {
     Buffer memory;
     std::optional<Buffer> history, parameters;
     size_t channels = 0, slot = 0;
+    // For four-token verification the final matrix stays in memory. Keep
+    // the other three prefixes on the device so rejection is a pointer change.
+    std::optional<Buffer> prefixes;
+    float* matrix;
+    float* taps = nullptr;
+    float* window = nullptr;
 
-    SyclDeltaState(sycl::queue& q, size_t cells) : memory(q, cells) {
+    SyclDeltaState(sycl::queue& q, size_t cells) : memory(q, cells), matrix(memory.data()) {
         q.fill(memory.data(), 0.0f, cells).wait_and_throw();
     }
 
@@ -23,6 +29,7 @@ struct SyclDeltaState {
         : SyclDeltaState(q, cells) {
         channels = n;
         history.emplace(q, 4 * n);
+        taps = history->data();
         parameters.emplace(q, params.size());
         q.fill(history->data(), 0.0f, 4 * n).wait_and_throw();
         q.memcpy(parameters->data(), params.data(), params.size() * sizeof(float)).wait_and_throw();
@@ -33,7 +40,7 @@ struct SyclDeltaState {
         const size_t n = channels;
         const size_t current = slot;
         slot = (slot + 1) % 4;
-        auto* past = history->data();
+        auto* past = taps;
         const auto* kernel = parameters->data();
         const auto* dt = kernel + 4 * n;
         const auto* a = dt + heads;
@@ -71,14 +78,40 @@ struct SyclDeltaState {
         });
     }
 
+    // A window holds the previous three raw projections and four new
+    // ones. Any accepted prefix ends in a complete four-tap ring.
+    void select_prefix(size_t keep) {
+        if (!window || !keep || keep > 4)
+            throw std::logic_error("Invalid SYCL recurrent prefix");
+        matrix = keep == 4 ? memory.data() : prefixes->data() + (keep - 1) * memory.size();
+        taps = window + (keep - 1) * channels;
+        slot = 0;
+    }
+
     // All prompt chunks contain a multiple of four tokens. Read raw QKV
     // projections without overwriting earlier taps, then commit the last
     // four samples to the ring. Its next write position stays unchanged.
+    template<bool verify = false>
     void prefill(sycl::queue& q, size_t key_heads, size_t heads, float eps, size_t batch,
                  const float* qkv, float* beta, float* filtered, float* output) {
         const size_t n = channels, width = heads * dim, stride = n + width;
         const size_t current = slot;
-        auto* past = history->data();
+        auto* past = taps;
+        auto* initial = matrix;
+        auto* final = memory.data();
+        float* saved = nullptr;
+        if constexpr (verify) {
+            if (batch != 4) throw std::logic_error("Expected four SYCL verification inputs");
+            if (!prefixes) prefixes.emplace(q, 3 * memory.size() + 14 * n);
+            saved = prefixes->data();
+            // Ping-pong windows so reading an earlier prefix never races its replacement.
+            auto* first = saved + 3 * memory.size();
+            window = window == first ? first + 7 * n : first;
+            select_prefix(4);
+        } else {
+            matrix = final;
+        }
+        auto* next = window;
         const auto* kernel = parameters->data();
         const auto* dt = kernel + 4 * n;
         const auto* a = dt + heads;
@@ -113,17 +146,21 @@ struct SyclDeltaState {
         });
         q.parallel_for(sycl::range<1>(4 * n), [=](sycl::id<1> id) {
             const size_t pos = id[0] / n, i = id[0] % n;
-            past[((current + pos) % 4) * n + i] = qkv[(batch - 4 + pos) * stride + i];
+            if constexpr (verify) {
+                if (pos < 3) next[pos * n + i] = past[((current + pos + 1) % 4) * n + i];
+                next[(3 + pos) * n + i] = qkv[pos * stride + i];
+            } else {
+                past[((current + pos) % 4) * n + i] = qkv[(batch - 4 + pos) * stride + i];
+            }
         });
 
         // One subgroup owns a state row for the full chunk. The two
         // reductions per token keep the same FP32 channel order as decode.
         constexpr size_t lanes = 32;
-        auto* matrix = memory.data();
         q.parallel_for(sycl::nd_range<1>(width * lanes, lanes),
                        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
             const size_t row = item.get_group(0), lane = item.get_local_id(0), h = row / dim;
-            auto* values = matrix + row * dim;
+            const auto* values = initial + row * dim;
             float state[dim / lanes];
             for (size_t j = 0; j < dim / lanes; ++j) state[j] = values[lane + j * lanes];
 #pragma unroll 1
@@ -147,8 +184,14 @@ struct SyclDeltaState {
                 }
                 sum = sycl::reduce_over_group(item.get_sub_group(), sum, sycl::plus<float>());
                 if (!lane) output[pos * width + row] = sum;
+                if constexpr (verify) {
+                    if (pos < 3) {
+                        auto* prefix = saved + (pos * width + row) * dim;
+                        for (size_t j = 0; j < dim / lanes; ++j) prefix[lane + j * lanes] = state[j];
+                    }
+                }
             }
-            for (size_t j = 0; j < dim / lanes; ++j) values[lane + j * lanes] = state[j];
+            for (size_t j = 0; j < dim / lanes; ++j) final[row * dim + lane + j * lanes] = state[j];
         });
 
         q.parallel_for(sycl::nd_range<1>(batch * width, dim), [=](sycl::nd_item<1> item) {
@@ -164,7 +207,7 @@ struct SyclDeltaState {
     void update(sycl::queue& q, size_t key_heads, size_t width, const float* x,
                 const float* d, const float* u, float* y) {
         constexpr size_t lanes = 32;
-        auto* matrix = memory.data();
+        auto* active = matrix;
         // A group owns a full state row and retains the decayed values across
         // both reductions. Each lane loads four entries and writes them once.
         q.parallel_for(sycl::nd_range<1>(width * lanes, lanes), [=](sycl::nd_item<1> item) {
@@ -173,7 +216,7 @@ struct SyclDeltaState {
             const size_t h = row / dim;
             const auto* query = x + (h % key_heads) * dim;
             const auto* key = query + key_heads * dim;
-            auto* values = matrix + row * dim;
+            auto* values = active + row * dim;
             float local[dim / lanes];
             float prediction = 0;
             for (size_t j = 0; j < dim / lanes; ++j) {

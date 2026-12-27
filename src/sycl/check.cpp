@@ -73,14 +73,34 @@ void check_recurrence(sycl::queue& queue) {
         for (auto& v : *values) v = random(rng);
     for (size_t h = 0; h < heads; ++h)
         params[4 * channels + heads + h] = -std::abs(params[4 * channels + heads + h]);
-    auto run = [&](bool batched) {
+    auto run = [&](bool batched, bool verify = false) {
         State state(queue, cells, channels, params);
         State::Buffer x(queue, raw.size()), b(queue, controls.size()), y(queue, tokens * width);
         State::Buffer scratch(queue, 64 * channels);
         queue.copy(raw.data(), x.data(), raw.size());
         queue.copy(controls.data(), b.data(), controls.size());
         size_t pos = 0;
-        for (size_t chunk : {1, 64, 32, 16, 8, 4, 1}) {
+        if (verify) {
+            // Start at a nonzero ring position, reject every suffix length,
+            // then resume normal prompt and decode kernels. Rejected controls
+            // are overwritten by the kernel, so reload them before reuse.
+            state.step(queue, keys, heads, 1e-6f, x.data(), b.data(), y.data());
+            pos = 1;
+            for (size_t keep : {1, 3, 2, 4, 2, 2, 1}) {
+                queue.copy(controls.data() + pos * 2 * heads, b.data() + pos * 2 * heads, 8 * heads);
+                state.prefill<true>(queue, keys, heads, 1e-6f, 4, x.data() + pos * stride,
+                                    b.data() + pos * 2 * heads, scratch.data(), y.data() + pos * width);
+                state.select_prefix(keep);
+                pos += keep;
+            }
+            queue.copy(controls.data() + pos * 2 * heads, b.data() + pos * 2 * heads, 8 * heads);
+            state.step(queue, keys, heads, 1e-6f, x.data() + pos * stride,
+                       b.data() + pos * 2 * heads, y.data() + pos * width);
+            ++pos;
+        }
+        // Verification above covers the first token and 16 following tokens.
+        const auto chunks = verify ? std::array{0, 64, 32, 0, 8, 4, 1} : std::array{1, 64, 32, 16, 8, 4, 1};
+        for (size_t chunk : chunks) {
             if (batched && chunk > 1) {
                 state.prefill(queue, keys, heads, 1e-6f, chunk, x.data() + pos * stride,
                               b.data() + pos * 2 * heads, scratch.data(), y.data() + pos * width);
@@ -91,13 +111,19 @@ void check_recurrence(sycl::queue& queue) {
                                b.data() + pos * 2 * heads, y.data() + pos * width);
             }
         }
+        if (pos != tokens) throw std::logic_error("Invalid recurrence test length");
         std::vector<float> result(y.size() + cells + 4 * channels);
         queue.copy(y.data(), result.data(), y.size());
-        queue.copy(state.memory.data(), result.data() + y.size(), cells);
-        queue.copy(state.history->data(), result.data() + y.size() + cells, 4 * channels).wait_and_throw();
+        queue.copy(state.matrix, result.data() + y.size(), cells);
+        for (size_t i = 0; i < 4; ++i)
+            queue.copy(state.taps + (state.slot + i) % 4 * channels,
+                       result.data() + y.size() + cells + i * channels, channels);
+        queue.wait_and_throw();
         return result;
     };
-    if (run(false) != run(true)) throw std::runtime_error("Mismatched SYCL prompt recurrence");
+    const auto reference = run(false);
+    if (reference != run(true)) throw std::runtime_error("Mismatched SYCL prompt recurrence");
+    if (reference != run(true, true)) throw std::runtime_error("Mismatched SYCL verification prefix");
     std::cout << "Batched recurrence PASS\n";
 }
 
