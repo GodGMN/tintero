@@ -19,6 +19,8 @@ on:
       - maya.py
       - serve/doctor.py
       - docs/DOCTOR.md
+      - docs/PREFIX-REPLAY.md
+      - src/ik2/ik2_prefix_points.hpp
       - CMakeLists.txt
       - src/qwen4/**
       - docs/qwen4/**
@@ -103,7 +105,7 @@ jobs:
             ':!serve/test_*' ':!serve/fixtures' docker/requirements.txt `
             tools/strata_tokenizer.py tools/gguf_reader.py tools/maya_names.py tools/spec_metrics.py `
             tools/ik2/chat_template.jinja tools/ik2_ablate/directions tools/qwen4_ablate/directions `
-            docs/PRESETS.md docs/INKLING2-MINI.md docs/SETTINGS.md docs/DOCTOR.md `
+            docs/PRESETS.md docs/INKLING2-MINI.md docs/SETTINGS.md docs/PREFIX-REPLAY.md docs/DOCTOR.md `
             docs/qwen4 data/qwen4-draft tools/vision tools/qwen4_native_check.py tests/qwen4_native_greedy.json `
             docs/inkling2-mini/cuda-12gb-tiered.json `
             docs/inkling2-mini/cuda-24gb-fp4.json `
