@@ -3264,3 +3264,63 @@ These are single cold runs. The difference in acceptance makes the rates
 content-dependent. See `benchmarks/b50-limit-72bf4c78/` on the B50 host
 (`pools1.log`, `poolhost.log`, `pk32ab.log`, `part32*`, `gatherSweep.log`,
 `pgprod1*`, `pgmatrix.log`, `pg-tech-m.tech`).
+
+### Direct router projection and fewer waits during verification
+
+Commit `e416f423` applies the exact high-word check to every eligible
+B50 router before planning the cache. Four router rows share an input
+in each 256-lane work-group. The final group evaluates the shared gate
+with the original FP32 row. The projection checker compares all 257
+scores bit for bit with independent FP32 projections. On this model
+we saved 40 MiB of resident weights with direct decode and 41 MiB with
+MTP, relative to storing all low words.
+
+An A/B/B/A test of the router on `aff8c2f0` yielded direct medians of
+59.080 and 59.563 tok/s. Each phase started a new process and generated
+48 warm-up outputs followed by two independent 512-output requests.
+
+Commit `80bbb1c0` lets the CPU consume the stream injection factors
+after the next projection returns. The in-order queue writes at most
+16 of these floats to a dedicated host USM buffer. Scratch growth,
+cache eviction and early exits wait before releasing borrowed buffers.
+Short router and mixture outputs can also go straight to host USM.
+
+In a six-process sweep on `284fd858` we measured four warm list runs
+per mode, in the order A/B/C/C/B/A, with 512 outputs in each run.
+
+| Verification path | Median tok/s |
+| --- | ---: |
+| A. Separate factor readback | 91.325 |
+| B. Deferred factors and host USM router scores | 93.237 |
+| C. As above, also write the expert mixture to host USM | 93.455 |
+
+Direct attention alone gained 0.09 tok/s in a separate A/B/B/A run.
+All the above requests reproduced the direct IDs. The new combined
+build reached 60.074 tok/s on the 41-token question, 59.716 on its
+256-token padded version and 59.552 for 512 list outputs. These were
+medians of three warm direct requests. Verified MTP reached 93.734
+tok/s on the same list (range 93.725–93.898). All three MTP runs
+accepted 296 of 354 proposals.
+
+With 250 ms monitoring during the three MTP decode phases, the B50
+reported PL2 in 63 of 63 samples. Card power averaged 69.99–70.00 W.
+The xe process counters peaked at 14,685,072 KiB of resident VRAM
+with zero unbacked KiB sampled. The original `72bf4c78` direct control
+measured 50.206 tok/s with the same monitor. Neither power settings
+nor model quantization changed.
+
+All three CPU checks, both SYCL projection and GGUF tests, the XMX
+rejection and tie cases and the short full-logit comparison passed.
+In a separate instrumented MTP build, 254,279,680 emitted FP32 logits
+matched `72bf4c78` byte for byte over 512 list, 256 copy and 256 editing
+outputs, including 56 blocks with rejections.
+
+Some isolated kernels gave misleading rankings. Substituting individual
+Q6_K scale loads for the two packed words dropped direct decode from
+59.413 to 55.277 tok/s. Unrolling the short XMX value loop four times
+reached 92.772 tok/s against 93.190 on the 4,096-token padded input.
+We kept the original kernels. Rebuilding the accepted predictor KV
+entries in a batch also failed to improve sustained throughput.
+The logs are in `benchmarks/b50-limit-72bf4c78/` (`routerFast-*`,
+`late-direct-*`, `late-verify-*`, `lateprod1*`, `base-sensor.measure`,
+`late-sensor.measure`, `audit-auditLAT.log`, `q6actual-*`, `vrollab.log`).
