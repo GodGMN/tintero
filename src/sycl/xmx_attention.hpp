@@ -27,9 +27,10 @@ inline bool supports_xmx_attention(const sycl::device& device, size_t m = xmx_he
 
 // P * V for one causal batch. Each subgroup reuses one value tile across
 // four or eight query heads sharing a KV head.
-// Sparse prefill reads the selected rows directly into matrix B. Dense
+// Large sparse batches load selected rows directly into matrix B. Dense
 // attention and the compact single-query buffer use a regular strided load.
-// Tiled sparse decode stores each 16-column strip as a full x 16 matrix.
+// Short sparse batches use [token, strip, key, column within strip].
+// Each 16-column strip is a contiguous full x 16 matrix.
 template<size_t M, bool indexed, bool strips = false>
 inline void xmx_attention_values(sycl::queue& q, size_t heads, size_t kv_heads, size_t dim,
                                  size_t full, const sycl::half* rows, size_t stride,
@@ -46,7 +47,7 @@ inline void xmx_attention_values(sycl::queue& q, size_t heads, size_t kv_heads, 
         const size_t col = it.get_group(1) % (dim / tile) * tile;
         const auto* prob = split + 2 * (token * heads + h) * full;
         const size_t channel = h / (heads / kv_heads) * dim + col;
-        const auto* values = rows + channel * (strips ? full : 1);
+        const auto* values = rows + (strips ? (token * kv_heads * dim + channel) * full : channel);
         mx::joint_matrix<SG, sycl::half, mx::use::a, M, tile, mx::layout::row_major> a;
         mx::joint_matrix<SG, sycl::half, mx::use::b, tile, tile, mx::layout::row_major> b;
         mx::joint_matrix<SG, float, mx::use::accumulator, M, tile> acc;

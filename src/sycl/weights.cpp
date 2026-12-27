@@ -721,8 +721,10 @@ bool Weights::attention_block(const std::string& prefix, PromptInput x,
             if (!impl_->split_scores || impl_->split_scores->size() < count)
                 impl_->split_scores.emplace(q, 2 * count);
             split = impl_->split_scores->data();
-            if (max_selected && batch == 1) {
-                const size_t elements = full * kv_width;
+            // One 2 MiB strip buffer per sparse query at the B50 preset.
+            // Longer prompt runs still load the selected rows by index.
+            if (max_selected && (batch == 1 || (batch <= 4 && impl_->subgroup32 && visible >= 256))) {
+                const size_t elements = batch * full * kv_width;
                 if (!impl_->sparse_values || impl_->sparse_values->size() < elements)
                     impl_->sparse_values.emplace(q, elements);
                 gathered = impl_->sparse_values->data();

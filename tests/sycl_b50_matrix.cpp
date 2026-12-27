@@ -1,11 +1,15 @@
 // Standalone Arc Pro B50 joint_matrix check. See docs/INTEL.md.
+#include "sycl/attention_block.hpp"
 #include "sycl/intel_device.hpp"
 #include "sycl/projection.hpp"
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 #include <array>
 #include <cstdint>
 #include <iostream>
+#include <random>
 #include <stdexcept>
+#include <type_traits>
+#include <vector>
 
 namespace {
 namespace mx = sycl::ext::oneapi::experimental::matrix;
@@ -63,6 +67,57 @@ void check(sycl::queue& queue, const char* type) {
     }
     std::cout << " PASS\n";
 }
+
+// Each query selects different pools, including tails of length 1, 2, 3
+// and 0. Check the strip writer and the XMX reader together against
+// direct indexed reads from the same cache.
+void check_sparse_values(sycl::queue& queue) {
+    using tintero::intel::DeviceBuffer;
+    constexpr size_t batch = 4, heads = 16, kv_heads = 2, dim = qwen4::SyclAttentionState::dim;
+    constexpr size_t width = kv_heads * dim, hidden = heads * dim;
+    constexpr size_t first = 1024, full = 256, pitch = full + 3;
+    qwen4::AttentionState state;
+    state.heads = heads;
+    state.kv_heads = kv_heads;
+    state.pool_size = 4;
+    state.top_pools = full / state.pool_size;
+    state.q_norm.assign(dim, 1.0f);
+    state.k_norm.assign(dim, 1.0f);
+    state.epsilon = 1e-6f;
+    qwen4::SyclAttentionState device(queue, state);
+    device.reserve(queue, state, batch * pitch, first + batch);
+    DeviceBuffer<float> qg(queue, 2 * batch * hidden), k(queue, batch * width), v(queue, batch * width);
+    DeviceBuffer<float> work(queue, batch * hidden), scores(queue, batch * heads * pitch);
+    DeviceBuffer<sycl::half> split(queue, 2 * batch * heads * full), strips(queue, batch * width * full);
+    std::mt19937 rng(823);
+    std::uniform_real_distribution<float> random(-1, 1);
+    auto fill = [&](auto& buffer) {
+        std::vector<std::remove_pointer_t<decltype(buffer.data())>> values(buffer.size());
+        for (auto& x : values) x = random(rng);
+        queue.copy(values.data(), buffer.data(), values.size()).wait_and_throw();
+    };
+    fill(*device.cache);
+    fill(qg);
+    fill(k);
+    fill(v);
+    std::vector<int> selected(batch * pitch);
+    for (size_t t = 0; t < batch; ++t) {
+        for (size_t j = 0; j < full; ++j)
+            selected[t * pitch + j] = (3 * (j / 4) + t) * 4 + j % 4;
+        for (size_t j = 0; j < (t + 1) % 4; ++j) selected[t * pitch + full + j] = first + j;
+    }
+    for (bool xmx8 : {false, true}) {
+        auto run = [&](sycl::half* packed) {
+            device.attend(queue, state, first, batch, pitch, selected.data(), qg.data(), k.data(), v.data(),
+                          work.data(), scores.data(), split.data(), full, packed, true, xmx8);
+            std::vector<float> result(work.size());
+            queue.copy(work.data(), result.data(), result.size()).wait_and_throw();
+            return result;
+        };
+        if (run(nullptr) != run(strips.data())) throw std::runtime_error("Mismatched sparse XMX strips");
+    }
+    std::cout << "Sparse XMX batches PASS\n";
+}
 } // namespace
 
 int main() try {
@@ -72,6 +127,7 @@ int main() try {
     check<8, 16, sycl::half, float>(queue, "FP16");
     check<1, 32, int8_t, int32_t>(queue, "INT8");
     check<8, 32, int8_t, int32_t>(queue, "INT8");
+    check_sparse_values(queue);
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

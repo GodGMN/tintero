@@ -134,7 +134,7 @@ struct SyclAttentionState {
                             for (size_t i = lane; i < dim; i += lanes) {
                                 const size_t col = h / (heads / kv_heads) * dim + i;
                                 const size_t strip = col / tile * tile * full;
-                                gathered[strip + (j + r) * tile + col % tile] = rows[r][width + i];
+                                gathered[token * full * width + strip + (j + r) * tile + col % tile] = rows[r][width + i];
                             }
                         }
                     }
@@ -212,7 +212,7 @@ struct SyclAttentionState {
 
         // Queries have no further readers. Reuse their space for the result.
         if (full) {
-            // Keep the compact V buffer for single-token decode only.
+            // The single-query fallback writes ordinary row-major values.
             if (gathered && !tiled) {
                 q.parallel_for(sycl::range<2>(batch, full * width), [=](sycl::id<2> id) {
                     const size_t i = id[1], pos = ids[id[0] * pitch + i / width];
