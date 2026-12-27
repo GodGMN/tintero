@@ -3324,3 +3324,64 @@ entries in a batch also failed to improve sustained throughput.
 The logs are in `benchmarks/b50-limit-72bf4c78/` (`routerFast-*`,
 `late-direct-*`, `late-verify-*`, `lateprod1*`, `base-sensor.measure`,
 `late-sensor.measure`, `audit-auditLAT.log`, `q6actual-*`, `vrollab.log`).
+
+### B50 arithmetic calibration and the cost of a direct step
+
+Run the arithmetic check on the idle B50 in the oneAPI environment.
+
+```bash
+icpx -O3 -std=gnu++20 -fsycl -DNDEBUG -DTINTERO_SYCL=1 -Isrc tests/sycl_b50_compute.cpp -o /tmp/b50-compute
+ONEAPI_DEVICE_SELECTOR=level_zero:gpu /tmp/b50-compute
+```
+
+This standalone test runs 4,096 work-groups with 2,048 iterations
+per launch. The FP32 vector kernel uses subgroups of 32. The two XMX
+kernels use subgroups of 16, load the operands once, accumulate in FP32
+or INT32 and store each result once. Every A pattern starts eight rows
+after the last one, even for one-row tiles. In a separate diagnostic,
+a 32-byte step between one-row A patterns gave incorrect results for
+odd patterns on this stack. The padded step passed all comparisons.
+
+The program counts a multiply and an add as two operations. It checks
+every output against exact small-integer products on the host. The
+table shows median rates from nine warm wall-clock samples including
+the final wait. Independent accumulator chains expose instruction
+parallelism. All 15 configurations passed on the stock 70 W B50.
+
+| Operation | One chain | Four chains | Eight chains |
+| --- | ---: | ---: | ---: |
+| FP32 vector, TFLOP/s | 9.47 | 9.74 | 9.76 |
+| XMX FP16, 1×16×16, TFLOP/s | 20.72 | 21.21 | — |
+| XMX FP16, 4×16×16, TFLOP/s | 68.35 | 70.14 | — |
+| XMX FP16, 8×16×16, TFLOP/s | 72.53 | 74.36 | — |
+| XMX INT8, 1×16×32, TOP/s | 38.69 | 39.92 | — |
+| XMX INT8, 4×16×32, TOP/s | 123.18 | 127.30 | — |
+| XMX INT8, 8×16×32, TOP/s | 133.51 | 137.03 | — |
+
+The matrix shapes are M×N×K. The arithmetic loop reuses its operands.
+A single-token projection instead streams quantized weights, decodes
+the grids and scales, and has only one activation vector. The drop at
+M=1 is relevant when considering XMX for experts. The test by itself
+cannot predict the speed of a GGUF kernel.
+
+After the 40 MiB router saving in `e416f423`, the earlier direct-step
+byte count becomes 2,348,556,288 bytes. At 220.11 GB/s this would take
+10.67 ms (93.72 tok/s) with the same streaming assumptions as the
+bandwidth calibration above. At 59.552 direct tok/s the logical rate
+is 139.86 GB/s. Neither number is a measured DRAM counter or a strict
+ceiling. MTP amortizes some reads across several outputs and also
+pays for proposals and rejected rows.
+
+The `80bbb1c0` event trace covered 63 direct steps with 788 recorded
+events per step. The wide and narrow stream mixers together averaged
+2.25 ms of device time, six full Q6_K output chunks 1.97 ms and the
+IQ3_S expert gate/up and down projections 1.74 ms. Profiling added
+overhead, so compare throughput with event tracing disabled.
+
+A separate cold 76-token algebra prompt reproduced all 512 direct
+outputs and 127,139,840 FP32 scores from `72bf4c78` byte for byte with
+MTP, including 37 blocks with rejections. Its first cold/warm difference
+was output 247. The warm direct run matched its warm reference. The
+logs are under `benchmarks/b50-limit-72bf4c78/` on the B50 host
+(`cal2.log`, `caldiag.log`, `perf5-direct.summary`, `pengine.log`,
+`audit-coldmath.log`, `costall.series`).
