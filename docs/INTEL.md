@@ -2875,3 +2875,100 @@ capture enabled and 53.44–53.62 with it disabled in the same binary.
 That experiment used an earlier fusion that changed some logits. We
 discarded both that fusion and graph capture. The measurements above
 use the ordinary in-order queue.
+
+### Adaptive SYCL verification
+
+The stock preset keeps direct decoding. To enable the extra layer on
+this model, append `--mtp` to the resident engine arguments. The
+auxiliary vocabulary limit remains 32,768 by default. Every accepted
+token and every correction comes from a full target vocabulary search.
+Only greedy generation without penalties uses this path.
+
+* `9a5571f1` shares the Q8_0 gate and up loads across the short batch
+  and passes up to 32 mixture coefficients as kernel arguments.
+* `d86d205b` checks the last eight output IDs against the current
+  prompt. On a match, it offers the continuation to the target, with
+  room for the seed and up to 31 proposed tokens. Verification starts
+  with at most eight positions and grows to 16 and then 32 after
+  uninterrupted matches. A request never reads another request's text.
+* `71e97ee3` adds two-position kernels for marginal proposals. A
+  first tile margin below 3.5 gives a direct step. Between 3.5 and 5
+  it checks the seed and one proposal. At 5 or above it tries to
+  verify four positions, falling back to two if the second margin is
+  below 3. These are scheduling thresholds for this GPU. Ties still
+  select the lowest target token ID. After 36 checked auxiliary
+  proposals, a hit rate below 4/15 switches the request to direct
+  decoding. Matches from the prompt do not influence this test.
+
+The 62-token list at `71e97ee3` measured 84.82 and 84.98 tok/s over
+two warm 512-output requests (288 of 329 proposals accepted). The
+following single-request trials each used one warm engine per column,
+a 48-output warm-up, no prefix reuse and the same nine tokenized inputs.
+Every output matched the original direct engine. Two requests stopped
+at EOS before 512 outputs. Copying is particularly favorable to prompt
+lookup and is a poor estimate for independent prose.
+
+| Task | Outputs | Direct `72bf4c78` | MTP `065ff9f9` | MTP `71e97ee3` |
+| --- | ---: | ---: | ---: | ---: |
+| Spanish networking explanation | 512 | 50.16 | 56.68 | 61.25 |
+| English fiction | 512 | 50.19 | 56.53 | 62.40 |
+| Python | 512 | 50.17 | 89.59 | 93.91 |
+| Chinese prose | 512 | 50.11 | 52.20 | 53.36 |
+| Mathematics | 512 | 50.12 | 83.03 | 88.64 |
+| JSON | 512 | 50.06 | 72.73 | 79.17 |
+| Spanish essay | 512 | 50.07 | 52.37 | 61.57 |
+| Literal copy | 455 | 49.88 | 95.01 | 196.70 |
+| Editing | 430 | 49.72 | 92.57 | 104.11 |
+
+Rates are generated tokens per second after the first token. The
+inputs, outputs and timings are recorded under `series/`, `sbase.series`,
+`track5.series`, `it2.series` and `ixtwo-m.log` in the same experiment
+directory. The miniature MTP test forces a 32-position match and
+rejections at three different points, reaching the context limit.
+
+An instrumented build of `71e97ee3` recorded the full target scores
+before the greedy reduction. After discarding uncommitted suffixes
+we compared every FP32 bit pattern with a direct `72bf4c78` logit dump.
+The 512-position list, 256-position copy and 256-position edit agreed
+on all 254,279,680 logits. This exercised widths 1, 2, 4, 8, 16 and
+32 with 37 partially rejected blocks. The score dumps were disabled
+for every throughput measurement. See `audit.py` and `audit-audit1.log`.
+
+#### Cold technical documents
+
+The local corpus joins the frozen Intel, API, benchmark and Qwen4
+documentation. The user question requests a Spanish technical summary.
+We used one fresh engine per length, warmed only with the question,
+and requested 512 outputs. Before each measurement we released the
+file cache of a private copy of the n-gram shard. This leaves other
+users' model files and the global page cache alone. The 32K case
+occupies exactly 32,768 positions including the 511 decode advances.
+
+| Input | Mode | Prefill tok/s | Decode tok/s | Engine reads, MiB |
+| ---: | --- | ---: | ---: | ---: |
+| 16,384 | `72bf4c78` direct | 282.12 | 44.51 | 642 |
+| 16,384 | `71e97ee3` MTP | 278.01 | 65.08 | 593 |
+| 32,257 | `72bf4c78` direct | 282.39 | 44.59 | 1,089 |
+| 32,257 | `71e97ee3` MTP | 274.05 | 66.58 | 1,063 |
+
+Both documents reproduced all 512 reference IDs. The individual
+requests accepted 239 of 333 and 254 of 346 proposals respectively.
+The host logs are `ref.tech` and `it2.tech`. The inputs and output IDs
+are identified by their hashes in the associated `technical/` records.
+
+#### Single-token IQ expert activation
+
+In `16205cdf` one subgroup expands a tile from each resident gate and up
+matrix, accumulates both projections, and writes the SwiGLU product to
+the input of the down projection. It skips two intermediate arrays and
+two launches. This path requires eight active experts, 2,048 inputs,
+512 hidden channels and matching interleaved IQ formats. The checker
+compares five formats with separate projections using permuted and
+repeated expert IDs.
+
+An ABBA experiment with two 512-output requests per phase measured
+53.40 tok/s without fusion and 53.87 with fusion (medians of four runs
+per mode, `fxsteady-*.log`). A larger register allocation lost this
+gain in the shorter screening runs. The version on the branch reached
+54.39 tok/s over three warm 512-output runs (`ixfx512.log`), with the
+same tokens and a byte-exact short logit check.
