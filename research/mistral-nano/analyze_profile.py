@@ -85,7 +85,7 @@ def read_runs(folder, follow=False):
 
 
 def family(k):
-    if k.startswith(("q6_k16", "q6_unroll")):
+    if k.startswith(("q6_k16", "q6_unroll", "tiles::k16_shape")):
         return "K16"
     if k.startswith("pack_q6_"):
         return "pack_Q6"
@@ -97,7 +97,7 @@ def family(k):
         return "GDP"
     if k.startswith(("convolution", "conv_parallel", "l2_queries_keys")):
         return "conv_L2"
-    if k.startswith("index_"):
+    if k.startswith(("index_", "tiles::index_", "tiles::keys_view")):
         return "index"
     if k.startswith(("attention", "store_kv", "layer_norm")):
         return "attention"

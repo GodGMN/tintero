@@ -116,8 +116,16 @@ def reduce_trace(trace, out):
             if name == "pack_q6_weights":
                 packed = f"{x*256}x{y*16}"
             shape = ""
-            if name.startswith(("q6_k16", "q6_unroll")):
-                require(packed and (int(packed.split("x")[1])+63)//64 == y, "Q6 projection shape")
+            if name.startswith(("q6_k16", "q6_unroll", "tiles::k16_shape")):
+                require(packed, "Missing Q6 pack")
+                rows = int(packed.split("x")[1])
+                extent, axis = 64, y
+                if name.startswith("tiles::"):
+                    args = name.split("<")[1].rstrip(">").split(",")
+                    extent = 32*int(args[1])
+                    if args[3] == "true":
+                        axis = x
+                require((rows+extent-1)//extent == axis, "Q6 projection shape")
                 shape, packed = packed, ""
             key = (max(chunk, 0) if pp else 0, name, shape, vgpr, scratch)
             bucket[key][0] += 1
