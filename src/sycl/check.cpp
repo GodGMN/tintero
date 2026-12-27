@@ -136,8 +136,10 @@ void check_recurrence(sycl::queue& queue) {
             // verifications, then resume normal decode and prompt kernels.
             state.step(queue, keys, heads, 1e-6f, x.data(), b.data(), y.data());
             pos = 1;
-            constexpr size_t cases[][2] = {{4, 1}, {4, 3}, {4, 2}, {4, 4}, {8, 1}, {8, 8},
-                                           {16, 2}, {16, 7}, {16, 16}, {32, 2}, {32, 17}, {32, 32}};
+            constexpr size_t cases[][2] = {
+                {2, 1}, {2, 2}, {4, 1}, {4, 3}, {4, 2}, {4, 4}, {8, 1}, {8, 8},
+                {16, 2}, {16, 4}, {16, 16}, {32, 2}, {32, 17}, {32, 32}
+            };
             for (auto [batch, keep] : cases) {
                 // Restore controls overwritten by rejected proposals.
                 queue.copy(controls.data() + pos * 2 * heads, b.data() + pos * 2 * heads, batch * 2 * heads);
@@ -283,7 +285,7 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
             if (std::memcmp(single.data(), outputs.data() + (n - 1) * rows, rows * sizeof(float)))
                 throw std::runtime_error("Packed IQ4_XS decode differs from GGUF projection");
         }
-        for (size_t batch = 4; batch <= n; batch *= 2) {
+        for (size_t batch = 2; batch <= n; batch *= 2) {
             tintero::intel::project(queue, type, width, {weights.data(), weights.size()},
                                     batch_input, batch_result, rows,
                                     {.count = batch, .separate_inputs = true, .subgroup32 = true,

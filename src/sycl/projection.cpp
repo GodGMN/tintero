@@ -864,11 +864,13 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
 #ifdef SYCL_EXT_INTEL_GRF_SIZE
         namespace ex = sycl::ext::oneapi::experimental;
         if (queue.get_device().ext_oneapi_architecture_is(ex::architecture::intel_gpu_bmg_g21)) {
+            if (n == 2) return k_prompt<iq4, true, 2>(queue, data, inputs, y, width, rows, stride, n);
             if (n == 4) return k_prompt<iq4, true, 4>(queue, data, inputs, y, width, rows, stride, n);
             return k_prompt<iq4, true>(queue, data, inputs, y, width, rows, stride, n);
         }
 #endif
-        dense_prompt<iq4, 4, false, true>(queue, data, inputs, y, width, rows, stride, n / 4, done);
+        if (n == 2) dense_prompt<iq4, 2, false, true>(queue, data, inputs, y, width, rows, stride, 1, done);
+        else dense_prompt<iq4, 4, false, true>(queue, data, inputs, y, width, rows, stride, n / 4, done);
         return done;
     }
     const size_t fanout = routes.separate_inputs ? 1 : routes.count / routes.tokens;
@@ -929,18 +931,21 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                 // A 64 MiB Q6_K vocabulary chunk has 39,945 rows at this
                 // width. One subgroup per row also covers the partial chunk.
                 constexpr unsigned channels = 2048, bytes = channels / 256 * 210;
-                if (n == 4 && width == channels && weights.size() <= UINT32_MAX) {
-                    done = queue.parallel_for(sycl::nd_range<1>(rows * 32, 32),
-                                              [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-                        const unsigned row = it.get_group(0), lane = it.get_local_id(0);
-                        const auto sums = q6_dot<4>(data + row * bytes, inputs, channels, lane);
+                if (n <= 4 && width == channels && weights.size() <= UINT32_MAX) {
+                    auto submit = [&]<unsigned columns>() {
+                        return queue.parallel_for(sycl::nd_range<1>(rows * 32, 32),
+                                                  [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                            const unsigned row = it.get_group(0), lane = it.get_local_id(0);
+                            const auto sums = q6_dot<columns>(data + row * bytes, inputs, channels, lane);
 #pragma unroll
-                        for (unsigned t = 0; t < 4; ++t) {
-                            const float dot = sycl::reduce_over_group(it.get_sub_group(), sums.sums[t],
-                                                                      sycl::plus<float>());
-                            if (!lane) y[t * rows + row] = dot;
-                        }
-                    });
+                            for (unsigned t = 0; t < columns; ++t) {
+                                const float dot = sycl::reduce_over_group(it.get_sub_group(), sums.sums[t],
+                                                                          sycl::plus<float>());
+                                if (!lane) y[t * rows + row] = dot;
+                            }
+                        });
+                    };
+                    done = n == 2 ? submit.template operator()<2>() : submit.template operator()<4>();
                     return;
                 }
             }
@@ -950,8 +955,9 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                 namespace ex = sycl::ext::oneapi::experimental;
                 if (rows % 4 == 0 &&
                     queue.get_device().ext_oneapi_architecture_is(ex::architecture::intel_gpu_bmg_g21)) {
-                    done = n == 4 ? k_prompt<quant, false, 4>(queue, data, inputs, y, width, rows, stride, n)
-                                  : k_prompt<quant>(queue, data, inputs, y, width, rows, stride, n);
+                    if (n == 2) done = k_prompt<quant, false, 2>(queue, data, inputs, y, width, rows, stride, n);
+                    else if (n == 4) done = k_prompt<quant, false, 4>(queue, data, inputs, y, width, rows, stride, n);
+                    else done = k_prompt<quant>(queue, data, inputs, y, width, rows, stride, n);
                     return;
                 }
             }
@@ -975,7 +981,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
 #endif
             constexpr bool small_tile = quant == qwen4::QUANT_Q8_0 || quant == qwen4::QUANT_BF16 ||
                                         quant == qwen4::QUANT_F32;
-            if (n == 4 ? submit.template operator()<4>() :
+            if (n == 2 ? submit.template operator()<2>() : n == 4 ? submit.template operator()<4>() :
                 (n == 8 || small_tile) ? submit.template operator()<8>() : submit.template operator()<16>()) return;
         }
         // Routers, recurrent controls and wide Q8 mixers have too few

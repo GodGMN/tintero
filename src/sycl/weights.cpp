@@ -1000,9 +1000,10 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
         project(down, impl_->activated, impl_->output);
         const float* logit = nullptr;
         if (shared) {
-            if ((batch == 1 || batch == 4) && impl_->subgroup32 && width == 2048 && shared_width == 512 &&
+            if (batch <= 4 && impl_->subgroup32 && width == 2048 && shared_width == 512 &&
                 sg.info->type == QUANT_Q8_0 && su.info->type == QUANT_Q8_0) {
                 if (batch == 1) impl_->shared_swiglu<1>(sg, su);
+                else if (batch == 2) impl_->shared_swiglu<2>(sg, su);
                 else impl_->shared_swiglu<4>(sg, su);
             } else {
                 impl_->project_cached(sg, *impl_->input, *impl_->gate, batch);

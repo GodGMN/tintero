@@ -87,7 +87,7 @@ struct ExpertGroups {
         if (routes.count > entries.size() || buffer.size() < routes.count)
             throw std::invalid_argument("Invalid SYCL route capacity");
         std::array<uint16_t, 256> pending{}, used{};
-        routes.four_slot_groups = routes.tokens == 4;
+        routes.four_slot_groups = routes.tokens <= 4;
         const unsigned mask = routes.four_slot_groups ? 3 : 7;
         size_t jobs = 0;
         for (size_t i = 0; i < routes.count; ++i) {

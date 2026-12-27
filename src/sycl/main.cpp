@@ -127,7 +127,7 @@ struct Session {
             if (i && drafting && next == block.count) {
                 // A verification costs about two direct steps on the B50.
                 // Leave low-acceptance requests on the direct path after warm-up.
-                if (req.limit - i < 4 || (draft_checks >= 24 && draft_hits * 3 < draft_checks)) {
+                if (req.limit - i < 4 || (draft_checks >= 36 && draft_hits * 15 < 4 * draft_checks)) {
                     model.stop_draft();
                     drafting = false;
                 } else {

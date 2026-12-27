@@ -540,7 +540,7 @@ size_t Model::advance_batch(std::span<const int> tokens, std::vector<Vec>* verif
     const size_t n = std::bit_floor(std::min(tokens.size(), Weights::prompt_batch));
     auto& m = *impl_;
     // Warm the cache and initialize layer state with a normal token first.
-    if (!m.position || !Weights::is_prompt_batch(n) || !m.weights.can_batch()) {
+    if ((!verified && n < 4) || !m.position || !Weights::is_prompt_batch(n) || !m.weights.can_batch()) {
         if (verified) throw std::logic_error("SYCL verification requires a warmed batch");
         m.advance(tokens.front(), false);
         return 1;
@@ -657,16 +657,25 @@ Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const
         };
         float gap;
         propose(0, d.previous, y, &gap);
-        // The draft already consumed the seed. At low confidence only
-        // run that seed through the target.
-        if (gap < 4.0f) return {{w.greedy(m.output, m.advance(token, true, true))}, 1, 0};
-        // Only the seed has the correct preceding residual.
-        Vec pool = d.kv.pool_sum, z;
-        propose(1, y, z);
-        propose(2, z, y);
-        d.kv.positions = m.position + 1;
-        d.kv.pool_sum.swap(pool);
-        prefetch(3);
+        // The gap between vocabulary tiles estimates confidence. A
+        // marginal proposal is cheaper to check with two target rows.
+        if (gap < 3.5f) return {{w.greedy(m.output, m.advance(token, true, true))}, 1, 0};
+        if (gap < 5.0f) {
+            inputs = inputs.first(2);
+            prefetch(1);
+        } else {
+            // Only the seed has the correct preceding residual.
+            Vec pool = d.kv.pool_sum, z;
+            propose(1, y, z, &gap);
+            if (gap < 3.0f) {
+                inputs = inputs.first(2);
+            } else {
+                propose(2, z, y);
+                prefetch(3);
+            }
+            d.kv.positions = m.position + 1;
+            d.kv.pool_sum.swap(pool);
+        }
     } else {
         std::copy(continuation.begin(), continuation.end(), inputs.begin() + 1);
         for (size_t i = 0; i < n; ++i) prefetch(i);

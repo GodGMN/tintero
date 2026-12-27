@@ -113,7 +113,7 @@ struct SyclDeltaState {
         slot = 0;
     }
 
-    // All prompt chunks contain a multiple of four tokens. Read raw QKV
+    // Full prompt chunks have a multiple of four tokens. Read raw QKV
     // projections without overwriting earlier taps, then commit the last
     // four samples to the ring. Its next write position stays unchanged.
     template<bool verify = false>
@@ -139,6 +139,8 @@ struct SyclDeltaState {
             pending.delta = pending.decay + capacity * heads;
             pending.length = batch;
             select_prefix(batch);
+        } else if (batch < 4 || batch % 4) {
+            throw std::logic_error("Invalid SYCL prompt length");
         }
         const auto current_updates = pending;
         auto* next = window;
@@ -179,11 +181,12 @@ struct SyclDeltaState {
                 beta[j] = 1.0f / (1.0f + sycl::exp(-beta[j]));
             }
         });
-        q.parallel_for(sycl::range<1>((verify ? batch : 4) * n), [=](sycl::id<1> id) {
+        // Even a two-token verification must preserve three preceding taps.
+        q.parallel_for(sycl::range<1>((verify && batch > 4 ? batch : 4) * n), [=](sycl::id<1> id) {
             const size_t pos = id[0] / n, i = id[0] % n;
             if constexpr (verify) {
                 if (pos < 3) next[pos * n + i] = past[((current + pos + 1) % 4) * n + i];
-                next[(3 + pos) * n + i] = qkv[pos * stride + i];
+                if (pos < batch) next[(3 + pos) * n + i] = qkv[pos * stride + i];
             } else {
                 past[((current + pos) % 4) * n + i] = qkv[(batch - 4 + pos) * stride + i];
             }
