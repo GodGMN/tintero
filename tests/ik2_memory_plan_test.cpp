@@ -166,6 +166,26 @@ int test_memory_plan_scenarios() {
         }
     }
 
+    // INFO is opt-in. Preserve exact byte counts above 32 bits and the configured chunk.
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.chunk = 1024;
+        MemoryCheckResult check{};
+        check.vram_required = 8589934593ULL;
+        check.ram_required = 17179869189ULL;
+        const auto info = [&](const char* flag) { return plan_info_fields(in, check, 2048, flag); };
+        if (!info(nullptr).empty() || !info("").empty() || !info("0").empty() || !info("1x").empty() ||
+            info("1") != " prefix_step=2048 chunk=1024 plan_vram_bytes=8589934593 plan_ram_bytes=17179869189") {
+            std::fprintf(stderr, "expected exact plan fields only with IK2_REPORT_PLAN=1\n");
+            return 1;
+        }
+        in.n_gpu = 2;
+        if (!info("1").empty()) return 1;
+        in.n_gpu = 1;
+        check.ok = false;
+        if (!info("1").empty()) return 1;
+    }
+
     // 1a. Healthy RTX 4070 12 GB (Windows) with cuda-12gb-tiered.json (GPU-served, 32K FP4-global).
     {
         auto in = make_inkling2_mini_inputs();

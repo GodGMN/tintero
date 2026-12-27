@@ -624,6 +624,7 @@ Engine flags: `--max-context N` (alias `--ctx`, default `262144`), `--chunk N` (
 | `IK2_SERVED_CORE` | off | `1`: under `IK2_GPU_SERVED`, keep every expert of the looped layers 6–17 in VRAM when they fit, and give the rest of the budget to the other 12 layers. Slower with a 10.5 GiB budget (26.0 vs 32.5 tok/s): the looped layers already reuse a copied expert on later passes. |
 | `IK2_RAM_GB` | auto | Host RAM ceiling in GiB for experts (`0` forces pure VRAM + disk staging). Same as `--ram-gb N`. |
 | `IK2_PRECHECK`, `IK2_VRAM_MARGIN_MIB`, `IK2_RAM_MARGIN_MIB` | `1`, auto, `2048` (pinned) / `512` | Pre-load VRAM and host RAM feasibility check before allocating weights or pinning experts (uses `cudaMemGetInfo` / `hipMemGetInfo` + NVML/DXGI on Windows, and `MemAvailable` / `GlobalMemoryStatusEx`). Fails immediately with shortfall and tuning hints (`--ctx`, `IK2_KV`, `--ram-gb`) if the plan does not fit. Set `IK2_PRECHECK=0` to bypass; the margin variables override the default VRAM or host RAM safety reserve in MiB. |
+| `IK2_REPORT_PLAN` | `0` | Set exactly `1` to append the single-GPU preflight to `--serve` startup `INFO` (including batch). Absent with `IK2_PRECHECK=0`, on multiple GPUs or with `--serve-ik2`. See [Plan fields](#inkling-plan-fields). |
 | `IK2_DIRECT_IO` | `1` | Bypass the OS page cache when reading experts from disk (`FILE_FLAG_NO_BUFFERING` on Windows, `O_DIRECT` on Linux). Set `0` to use buffered reads. |
 | `IK2_TIER_STORE` | `0` | Force the 3-tier `HostExpertStore` even when all experts fit in host RAM (for testing/statistics). |
 | `IK2_FAST` | on when every expert fits in VRAM | the resident token path (docs/INKLING2.md 8): every expert in VRAM, a token's launches with nothing from the host between its embedding and its logits. `0`: tokens take the cache path |
@@ -658,3 +659,20 @@ Engine flags: `--max-context N` (alias `--ctx`, default `262144`), `--chunk N` (
 | `IK2_Q8_UNROLL` | `0` | Specializes single-token planar Q8 dense projections (`mv_q8p_conv`) at compile time for `K=2304` (Inkling-2-Mini) and `K=3072`. Bit-exact on all CUDA (`sm_75`+) and HIP targets, zero VRAM overhead. |
 | `IK2_PROF`, `IK2_STATS` | off | each request's time by phase; where its experts came from (cached, prefetched, copied on a miss, the CPU) |
 | `IK2_TRACE`, `IK2_FORCE`, `IK2_LOGITS_OUT`, `IK2_MARGIN`, `IK2_VERIFY_CHECK`, `IK2_UP_MS`, `IK2_ALLOC_THREADS` | off | measurement: every layer's picks to a file; fixed tokens fed (`--tokens` runs: two builds compared on the same text, and how often each one's pick agrees); every generated token's logits to a file (with `IK2_FORCE`: two builds' logits over the same tokens); the drafter's checks (`--draft`); the CPU lane's estimate of an expert's copy time; threads allocating host memory |
+
+### Inkling plan fields
+
+With `IK2_REPORT_PLAN=1`, a successful pre-check adds these optional fields to
+the native worker's `INFO` line. Unset the variable and restart to remove them.
+
+- `prefix_step` and `chunk` are the configured checkpoint interval (zero when
+  disabled) and prefill chunk size, in tokens. Reporting enables neither caching
+  nor sharing.
+- `plan_vram_bytes` and `plan_ram_bytes` are the pre-load device and host
+  requirements in bytes, including safety margins and the minimum expert cache
+  on the device. They are estimates. They exclude later prefix snapshots and do
+  not measure peak usage or reserve memory. If the OS cannot report available
+  RAM, the host estimate still exists but the RAM capacity check is skipped.
+- On HIP only, `plan_pci` (PCI bus ID) and `plan_hip` (integer HIP runtime
+  version) appear together when both queries succeed. Consumers must tolerate
+  missing fields. Reporting never overrides a failed admission check.
