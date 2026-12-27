@@ -190,7 +190,18 @@ struct Weights::Impl {
         std::cerr << "SYCL resident_expert_bytes=" << required << " remaining_cache_bytes=" << budget << '\n';
     }
 
-    const DeviceBuffer<uint8_t>& matrix(const uint8_t* data, size_t bytes) {
+    // Only reformat a complete, cacheable dense matrix. Resident experts
+    // and streamed chunks always keep their own layout.
+    bool pack_iq4(const Tensor& t) const {
+        return subgroup32 && t.info->type == QUANT_IQ4_XS && t.info->shape.size() == 2 &&
+               t.rows % 4 == 0 && t.total_bytes <= std::min(budget, chunk);
+    }
+
+    const DeviceBuffer<uint8_t>& matrix(const Tensor& t) {
+        return matrix(t, t.data, t.total_bytes);
+    }
+
+    const DeviceBuffer<uint8_t>& matrix(const Tensor& t, const uint8_t* data, size_t bytes) {
         if (auto hit = index.find(data); hit != index.end()) {
             if (hit->second->buffer.size() != bytes)
                 throw std::runtime_error("Conflicting GGUF matrix lengths");
@@ -212,6 +223,7 @@ struct Weights::Impl {
         }
         DeviceBuffer<uint8_t> buffer(*queue, bytes);
         queue->memcpy(buffer.data(), data, bytes).wait_and_throw();
+        if (pack_iq4(t)) tintero::intel::pack_iq4_xs(*queue, buffer);
         cache.push_front({data, std::move(buffer)});
         index.emplace(data, cache.begin());
         cached += bytes;
@@ -266,14 +278,15 @@ struct Weights::Impl {
         tintero::intel::project(*queue, t.info->type, t.width, {w.data(), w.size()},
                                 src, dst, t.rows, {.count = batch, .separate_inputs = batch > 1,
                                                    .subgroup32 = subgroup32, .tokens = batch,
-                                                   .prompt = batch > 1});
+                                                   .prompt = batch > 1, .packed_iq4_xs = pack_iq4(t)});
     }
 
     void project_result(const Tensor& t, const DeviceBuffer<uint8_t>& w,
                         const DeviceBuffer<float>& src, Vec& result, size_t batch) {
         if (auto* host = decode_target(batch, result.size())) {
             tintero::intel::project(*queue, t.info->type, t.width, {w.data(), w.size()},
-                                    src, {host, result.size()}, t.rows, {.subgroup32 = subgroup32});
+                                    src, {host, result.size()}, t.rows,
+                                    {.subgroup32 = subgroup32, .packed_iq4_xs = pack_iq4(t)});
             read_result(result, host, true);
         } else {
             project(t, w, src, *output, batch);
@@ -393,10 +406,10 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
 
     auto& q = *impl_->queue;
     if (!state.device) state.device = std::make_shared<SyclAttentionState>(q, state);
-    const auto& wq = impl_->matrix(query.data, query.total_bytes);
-    const auto& wk = impl_->matrix(key.data, key.total_bytes);
-    const auto& wv = impl_->matrix(value.data, value.total_bytes);
-    const auto& wo = impl_->matrix(out.data, out.total_bytes);
+    const auto& wq = impl_->matrix(query);
+    const auto& wk = impl_->matrix(key);
+    const auto& wv = impl_->matrix(value);
+    const auto& wo = impl_->matrix(out);
     impl_->reserve(impl_->input, std::max(x.size(), width * batch));
     impl_->reserve(impl_->gate, batch * 2 * width);
     impl_->reserve(impl_->up, batch * kv_width);
@@ -512,9 +525,9 @@ bool Weights::recurrent_block(const std::string& prefix, PromptInput x,
     if (state->memory.size() != width * dim || state->channels != channels)
         throw std::runtime_error("Inconsistent SYCL recurrent state");
 
-    const auto& wq = impl_->matrix(qkv.data, qkv.total_bytes);
-    const auto& wb = impl_->matrix(ba.data, ba.total_bytes);
-    const auto& wo = impl_->matrix(out.data, out.total_bytes);
+    const auto& wq = impl_->matrix(qkv);
+    const auto& wb = impl_->matrix(ba);
+    const auto& wo = impl_->matrix(out);
     impl_->prepare_input(x);
     impl_->reserve(impl_->gate, batch * qkv.rows);
     impl_->reserve(impl_->up, batch * ba.rows);
@@ -677,7 +690,8 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
                 router->shared_logit = impl_->shared_logit->data();
             } else {
                 tintero::intel::project(q, gate->info->type, width, {w.data(), w.size()}, *output,
-                                        {logits, gate->rows}, gate->rows, {.subgroup32 = true});
+                                        {logits, gate->rows}, gate->rows,
+                                        {.subgroup32 = true, .packed_iq4_xs = impl_->pack_iq4(*gate)});
             }
             impl_->read_result(router->logits, logits, true);
             std::copy_n(factors, streams, result.data());
@@ -739,7 +753,7 @@ bool Weights::mul_batch(const std::string& name, PromptInput x, Vec& result) {
         return false;
     // The indexer query is first needed at the dense-to-sparse boundary.
     // Stage it before submission so a cold miss does not serialize the chunk.
-    const auto& weights = impl_->matrix(matrix.data, matrix.total_bytes);
+    const auto& weights = impl_->matrix(matrix);
     auto& q = *impl_->queue;
     result.resize(batch * matrix.rows);
     impl_->prepare_input(x);
@@ -937,9 +951,10 @@ int Weights::greedy(const std::string& name, const Vec& x) {
         q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
         for (size_t start = 0; start < t.rows; start += batch) {
             const size_t n = std::min(batch, t.rows - start);
-            const auto& w = impl_->matrix(t.data + start * t.row_bytes, n * t.row_bytes);
+            const auto& w = impl_->matrix(t, t.data + start * t.row_bytes, n * t.row_bytes);
             tintero::intel::project(q, t.info->type, x.size(), {w.data(), w.size()}, *impl_->input,
-                                    *impl_->output, n, {.subgroup32 = impl_->subgroup32});
+                                    *impl_->output, n, {.subgroup32 = impl_->subgroup32,
+                                                       .packed_iq4_xs = impl_->pack_iq4(t)});
             const size_t groups = (n + tile - 1) / tile;
             q.parallel_for(sycl::nd_range<1>(groups * lanes, lanes), [=](sycl::nd_item<1> it) {
                 const size_t group = it.get_group(0), lane = it.get_local_id(0);
@@ -1015,12 +1030,13 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
             const auto bytes = n * t.row_bytes;
             const auto* src = data + start * t.row_bytes;
             const auto* device = fixed == impl_->resident.end()
-                ? impl_->matrix(src, bytes).data()
+                ? impl_->matrix(t, src, bytes).data()
                 : fixed->second.buffer.data() + (src - t.data);
             const bool interleaved = fixed != impl_->resident.end() && fixed->second.interleaved_iq3_s;
             tintero::intel::project(queue, t.info->type, x.size(), {device, bytes}, *input,
                                      {host ? host : output->data(), n}, n,
-                                     {.subgroup32 = impl_->subgroup32, .interleaved_iq3_s = interleaved});
+                                     {.subgroup32 = impl_->subgroup32, .interleaved_iq3_s = interleaved,
+                                      .packed_iq4_xs = impl_->pack_iq4(t)});
             if (host) impl_->read_result(result, host, true);
             else queue.memcpy(result.data() + start, output->data(), n * sizeof(float)).wait_and_throw();
         }

@@ -41,6 +41,9 @@ struct ExpertGroup {
 // applies only to resident expert matrices, never to the mapped file.
 void interleave_iq3_s(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, size_t width);
 
+// Place the eight nibbles consumed by each lane in a single word.
+void pack_iq4_xs(sycl::queue& queue, DeviceBuffer<uint8_t>& weights);
+
 struct Routes {
     static constexpr size_t max_active = 8;
     static constexpr size_t capacity = max_active * qwen4::Weights::prompt_batch;
@@ -51,6 +54,7 @@ struct Routes {
     size_t tokens = 1;    // Contiguous groups of routes, one per input token.
     bool prompt = false;  // Dense projection shared across a full input batch.
     bool interleaved_iq3_s = false;
+    bool packed_iq4_xs = false;
     std::span<const ExpertGroup> grouped{};
 };
 
