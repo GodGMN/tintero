@@ -15,6 +15,7 @@
 #include <optional>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace qwen4 {
 
@@ -62,6 +63,9 @@ struct Weights::Impl {
     };
     std::unordered_map<const uint8_t*, Resident> resident;
     std::unordered_map<const uint8_t*, DeviceBuffer<uint8_t>> pinned;
+    // Some converters store BF16 router values in FP32 containers.
+    // The file view stays untouched. Only omit low words proven to be zero.
+    std::unordered_set<const uint8_t*> compact_routers;
     std::list<Entry> cache;
     std::unordered_map<const uint8_t*, std::list<Entry>::iterator> index;
     size_t budget = 0, cached = 0, chunk = 0;
@@ -158,6 +162,18 @@ struct Weights::Impl {
         if (options.preload_experts) preload(max_alloc, options.max_context);
     }
 
+    bool compact(const Tensor& t) const {
+        return t.info->type == QUANT_F32 && compact_routers.contains(t.data);
+    }
+
+    uint32_t device_type(const Tensor& t) const {
+        return compact(t) ? QUANT_BF16 : t.info->type;
+    }
+
+    size_t device_size(const Tensor& t) const {
+        return compact(t) ? t.total_bytes / 2 : t.total_bytes;
+    }
+
     // Keep every target projection resident even when sparse attention
     // starts to use its index queries. Only the optional prediction layer
     // can spill to pinned USM. Its matrices retain their original precision.
@@ -172,6 +188,21 @@ struct Weights::Impl {
                 (dense && name.ends_with("indexer.q_proj.weight"))) continue;
             if (t.total_bytes > SIZE_MAX - required) throw std::runtime_error("SYCL projection size overflow");
             required += t.total_bytes;
+        }
+        // Try exact high-word storage before spilling any predictor
+        // matrices to host memory. Stop as soon as the cache fits.
+        if (bmg_tiles && required > budget) {
+            for (int i = 0; i <= layer && required > budget; ++i) {
+                const auto it = tensors.find("blk." + std::to_string(i) + ".ffn_gate_inp.weight");
+                if (it == tensors.end()) continue;
+                const auto& t = it->second;
+                if (t.info->type == QUANT_F32 && t.info->shape.size() == 2 &&
+                    t.width == 2048 && t.rows == 256 && t.total_bytes <= std::min(budget, chunk) &&
+                    tintero::intel::router_words({t.data, t.total_bytes}) &&
+                    compact_routers.insert(t.data).second)
+                    required -= t.total_bytes / 2;
+            }
+            if (!compact_routers.empty()) std::cerr << "SYCL compact_routers=" << compact_routers.size() << '\n';
         }
         if (required <= budget) return;
         const auto prefix = "blk." + std::to_string(layer) + ".";
@@ -273,6 +304,12 @@ struct Weights::Impl {
     }
 
     const DeviceBuffer<uint8_t>& matrix(const Tensor& t, const uint8_t* data, size_t bytes) {
+        const bool pack_router = compact(t);
+        if (pack_router) {
+            if (data != t.data || bytes != t.total_bytes)
+                throw std::logic_error("Expected a complete SYCL router");
+            bytes /= 2;
+        }
         if (auto hit = index.find(data); hit != index.end()) {
             if (hit->second->buffer.size() != bytes)
                 throw std::runtime_error("Conflicting GGUF matrix lengths");
@@ -299,7 +336,12 @@ struct Weights::Impl {
             cache.pop_back();
         }
         DeviceBuffer<uint8_t> buffer(*queue, bytes);
-        if (packed_mixer(t)) {
+        if (pack_router) {
+            std::vector<uint16_t> high(bytes / 2);
+            if (!tintero::intel::router_words({data, t.total_bytes}, high))
+                throw std::runtime_error("SYCL router storage is no longer exact");
+            queue->memcpy(buffer.data(), high.data(), bytes).wait_and_throw();
+        } else if (packed_mixer(t)) {
             if (!transient || transient->size() < bytes) transient.emplace(*queue, bytes);
             queue->memcpy(transient->data(), data, bytes).wait_and_throw();
             tintero::intel::pack_q8_mixer(*queue, *transient, buffer, t.width);
@@ -343,8 +385,9 @@ struct Weights::Impl {
     bool fits(std::initializer_list<const Tensor*> chain) const {
         size_t available = budget;
         for (auto* t : chain) {
-            if (t->total_bytes > std::min(available, chunk)) return false;
-            available -= t->total_bytes;
+            const size_t bytes = device_size(*t);
+            if (bytes > std::min(available, chunk)) return false;
+            available -= bytes;
         }
         return true;
     }
@@ -356,7 +399,7 @@ struct Weights::Impl {
 
     sycl::event project_to(const Tensor& t, const DeviceBuffer<uint8_t>& w,
                            const DeviceBuffer<float>& src, std::span<float> dst, size_t batch = 1) {
-        return tintero::intel::project(*queue, t.info->type, t.width, {w.data(), w.size()}, src, dst, t.rows,
+        return tintero::intel::project(*queue, device_type(t), t.width, {w.data(), w.size()}, src, dst, t.rows,
                                         {.count = batch, .separate_inputs = batch > 1,
                                          .subgroup32 = subgroup32, .tokens = batch,
                                          .prompt = batch > 1, .packed_dense = pack_dense(t),
@@ -381,7 +424,7 @@ struct Weights::Impl {
 
     bool cached_matrix(const Tensor& t) const {
         auto hit = index.find(t.data);
-        return hit != index.end() && hit->second->buffer.size() == t.total_bytes;
+        return hit != index.end() && hit->second->buffer.size() == device_size(t);
     }
 
     // Only use after checking every matrix in the chain. A miss could evict
@@ -400,15 +443,20 @@ struct Weights::Impl {
     // Append the shared expert gate to the router projection. Only the
     // routed scores cross PCIe. The extra row stays on the device until
     // the final mixture consumes it, with fixed_dot's exact reduction.
+    template<Quant type>
     sycl::event project_router(const uint8_t* weights, const uint8_t* shared, const float* x, float* scores) {
         auto* scalar = shared_logit->data();
         return queue->parallel_for(sycl::nd_range<1>(257 * 256, 256),
                             [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const unsigned lane = it.get_local_id(0), row = it.get_group(0);
-            const auto* p = row == 256 ? shared : weights + row * 2048 * sizeof(float);
+            constexpr unsigned stride = 2048 * (type == QUANT_F32 ? 4 : 2);
+            const auto* p = row == 256 ? shared : weights + row * stride;
             float sum = 0;
 #pragma unroll 8
-            for (unsigned j = lane; j < 2048; j += 256) sum += unpack<QUANT_F32>(p, j) * x[j];
+            for (unsigned j = lane; j < 2048; j += 256) {
+                const float v = row == 256 ? unpack<QUANT_F32>(p, j) : unpack<type>(p, j);
+                sum += v * x[j];
+            }
             const float dot = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
             if (!lane) {
                 if (row == 256) *scalar = dot;
@@ -930,13 +978,16 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
         if (gate) {
             const auto& w = impl_->cached_weights(*gate);
             if (shared) {
-                auto ready = impl_->project_router(w.data(), impl_->cached_weights(*shared).data(), dst, logits);
+                const auto* scalar = impl_->cached_weights(*shared).data();
+                auto ready = impl_->compact(*gate)
+                    ? impl_->project_router<QUANT_BF16>(w.data(), scalar, dst, logits)
+                    : impl_->project_router<QUANT_F32>(w.data(), scalar, dst, logits);
                 router->shared_logit = impl_->shared_logit->data();
                 impl_->start_shared(*router, 1);
                 ready.wait_and_throw();
                 std::copy_n(logits, router->logits.size(), router->logits.data());
             } else {
-                tintero::intel::project(q, gate->info->type, width, {w.data(), w.size()}, *output,
+                tintero::intel::project(q, impl_->device_type(*gate), width, {w.data(), w.size()}, *output,
                                         {logits, gate->rows}, gate->rows,
                                         {.subgroup32 = true, .packed_dense = impl_->pack_dense(*gate)});
                 impl_->read_result(router->logits, logits, true);
@@ -1289,7 +1340,8 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
             const size_t n = count_rows + extra;
             const bool packed = impl_->pack_dense(t);
             const size_t pitch = packed ? (count_rows + 3) / 4 * 4 : count_rows;
-            tintero::intel::project(q, t.info->type, t.width, {w.data(), pitch * t.row_bytes}, *impl_->input,
+            const size_t stride = impl_->compact(t) ? t.row_bytes / 2 : t.row_bytes;
+            tintero::intel::project(q, impl_->device_type(t), t.width, {w.data(), pitch * stride}, *impl_->input,
                                     *impl_->output, pitch, {.count = tokens, .separate_inputs = tokens > 1,
                                                            .subgroup32 = impl_->subgroup32, .tokens = tokens,
                                                            .prompt = tokens > 1, .packed_dense = packed});
@@ -1407,7 +1459,8 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
                 ? impl_->matrix(t, src, bytes).data()
                 : fixed->second.buffer.data() + (src - t.data);
             const bool interleaved = fixed != impl_->resident.end() && fixed->second.interleaved_iq;
-            tintero::intel::project(queue, t.info->type, x.size(), {device, bytes}, *input,
+            const auto count = impl_->compact(t) ? bytes / 2 : bytes;
+            tintero::intel::project(queue, impl_->device_type(t), x.size(), {device, count}, *input,
                                      {host ? host : output->data(), n}, n,
                                      {.subgroup32 = impl_->subgroup32, .interleaved_iq = interleaved,
                                       .packed_dense = impl_->pack_dense(t),

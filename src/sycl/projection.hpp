@@ -56,6 +56,10 @@ void interleave_iq(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, size_t wi
 
 bool supports_bmg_tiles(sycl::device device);
 
+// A router may use two bytes per FP32 value only if every low word is
+// zero. Pass an empty output to check eligibility before planning VRAM.
+bool router_words(std::span<const uint8_t> data, std::span<uint16_t> high = {});
+
 // Four-stream Q8 mixers keep the exact GGUF byte count. Both decode
 // and prompt kernels consume the same cached permutation.
 void pack_q8_mixer(sycl::queue& queue, const DeviceBuffer<uint8_t>& input,

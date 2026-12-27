@@ -14,6 +14,22 @@
 
 namespace {
 
+void check_router_words() {
+    using namespace tintero::intel;
+    // Include negative zero and both normal and subnormal high words.
+    std::array<uint32_t, 6> words{0, 0x80000000u, 0x00010000u, 0x3f800000u, 0xbe990000u, 0xc1200000u};
+    std::array<uint16_t, 6> high;
+    const auto data = std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(words.data()), sizeof(words));
+    if (!router_words(data) || !router_words(data, high)) throw std::runtime_error("Router words rejected");
+    for (size_t i = 0; i < words.size(); ++i) {
+        const auto v = qwen4::unpack<qwen4::QUANT_BF16>(reinterpret_cast<const uint8_t*>(high.data()), i);
+        if (std::bit_cast<uint32_t>(v) != words[i]) throw std::runtime_error("Router bit pattern changed");
+    }
+    words.back() |= 1;
+    if (router_words(data) || router_words(data, high)) throw std::runtime_error("Lossy router accepted");
+    std::cout << "FP32 router high words PASS\n";
+}
+
 void check_pool_scores() {
     using namespace tintero::intel;
     constexpr size_t dim = 128, heads = 4;
@@ -645,6 +661,7 @@ int main(int argc, char** argv) try {
     std::cout << (cpu ? "CPU " : "Intel GPU ") << device.get_info<sycl::info::device::name>()
               << " memory_bytes=" << device.get_info<sycl::info::device::global_mem_size>() << '\n';
     if (argc == first) {
+        check_router_words();
         check_pool_scores();
         check_recurrence(queue);
         check_q8_mixer(queue);

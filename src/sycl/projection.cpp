@@ -186,6 +186,19 @@ static void pack_k(sycl::queue& queue, DeviceBuffer<uint8_t>& weights) {
     }).wait_and_throw();
 }
 
+bool router_words(std::span<const uint8_t> data, std::span<uint16_t> high) {
+    if (data.empty() || data.size() % 4 || (!high.empty() && high.size() != data.size() / 4))
+        return false;
+    uint32_t bits = 0;
+    for (size_t i = 0; i < data.size() / 4; ++i) {
+        uint32_t word;
+        std::memcpy(&word, data.data() + 4 * i, 4);
+        bits |= word;
+        if (!high.empty()) high[i] = word >> 16;
+    }
+    return !(bits & 0xffffu);
+}
+
 void pack_dense(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, uint32_t type) {
     switch (type) {
         case qwen4::QUANT_IQ4_XS: return pack_iq4_xs(queue, weights);
