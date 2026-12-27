@@ -3218,3 +3218,49 @@ and GGUF tests passed, with all 7,946,240 diagnostic logits equal to
 `72bf4c78`. Logs are in `benchmarks/b50-limit-72bf4c78/` on the host
 (`es-ab-*`, `es-mt-*`, `joinab-*`, `rtc.py`, `half7mt*`, `i4b.log`,
 `iq4check-*`, `i4prod1*`, `pgprod1-cpu.log`).
+
+### Short sparse attention batches and long-context selection
+
+Commit `81c7452e` keeps pooled index keys as their existing FP16 words
+on AVX-512 hosts for four index heads and 128 channels. A group of
+64 pools uses four 16-lane vectors. The last group uses a mask. Keys
+expand back to FP32 before the ordered multiply and add. Other shapes
+and hosts keep the FP32 path. Checks compare against scalar scores
+at 63, 64, 65 and 8,179 pools.
+
+On the Ryzen 9 9900X the isolated 8,179-pool scoring time fell from
+82.27 to 39.55 µs. Splitting the work further across CPU threads did
+not improve the interleaved end-to-end test. A separate direct A/B/B/A
+run on `867f1c94` used 32,257 input tokens and 512 outputs after a
+48-output warm-up in each process. The two controls measured 53.892
+and 54.784 tok/s and the two compact runs reached 55.312 and 55.145.
+The median increased from 54.338 to 55.229 tok/s. All 2,048 IDs matched.
+All four runs staged and cached 1,907,236,864 bytes with 521 misses.
+
+Commit `284fd858` extends the XMX strip buffer to sparse two- and
+four-input batches. Each query owns its selected V rows. The score
+kernel writes them in 16-column strips for the subsequent matrix loads.
+At 2,048 selected keys and 512 channels this uses 2 MiB per input,
+up to 8 MiB in total. The standalone matrix test checks both four and
+eight query heads per subgroup against indexed reads with distinct
+selections and partial pools of length 1, 2, 3 and 0.
+
+On a padded 4,096-token prompt with MTP on `867f1c94`, extending the
+strip buffer to four inputs raised median decode from 86.486 to 87.825
+tok/s. All runs reproduced the 512 direct outputs, accepting 309 of
+346 proposals. Raising the cap to 8, 16 or 32 reduced prefill from
+310.94–311.05 to 300.17–301.96 tok/s. Larger batches keep indexed reads.
+
+We also ran the combined build with MTP on the cold technical document
+and checked all outputs against independent direct references. Each
+case used a 32,768-position limit and 512 outputs.
+
+| Document input | Prefill, tok/s | Decode, tok/s | Accepted / offered | Matching IDs |
+| ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 298.23 | 70.582 | 252 / 367 | 512 |
+| 32,257 | 299.66 | 75.600 | 267 / 364 | 512 |
+
+These are single cold runs. The difference in acceptance makes the rates
+content-dependent. See `benchmarks/b50-limit-72bf4c78/` on the B50 host
+(`pools1.log`, `poolhost.log`, `pk32ab.log`, `part32*`, `gatherSweep.log`,
+`pgprod1*`, `pgmatrix.log`, `pg-tech-m.tech`).
