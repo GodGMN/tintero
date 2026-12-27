@@ -13,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -145,6 +146,11 @@ struct MemoryPlanInputs {
     size_t vram_margin_override = 0;
     bool has_ram_margin_override = false;
     size_t ram_margin_override = 0;
+
+    // Aggregate bytes for one grouped batch. Zero keeps ordinary private KV.
+    size_t batch_global_bytes = 0;  // Fixed global pool replacing all private global rows
+    size_t batch_table_bytes = 0;   // Device page tables, also needed with on-demand pages
+    size_t batch_host_bytes = 0;    // Separate pinned checkpoint budget
 };
 
 struct MemoryPlanEstimate {
@@ -291,7 +297,7 @@ inline size_t compute_vram_headroom(const MemoryPlanInputs& in, size_t total_vra
 inline size_t compute_ram_margin(const MemoryPlanInputs& in, size_t ram_pinned_experts) {
     if (in.has_ram_margin_override) return in.ram_margin_override;
     const bool explicit_zero_ram = in.ram_limit_set && in.ram_limit == 0;
-    if (!explicit_zero_ram && (ram_pinned_experts > 0 || in.slot_park_host || in.kv_managed)) {
+    if (!explicit_zero_ram && (ram_pinned_experts > 0 || in.slot_park_host || in.kv_managed || in.batch_host_bytes)) {
         return kDefaultHostPinnedMargin;
     }
     return kDefaultHostMinimalMargin;
@@ -317,6 +323,13 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     size_t kv_init_single = 0;
     size_t kv_full_single = 0;
     size_t conv_hist_single = 0;
+    if (in.batch_global_bytes || in.batch_table_bytes || in.batch_host_bytes) {
+        if (in.n_gpu != 1 || in.gpu_index != 0 || in.batch_width < 2 || in.cache_slots != in.batch_width ||
+            in.slot_park_host || in.kv_managed || in.kv_paged || in.kv_vmm_enabled || in.kv_slabs_enabled)
+            throw std::invalid_argument("batch reservations require a single GPU with private local KV");
+        if (in.batch_global_bytes && !in.batch_table_bytes)
+            throw std::invalid_argument("a fixed global pool requires page tables");
+    }
     for (const auto& ly : in.layers) {
         if (ly.dev != in.gpu_index) continue;
         const size_t visits = static_cast<size_t>(std::max(1, ly.visits));
@@ -325,7 +338,7 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
                                ? static_cast<size_t>(std::min(in.ctx, in.window + std::max(in.chunk, kDraftBlock)))
                                : static_cast<size_t>(in.ctx);
         const size_t slots = (in.kv_paged && !ly.sliding) ? align_up(cap, 16) : cap;
-        if (!in.kv_managed || ly.sliding) {
+        if (ly.sliding || (!in.kv_managed && !in.batch_global_bytes)) {
             const size_t full_b = static_cast<size_t>(in.batch_width) * slots * row_b;
             size_t init_b = full_b;
             if (in.kv_slabs_enabled && !ly.sliding) {
@@ -533,6 +546,16 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     est.vram_headroom = compute_vram_headroom(in, dev.total_bytes);
     const size_t vram_kv_need = std::max(est.vram_kv_initial, est.vram_kv_full);
     est.vram_required = est.vram_dense + vram_kv_need + est.vram_work + est.vram_expert_cache_min + est.vram_headroom;
+    // Check the aggregate before adding the same reservations to its components.
+    const auto reserve = [](size_t current, size_t bytes) {
+        if (bytes > std::numeric_limits<size_t>::max() - current)
+            throw std::overflow_error("batch reservation exceeds the address space");
+        return current + bytes;
+    };
+    est.vram_required = reserve(reserve(est.vram_required, in.batch_global_bytes), in.batch_table_bytes);
+    est.vram_kv_initial += in.batch_global_bytes;
+    est.vram_kv_full += in.batch_global_bytes;
+    est.vram_work += in.batch_table_bytes;
     const size_t vram_fixed_without_cache = est.vram_dense + est.vram_kv_initial + est.vram_work + est.vram_headroom;
     if (dev.free_bytes > vram_fixed_without_cache) {
         est.vram_expert_cache_avail = std::min(in.cache_limit, dev.free_bytes - vram_fixed_without_cache);
@@ -594,6 +617,8 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     est.ram_margin = compute_ram_margin(in, est.ram_pinned_experts);
     est.ram_required =
         est.ram_pinned_experts + est.ram_pinned_work + est.ram_slot_park + est.ram_embd_owned + est.ram_margin;
+    est.ram_required = reserve(est.ram_required, in.batch_host_bytes);
+    est.ram_pinned_work += in.batch_host_bytes;
     return est;
 }
 
