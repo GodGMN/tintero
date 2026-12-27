@@ -15,6 +15,10 @@
 
 namespace nemo { bool study_k16 = false, study_quad = false; }
 
+#ifdef NANO_IQ_AB
+namespace nemo::iq_trial { void begin(char); void finish(); }
+#endif
+
 using Clock = std::chrono::steady_clock;
 static void check(hipError_t result) {
     if (result != hipSuccess) throw std::runtime_error(hipGetErrorString(result));
@@ -31,10 +35,19 @@ struct Reference {
 static void trial(nemo::Engine& model, std::span<const int> ids, int index, int limit,
                   int pass, char mode, Reference& ref) {
     const bool base = pass == 0;
+#ifdef NANO_IQ_AB
+    // T/U calibrate. A/C native. E/F exact IQ. I relaxed IQ. M dense K16. J both.
+    nemo::iq_trial::begin(mode);
+    const bool k16 = mode == 'M' || mode == 'J', quad = false;
+    const int batch = mode == 'A' || mode == 'E' || mode == 'T' ? 512 : 2048;
+    const bool strict = !k16 && mode != 'I';
+#else
+    const bool strict = mode == 'A';
     const bool k16 = mode == 'K' || mode == 'L' || mode == 'M';
     const bool quad = mode == 'E' || mode == 'F';
     const int batch = mode == 'A' || mode == 'E' || mode == 'K' ? 512 :
                       mode == 'B' ? 1024 : mode == 'C' || mode == 'M' ? 2048 : 4096;
+#endif
     if (batch > model.batch_size()) throw std::runtime_error("batch exceeds reservation");
     nemo::study_k16 = k16;
     nemo::study_quad = quad;
@@ -78,6 +91,9 @@ static void trial(nemo::Engine& model, std::span<const int> ids, int index, int 
         if (!base && std::memcmp(dst, slice.data(), (end-i)*model.row_bytes())) kv_ok = false;
     }
     nemo::study_k16 = nemo::study_quad = false;
+#ifdef NANO_IQ_AB
+    nemo::iq_trial::begin('A');
+#endif
     std::vector<int> output{int(std::max_element(values.begin(), values.end())-values.begin())};
     const auto tg_start = Clock::now();
     while (int(output.size()) < limit && output.back() != 2)
@@ -96,7 +112,7 @@ static void trial(nemo::Engine& model, std::span<const int> ids, int index, int 
               << output.size() << ',';
     for (int id : output) std::cout << id << ' ';
     std::cout << std::endl;
-    if (mode=='A' && (!same || state!=ref.state || !kv_ok || output!=ref.output))
+    if (strict && (!same || state!=ref.state || !kv_ok || output!=ref.output))
         throw std::runtime_error("unstable control");
 }
 
@@ -122,8 +138,16 @@ int main(int argc, char** argv) try {
         int n, limit;
         std::string order;
         if (!(std::cin >> n >> limit >> order) || n < 1 || limit < 1 || limit > 256 ||
-            n > model.capacity()-limit || order.front()!='A' ||
+            n > model.capacity()-limit) return 2;
+#ifdef NANO_IQ_AB
+        if (capacity!=2048 || (index==0 ? (n!=512 || order!="T") :
+            index==1 ? (n!=2048 || order!="U") :
+            ((order.front()!='A' && order.front()!='C') ||
+             order.find_first_not_of("ACEFIMJ") != std::string::npos))) return 2;
+#else
+        if (order.front()!='A' ||
             order.find_first_not_of("ABCDEFKML") != std::string::npos) return 2;
+#endif
         std::vector<int> ids(n);
         for (auto& token : ids)
             if (!(std::cin >> token) || token < 0 || token >= 262144) return 2;
@@ -132,6 +156,10 @@ int main(int argc, char** argv) try {
         ++index;
         for (const char mode : order) trial(model, ids, index, limit, pass++, mode, ref);
     }
+#ifdef NANO_IQ_AB
+    if (index < 3) return 2;
+    nemo::iq_trial::finish();
+#endif
     return index && std::cin.eof() ? 0 : 2;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

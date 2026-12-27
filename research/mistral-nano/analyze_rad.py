@@ -17,7 +17,7 @@ def ids(row):
     return [int(i) for i in row["output"].split()]
 
 
-def check_case(index, rows, spec, cap, measured):
+def check_case(index, rows, spec, cap, measured, *, batch=BATCH, strict="ABCDEF"):
     task, size, order, digest = spec.split()
     require(len(digest) == 64 and int(digest, 16) > 0 and task in ("prompt", "code"), "Bad fixture")
     require("".join(r["arm"] for r in rows) == order and order.startswith("A"), "Wrong order")
@@ -31,7 +31,7 @@ def check_case(index, rows, spec, cap, measured):
         arm = row["arm"]
         require(row["tokens"] == size and int(row["pass"]) == step and int(row["case"]) == index,
                 "Unexpected input or sequence")
-        require(int(row["batch"]) == BATCH[arm], "Batch mismatch")
+        require(int(row["batch"]) == batch[arm], "Batch mismatch")
         positive(row["pp_s"])
         positive(row["tg_s"])
         out = ids(row)
@@ -46,7 +46,7 @@ def check_case(index, rows, spec, cap, measured):
         for k in ("rel_l2", "max_abs"):
             e = float(row[k])
             require(math.isfinite(e) and e >= 0 and (not flags[0] or e == 0), "Invalid error")
-        if arm in "ABCDEF":
+        if arm in strict:
             require(all(flags), f"Parity failure at case {index}, arm {arm}, pass {step}")
     if measured:
         require(order == order[::-1] and set(Counter(order).values()) == {2}, "Not a mirrored trial")
@@ -104,7 +104,7 @@ def report(folder, second=False):
     print(min(errors), median(errors), max(errors))
 
 
-def answers(folder, gguf):
+def answers(folder, gguf, *, first_case=2):
     """Check only the visible answers using the GGUF. Never run generated code."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/nemochonk"))
     from bench import Tokenizer
@@ -114,12 +114,12 @@ def answers(folder, gguf):
     expected = {ast.dump(ast.parse(code)): name for code, name in [(loop, "loop"), (straight, "explicit")]}
     counts = Counter()
     for r in table(folder/"prefill.csv"):
-        if r["case"] == "1":
+        if int(r["case"]) < first_case:
             continue
         tokens = ids(r)
         require(35 in tokens and tokens[-1] == 2, "Unfinished follow-up")
         text = tok.decode(tokens[tokens.index(35)+1:-1]).strip()
-        if r["case"] == "2":
+        if int(r["case"]) == first_case:
             result = expected.get(ast.dump(ast.parse(text)), "other")
         else:
             result = "595" if text == "595" else "other"

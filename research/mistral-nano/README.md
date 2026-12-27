@@ -2,6 +2,8 @@
 
 26 de diciembre de 2026 · [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · código revisado en `42a4c0eb`.
 
+**[Expertos IQ2 e IQ3 en la R9700, 27 de diciembre](IQ.md).** Con 64.000 tokens y el mismo lote de 2.048, la vía exacta mejoró el prefill un 2,11 % y la rápida un 12,72 %. Al combinar la vía rápida con K16 denso se alcanzaron 2.271 tok/s, un 19,15 % más que con K16 solo. La vía rápida cambia los logits y sigue aislada del motor de producción.
+
 **[Validación del 26 de diciembre en la R9700](GPU.md).** El sufijo local de un token aceleró el decode un 9,86 % en los 16 casos históricos y un 2,72 % en seis casos nuevos. En búsqueda de registros perdió un 1,05 %. La proyección Q6_K secuencial de cuatro ondas mejoró el prefill completo un 0,65–0,67 %. Coincidieron los IDs y las razones de parada. Los cambios siguen aislados del motor de producción.
 
 **[Validación de los lotes grandes, la fusión y K16](R9700_RAD.md).** Con 64.000 tokens, el lote de 2.048 ganó un 6,36 % con paridad exacta frente a 512. K16 con lote de 4.096 pasó de 1.264 a 1.929 tok/s y cambió las secuencias de salida. La fusión de proyecciones no aceleró las dos entradas de 8.192. [Comparación con Radiance](RADIANCE.md).
