@@ -1,7 +1,8 @@
 # Experimental Intel SYCL backend
 
 For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json),
-[decode measurements](#b50-dense-projections-and-recurrent-decode)
+[direct decode](#b50-dense-projections-and-recurrent-decode),
+[verified MTP decode](#b50-verified-mtp-decode)
 and [prefill measurements](#b50-grouped-iq-loads-and-device-resident-mixer-outputs).
 The [default resident preset](qwen4/sycl-b50-resident.json) keeps a
 2,048-position context.
@@ -2754,3 +2755,76 @@ Use free generation for sustained throughput. The logs and reproducer
 are `plethree.log`, `plethree` and `pleprimed/` in the same experiment
 directory. The model files, global page cache settings and power limits
 were unchanged.
+
+### B50 verified MTP decode
+
+The resident presets still run direct decoding by default. To use the
+prediction layer embedded in Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS, add
+`--mtp` to the engine arguments alongside `--preload-experts`. The
+benchmark accepts the same switch. From the repository root, after
+sourcing oneAPI and selecting the Intel GPU, run
+
+```bash
+prompt='Escribe una lista numerada del 1 al 500 con una fruta o verdura en cada línea. Se admiten repeticiones. Empieza por el número 1.'
+.venv/bin/python -m tools.sycl_decode_bench --mtp --prompt "$prompt" --tokens 512
+.venv/bin/python -m tools.sycl_decode_bench --mtp --prompt "$prompt" --tokens 512 \
+    --max-context 32768 --pad-to 32257
+```
+
+In the second command, change `--pad-to` to `16384` for the 16K case.
+The prompt produces the first output. The 511 subsequent decode steps
+fill the remaining positions at the maximum length. Remove `--mtp`
+for a direct control. To isolate the vocabulary cost of the predictor,
+use `--mtp-vocab 0` for all rows or `--mtp-vocab N` for the first N.
+The default is 32,768 proposal rows. The target always evaluates all
+248,320 rows with its original weights.
+
+The predictor consumes token embeddings and the previous target
+residual. During prefill only its KV history is needed. During greedy
+generation it proposes three IDs. One four-input target pass scores
+the current token and those proposals causally. The engine emits the
+matching prefix followed by the target's next ID. It restores the
+recurrent matrix, convolution history, PLE history and attention
+position at the accepted prefix, including partial sparse index pools.
+Accepted inputs rebuild the predictor's KV with target residuals.
+All this work counts toward decode time. A new request resets both
+states. Sampling, penalties, logit dumps and short tails use direct
+decoding. The miniature model test covers ties, rejection, cancellation,
+stop tokens and the transition to sparse attention.
+
+Starting with `065ff9f9`, a first proposal with less than four logit
+units of margin over the best other tile triggers one direct step.
+This estimate can miss a runner-up in the winning tile. It affects
+scheduling only. Once at least 24 proposals have been checked, a
+request with less than one third accepted finishes in direct mode.
+
+For long contexts the 13,824 MiB weight budget holds 12,561,940,480
+bytes of experts and 1,933,299,712 bytes of cached projections. A
+further 7,602,176 bytes of predictor weights use pinned host USM.
+Three extra recurrent matrices per layer take 180 MiB across 30
+layers, outside the weight cache. Allow additional room for convolution
+windows, KV, work buffers and the driver.
+
+#### First MTP comparisons
+
+On the 70 W B50, `065ff9f9` produced the same 512 IDs as the direct
+controls on all three list prompts. The 62-token case used three warm
+measurements after a 41-token question. Each longer case used one
+measured request after a 48-output warm-up, without prompt reuse.
+Long inputs here are synthetic padding. Rates depend on how often
+the target agrees with the proposals.
+
+| Input tokens | Accepted / checked | Prefill tok/s | Decode tok/s |
+| ---: | ---: | ---: | ---: |
+| 62 | 292 / 384 | 199.88 | 79.34 |
+| 16,384 | 299 / 387 | 293.24 | 73.95 |
+| 32,257 | 278 / 372 | 290.89 | 69.46 |
+
+The three short-context decode rates were 79.36, 79.34 and 79.15
+tok/s. The same build in direct mode measured 52.36 tok/s over 512
+outputs. In separate 192-output runs, MTP reached 56.26 tok/s on a
+Spanish networking explanation, 56.87 on English fiction, 84.67 on
+Python code and 94.34 on literal copying. All four outputs matched
+the direct controls. Logs are in `benchmarks/b50-limit-72bf4c78/`
+under `mtp5-a.log`, `mtp5-mt-long512.log`, `mtp5-mt-full32.log`,
+`mtp5512.log` and `var-mtp5.log`.
