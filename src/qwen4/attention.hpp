@@ -16,7 +16,8 @@ struct AttentionState {
     std::vector<uint16_t> keys, values, pooled_keys;
 #ifdef TINTERO_SYCL
     std::shared_ptr<SyclAttentionState> device;
-    // [tile, channel, pool within tile], rounded to FP16 on insertion.
+    // Device attention tiles keys as [tile, channel, pool within tile].
+    // AVX-512 reads those tiles in FP16 directly from pooled_keys.
     Vec tiled_keys;
 #endif
     Vec pool_sum, q_norm, k_norm, index_q_norm, index_k_norm, rope_freq;

@@ -147,10 +147,16 @@ void append_pool(int position, AttentionState& state, const float* keys) {
             constexpr size_t tile = tintero::intel::pool_tile;
             const size_t pool = pools - 1;
             const size_t required = (pool / tile + 1) * tile * dim;
-            if (state.tiled_keys.size() < required) state.tiled_keys.resize(required);
-            auto* keys = state.tiled_keys.data() + pool / tile * tile * dim;
-            for (size_t i = 0; i < dim; ++i)
-                keys[i * tile + pool % tile] = unpack_half(pack_half(state.pool_sum[i]));
+            const auto offset = pool / tile * tile * dim;
+            if (tintero::intel::compact_pools(dim, state.index_heads)) {
+                if (state.pooled_keys.size() < required) state.pooled_keys.resize(required);
+                for (size_t i = 0; i < dim; ++i)
+                    state.pooled_keys[offset + i * tile + pool % tile] = pack_half(state.pool_sum[i]);
+            } else {
+                if (state.tiled_keys.size() < required) state.tiled_keys.resize(required);
+                for (size_t i = 0; i < dim; ++i)
+                    state.tiled_keys[offset + i * tile + pool % tile] = unpack_half(pack_half(state.pool_sum[i]));
+            }
         } else
 #endif
         {
@@ -173,8 +179,8 @@ std::vector<int> rank_positions(int position, const AttentionState& state, float
     Vec scores(pools, 0.0f);
 #ifdef TINTERO_SYCL
     if (state.device) {
-        tintero::intel::score_pools(state.tiled_keys.data(), query, scores.data(),
-                                     scores.size(), dim, state.index_heads);
+        tintero::intel::score_pools(state.tiled_keys.data(), state.pooled_keys.data(), query,
+                                     scores.data(), scores.size(), dim, state.index_heads);
     } else
 #endif
     {

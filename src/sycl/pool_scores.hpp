@@ -35,34 +35,66 @@ inline void score_tiles(const float* keys, const float* query, float* scores,
 #if defined(__x86_64__) && defined(__clang__) && !defined(__SYCL_DEVICE_ONLY__)
 // Reuse each key across the four index heads. Keep multiply and add
 // separate so that a near tie cannot change the selected pool.
+template<size_t tiles>
 __attribute__((target("avx512f")))
-inline void score_four(const float* keys, const float* query, float* scores, size_t pools) {
+inline void score_four(const uint16_t* keys, const float* query, float* scores, size_t pools) {
     constexpr size_t dim = 128;
-    for (size_t pool = 0; pool < pools; pool += pool_tile) {
+    for (size_t pool = 0; pool < pools; pool += tiles * pool_tile) {
         const auto* base = keys + pool * dim;
-        __m512 sums[4] = {};
+        __m512 sums[tiles][4]{};
+#pragma unroll 4
         for (size_t i = 0; i < dim; ++i) {
-            const auto key = _mm512_loadu_ps(base + i * pool_tile);
+            __m512 key[tiles];
+#pragma unroll
+            for (size_t t = 0; t < tiles; ++t) {
+                const auto* p = base + (t * dim + i) * pool_tile;
+                if constexpr (tiles == 4) {
+                    if (i % 2 == 0 && i < dim - 16) __builtin_prefetch(p + 16 * pool_tile);
+                }
+                key[t] = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)));
+            }
 #pragma unroll
             for (size_t h = 0; h < 4; ++h) {
                 const auto q = _mm512_set1_ps(query[h * dim + i]);
-                const auto product = _mm512_mul_round_ps(q, key, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-                sums[h] = _mm512_add_ps(sums[h], product);
+#pragma unroll
+                for (size_t t = 0; t < tiles; ++t) {
+                    const auto product = _mm512_mul_round_ps(q, key[t], _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                    sums[t][h] = _mm512_add_ps(sums[t][h], product);
+                }
             }
         }
-        auto total = _mm512_setzero_ps();
-        for (auto v : sums) total = _mm512_add_ps(total, _mm512_max_ps(v, _mm512_setzero_ps()));
-        const auto n = std::min(pool_tile, pools - pool);
-        _mm512_mask_storeu_ps(scores + pool, (1u << n) - 1, total);
+#pragma unroll
+        for (size_t t = 0; t < tiles; ++t) {
+            auto total = _mm512_setzero_ps();
+            for (auto v : sums[t]) total = _mm512_add_ps(total, _mm512_max_ps(v, _mm512_setzero_ps()));
+            const size_t j = pool + t * pool_tile;
+            const auto n = std::min(pool_tile, pools - j);
+            _mm512_mask_storeu_ps(scores + j, (1u << n) - 1, total);
+        }
     }
 }
 #endif
 
-inline void score_pools(const float* keys, const float* query, float* scores,
+// Keep the FP32 tiled fallback on hosts without vector FP16 conversion.
+inline bool compact_pools(size_t dim, size_t heads) {
+#if defined(__x86_64__) && defined(__clang__) && !defined(__SYCL_DEVICE_ONLY__)
+    return heads == 4 && dim == 128 && __builtin_cpu_supports("avx512f");
+#else
+    return false;
+#endif
+}
+
+inline void score_pools(const float* keys, const uint16_t* packed, const float* query, float* scores,
                         size_t pools, size_t dim, size_t heads) {
 #if defined(__x86_64__) && defined(__clang__) && !defined(__SYCL_DEVICE_ONLY__)
-    if (heads == 4 && dim == 128 && __builtin_cpu_supports("avx512f"))
-        return score_four(keys, query, scores, pools);
+    if (compact_pools(dim, heads)) {
+        // Four independent tiles share a query broadcast. Only the last
+        // tile can have fewer than 16 valid pools.
+        const size_t full = pools / (4 * pool_tile) * (4 * pool_tile);
+        score_four<4>(packed, query, scores, full);
+        if (pools > full) score_four<1>(packed + full * dim, query, scores + full, pools - full);
+        return;
+    }
 #endif
     score_tiles(keys, query, scores, pools, dim, heads);
 }

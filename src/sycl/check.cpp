@@ -37,13 +37,18 @@ void check_pool_scores() {
     std::uniform_real_distribution<float> random(-1, 1);
     std::vector<float> q(heads * dim), keys(8192 * dim);
     for (float& x : q) x = random(rng);
-    for (float& x : keys) x = random(rng);
-    for (size_t pools : {1, 15, 16, 17, 513, 4096, 8179, 8192}) {
+    std::vector<uint16_t> packed(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto key = sycl::half(random(rng));
+        packed[i] = std::bit_cast<uint16_t>(key);
+        keys[i] = float(key);
+    }
+    for (size_t pools : {1, 15, 16, 17, 63, 64, 65, 513, 4096, 8179, 8192}) {
         // Check the final masked store and values near the selection boundary.
         std::vector<float> ref(pools + 1), actual(pools + 1);
         ref.back() = actual.back() = -1;
         score_tiles(keys.data(), q.data(), ref.data(), pools, dim, heads);
-        score_pools(keys.data(), q.data(), actual.data(), pools, dim, heads);
+        score_pools(keys.data(), packed.data(), q.data(), actual.data(), pools, dim, heads);
         if (actual != ref) throw std::runtime_error("Mismatched QSA pool scores");
     }
     for (size_t n : {512, 513, 1024, 8179, 8192}) {
