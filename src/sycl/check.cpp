@@ -393,8 +393,12 @@ int main(int argc, char** argv) try {
         fixture(queue, qwen4::QUANT_Q8_0, 36);
         fixture(queue, qwen4::QUANT_Q8_0, 36, 8);
         fixture(queue, qwen4::QUANT_Q8_0, 37, 8);
-        // Wide mixer tiles, an incomplete 256-lane stride and an odd row count.
+        // Shared-expert row pairs and the odd-height fallback.
+        fixture(queue, qwen4::QUANT_Q8_0, 36, 16);
+        fixture(queue, qwen4::QUANT_Q8_0, 37, 16);
+        // Wide mixer tiles, an incomplete four-row group and a partial stride.
         fixture(queue, qwen4::QUANT_Q8_0, 260, 256);
+        fixture(queue, qwen4::QUANT_Q8_0, 258, 256);
         fixture(queue, qwen4::QUANT_Q8_0, 12, 129);
         fixture(queue, qwen4::QUANT_Q8_0, 13, 129);
         fixture(queue, qwen4::QUANT_F32, 256, 2048);
