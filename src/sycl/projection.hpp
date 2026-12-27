@@ -105,6 +105,11 @@ struct ExpertGroups {
     }
 };
 
+// One input and eight 2,048 x 512 gate/up pairs. Both resident matrices
+// must use the same interleaved IQ layout and validated expert IDs.
+void expert_swiglu(sycl::queue& queue, uint32_t type, const uint8_t* gate, const uint8_t* up,
+                   const float* x, float* y, std::span<const int, Routes::max_active> experts);
+
 // One row-major matrix per expert. The default selects a single dense matrix.
 // Output must be USM accessible from the queue until the event completes.
 sycl::event project(sycl::queue& queue, uint32_t type, size_t width,

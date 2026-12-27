@@ -983,8 +983,6 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
             if (!impl_->expert_groups) impl_->expert_groups.emplace(q, Routes::capacity);
             groups.upload(q, routes, *impl_->expert_groups);
         }
-        project(gate, impl_->input, impl_->gate);
-        if (!fused) project(up, impl_->input, impl_->up);
         auto* g = impl_->gate->data();
         auto* a = impl_->activated->data();
         auto activate = [&](size_t n, size_t stride, bool packed) {
@@ -995,7 +993,17 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
                 a[i] = (g[j] / (1.0f + sycl::exp(-g[j]))) * u[j];
             });
         };
-        activate(count, hidden, fused);
+        if (!fused && batch == 1 && width == 2048 && hidden == 512 && routes.count == Routes::max_active &&
+            gate.info->type == up.info->type && impl_->resident.at(gate.data).interleaved_iq &&
+            impl_->resident.at(up.data).interleaved_iq) {
+            tintero::intel::expert_swiglu(q, gate.info->type, impl_->resident.at(gate.data).buffer.data(),
+                                          impl_->resident.at(up.data).buffer.data(), impl_->input->data(), a,
+                                          std::span(ids).first<Routes::max_active>());
+        } else {
+            project(gate, impl_->input, impl_->gate);
+            if (!fused) project(up, impl_->input, impl_->up);
+            activate(count, hidden, fused);
+        }
         routes.separate_inputs = true;
         project(down, impl_->activated, impl_->output);
         const float* logit = nullptr;

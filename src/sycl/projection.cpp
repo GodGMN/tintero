@@ -371,6 +371,13 @@ std::array<std::array<float, 8>, 2> iq_pair(const uint8_t* p, unsigned lane) {
     return out;
 }
 
+template<qwen4::Quant quant>
+auto iq_tile(const uint8_t* p, unsigned lane) {
+    static_assert(iq_tile_rows(quant));
+    if constexpr (iq_tile_rows(quant) == 2) return iq_pair<quant>(p, lane);
+    else return iq_s_quartet<quant>(p, lane);
+}
+
 // Reuse each activation across adjacent rows in tiled IQ projections.
 // Keep separate accumulators so neither the dot order nor the subgroup
 // reduction changes. Single-row projections also use this helper.
@@ -383,8 +390,7 @@ std::array<Dots<N>, Rows> iq_dot(const uint8_t* p, size_t stride,
     static_assert(!interleaved || Rows == iq_tile_rows(quant));
     for (unsigned base = 0; base < width; base += 256, p += interleaved ? Rows * bytes : bytes) {
         std::array<std::array<float, 8>, Rows> weights;
-        if constexpr (interleaved && Rows == 2) weights = iq_pair<quant>(p, lane);
-        else if constexpr (interleaved) weights = iq_s_quartet<quant>(p, lane);
+        if constexpr (interleaved) weights = iq_tile<quant>(p, lane);
         else {
 #pragma unroll
             for (size_t r = 0; r < Rows; ++r) weights[r] = iq_values<quant>(p + r * stride, lane);
@@ -826,6 +832,50 @@ void mix_q8(sycl::queue& queue, const uint8_t* down, const uint8_t* up, const fl
     // kernel combines matching channels in the original stream order.
     q8_rows<8192, 256, 4, MixStage::down>(queue, down, x, active, 260, factors);
     q8_rows<256, 32, 4, MixStage::up>(queue, up, active, hidden, 8192, nullptr, x);
+}
+
+void expert_swiglu(sycl::queue& queue, uint32_t type, const uint8_t* gate, const uint8_t* up,
+                   const float* x, float* y, std::span<const int, Routes::max_active> experts) {
+    if (!iq_tile_rows(type)) throw std::invalid_argument("Invalid SYCL IQ SwiGLU type");
+    std::array<unsigned, Routes::max_active> ids;
+    std::copy(experts.begin(), experts.end(), ids.begin());
+    qwen4::dispatch(type, [&](auto format) {
+        constexpr auto quant = decltype(format)::value;
+        if constexpr (iq_tile_rows(quant)) {
+            constexpr unsigned rows = 512, width = 2048, height = iq_tile_rows(quant);
+            constexpr unsigned bytes = quant == qwen4::QUANT_IQ3_XXS ? 98 : qwen4::iq_lowbit::block_bytes(quant);
+            constexpr unsigned stride = width / 256 * bytes;
+            const sycl::nd_range<2> tasks({Routes::max_active, rows / height * 32}, {1, 32});
+            queue.parallel_for(tasks, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+                const unsigned slot = it.get_group(0), row = it.get_group(1) * height, lane = it.get_local_id(1);
+                const unsigned base = (ids[slot] * rows + row) * stride;
+                float g[height]{}, u[height]{};
+                // Expand one tile at a time. Both dots share the activation
+                // loads and retain the channel order of separate projections.
+#pragma unroll 1
+                for (unsigned j = 0; j < width; j += 256) {
+                    auto apply = [&](const uint8_t* p, float (&sums)[height]) {
+                        const auto weights = iq_tile<quant>(p, lane);
+#pragma unroll
+                        for (unsigned i = 0; i < 8; ++i) {
+                            const float v = x[j + lane * 8 + i];
+#pragma unroll
+                            for (unsigned r = 0; r < height; ++r) sums[r] += weights[r][i] * v;
+                        }
+                    };
+                    const unsigned offset = base + j / 256 * bytes * height;
+                    apply(gate + offset, g);
+                    apply(up + offset, u);
+                }
+#pragma unroll
+                for (unsigned r = 0; r < height; ++r) {
+                    const float a = sycl::reduce_over_group(it.get_sub_group(), g[r], sycl::plus<float>());
+                    const float b = sycl::reduce_over_group(it.get_sub_group(), u[r], sycl::plus<float>());
+                    if (!lane) y[slot * rows + row + r] = (a / (1.0f + sycl::exp(-a))) * b;
+                }
+            });
+        }
+    });
 }
 
 sycl::event project(sycl::queue& queue, uint32_t type, size_t width,

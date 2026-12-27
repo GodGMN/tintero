@@ -55,6 +55,49 @@ void check_pool_scores() {
     std::cout << "QSA pool scores PASS\n";
 }
 
+void check_iq_swiglu(sycl::queue& queue) {
+    using namespace tintero::intel;
+    if (!supports_subgroup32(queue.get_device()) ||
+        queue.get_device().get_info<sycl::info::device::max_work_group_size>() < 256) return;
+    constexpr size_t width = 2048, rows = 512, count = rows * Routes::max_active;
+    Routes routes{.ids = {1, 2, 1, 0, 0, 2, 0, 1}, .count = Routes::max_active,
+                  .subgroup32 = true, .interleaved_iq = true};
+    std::mt19937 rng(914);
+    DeviceBuffer<float> x(queue, width), gate(queue, count), up(queue, count), fused(queue, count);
+    std::vector<float> input(width), expected(count), actual(count);
+    for (auto& v : input) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+    queue.copy(input.data(), x.data(), width).wait_and_throw();
+    for (auto type : {qwen4::QUANT_IQ2_XXS, qwen4::QUANT_IQ2_XS, qwen4::QUANT_IQ3_XXS,
+                      qwen4::QUANT_IQ2_S, qwen4::QUANT_IQ3_S}) {
+        int elems, bytes;
+        if (!strata::block_geometry(type, elems, bytes)) throw std::logic_error("Unknown IQ format");
+        const size_t size = 3 * rows * (width / elems) * bytes;
+        DeviceBuffer<uint8_t> wg(queue, size), wu(queue, size);
+        auto prepare = [&](auto& weights, auto& output) {
+            std::vector<uint8_t> raw(size);
+            for (auto& v : raw) v = uint8_t(rng());
+            for (size_t j = 0; j < size; j += bytes) raw[j + 1] = 13 + rng() % 9;
+            queue.copy(raw.data(), weights.data(), size).wait_and_throw();
+            interleave_iq(queue, weights, width, type);
+            project(queue, type, width, {weights.data(), size}, x, output, rows, routes);
+        };
+        prepare(wg, gate);
+        prepare(wu, up);
+        auto* g = gate.data();
+        const auto* u = up.data();
+        queue.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
+            const size_t i = id[0];
+            g[i] = (g[i] / (1.0f + sycl::exp(-g[i]))) * u[i];
+        });
+        expert_swiglu(queue, type, wg.data(), wu.data(), x.data(), fused.data(),
+                      std::span(routes.ids).first<Routes::max_active>());
+        queue.copy(g, expected.data(), count);
+        queue.copy(fused.data(), actual.data(), count).wait_and_throw();
+        if (actual != expected) throw std::runtime_error("Mismatched IQ SwiGLU type " + std::to_string(type));
+    }
+    std::cout << "IQ expert SwiGLU PASS\n";
+}
+
 void check_q8_mixer(sycl::queue& queue) {
     using namespace tintero::intel;
     if (!supports_subgroup32(queue.get_device()) ||
@@ -525,6 +568,7 @@ int main(int argc, char** argv) try {
         check_pool_scores();
         check_recurrence(queue);
         check_q8_mixer(queue);
+        check_iq_swiglu(queue);
         check_half_scales(queue);
         check_routes(queue);
         fixture(queue, qwen4::QUANT_Q8_0);
