@@ -2828,3 +2828,50 @@ Python code and 94.34 on literal copying. All four outputs matched
 the direct controls. Logs are in `benchmarks/b50-limit-72bf4c78/`
 under `mtp5-a.log`, `mtp5-mt-long512.log`, `mtp5-mt-full32.log`,
 `mtp5512.log` and `var-mtp5.log`.
+
+### Resident IQ pairs, recurrent replay and fused stream mixers
+
+The B50 resident layout now interleaves four IQ2_S rows (`3c49620e`)
+and two IQ2_XXS, IQ2_XS or IQ3_XXS rows (`9fd5ba06`). One subgroup
+reads all rows at the same column, expands the grid and applies the
+original signs and scales. The GGUF files, device byte counts, dot
+product order and FP32 accumulators are unchanged. Only complete
+resident matrices with a supported shape use this layout.
+
+In `f3b31eb1` each recurrent layer records the decay, key and delta
+for each proposed position. The next invocation applies the accepted
+updates in order to the matrix already in VRAM. Alternating buffers
+keep new writes separate from updates still being replayed. A verified
+prefix also selects the corresponding four consecutive convolution
+taps. For this model, two sets of 32 updates and their tap windows
+occupy 116,244,480 bytes (110.86 MiB) across 30 layers, allocated on
+first verification. The previous four-position scheme used 180 MiB
+for three extra matrices alone. The recurrence test compares every
+output, the final matrix and the complete tap ring with scalar decode.
+
+The single-token Q8_0 mixer in `1e084718` folds the activation and
+injection factors into the down projection. The up projection computes
+the same output channel across four streams and combines it in stream
+order. A projection test compares the fused kernels with independent
+matrix products and activation kernels on random Q8_0 weights.
+
+| Revision | Direct tok/s | Verified MTP tok/s, two runs |
+| --- | ---: | ---: |
+| `9fd5ba06` | 53.58 | 80.24, 80.21 |
+| `f3b31eb1` | 53.23 | 80.75, 80.76 |
+| `1e084718` | 53.93 | 81.07, 81.13 |
+
+The direct column gives the median of three warm runs of the 62-token
+list prompt with 512 outputs. Both MTP runs followed a 48-output warm-up.
+All IDs matched the direct control at `72bf4c78`. Separately, each
+build reproduced all 7,946,240 FP32 logits from a 20-token input and
+32 outputs byte for byte. The short runs do not establish the size of
+sub-percent differences. The logs use the prefixes `ix1`, `ixreplay`
+and `ix4` under `benchmarks/b50-limit-72bf4c78/`.
+
+A separate prototype recorded and replayed the mixer through SYCL
+Graph. Four warm 512-output runs measured 52.56–53.11 tok/s with
+capture enabled and 53.44–53.62 with it disabled in the same binary.
+That experiment used an earlier fusion that changed some logits. We
+discarded both that fusion and graph capture. The measurements above
+use the ordinary in-order queue.
