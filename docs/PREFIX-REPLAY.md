@@ -87,8 +87,12 @@ If the directory is unsafe or busy, or the disk profile is unsupported,
 check stderr for the reason. RAM checkpoints remain available.
 
 The archive uses the executable and model file identities, context, KV
-format, prefill chunk, device profile and arithmetic settings. With the
-default BLAS profile on gfx1201, logits have differed between processes
+format, prefill chunk, device profile and arithmetic settings. It also
+checks the resolved coda and dense weight formats. With
+`IK2_TRANSCODE_CODA=auto`, a change in free VRAM can switch the coda
+between Q8 and a 4-bit format. Such a restart needs a fresh prefill.
+
+With the default BLAS profile on gfx1201, logits have differed between processes
 even with matching greedy IDs. There, disk replay requires
 `ROCBLAS_USE_HIPBLASLT=0`. This can change performance. See [RDNA4](RDNA4.md).
 Use fresh storage after changing drivers, libraries or tuning files.

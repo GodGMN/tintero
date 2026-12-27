@@ -17,8 +17,12 @@ inline bool prefix_replay_compatible(std::string_view arch, const char* blas) {
 
 // The common fingerprint already covers the binary, shards and IK2 settings.
 // Keep this extra arithmetic identity local to Mini's segmented archive.
-inline std::string prefix_archive_layout(const std::string& layout, const std::string& device) {
+inline std::string prefix_archive_layout(const std::string& layout, const std::string& device,
+                                        int coda_type, bool dense_q8) {
     std::string identity = layout + "/points-v1/" + device;
+    // The same settings can resolve to different weights as free VRAM changes.
+    // Zero means the coda was left in its original on-disk format.
+    identity += "/coda=" + std::to_string(coda_type) + "/dense-q8=" + std::to_string(dense_q8);
     for (const char* key : {"ROCBLAS_USE_HIPBLASLT", "ROCBLAS_USE_HIPBLASLT_BATCHED",
                             "ROCBLAS_DEFAULT_ATOMICS_MODE", "HIPBLASLT_TUNING_OVERRIDE_FILE",
                             "CUBLAS_WORKSPACE_CONFIG", "NVIDIA_TF32_OVERRIDE"}) {

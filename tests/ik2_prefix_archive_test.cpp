@@ -1,3 +1,4 @@
+#include "../src/ik2/ik2_coda_transcode.hpp"
 #include "../src/ik2/ik2_prefix_archive.hpp"
 
 #include <array>
@@ -94,10 +95,11 @@ int main() {
     env("IK2_PREFIX_STEP", "16");
     env("ROCBLAS_USE_HIPBLASLT", "0");
     env("IK2_KV", "fp4-global");
+    env("IK2_TRANSCODE_CODA", "auto");
     std::vector<int> prompt(49);
     std::iota(prompt.begin(), prompt.end(), 11);
-    auto open = [&](Archive& store, const char* device = "hip/test") {
-        store.open({model.string()}, prefix_archive_layout("inkling/fixture", device),
+    auto open = [&](Archive& store, const char* device = "hip/test", int coda_type = 0, bool dense_q8 = true) {
+        store.open({model.string()}, prefix_archive_layout("inkling/fixture", device, coda_type, dense_q8),
                    64, src.layout.state_bytes(), true, 16);
         CHECK(store);
     };
@@ -116,6 +118,15 @@ int main() {
         }
     }
     CHECK(downloaded == 48 * 18);
+    // Same device, model and environment, different resolved loader decisions.
+    auto expect_miss = [&](int coda_type, bool dense_q8) {
+        Archive changed;
+        open(changed, "hip/test", coda_type, dense_q8);
+        CHECK(!changed.load(prompt, 0, std::cref(src.layout)).length);
+    };
+    expect_miss(ik2::coda::kTypeIQ4_NL, true);
+    expect_miss(ik2::coda::kTypeNVFP4, true);
+    expect_miss(0, false);
     {
         Archive store;
         open(store);

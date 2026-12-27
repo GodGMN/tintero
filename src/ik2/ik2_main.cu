@@ -3595,7 +3595,8 @@ int main(int argc, char** argv) {
                     prefix_rows.add_visit(v.kc8 ? (void*)v.kc8 : (void*)v.kc, v.vc8 ? (void*)v.vc8 : (void*)v.vc,
                                           kv_row_bytes(KD, local), local && v.kv_cap < ctx ? c.window : 0, KD, C);
                 }
-                archive.open(S.paths, prefix_archive_layout(layout, device), ctx,
+                const int coda_type = transcode_active ? coda_plan.target_type : 0;
+                archive.open(S.paths, prefix_archive_layout(layout, device, coda_type, g_dense_q8), ctx,
                              prefix_rows.state_bytes(), true, point_step);
             }
         }
