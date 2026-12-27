@@ -748,6 +748,68 @@ std::array<float, 4> mixer_values(const uint8_t* p, unsigned j) {
     return {d[0] * v[0], d[1] * v[1], d[2] * v[2], d[3] * v[3]};
 }
 
+// Each of the eight subgroups publishes one partial per row and input.
+// Keep the FP32 work-group reduction tree (distances 4, 2, 1) with just
+// one barrier for all dots. Only lanes [0, 4 * N) return a result.
+template<size_t N, int dimensions>
+float reduce_wide(sycl::nd_item<dimensions> it, unsigned lane, const Dots<N> (&acc)[4],
+                  sycl::local_accessor<float, 1> partials) {
+    constexpr unsigned groups = 8;
+    const auto sg = it.get_sub_group();
+#pragma unroll
+    for (unsigned r = 0; r < 4; ++r) {
+#pragma unroll
+        for (unsigned t = 0; t < N; ++t) {
+            const float v = sycl::reduce_over_group(sg, acc[r].sums[t], sycl::plus<float>());
+            if (sg.leader()) partials[(r * N + t) * groups + lane / 32] = v;
+        }
+    }
+    sycl::group_barrier(it.get_group(), sycl::memory_scope::work_group);
+    if (lane >= 4 * N) return 0.0f;
+    const unsigned i = lane * groups;
+    const float a = partials[i] + partials[i + 4];
+    const float b = partials[i + 1] + partials[i + 5];
+    const float c = partials[i + 2] + partials[i + 6];
+    const float d = partials[i + 3] + partials[i + 7];
+    return (a + c) + (b + d);
+}
+
+// A small batch fills a single tile of the interleaved Q8_0 down
+// projection. Fixed geometry keeps all weight offsets in 32 bits.
+template<size_t N>
+void mixer_down(sycl::queue& queue, const uint8_t* down, const float* x,
+                float* active, float* factors) {
+    constexpr unsigned channels = 8192, rows = 260, lanes = 256, groups = 8;
+    constexpr unsigned stride = channels / 32 * 34;
+    queue.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> partials(4 * N * groups, h);
+        h.parallel_for(sycl::nd_range<1>(rows / 4 * lanes, lanes),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const unsigned block = it.get_group(0), lane = it.get_local_id(0);
+            const auto* w = down + block * (4 * stride);
+            Dots<N> acc[4];
+#pragma unroll 8
+            for (unsigned j = lane; j < channels; j += lanes) {
+                const auto weights = mixer_values<channels>(w, j);
+#pragma unroll
+                for (unsigned t = 0; t < N; ++t) {
+                    const float v = x[t * channels + j];
+#pragma unroll
+                    for (unsigned r = 0; r < 4; ++r) acc[r].sums[t] += weights[r] * v;
+                }
+            }
+            const float dot = reduce_wide(it, lane, acc, partials);
+            if (lane < 4 * N) {
+                const unsigned row = block * 4 + lane / N, token = lane % N;
+                const float v = dot * 0.25f;
+                const float s = 1.0f / (1.0f + sycl::exp(-v));
+                if (row < 256) active[token * 256 + row] = v * s;
+                else factors[token * 4 + row - 256] = 2.0f * s;
+            }
+        });
+    });
+}
+
 // Wide mixers, expert routers and recurrent controls split each dot
 // across 256 lanes. Reuse each activation across four rows without
 // changing channel order or the BMG G21 single-token reduction tree.
@@ -791,27 +853,8 @@ sycl::event wide_prompt(sycl::queue& queue, const uint8_t* data, const float* in
                     for (size_t r = 0; r < height; ++r) acc[r].sums[t] += w[r] * x;
                 }
             }
-            // Publish all the subgroup sums before a single work-group
-            // barrier. Each of the first height * N lanes finishes one dot.
-            const auto sg = it.get_sub_group();
-#pragma unroll
-            for (size_t r = 0; r < height; ++r) {
-#pragma unroll
-                for (size_t t = 0; t < N; ++t) {
-                    const float v = sycl::reduce_over_group(sg, acc[r].sums[t], sycl::plus<float>());
-                    if (sg.leader()) partials[(r * N + t) * groups + sg.get_group_linear_id()] = v;
-                }
-            }
-            it.barrier(sycl::access::fence_space::local_space);
-            if (lane < height * N) {
-                // Match the eight-subgroup FP32 tree (distances 4, 2, 1).
-                const size_t i = lane * groups;
-                const float a = partials[i] + partials[i + 4];
-                const float b = partials[i + 1] + partials[i + 5];
-                const float c = partials[i + 2] + partials[i + 6];
-                const float d = partials[i + 3] + partials[i + 7];
-                y[(start + lane % N) * rows + row + lane / N] = (a + c) + (b + d);
-            }
+            const float dot = reduce_wide(it, lane, acc, partials);
+            if (lane < height * N) y[(start + lane % N) * rows + row + lane / N] = dot;
         });
     });
 }
@@ -1081,10 +1124,17 @@ void project_draft_pages(sycl::queue& queue, const uint8_t* const* pages, size_t
     });
 }
 
+void mix_q8_down(sycl::queue& queue, const uint8_t* down, const float* input, float* active,
+                 float* factors, size_t batch) {
+    if (batch == 2) mixer_down<2>(queue, down, input, active, factors);
+    else if (batch == 4) mixer_down<4>(queue, down, input, active, factors);
+    else throw std::invalid_argument("Invalid SYCL Q8 down batch");
+}
+
 void mix_q8(sycl::queue& queue, const uint8_t* down, const uint8_t* up, const float* x,
             float* active, float* factors, float* hidden, bool packed) {
     if (packed) {
-        q8_rows<8192, 256, 4, MixStage::down, true>(queue, down, x, active, 260, factors);
+        mixer_down<1>(queue, down, x, active, factors);
         q8_rows<256, 32, 4, MixStage::up, true>(queue, up, active, hidden, 8192, nullptr, x);
         return;
     }

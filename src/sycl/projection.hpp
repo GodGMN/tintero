@@ -75,6 +75,11 @@ void pack_q8_mixer(sycl::queue& queue, const DeviceBuffer<uint8_t>& input,
 void mix_q8(sycl::queue& queue, const uint8_t* down, const uint8_t* up, const float* x,
             float* active, float* factors, float* hidden, bool packed = false);
 
+// Four interleaved rows per work-group, with 8,192 channels, rank 256
+// and four injection factors. Inputs and outputs are contiguous by token.
+void mix_q8_down(sycl::queue& queue, const uint8_t* down, const float* input, float* active,
+                 float* factors, size_t batch);
+
 // Group each lane's eight IQ4_XS, Q4_K or Q5_K codes in place.
 void pack_dense(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, uint32_t type);
 

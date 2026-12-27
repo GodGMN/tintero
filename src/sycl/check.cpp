@@ -274,6 +274,24 @@ void check_q8_mixer(sycl::queue& queue) {
                 if (std::memcmp(original.data(), tiled.data(), n * rows * sizeof(float)))
                     throw std::runtime_error("Packed Q8 projection mismatch for " +
                                              std::to_string(cols) + " inputs and batch " + std::to_string(n));
+                if (cols == channels && (n == 2 || n == 4)) {
+                    // Activation and factors occupy separate contiguous regions.
+                    auto* raw_dots = dots.data();
+                    auto* values = fused.data();
+                    queue.parallel_for(sycl::range<1>(n * rows), [=](sycl::id<1> id) {
+                        const size_t t = id[0] / rows, r = id[0] % rows;
+                        const float v = raw_dots[id[0]] * 0.25f;
+                        const float sig = 1.0f / (1.0f + sycl::exp(-v));
+                        if (r < rank) values[t * rank + r] = v * sig;
+                        else values[n * rank + t * 4 + r - rank] = 2.0f * sig;
+                    });
+                    queue.copy(values, original.data(), n * rows);
+                    queue.fill(values, 0.0f, n * rows);
+                    mix_q8_down(queue, packed.data(), in.data(), values, values + n * rank, n);
+                    queue.copy(values, tiled.data(), n * rows).wait_and_throw();
+                    if (std::memcmp(original.data(), tiled.data(), n * rows * sizeof(float)))
+                        throw std::runtime_error("Mismatched batched Q8 mixer factors");
+                }
             }
         };
         verify(down, wd, channels, rank + 4);
