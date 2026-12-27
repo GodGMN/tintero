@@ -3021,3 +3021,49 @@ comparison against `72bf4c78` matched all 7,946,240 FP32 logits
 byte for byte. Logs under `benchmarks/b50-limit-72bf4c78/` use the
 prefixes `pq8ab-`, `pq8mt-` and `ixpq2`. The selection switch was
 confined to the comparison build.
+
+### Overlapping the QSA indexer with QKV on B50
+
+Commit `4555e316` passes the mixed attention input directly to both the
+indexer and the QKV projections. When the complete chain fits in cache,
+the CPU waits on a single event covering the index keys and queries.
+It then updates the causal pools and ranks them while the in-order
+queue works on QKV. For one to four inputs the index projections can
+write directly to host USM. The fallback handles smaller caches, and
+MTP still records the partial pool for each possible rollback point.
+
+On the `16205cdf` comparison build we alternated the original path,
+the combined change, just the paired index projections, the combined
+change again and finally the original path. The workload was a padded
+4,096-token prompt followed by 512 greedy outputs after warm-up.
+All five runs in each mode produced identical IDs. All MTP runs
+accepted 309 of 346 proposals.
+
+| Mode | Original, tok/s | Paired indexer only | Paired and resident, tok/s |
+| --- | ---: | ---: | ---: |
+| Direct | 51.271, 51.676 | 51.863 | 52.223, 52.045 |
+| MTP | 81.529, 80.817 | 82.419 | 82.566, 81.908 |
+
+On top of the IQ and Q8 changes, the final direct build measured
+57.55 tok/s for the 41-token prompt and 56.98 tok/s for the sustained
+list (medians of three warm requests). Its short logit dump matched
+`72bf4c78` byte for byte. CPU CTest, the SYCL projection and GGUF
+checks, and the small XMX MTP rejection and tie cases passed.
+
+We also ran the fixed technical document from the previous section
+once per length and mode, requesting eviction of the private PLE file
+from the page cache before starting each engine. Each request started from an empty
+context after a separate 48-output warm-up. All four 512-token
+generations matched their respective direct reference IDs.
+
+| Input tokens | Mode | Prefill, tok/s | Decode, tok/s | Proposals accepted/offered |
+| ---: | --- | ---: | ---: | ---: |
+| 16,384 | Direct | 287.79 | 52.143 | — |
+| 32,257 | Direct | 290.86 | 52.177 | — |
+| 16,384 | MTP | 279.60 | 67.213 | 239/333 |
+| 32,257 | MTP | 282.13 | 69.240 | 254/346 |
+
+The long tests use a 32,768-position window. Each decode rate counts
+511 steps since prefill supplies the first ID. See `idxres*.log`,
+`indclean*.log` and `icl-tech-*.tech` in
+`benchmarks/b50-limit-72bf4c78/`.
