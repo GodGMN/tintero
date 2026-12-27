@@ -2972,3 +2972,52 @@ per mode, `fxsteady-*.log`). A larger register allocation lost this
 gain in the shorter screening runs. The version on the branch reached
 54.39 tok/s over three warm 512-output runs (`ixfx512.log`), with the
 same tokens and a byte-exact short logit check.
+
+### IQ metadata and four-stream Q8 tiles on the B50
+
+Commit `1bf2b201` collects the high code bits for the four IQ2_S or
+IQ3_S rows of a lane into one byte. A 16-bit word holds the four
+corresponding scale nibbles. The projection can extract both with
+constant shifts. The eight activation channels of an individual route
+can still start at an unaligned address. In the isolated IQ3_S test
+(`iqplane.log`) the 2,048-input projection dropped from 35.38 to
+29.39 µs and the 512-input projection from 37.60 to 31.06 µs.
+Two warm 512-output requests measured 54.85 and 55.32 tok/s
+(`xalt4-m.log`, direct mode).
+
+On Battlemage G21 with preloaded experts, `cbea753e` rearranges the
+cached Q8_0 stream mixers at their first upload. The down projection
+groups four consecutive rows. The up projection groups the same channel
+from all four streams. A lane reads four signed bytes and four FP16
+scales, keeping the original per-channel FP32 products and reductions.
+The largest conversion shares a reusable 2,263,040-byte staging buffer.
+The stored weight size and the 13,824 MiB cache budget are unchanged.
+Both prefill and decode read the same layout.
+
+The isolated test rotated through 48 sets of weights. The down
+projection took 13.57 µs compared with 16.78 µs in GGUF order. The
+up projection took 12.61 µs compared with 17.34 µs (`q8inter.log`).
+The SYCL checker compares all dots with the original layout for batches
+of 1 through 256 in powers of two. It also checks the single-token
+activation, injection factors and hidden vector.
+
+For the end-to-end comparison, each engine warmed up with a 41-token
+question and 48 outputs, then generated two 512-token lists from the
+same 62-token prompt. We ran four engines per mode in ABBA order with
+the layout selected at startup. The table gives the four warm rates
+per layout and their median in generated tokens per second.
+
+| Mode | Layout | Four runs | Median |
+| --- | --- | --- | ---: |
+| Direct | GGUF | 55.061, 55.110, 54.646, 54.666 | 54.864 |
+| Direct | Four rows | 56.897, 56.861, 56.729, 56.609 | 56.795 |
+| MTP | GGUF | 85.219, 84.940, 84.263, 84.447 | 84.694 |
+| MTP | Four rows | 87.171, 87.345, 86.963, 86.498 | 87.067 |
+
+Every list matched all 512 IDs. The final direct executable measured
+56.93 tok/s at 41 input tokens, 57.11 at 256 and 56.94 on the sustained
+list, each a median of three warm requests. The 20-input, 32-output
+comparison against `72bf4c78` matched all 7,946,240 FP32 logits
+byte for byte. Logs under `benchmarks/b50-limit-72bf4c78/` use the
+prefixes `pq8ab-`, `pq8mt-` and `ixpq2`. The selection switch was
+confined to the comparison build.
