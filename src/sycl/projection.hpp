@@ -56,6 +56,7 @@ struct Routes {
     bool interleaved_iq3_s = false;
     bool packed_iq4_xs = false;
     std::span<const ExpertGroup> grouped{};
+    bool four_slot_groups = false;
 };
 
 // The chunk can have more than 256 slots, so use 16-bit indices. Slot zero
@@ -69,6 +70,8 @@ struct ExpertGroups {
         if (routes.count > entries.size() || buffer.size() < routes.count)
             throw std::invalid_argument("Invalid SYCL route capacity");
         std::array<uint16_t, 256> pending{}, used{};
+        routes.four_slot_groups = routes.tokens == 4;
+        const unsigned mask = routes.four_slot_groups ? 3 : 7;
         size_t jobs = 0;
         for (size_t i = 0; i < routes.count; ++i) {
             const int id = routes.ids[i];
@@ -78,7 +81,7 @@ struct ExpertGroups {
                 entries[jobs++] = {{}, uint32_t(id)};
             }
             entries[pending[id]].slots[used[id]] = uint16_t(i);
-            used[id] = (used[id] + 1) % 8;
+            used[id] = (used[id] + 1) & mask;
         }
         queue.copy(entries.data(), buffer.data(), jobs);
         routes.grouped = {buffer.data(), jobs};

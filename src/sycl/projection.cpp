@@ -379,13 +379,13 @@ Dots<N> block_dot(const uint8_t* data, const float* x, size_t width, size_t lane
 }
 
 #ifdef SYCL_EXT_INTEL_GRF_SIZE
-// Four adjacent rows share each activation. With eight prompt tokens the
-// 32 FP32 accumulators and decoded weights fit in the large BMG register file.
-template<qwen4::Quant quant, bool packed = false>
+// Four adjacent rows share each activation. A short tail or verification
+// uses 16 FP32 accumulators per lane, a full tile uses 32.
+template<qwen4::Quant quant, bool packed = false, size_t columns = 8>
 sycl::event k_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, float* y,
                      size_t width, size_t rows, size_t stride, size_t tokens) {
     namespace ex = sycl::ext::oneapi::experimental;
-    constexpr size_t height = 4, columns = 8;
+    constexpr size_t height = 4;
     constexpr size_t bytes = quant == qwen4::QUANT_Q4_K ? 144 : quant == qwen4::QUANT_Q5_K ? 176 :
                              quant == qwen4::QUANT_Q6_K ? 210 : 136;
     return queue.parallel_for(sycl::nd_range<2>({tokens / columns, rows / height * 32}, {1, 32}),
@@ -704,8 +704,10 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             throw std::invalid_argument("Invalid packed IQ4_XS prompt");
 #ifdef SYCL_EXT_INTEL_GRF_SIZE
         namespace ex = sycl::ext::oneapi::experimental;
-        if (n % 8 == 0 && queue.get_device().ext_oneapi_architecture_is(ex::architecture::intel_gpu_bmg_g21))
+        if (queue.get_device().ext_oneapi_architecture_is(ex::architecture::intel_gpu_bmg_g21)) {
+            if (n == 4) return k_prompt<iq4, true, 4>(queue, data, inputs, y, width, rows, stride, n);
             return k_prompt<iq4, true>(queue, data, inputs, y, width, rows, stride, n);
+        }
 #endif
         dense_prompt<iq4, 4, false, true>(queue, data, inputs, y, width, rows, stride, n / 4, done);
         return done;
@@ -761,9 +763,10 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             if constexpr (quant == qwen4::QUANT_Q4_K || quant == qwen4::QUANT_Q5_K ||
                           quant == qwen4::QUANT_Q6_K || quant == qwen4::QUANT_IQ4_XS) {
                 namespace ex = sycl::ext::oneapi::experimental;
-                if (n % 8 == 0 && rows % 4 == 0 &&
+                if (rows % 4 == 0 &&
                     queue.get_device().ext_oneapi_architecture_is(ex::architecture::intel_gpu_bmg_g21)) {
-                    done = k_prompt<quant>(queue, data, inputs, y, width, rows, stride, n);
+                    done = n == 4 ? k_prompt<quant, false, 4>(queue, data, inputs, y, width, rows, stride, n)
+                                  : k_prompt<quant>(queue, data, inputs, y, width, rows, stride, n);
                     return;
                 }
             }
@@ -888,7 +891,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                     const unsigned shift = std::countr_zero(fanout);
                     const auto* groups = routes.grouped.data();
                     const size_t jobs = routes.grouped.size();
-                    auto submit = [&]<size_t height, bool interleaved = false>(auto... properties) {
+                    auto submit = [&]<size_t height, bool interleaved = false, bool small = false>(auto... properties) {
                         const sycl::nd_range<2> tasks({jobs, (rows / height) * lanes}, {1, lanes});
                         done = queue.parallel_for(tasks, properties..., [=](sycl::nd_item<2> it)
                                                       [[sycl::reqd_sub_group_size(32)]] {
@@ -919,16 +922,30 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                             };
                             // Specialize odd group sizes as well. Loading extra columns
                             // from slot zero wastes input bandwidth on sparse experts.
-                            if (slot(7)) evaluate.template operator()<8>();
-                            else if (slot(6)) evaluate.template operator()<7>();
-                            else if (slot(5)) evaluate.template operator()<6>();
-                            else if (slot(4)) evaluate.template operator()<5>();
-                            else if (slot(3)) evaluate.template operator()<4>();
+                            if constexpr (!small) {
+                                if (slot(7)) return evaluate.template operator()<8>();
+                                if (slot(6)) return evaluate.template operator()<7>();
+                                if (slot(5)) return evaluate.template operator()<6>();
+                                if (slot(4)) return evaluate.template operator()<5>();
+                            }
+                            if (slot(3)) evaluate.template operator()<4>();
                             else if (slot(2)) evaluate.template operator()<3>();
                             else if (slot(1)) evaluate.template operator()<2>();
                             else evaluate.template operator()<1>();
                         });
                     };
+                    // Four inputs need at most four columns per group.
+                    // Avoid reserving registers for five to eight columns.
+                    if (routes.four_slot_groups) {
+                        if constexpr (quant == qwen4::QUANT_IQ3_S) {
+                            if (routes.interleaved_iq3_s) {
+                                submit.template operator()<4, true, true>();
+                                return;
+                            }
+                        }
+                        submit.template operator()<2, false, true>();
+                        return;
+                    }
 #ifdef SYCL_EXT_INTEL_GRF_SIZE
                     // Four rows need up to 32 accumulators per lane plus
                     // decoded weights. Use the larger register file on BMG G21.

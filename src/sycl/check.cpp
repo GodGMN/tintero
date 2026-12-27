@@ -287,6 +287,14 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
                     }
                 };
                 compare(routes);
+                // Include duplicates so a fifth slot for one expert
+                // starts a fresh group even in a four-token batch.
+                Routes short_batch{.ids = {2, 2, 2, 5, 2, 7, 2, 2}, .count = 8,
+                                   .subgroup32 = true, .tokens = 4};
+                ExpertGroups small_groups;
+                DeviceBuffer<ExpertGroup> short_table(queue, short_batch.count);
+                small_groups.upload(queue, short_batch, short_table);
+                compare(short_batch);
                 // One token, all eight routes, with a different expert order.
                 Routes decode{.ids = {7, 0, 3, 5, 1, 6, 2, 4}, .count = 8, .subgroup32 = true};
                 compare(decode);
