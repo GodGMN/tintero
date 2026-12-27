@@ -95,6 +95,51 @@ The estimate requires a host sample. Names, paths and raw errors stay out of the
 report. Concurrent allocations, reclaim and invisible ancestors can change the
 outcome of a real allocation. Never use this snapshot as an admission guarantee.
 
+### Replay a memory estimate offline
+
+The optional `serve.memory.replay` module reads saved files. It does not probe
+the machine, change a preset, start a worker or reserve memory. Run this
+example from the source checkout. The sample offers use **invented costs**
+for one operation, with a hypothetical observation age of zero.
+
+```sh
+python3 tintero.py doctor --no-bench --memory-limits --out local-ram
+python3 -m serve.memory.replay from-doctor local-ram.json docs/memory-offers.json > receipt.json
+python3 -m serve.memory.replay check receipt.json
+python3 -m serve.memory.replay check receipt.json --limit-mib ram 4
+```
+
+The first command performs the usual local probes. The remaining commands
+work offline. The adapter accepts only local `probe_only` reports. It imports
+`ram` from the hard margin and host availability when the reading is complete.
+It ignores `memory.high` for capacity. A partial reading, missing host sample
+or unavailable hierarchy leaves the pool unknown. Rounded GPU samples cannot
+establish independent physical budgets. In particular, adding shared GPU
+memory to RAM can count the same bytes twice.
+
+Use one JSON object per file (UTF-8, up to 4 MiB). Each offer declares its
+whole worker footprint (`steady`) and additional peak (`staging`) in bytes per
+pool. `original` must come first. The comparison assumes the worker exits
+before rollback and takes the larger of the two peaks **in each pool**.
+Unknown or insufficient pools, blocked profiles or facts aged one second or
+more make an offer ineligible. `age_ns` is the recorded age **at decision
+time**, supplied by the caller. Replaying a receipt never refreshes that age.
+
+`expected_us` and `error_us` describe the same operation across all offers.
+An optional positive `latency_us` bounds the chosen offer's upper estimate.
+Alternatives require an explicitly evaluated quality policy and an optimistic
+original time **greater than 1.05 times** their pessimistic time. These inputs
+are assumptions to inspect, not independent evidence of quality or speed.
+Ties in upper cost use `counters.transfer_bytes`, then the offer name.
+
+With at least 8 MiB available the example selects `example`. A simulated
+4 MiB ceiling leaves only `original`. Below 4 MiB or with unknown RAM the
+receipt says `admitted: false` and grants no reservation. `check` recomputes
+the decision first, then optionally tightens existing budgets. It cannot
+create a missing pool or raise its limit. A mismatch fails the command.
+This tests internal consistency only. Use trusted inputs and neutral labels
+when sharing receipts, since they include the supplied offers.
+
 ## RDNA 4 WMMA startup probe
 
 HIP builds of `tintero` and `tintero-glimmer` verify the Wave32 WMMA lane mapping on `gfx12*` GPUs before loading weights. The probe runs 6 single-1 basis products `A[r][k] * B[c][k]` on both `wmma_f32_16x16x16_f16_w32_gfx12` and `wmma_i32_16x16x16_iu8_w32_gfx12` and confirms each 1 lands at the expected `(lane, component)` slot. If a ROCm toolchain or target mismatch alters the layout, startup stops immediately with the expected and observed coordinates.
