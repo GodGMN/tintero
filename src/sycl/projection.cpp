@@ -639,23 +639,29 @@ sycl::event dense_rows(sycl::queue& queue, const uint8_t* data, const float* x, 
     });
 }
 
+enum class MixStage { none, down, up };
+
 // The wide mixer uses eight subgroups per dot product. Share each
 // activation across four outputs without changing that reduction tree.
 // Narrow mixers and shared experts use one subgroup for a pair of rows.
-template<unsigned width, unsigned lanes, unsigned height>
-sycl::event q8_rows(sycl::queue& queue, const uint8_t* data, const float* x, float* y, size_t rows) {
+template<unsigned width, unsigned lanes, unsigned height, MixStage stage = MixStage::none>
+sycl::event q8_rows(sycl::queue& queue, const uint8_t* data, const float* x, float* y, size_t rows,
+                    float* factors = nullptr, const float* residual = nullptr) {
+    // The up projection owns the same channel in all four streams.
+    constexpr unsigned step = stage == MixStage::up ? 2048 : 1;
     constexpr unsigned stride = width / 32 * 34;
     return queue.parallel_for(sycl::nd_range<1>(rows / height * lanes, lanes),
                               [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-        const unsigned lane = it.get_local_id(0), row = it.get_group(0) * height;
+        const unsigned lane = it.get_local_id(0), row = it.get_group(0) * (step == 1 ? height : 1);
         float sums[height] = {};
 #pragma unroll 8
         for (unsigned j = lane; j < width; j += lanes) {
             const float v = x[j];
 #pragma unroll
             for (unsigned r = 0; r < height; ++r)
-                sums[r] += qwen4::unpack<qwen4::QUANT_Q8_0>(data + (row + r) * stride, j) * v;
+                sums[r] += qwen4::unpack<qwen4::QUANT_Q8_0>(data + (row + r * step) * stride, j) * v;
         }
+        float hidden = 0;
 #pragma unroll
         for (unsigned r = 0; r < height; ++r) {
             float dot;
@@ -663,7 +669,21 @@ sycl::event q8_rows(sycl::queue& queue, const uint8_t* data, const float* x, flo
                 dot = sycl::reduce_over_group(it.get_sub_group(), sums[r], sycl::plus<float>());
             else
                 dot = sycl::reduce_over_group(it.get_group(), sums[r], sycl::plus<float>());
-            if (!lane) y[row + r] = dot;
+            if (!lane) {
+                if constexpr (stage == MixStage::down) {
+                    const float v = dot * 0.25f;
+                    const float s = 1.0f / (1.0f + sycl::exp(-v));
+                    if (row < 256) y[row + r] = v * s;
+                    else factors[r] = 2.0f * s;
+                } else if constexpr (stage == MixStage::up) {
+                    hidden += residual[row + r * step] * (1.0f / (1.0f + sycl::exp(-dot)));
+                } else {
+                    y[row + r] = dot;
+                }
+            }
+        }
+        if constexpr (stage == MixStage::up) {
+            if (!lane) y[row] = hidden * 0.25f;
         }
     });
 }
@@ -799,6 +819,14 @@ bool dense_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, 
 }
 
 } // namespace
+
+void mix_q8(sycl::queue& queue, const uint8_t* down, const uint8_t* up, const float* x,
+            float* active, float* factors, float* hidden) {
+    // The last down group produces the four injection factors. The up
+    // kernel combines matching channels in the original stream order.
+    q8_rows<8192, 256, 4, MixStage::down>(queue, down, x, active, 260, factors);
+    q8_rows<256, 32, 4, MixStage::up>(queue, up, active, hidden, 8192, nullptr, x);
+}
 
 sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                     std::span<const uint8_t> weights, const DeviceBuffer<float>& input,

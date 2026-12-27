@@ -55,6 +55,57 @@ void check_pool_scores() {
     std::cout << "QSA pool scores PASS\n";
 }
 
+void check_q8_mixer(sycl::queue& queue) {
+    using namespace tintero::intel;
+    if (!supports_subgroup32(queue.get_device()) ||
+        queue.get_device().get_info<sycl::info::device::max_work_group_size>() < 256) return;
+    constexpr size_t width = 2048, channels = 4 * width, rank = 256;
+    DeviceBuffer<uint8_t> down(queue, channels * (rank + 4) / 32 * 34), up(queue, rank * channels / 32 * 34);
+    DeviceBuffer<float> x(queue, channels), low(queue, rank + 4), gates(queue, channels);
+    DeviceBuffer<float> ref(queue, rank + 4 + width), fused(queue, ref.size());
+    std::mt19937 rng(956);
+    auto fill = [&](auto& dst) {
+        std::vector<uint8_t> bytes(dst.size());
+        for (size_t i = 0; i < bytes.size(); i += 34) {
+            bytes[i] = uint8_t(rng());
+            bytes[i + 1] = 24 + rng() % 9;
+            for (size_t j = 2; j < 34; ++j) bytes[i + j] = uint8_t(rng());
+        }
+        queue.copy(bytes.data(), dst.data(), bytes.size()).wait_and_throw();
+    };
+    fill(down);
+    fill(up);
+    std::vector<float> input(channels), expected(ref.size()), actual(ref.size());
+    for (auto& v : input) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+    queue.copy(input.data(), x.data(), channels);
+    project(queue, qwen4::QUANT_Q8_0, channels, {down.data(), down.size()}, x, low, rank + 4,
+            {.subgroup32 = true});
+    auto* a = low.data();
+    auto* result = ref.data();
+    queue.parallel_for(sycl::range<1>(rank + 4), [=](sycl::id<1> id) {
+        const float v = a[id[0]] * 0.25f;
+        const float s = 1.0f / (1.0f + sycl::exp(-v));
+        result[id[0]] = id[0] < rank ? v * s : 2.0f * s;
+    });
+    project(queue, qwen4::QUANT_Q8_0, rank, {up.data(), up.size()}, ref, gates, channels,
+            {.subgroup32 = true});
+    const auto* src = x.data();
+    const auto* g = gates.data();
+    queue.parallel_for(sycl::range<1>(width), [=](sycl::id<1> id) {
+        float sum = 0;
+        for (size_t i = id[0]; i < channels; i += width)
+            sum += src[i] * (1.0f / (1.0f + sycl::exp(-g[i])));
+        result[rank + 4 + id[0]] = sum * 0.25f;
+    });
+    mix_q8(queue, down.data(), up.data(), x.data(), fused.data(), fused.data() + rank, fused.data() + rank + 4);
+    queue.copy(ref.data(), expected.data(), expected.size());
+    queue.copy(fused.data(), actual.data(), actual.size()).wait_and_throw();
+    for (size_t i = 0; i < actual.size(); ++i) {
+        if (expected[i] != actual[i]) throw std::runtime_error("Mismatched Q8 mixer at " + std::to_string(i));
+    }
+    std::cout << "Q8 mixer PASS\n";
+}
+
 void check_recurrence(sycl::queue& queue) {
     using namespace tintero::intel;
     using State = qwen4::SyclDeltaState;
@@ -471,6 +522,7 @@ int main(int argc, char** argv) try {
     if (argc == first) {
         check_pool_scores();
         check_recurrence(queue);
+        check_q8_mixer(queue);
         check_half_scales(queue);
         check_routes(queue);
         fixture(queue, qwen4::QUANT_Q8_0);
