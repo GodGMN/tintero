@@ -40,11 +40,13 @@ struct Request {
 struct Session {
     qwen4::Model model;
     int context, eos;
-    bool gpu;
+    bool gpu, mtp;
+    size_t draft_vocab;
 
     void ready() const {
         std::cout << "INFO engine=qwen4-sycl engine_kind=qwen4 model=Qwen4 gpus=" << int(gpu)
-                  << " cache_slots=1 active_slots=1 image_input=off dflash=0 mtp=0 ablate=0 live_lora=0 ctx="
+                  << " cache_slots=1 active_slots=1 image_input=off dflash=0 mtp=" << int(mtp)
+                  << " ablate=0 live_lora=0 ctx="
                   << context << "\nREADY " << context << " stop" << std::endl;
     }
 
@@ -65,6 +67,8 @@ struct Session {
         auto start = Clock::now();
         qwen4::Vec logits;
         const bool greedy = req.sampling.temp <= 0 && !req.sampling.penalizes() && !dump.is_open();
+        bool drafting = mtp && greedy && req.limit >= 5 && !std::getenv("TINTERO_QWEN4_DUMP_DIR");
+        if (drafting) model.start_draft();
         int id = -1;
         auto predict = [&](int token) {
             if (greedy) id = model.greedy_step(token);
@@ -84,9 +88,28 @@ struct Session {
         auto prefilled = Clock::now();
         std::vector<int> out;
         const char* reason = "length";
+        std::vector<int> block;
+        size_t next = 0, accepted = 0, offered = 0;
         for (int i = 0; i < req.limit && !stop; ++i) {
-            if (i) predict(out.back());
+            if (i && drafting && next == block.size()) {
+                // A verification costs about two direct steps on the B50.
+                // Leave low-acceptance requests on the direct path after warm-up.
+                if (req.limit - i < 4 || (offered >= 24 && accepted * 3 < offered)) {
+                    model.stop_draft();
+                    drafting = false;
+                } else {
+                    block = model.verified_step(out.back(), draft_vocab);
+                    offered += 3;
+                    next = 0;
+                }
+            }
+            if (i && !drafting) predict(out.back());
             if (stop) break;
+            if (i && drafting) {
+                id = block[next++];
+                // The last ID is the target's correction or bonus token.
+                if (next < block.size()) ++accepted;
+            }
             if (!greedy) {
                 if (logits.empty() || !std::all_of(logits.begin(), logits.end(), [](float v) { return std::isfinite(v); }))
                     throw std::runtime_error("Invalid Qwen4 logits");
@@ -107,7 +130,8 @@ struct Session {
         const double decode_ms = Ms(Clock::now() - prefilled).count();
         if (stream) {
             std::cout << "DONE " << out.size() << ' ' << req.prompt.size() << ' ' << prompt_ms << ' '
-                      << decode_ms << ' ' << (stop ? "cancel" : reason) << " 0 0 0" << std::endl;
+                      << decode_ms << ' ' << (stop ? "cancel" : reason) << ' ' << accepted << ' '
+                      << offered << " 0" << std::endl;
         } else {
             std::cout << "prompt_ms=" << prompt_ms << " decode_ms=" << decode_ms << "\ngenerated:";
             for (int id : out) std::cout << ' ' << id;
@@ -148,6 +172,7 @@ int main(int argc, char** argv) try {
     qwen4::Weights::SyclOptions options;
     bool serve = false;
     int context = 0;
+    size_t draft_vocab = 32768;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         auto next = [&]() {
@@ -164,7 +189,13 @@ int main(int argc, char** argv) try {
             const int size = integer(next());
             if (size < 0) throw std::invalid_argument("Invalid cache size");
             options.cache_mib = size;
-        } else if (arg == "--cpu") options.cpu = true;
+        } else if (arg == "--mtp-vocab") {
+            const int size = integer(next());
+            if (size < 0) throw std::invalid_argument("Invalid MTP vocabulary limit");
+            draft_vocab = size;
+            options.mtp = true;
+        } else if (arg == "--mtp") options.mtp = true;
+        else if (arg == "--cpu") options.cpu = true;
         else if (arg == "--preload-experts") options.preload_experts = true;
         else if (arg == "--xmx") options.xmx = true;
         else if (arg == "--scalar-reference") options.scalar_reference = true;
@@ -175,14 +206,16 @@ int main(int argc, char** argv) try {
         ((options.cpu || options.preload_experts || options.xmx) && options.scalar_reference) ||
         (options.xmx && options.cpu))
         throw std::invalid_argument("Usage: tintero-qwen4-sycl --model FILE (--tokens IDS [--gen N] | --serve) "
-                                    "[--cpu | --scalar-reference | --xmx] [--max-context N] [--cache-mib N] [--preload-experts]");
+                                    "[--cpu | --scalar-reference | --xmx] [--max-context N] [--cache-mib N] "
+                                    "[--preload-experts] [--mtp] [--mtp-vocab N]");
+    options.max_context = context;
     qwen4::Weights weights(path, options);
     const auto maximum = weights.integer("qwen4exp.context_length");
     if (maximum < 1 || maximum > INT32_MAX || context > maximum)
         throw std::invalid_argument("Invalid Qwen4 context limit");
     Session session{qwen4::Model(weights), context ? context : int(maximum),
                     serve ? int(weights.integer("tokenizer.ggml.eos_token_id")) : -1,
-                    !options.cpu && !options.scalar_reference};
+                    !options.cpu && !options.scalar_reference, options.mtp, draft_vocab};
     if (serve) ik2_metal::serve(session, std::cin);
     else session.generate(req, std::atomic_bool{false}, false);
     return 0;

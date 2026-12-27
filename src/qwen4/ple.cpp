@@ -114,13 +114,14 @@ float sigmoid(float x) {
     return 1.0f / (1.0f + std::exp(-x));
 }
 
-void remember(std::deque<int>& history, int token, size_t ngram) {
-    history.push_front(token);
-    if (history.size() >= ngram) history.pop_back();
+void trim_history(PleState& s) {
+    const size_t ngram = s.multipliers.size();
+    while (s.previous_tokens.size() >= ngram) s.previous_tokens.pop_back();
+    while (s.previous_conv.size() > (s.kernel - 1) * ngram) s.previous_conv.pop_back();
 }
 
 Vec apply_ple(const Vec& hidden, int token, PleState& s,
-              std::span<const float> key, std::span<const float> value) {
+              std::span<const float> key, std::span<const float> value, bool verify = false) {
     require(key.size() == hidden.size() && value.size() == s.width, "invalid projections");
 
     Vec gated(hidden.size()), normalized(hidden.size());
@@ -161,11 +162,9 @@ Vec apply_ple(const Vec& hidden, int token, PleState& s,
     for (size_t i = 0; i < result.size(); ++i) {
         result[i] = hidden[i] + (gated[i] + conv[i] * sigmoid(conv[i]));
     }
-    remember(s.previous_tokens, token, dilation);
+    s.previous_tokens.push_front(token);
     s.previous_conv.push_front(std::move(normalized));
-    if (s.previous_conv.size() > (s.kernel - 1) * dilation) {
-        s.previous_conv.pop_back();
-    }
+    if (!verify) trim_history(s);
     ++s.next_position;
     return result;
 }
@@ -210,7 +209,7 @@ PleInputs prepare_ple(Weights& w, const PleState& s, std::span<const int> tokens
 }
 
 bool ple_batch(Weights& w, int layer, std::vector<Vec>& hidden, std::span<const int> tokens,
-               int position, PleState& s) {
+               int position, PleState& s, bool verify) {
     const auto n = tokens.size();
     if (!position || !Weights::is_prompt_batch(n)) return false;
     require(position == s.next_position && hidden.size() == n, "expected consecutive text tokens");
@@ -233,8 +232,20 @@ bool ple_batch(Weights& w, int layer, std::vector<Vec>& hidden, std::span<const 
     // Convolution follows the same causal order as decode.
     for (size_t t = 0; t < n; ++t)
         hidden[t] = apply_ple(hidden[t], tokens[t], s, std::span(keys).subspan(t * channels, channels),
-                              std::span(values).subspan(t * s.width, s.width));
+                              std::span(values).subspan(t * s.width, s.width), verify);
     return true;
+}
+
+void commit_ple(PleState& s, size_t rejected) {
+    // Both histories kept their old tails while the target checked the draft.
+    require(rejected <= 3 && s.previous_tokens.size() >= rejected && s.previous_conv.size() >= rejected &&
+            !s.multipliers.empty(), "invalid verification suffix");
+    for (size_t i = 0; i < rejected; ++i) {
+        s.previous_tokens.pop_front();
+        s.previous_conv.pop_front();
+        --s.next_position;
+    }
+    trim_history(s);
 }
 #endif
 

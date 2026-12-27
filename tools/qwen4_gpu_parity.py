@@ -317,7 +317,7 @@ def write_gguf(path: Path, kvs: list, tensors: list):
 def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True,
                      low_bit: bool = False, attn_heads: int = 4, idx_top_k: int = 16, vocab: int = 128,
                      n_experts: int = 16, attn_head_dim: int = 256, ff_dim: int = 256, k_used: int = 4,
-                     ssm_val_heads: int = 4, rank: int = 64, ctx_len: int = 512):
+                     ssm_val_heads: int = 4, rank: int = 64, ctx_len: int = 512, merged_recurrent: bool = False):
     rng = np.random.default_rng(42)
 
     streams = 4
@@ -435,7 +435,7 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
 
         if (i + 1) % 4 != 0:
             # Recurrent layer
-            if i == 1:
+            if i == 1 and not merged_recurrent:
                 add(p + "attn_qkv.weight", (width, ssm_ch), GGML_Q4_K, 0.04)
                 add(p + "attn_gate.weight", (width, ssm_vw), GGML_Q5_K, 0.04)
                 add(p + "ssm_beta.weight", (width, ssm_val_heads), GGML_F16, 0.04)
@@ -561,13 +561,17 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
     draft_path = tmpdir / "mini-qwen4-mtp.gguf"
     write_gguf(draft_path, kvs, tensors)
 
-    emb_kvs = [
-        (k, vt, (n_layers + 1) if k == "qwen4exp.block_count" else v)
-        for (k, vt, v) in kvs
-    ] + [
+    emb_kvs = []
+    for k, vt, v in kvs:
+        if k == "qwen4exp.block_count":
+            v = n_layers + 1
+        elif k == "qwen4exp.attention.compress_ratios":
+            v = (v[0], [*v[1], pool_size])
+        emb_kvs.append((k, vt, v))
+    emb_kvs.extend([
         ("qwen4exp.nextn_predict_layers", GGUF_TYPE_UINT32, 1),
-        ("qwen4exp.attention.recurrent_layers", GGUF_TYPE_ARRAY, (GGUF_TYPE_BOOL, flags)),
-    ]
+        ("qwen4exp.attention.recurrent_layers", GGUF_TYPE_ARRAY, (GGUF_TYPE_BOOL, [*flags, False])),
+    ])
     write_gguf(tmpdir / "mini-qwen4-emb-mtp.gguf", emb_kvs,
                base_tensors + [t for t in tensors if t[0].startswith("blk.")])
 

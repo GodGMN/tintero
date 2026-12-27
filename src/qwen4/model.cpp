@@ -6,6 +6,7 @@
 #include "recurrent.hpp"
 #ifdef TINTERO_SYCL
 #include "sycl/prompt_parallel.hpp"
+#include <array>
 #include <future>
 #endif
 
@@ -219,6 +220,99 @@ struct Layer {
     PleState ple_state;
 };
 
+#ifdef TINTERO_SYCL
+// The auxiliary layer takes the current token embedding and the previous
+// target residual. Only consecutive proposals feed its own residual back.
+struct Draft {
+    int layer;
+    Mixer attn, ffn, head;
+    Vec enorm, hnorm;
+    std::string projection;
+    AttentionState kv;
+    Vec previous;
+    std::vector<std::array<Vec, 3>> target_pools;
+    bool active = false;
+
+    Draft(Weights& w, int index, const Mixer& target, const std::string& p)
+        : layer(index),
+          attn(w, p + "hc_attn", true, target.width, target.streams, target.rank, target.epsilon),
+          ffn(w, p + "hc_ffn", true, target.width, target.streams, target.rank, target.epsilon),
+          head(w, p + "nextn.hc_head", false, target.width, target.streams, target.rank, target.epsilon),
+          enorm(w.tensor(p + "nextn.enorm.weight")), hnorm(w.tensor(p + "nextn.hnorm.weight")),
+          projection(p + "nextn.eh_proj.weight"), previous(target.gamma.size()), target_pools(index) {
+        if (head.streams != 4 || enorm.size() != size_t(head.width) || hnorm.size() != previous.size())
+            throw std::runtime_error("Invalid four-stream SYCL MTP dimensions");
+        expect_matrix(w, projection, 2LL * head.width, head.width);
+    }
+
+    void input(Weights& w, int token, const Vec& hidden, float* dst) const {
+        const auto embedding = w.row("token_embd.weight", token);
+        const size_t width = head.width;
+        auto normalize = [&](const float* x, const float* gamma, float* y) {
+            float energy = 0;
+            for (size_t i = 0; i < width; ++i) energy += x[i] * x[i];
+            const float scale = 1.0f / std::sqrt(energy / width + head.epsilon);
+            for (size_t i = 0; i < width; ++i) y[i] = x[i] * scale * gamma[i];
+        };
+        normalize(embedding.data(), enorm.data(), dst);
+        for (size_t i = 0; i < hidden.size(); i += width) {
+            if (i) std::copy_n(dst, width, dst + 2 * i);
+            normalize(hidden.data() + i, hnorm.data() + i, dst + 2 * i + width);
+        }
+    }
+
+    // A prompt only needs this layer's KV history. Process all four
+    // streams in the same projection, with one target residual of lag.
+    void prime(Weights& w, std::span<const int> tokens, const std::vector<Vec>& residuals) {
+        const size_t n = tokens.size(), channels = previous.size();
+        const size_t step = std::min(n, Weights::prompt_batch / head.streams);
+        Vec inputs(2 * channels * step), projected;
+        std::vector<Vec> rows(n);
+        for (size_t start = 0; start < n; start += step) {
+            tintero::intel::for_prompt_tokens(step, [&](size_t i) {
+                const size_t t = start + i;
+                input(w, tokens[t], t ? residuals[t - 1] : previous, inputs.data() + 2 * channels * i);
+            });
+            if (!w.mul_batch(projection, inputs, projected)) throw std::runtime_error("SYCL MTP prompt projection");
+            for (size_t i = 0; i < step; ++i) {
+                const auto first = projected.begin() + i * channels;
+                rows[start + i].assign(first, first + channels);
+            }
+        }
+        Mix mixed;
+        attn.read_batch(w, rows, mixed, false);
+        prime_attention(w, layer, mixed.hidden, kv, n);
+    }
+
+    int advance(Weights& w, int token, const Vec& hidden, Vec& residual,
+                const std::string& output = {}, size_t draft_vocab = 0) {
+        Vec x(2 * hidden.size());
+        input(w, token, hidden, x.data());
+        if (!w.mul_batch(projection, x, residual)) throw std::runtime_error("SYCL MTP projection");
+        auto mix = attn.read(w, residual);
+        if (output.empty()) {
+            prime_attention(w, layer, mix.hidden, kv, 1);
+            return -1;
+        }
+        auto y = attention(w, layer, mix.hidden, kv.positions, kv);
+        combine(residual, y, mix.inject);
+        Vec inject, ff;
+        if (ffn.merged) {
+            auto normalized = w.mixer_input(residual.size());
+            ffn.normalize(residual, normalized.data());
+            ff = w.mix_moe(layer, ffn.down, ffn.up, normalized, ffn.width, inject);
+        }
+        if (ff.empty()) {
+            mix = ffn.read(w, residual);
+            ff = moe(w, layer, mix.hidden);
+            inject = std::move(mix.inject);
+        }
+        combine(residual, ff, inject);
+        return w.greedy(output, head.read(w, residual).hidden, draft_vocab);
+    }
+};
+#endif
+
 } // namespace
 
 struct Model::Impl {
@@ -233,6 +327,7 @@ struct Model::Impl {
     std::vector<Layer> layers;
 #ifdef TINTERO_SYCL
     PleState* ple_state = nullptr;
+    std::unique_ptr<Draft> draft;
 #endif
 
     static Mixer head_mixer(Weights& w, int width, int streams) {
@@ -303,6 +398,19 @@ struct Model::Impl {
         }
 #ifdef TINTERO_SYCL
         if (!ple_layers.empty()) ple_state = &layers[ple_layers.front()].ple_state;
+        if (w.mtp_enabled()) {
+            if (!w.arch().moe || !w.arch().hyper_connections || !w.can_batch() ||
+                w.integer(w.key("attention.key_length")) != 256)
+                throw std::runtime_error("SYCL MTP requires a resident four-stream Qwen4 MoE with 256-wide attention");
+            for (int i = 0; i < n; ++i) {
+                if (!layers[i].is_recurrent) continue;
+                const auto p = "blk." + std::to_string(i) + ".";
+                if (!w.has(p + "attn_qkv_gate.weight") || !w.has(p + "ssm_beta_alpha.weight") ||
+                    w.integer(w.key("ssm.state_size")) != 128 || w.integer(w.key("ssm.conv_kernel")) != 4)
+                    throw std::runtime_error("SYCL MTP requires merged recurrent projections and four taps");
+            }
+            draft = std::make_unique<Draft>(w, n, head, "blk." + std::to_string(n) + ".");
+        }
 #endif
     }
 
@@ -386,6 +494,13 @@ struct Model::Impl {
                                                  : swiglu_ffn(weights, i, ffn.hidden), ffn.inject);
             if (streams == 1) dump("blk." + std::to_string(i) + ".out", residual);
         }
+#ifdef TINTERO_SYCL
+        if (draft && draft->active) {
+            Vec ignored;
+            draft->advance(weights, token, draft->previous, ignored);
+            draft->previous = residual;
+        }
+#endif
         ++position;
         if (!read_head) return {};
         const Vec normalized = head.read(weights, residual).hidden;
@@ -398,6 +513,9 @@ Model::Model(Weights& weights) : impl_(std::make_unique<Impl>(weights)) {}
 Model::~Model() = default;
 void Model::reset() {
     impl_->position = 0;
+#ifdef TINTERO_SYCL
+    stop_draft();
+#endif
     for (auto& layer : impl_->layers) {
         layer.recurrence = {};
         layer.kv = {};
@@ -410,12 +528,17 @@ Vec Model::step(int token, bool logits) {
 }
 #ifdef TINTERO_SYCL
 size_t Model::prefill(std::span<const int> tokens) {
+    return advance_batch(tokens, nullptr);
+}
+
+size_t Model::advance_batch(std::span<const int> tokens, std::vector<Vec>* verified) {
     if (tokens.empty()) return 0;
     // Use smaller kernels at the tail without padding KV or recurrent state.
     const size_t n = std::bit_floor(std::min(tokens.size(), Weights::prompt_batch));
     auto& m = *impl_;
     // Warm the cache and initialize layer state with a normal token first.
     if (!m.position || !Weights::is_prompt_batch(n) || !m.weights.can_batch()) {
+        if (verified) throw std::logic_error("SYCL verification requires a warmed batch");
         m.advance(tokens.front(), false);
         return 1;
     }
@@ -432,7 +555,9 @@ size_t Model::prefill(std::span<const int> tokens) {
     // causal operations in token order, sharing its dense weights across n.
     for (int i = 0; i < static_cast<int>(m.layers.size()); ++i) {
         auto& layer = m.layers[i];
-        if (layer.has_ple && !ple_batch(m.weights, i, residuals, tokens.first(n), m.position, layer.ple_state)) {
+        if (layer.has_ple && !ple_batch(m.weights, i, residuals, tokens.first(n), m.position, layer.ple_state,
+                                       verified != nullptr)) {
+            if (verified) throw std::runtime_error("SYCL MTP requires batched PLE");
             for (size_t t = 0; t < n; ++t)
                 residuals[t] = ple(m.weights, i, residuals[t], tokens[t], m.position + t, layer.ple_state);
         }
@@ -465,9 +590,12 @@ size_t Model::prefill(std::span<const int> tokens) {
             });
         };
         apply(layer.attention_mixer, layer.is_recurrent, [&](Weights::PromptInput x) {
-            return layer.is_recurrent ? recurrent_batch(m.weights, i, x, layer.recurrence, n)
-                                      : attention_batch(m.weights, i, x.host, m.position, layer.kv, n);
+            if (layer.is_recurrent)
+                return recurrent_batch(m.weights, i, x, layer.recurrence, n, verified != nullptr);
+            const auto pools = verified ? std::span<Vec>(m.draft->target_pools[i]) : std::span<Vec>();
+            return attention_batch(m.weights, i, x.host, m.position, layer.kv, n, pools);
         }, [&](const Vec& x, size_t t) {
+            if (verified) throw std::runtime_error("SYCL MTP requires device attention and recurrence");
             return layer.is_recurrent ? recurrent(m.weights, i, x, layer.recurrence)
                                       : attention(m.weights, i, x, m.position + t, layer.kv);
         });
@@ -476,12 +604,85 @@ size_t Model::prefill(std::span<const int> tokens) {
               [&](const Vec& x, size_t) { return moe(m.weights, i, x); });
     }
     if (pending) pending->prepared = next_inputs.get();
+    if (verified) {
+        *verified = std::move(residuals);
+    } else if (m.draft && m.draft->active) {
+        m.draft->prime(m.weights, tokens.first(n), residuals);
+        m.draft->previous = std::move(residuals.back());
+    }
     m.position += n;
     return n;
 }
 
 int Model::greedy_step(int token) {
     return impl_->weights.greedy(impl_->output, impl_->advance(token, true));
+}
+
+void Model::start_draft() {
+    if (!impl_->draft || impl_->position) throw std::logic_error("SYCL MTP must start before the prompt");
+    auto& d = *impl_->draft;
+    std::fill(d.previous.begin(), d.previous.end(), 0.0f);
+    d.active = true;
+}
+
+void Model::stop_draft() {
+    if (impl_->draft) {
+        impl_->draft->active = false;
+        impl_->draft->kv = {};
+    }
+}
+
+std::vector<int> Model::verified_step(int token, size_t draft_vocab) {
+    auto& m = *impl_;
+    if (!m.draft || !m.draft->active || m.draft->kv.positions != m.position ||
+        !m.position || m.context_length - m.position < 4)
+        throw std::logic_error("Invalid SYCL MTP position");
+    auto& d = *m.draft;
+    auto& w = m.weights;
+    std::array<int, 4> inputs{token};
+    Vec y, z;
+    auto propose = [&](size_t i, const Vec& hidden, Vec& residual) {
+        if (m.ple_state) prefetch_ple(w, *m.ple_state, inputs[i], std::span(inputs).first(i));
+        inputs[i + 1] = d.advance(w, inputs[i], hidden, residual, m.output, draft_vocab);
+    };
+    propose(0, d.previous, y);
+    // Only the seed is guaranteed to have the correct preceding residual.
+    Vec pool = d.kv.pool_sum;
+    propose(1, y, z);
+    propose(2, z, y);
+    d.kv.positions = m.position + 1;
+    d.kv.pool_sum.swap(pool);
+    if (m.ple_state) prefetch_ple(w, *m.ple_state, inputs[3], std::span(inputs).first(3));
+
+    std::vector<Vec> residuals;
+    advance_batch(inputs, &residuals);
+    Vec folded;
+    folded.reserve(inputs.size() * m.width);
+    for (const auto& residual : residuals) {
+        auto hidden = m.head.read(w, residual).hidden;
+        folded.insert(folded.end(), hidden.begin(), hidden.end());
+    }
+    std::vector<int> ids(inputs.size());
+    w.greedy_batch(m.output, folded, ids);
+    size_t keep = 1;
+    while (keep < inputs.size() && ids[keep - 1] == inputs[keep]) ++keep;
+    const auto rejected = inputs.size() - keep;
+    for (size_t i = 0; i < m.layers.size(); ++i) {
+        auto& layer = m.layers[i];
+        if (layer.has_ple) commit_ple(layer.ple_state, rejected);
+        if (layer.is_recurrent) {
+            commit_recurrent(layer.recurrence, keep);
+        } else if (rejected) {
+            layer.kv.positions -= int(rejected);
+            if (layer.kv.pool_size) layer.kv.pool_sum.swap(d.target_pools[i][keep - 1]);
+        }
+    }
+    m.position -= int(rejected);
+    // Restore the auxiliary KV with true hidden states for accepted inputs.
+    for (size_t i = 1; i < keep; ++i) d.advance(w, inputs[i], residuals[i - 1], y);
+    d.previous = std::move(residuals[keep - 1]);
+    ids.resize(keep);
+    return ids;
 }
 #endif
 

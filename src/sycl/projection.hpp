@@ -10,15 +10,16 @@
 
 namespace tintero::intel {
 
-// Owned device-only USM. The caller waits for submissions before reuse or destruction.
+// Owned USM, on the device unless explicitly placed in pinned host memory.
+// The caller waits for submissions before reuse or destruction.
 template<class T>
 class DeviceBuffer {
     sycl::context context_;
     size_t size_;
     T* data_;
 public:
-    DeviceBuffer(sycl::queue& queue, size_t count)
-        : context_(queue.get_context()), size_(count), data_(sycl::malloc_device<T>(count, queue)) {
+    DeviceBuffer(sycl::queue& queue, size_t count, sycl::usm::alloc kind = sycl::usm::alloc::device)
+        : context_(queue.get_context()), size_(count), data_(sycl::malloc<T>(count, queue, kind)) {
         if (!data_) throw std::runtime_error("SYCL device allocation failed. Try a smaller --cache-mib.");
     }
     DeviceBuffer(DeviceBuffer&& other) noexcept

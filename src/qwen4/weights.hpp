@@ -70,6 +70,8 @@ public:
         bool preload_experts = false;
         size_t cache_mib = 512;
         bool xmx = false;
+        bool mtp = false;
+        int max_context = 0;
     };
     Weights(const std::string& path, SyclOptions options);
     static constexpr size_t prompt_batch = 256;
@@ -77,8 +79,11 @@ public:
         return n == 4 || n == 8 || n == 16 || n == 32 || n == 64 || n == 128 || n == prompt_batch;
     }
     bool can_batch() const;
+    bool mtp_enabled() const;
+    void append_kv(const std::string& prefix, const Vec& x, AttentionState& state, size_t batch);
     void prefetch_ple_row(int64_t index) const;
-    int greedy(const std::string& name, const Vec& x);
+    int greedy(const std::string& name, const Vec& x, size_t draft_vocab = 0);
+    void greedy_batch(const std::string& name, const Vec& x, std::span<int> ids);
     bool attention_block(const std::string& prefix, const Vec& x,
                          std::span<const std::vector<int>> selections, AttentionState& state, Vec& output,
                          const std::function<void()>& prepare_selections = {});
@@ -95,7 +100,7 @@ public:
     void download_mixer(Vec& hidden, size_t count);
     bool recurrent_block(const std::string& prefix, PromptInput x,
                          size_t key_heads, size_t heads, float eps,
-                         std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch = 1);
+                         std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch = 1, bool verify = false);
     bool delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
                     size_t key_heads, const Vec& decay, const Vec& update, Vec& output);
     std::span<float> mixer_input(size_t count);
@@ -174,6 +179,7 @@ public:
 
 private:
 #ifdef TINTERO_SYCL
+    void project_greedy(const std::string& name, const Vec& x, std::span<int> ids, size_t draft_vocab);
     // A cached single-token router can consume the hidden vector before
     // the mixer synchronizes, returning its logits and the injection factors.
     struct Router {

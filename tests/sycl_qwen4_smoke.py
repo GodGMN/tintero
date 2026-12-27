@@ -158,11 +158,74 @@ def check_greedy_ties(directory):
     check_server(model, [0] * 4, tied=True)
 
 
+def check_mtp(directory):
+    def zero_head(tensors):
+        return [(name, shape, kind, bytes(len(data)) if name == "output.weight" else data)
+                for name, shape, kind, data in tensors]
+
+    def generate(engine, count, **sampling):
+        options = {"temperature": 0, **sampling}
+        return [t for t in engine.generate(prompt, count, options, threading.Event()) if t is not None]
+
+    # Cross the sparse attention boundary inside a verification block.
+    prompt = list(range(1, 18))
+    prompt[5] = 127
+    for tied in (False, True):
+        base, _, _ = build_mini_qwen4(directory, merged_recurrent=True, attn_heads=8,
+                                       transform_tensors=zero_head if tied else None)
+        model = directory / "mini-qwen4-emb-mtp.gguf"
+        common = [*DEVICE, "--max-context", "48", "--preload-experts"]
+        if not tied:
+            for path, opts, error in [(base, common, "one embedded"), (model, [], "--preload-experts"),
+                                      (model, [*common, "--cache-mib", "1"], "Experts exceed")]:
+                bad = subprocess.run([ENGINE, "--model", str(path), "--tokens", "1", "--mtp", *opts],
+                                     capture_output=True, text=True, timeout=30)
+                if bad.returncode != 1 or error not in bad.stderr:
+                    raise AssertionError(f"Unexpected MTP option result {bad.stderr}")
+        args = ["--model", str(model), *common]
+        direct = StrataEngine(ENGINE, args)
+        try:
+            expected = generate(direct, 32)
+            sampled = generate(direct, 8, temperature=0.8, top_k=5, seed=441)
+            penalized = generate(direct, 8, presence_penalty=1.0)
+        finally:
+            direct.close()
+        # A tiny draft vocabulary forces rejections. An all-tied head
+        # forces acceptance at every position and tests the final tail.
+        engine = StrataEngine(ENGINE, [*args, "--mtp-vocab", "0" if tied else "7"])
+        try:
+            actual = generate(engine, 32)
+            accepted = engine.last["drafts_accepted"]
+            offered = engine.last["drafts_offered"]
+            if actual != expected or not offered or not 0 <= accepted <= offered:
+                raise AssertionError(f"MTP mismatch {expected} {actual} {engine.last}")
+            if tied and (accepted != 21 or offered != 21 or actual != [0] * 32):
+                raise AssertionError(f"MTP greedy ties or context tail {engine.last}")
+            if not tied and (accepted == offered or max(actual) < 7):
+                raise AssertionError("The draft vocabulary constrained the target")
+            if not tied and len(actual) >= 3 and actual[0] != actual[1]:
+                if generate(engine, 32, _inkling_end=actual[1]) != actual[:2] or engine.last["finish"] != "stop":
+                    raise AssertionError("MTP streamed beyond the stop token")
+            if generate(engine, 8, temperature=0.8, top_k=5, seed=441) != sampled or engine.last["drafts_offered"]:
+                raise AssertionError("MTP changed seeded sampling")
+            if generate(engine, 8, presence_penalty=1.0) != penalized or engine.last["drafts_offered"]:
+                raise AssertionError("MTP changed penalized sampling")
+            stream = engine.generate(prompt, 32, {"temperature": 0}, threading.Event())
+            next(t for t in stream if t is not None)
+            stream.close()
+            if generate(engine, 4) != expected[:4] or engine.last["drafts_offered"]:
+                raise AssertionError("MTP state leaked after cancellation")
+            print("MTP", "ties" if tied else "rejection", accepted, offered, flush=True)
+        finally:
+            engine.close()
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         if DEVICE == ["--xmx"]:
             check_xmx(directory)
+            check_mtp(directory)
             return
         for low in (False, True):
             model, split, _ = build_mini_qwen4(directory, extra_quants=not low, low_bit=low)
@@ -188,6 +251,8 @@ def main():
                 raise AssertionError(f"Truncated model: {result.stderr}")
         check_attention_growth(directory)
         check_greedy_ties(directory)
+        if not DEVICE:
+            check_mtp(directory)
 
 
 if __name__ == "__main__":

@@ -39,29 +39,16 @@ struct SyclAttentionState {
             positions.emplace(q, 2 * selected);
     }
 
-    void attend(sycl::queue& q, const AttentionState& state, size_t first_pos, size_t batch,
-                size_t pitch, const int* selected,
-                const float* qg, const float* k, const float* v, float* work, float* scores,
-                sycl::half* split, size_t full, sycl::half* gathered, bool subgroup32, bool xmx8) {
-        const size_t heads = state.heads, kv_heads = state.kv_heads;
-        const size_t width = dim * kv_heads;
+    // The predictor can build its history without a query or output
+    // projection. Reuse exactly the same normalization and rotation.
+    void append(sycl::queue& q, const AttentionState& state, size_t first_pos, size_t batch,
+                const float* k, const float* v, const float* qg = nullptr, float* work = nullptr) {
+        const size_t heads = qg ? state.heads : 0, kv_heads = state.kv_heads;
+        const size_t width = dim * kv_heads, hidden = heads * dim;
         const size_t pairs = state.rope_freq.size();
-        const size_t hidden = heads * dim;
-        const size_t pool = state.pool_size, budget = pool * state.top_pools;
-        // A sparse row has all selected complete pools plus its partial pool.
-        auto length = [=, sparse = selected != nullptr](size_t token) {
-            const size_t n = first_pos + token + 1;
-            return sparse ? budget + n % pool : n;
-        };
         const float eps = state.epsilon;
         const auto* norm = params.data();
         auto* kv = cache->data();
-        const int* ids = nullptr;
-        if (selected) {
-            q.memcpy(positions->data(), selected, batch * pitch * sizeof(int));
-            ids = positions->data();
-        }
-
         // Read the original vectors throughout the split-half rotation. The
         // scratch query and new cache row are separate from the projections.
         q.parallel_for(sycl::nd_range<2>({batch, (heads + kv_heads) * dim}, {1, dim}), [=](sycl::nd_item<2> it) {
@@ -89,6 +76,29 @@ struct SyclAttentionState {
                 kv[(2 * position + 1) * width + j] = sycl::half(v[token * width + j]);
             }
         });
+    }
+
+    void attend(sycl::queue& q, const AttentionState& state, size_t first_pos, size_t batch,
+                size_t pitch, const int* selected,
+                const float* qg, const float* k, const float* v, float* work, float* scores,
+                sycl::half* split, size_t full, sycl::half* gathered, bool subgroup32, bool xmx8) {
+        const size_t heads = state.heads, kv_heads = state.kv_heads;
+        const size_t width = dim * kv_heads;
+        const size_t hidden = heads * dim;
+        const size_t pool = state.pool_size, budget = pool * state.top_pools;
+        // A sparse row has all selected complete pools plus its partial pool.
+        auto length = [=, sparse = selected != nullptr](size_t token) {
+            const size_t n = first_pos + token + 1;
+            return sparse ? budget + n % pool : n;
+        };
+        auto* kv = cache->data();
+        const int* ids = nullptr;
+        if (selected) {
+            q.memcpy(positions->data(), selected, batch * pitch * sizeof(int));
+            ids = positions->data();
+        }
+
+        append(q, state, first_pos, batch, k, v, qg, work);
 
         constexpr size_t lanes = 32;
         const bool tiled = subgroup32 && (heads / kv_heads) % 4 == 0 && pitch >= (batch == 1 ? 16 : 256);

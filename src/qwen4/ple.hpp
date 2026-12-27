@@ -39,7 +39,8 @@ void prefetch_ple(Weights& weights, const PleState& state, int token, std::span<
 PleInputs prepare_ple(Weights& weights, const PleState& state,
                       std::span<const int> tokens, bool background);
 bool ple_batch(Weights& weights, int layer, std::vector<Vec>& hidden, std::span<const int> tokens,
-               int position, PleState& state);
+               int position, PleState& state, bool verify = false);
+void commit_ple(PleState& state, size_t rejected);
 #endif
 
 } // namespace qwen4

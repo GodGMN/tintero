@@ -228,7 +228,27 @@ std::vector<int> select_positions(Weights& weights, const std::string& prefix, c
 } // namespace
 
 #ifdef TINTERO_SYCL
-Vec attention_batch(Weights& weights, int layer, const Vec& hidden, int position, AttentionState& state, size_t n) {
+void prime_attention(Weights& weights, int layer, const Vec& hidden, AttentionState& state, size_t n) {
+    const std::string prefix = "blk." + std::to_string(layer) + ".";
+    if (!state.positions) configure(weights, prefix, layer, state);
+    if (n > size_t(std::numeric_limits<int>::max() - state.positions))
+        throw std::runtime_error("Qwen4: MTP attention position overflow");
+    weights.append_kv(prefix, hidden, state, n);
+    if (state.pool_size) {
+        const auto name = prefix + "indexer.k_proj.weight";
+        Vec keys;
+        if (n == 1) keys = weights.mul(name, hidden);
+        else if (!weights.mul_batch(name, hidden, keys)) throw std::runtime_error("SYCL MTP indexer projection");
+        const auto dim = state.index_k_norm.size();
+        expect_size(keys, n * dim, name);
+        for (size_t t = 0; t < n; ++t)
+            append_pool(state.positions + int(t), state, keys.data() + t * dim);
+    }
+    state.positions += int(n);
+}
+
+Vec attention_batch(Weights& weights, int layer, const Vec& hidden, int position, AttentionState& state,
+                    size_t n, std::span<Vec> partial_pools) {
     if (!state.device) return {};
     if (position != state.positions || position > std::numeric_limits<int>::max() - int(n))
         throw std::runtime_error("Qwen4: nonsequential attention batch");
@@ -248,8 +268,11 @@ Vec attention_batch(Weights& weights, int layer, const Vec& hidden, int position
         if (!state.pool_size) return;
         // Update the partial pool in sequence, then freeze the key storage
         // while each query writes its own selection and rotates its own heads.
-        for (size_t t = 0; t < n; ++t)
+        for (size_t t = 0; t < n; ++t) {
             append_pool(position + int(t), state, keys.data() + t * dim);
+            // Complete pools have fixed indices and are overwritten on reuse.
+            if (t < partial_pools.size()) partial_pools[t] = state.pool_sum;
+        }
         if (!queries.empty()) {
             tintero::intel::for_prompt_tokens(n, [&](size_t t) {
                 const int pos = position + int(t);

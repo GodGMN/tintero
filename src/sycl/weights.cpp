@@ -36,6 +36,7 @@ struct Weights::Impl {
     std::optional<DeviceBuffer<float>> shared_logit;
     bool subgroup32 = false;
     bool half_attention = false;
+    bool mtp = false;
     bool xmx = false, xmx8 = false;
     std::optional<DeviceBuffer<sycl::half>> split_scores, sparse_values;
     size_t xmx_calls = 0, xmx_launches = 0;
@@ -58,6 +59,7 @@ struct Weights::Impl {
         Resident(sycl::queue& queue, size_t bytes) : buffer(queue, bytes) {}
     };
     std::unordered_map<const uint8_t*, Resident> resident;
+    std::unordered_map<const uint8_t*, DeviceBuffer<uint8_t>> pinned;
     std::list<Entry> cache;
     std::unordered_map<const uint8_t*, std::list<Entry>::iterator> index;
     size_t budget = 0, cached = 0, chunk = 0;
@@ -107,6 +109,8 @@ struct Weights::Impl {
                     throw std::runtime_error("Duplicate tensor: " + t.name);
             }
         }
+        if (options.mtp && (options.scalar_reference || options.cpu || !options.preload_experts))
+            throw std::invalid_argument("SYCL MTP requires an Intel GPU and --preload-experts");
         if (options.scalar_reference) return;
 #ifdef __linux__
         // PLE probes unrelated rows of a large, file-backed hash table.
@@ -143,24 +147,65 @@ struct Weights::Impl {
         chunk = std::min(64 * mib, max_alloc);
         std::cerr << "SYCL " << (options.cpu ? "CPU " : "Intel GPU ")
                   << device.get_info<sycl::info::device::name>() << " cache_mib=" << budget / mib << '\n';
-        if (options.preload_experts) preload(max_alloc);
+        mtp = options.mtp;
+        if (mtp && !(subgroup32 && half_attention))
+            throw std::runtime_error("SYCL MTP requires 32-lane subgroups and device FP16 attention");
+        if (options.preload_experts) preload(max_alloc, options.max_context);
+    }
+
+    // Keep every target projection resident even when sparse attention
+    // starts to use its index queries. Only the optional prediction layer
+    // can spill to pinned USM. Its matrices retain their original precision.
+    void plan_draft(int layer, int context) {
+        const auto* top = files.front()->get("qwen4exp.attention.indexer.top_k");
+        const bool dense = context > 0 && top && context <= as_integer(*top, "attention.indexer.top_k");
+        size_t required = 0;
+        for (const auto& [name, t] : tensors) {
+            if (t.info->shape.size() != 2 && !name.ends_with("ffn_gate_inp_shexp.weight")) continue;
+            if (name == "per_layer_token_embd.weight" || name.ends_with("_conv1d.weight") ||
+                (name == "token_embd.weight" && tensors.contains("output.weight")) ||
+                (dense && name.ends_with("indexer.q_proj.weight"))) continue;
+            if (t.total_bytes > SIZE_MAX - required) throw std::runtime_error("SYCL projection size overflow");
+            required += t.total_bytes;
+        }
+        if (required <= budget) return;
+        const auto prefix = "blk." + std::to_string(layer) + ".";
+        const auto excess = required - budget;
+        size_t placed = 0;
+        if (queue->get_device().has(sycl::aspect::usm_host_allocations)) {
+            for (const char* suffix : {"nextn.eh_proj.weight", "nextn.hc_head_up.weight",
+                                       "nextn.hc_head_down.weight", "indexer.k_proj.weight"}) {
+                if (!tensors.contains(prefix + suffix)) continue;
+                const auto& t = get(prefix + suffix);
+                if (t.info->shape.size() != 2 || t.total_bytes > chunk) continue;
+                auto& w = pinned.try_emplace(t.data, *queue, t.total_bytes, sycl::usm::alloc::host).first->second;
+                std::memcpy(w.data(), t.data, t.total_bytes);
+                if (pack_iq4(t)) tintero::intel::pack_iq4_xs(*queue, w);
+                placed += t.total_bytes;
+                if (placed >= excess) break;
+            }
+        }
+        if (placed < excess)
+            throw std::runtime_error("Insufficient SYCL cache for MTP and resident target projections");
+        std::cerr << "SYCL mtp_pinned_bytes=" << placed << '\n';
     }
 
     // Read expert tensors in physical file order. A single device allocation per
     // tensor avoids thousands of small allocations and unaligned disk accesses.
-    void preload(size_t max_alloc) {
+    void preload(size_t max_alloc, int context) {
         const auto blocks = as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count");
         const auto* auxiliary = files.front()->get("qwen4exp.nextn_predict_layers");
         const auto drafts = auxiliary ? as_integer(*auxiliary, "qwen4exp.nextn_predict_layers") : 0;
         if (blocks < 1 || blocks > INT32_MAX || drafts < 0 || drafts >= blocks)
             throw std::runtime_error("Invalid Qwen4 block count");
+        if (mtp && drafts != 1) throw std::runtime_error("SYCL MTP requires one embedded prediction layer");
         size_t required = 0;
         std::vector<const Tensor*> selected;
         for (const auto& file : files) {
             const size_t first = selected.size();
             for (const auto& info : file->tensors()) {
                 if (info.shape.size() != 3 || !info.name.ends_with("_exps.weight")) continue;
-                if (drafts && info.name.starts_with("blk.")) {
+                if (drafts && !mtp && info.name.starts_with("blk.")) {
                     const auto end = info.name.find('.', 4);
                     if (std::stoi(info.name.substr(4, end - 4)) >= blocks - drafts) continue;
                 }
@@ -175,6 +220,8 @@ struct Weights::Impl {
             });
         }
         if (selected.empty()) throw std::runtime_error("No routed expert tensors found");
+        budget -= required;
+        if (mtp) plan_draft(int(blocks - drafts), context);
         const auto max_group = queue->get_device().get_info<sycl::info::device::max_work_group_size>();
         for (const auto* t : selected) {
             auto& entry = resident.try_emplace(t->data, *queue, t->total_bytes).first->second;
@@ -192,7 +239,6 @@ struct Weights::Impl {
                 rows * t->row_bytes <= chunk && t->total_bytes <= UINT32_MAX;
             if (entry.interleaved_iq3_s) tintero::intel::interleave_iq3_s(*queue, dst, t->width);
         }
-        budget -= required;
         std::cerr << "SYCL resident_expert_bytes=" << required << " remaining_cache_bytes=" << budget << '\n';
     }
 
@@ -214,6 +260,12 @@ struct Weights::Impl {
             ++hits;
             cache.splice(cache.begin(), cache, hit->second);
             return hit->second->buffer;
+        }
+        if (!pinned.empty()) {
+            if (const auto it = pinned.find(data); it != pinned.end()) {
+                if (it->second.size() != bytes) throw std::runtime_error("Conflicting pinned matrix lengths");
+                return it->second;
+            }
         }
         ++misses;
         staged_bytes += bytes;
@@ -392,6 +444,8 @@ bool Weights::can_batch() const {
     return impl_->subgroup32 && impl_->half_attention && !impl_->resident.empty();
 }
 
+bool Weights::mtp_enabled() const { return impl_->mtp; }
+
 void Weights::prefetch_ple_row(int64_t index) const {
 #ifdef __linux__
     const auto* t = impl_->ple_table;
@@ -403,6 +457,36 @@ void Weights::prefetch_ple_row(int64_t index) const {
 #else
     (void)index;
 #endif
+}
+
+void Weights::append_kv(const std::string& prefix, const Vec& x, AttentionState& state, size_t batch) {
+    constexpr size_t dim = SyclAttentionState::dim;
+    if (!impl_->mtp || state.head_dim != dim || (batch != 1 && !is_prompt_batch(batch)) || x.size() % batch)
+        throw std::logic_error("Invalid SYCL MTP attention inputs");
+    const auto& key = impl_->get(prefix + "attn_k.weight");
+    const auto& value = impl_->get(prefix + "attn_v.weight");
+    const size_t width = dim * state.kv_heads;
+    Impl::check_projection(key, x.size() / batch, width);
+    Impl::check_projection(value, x.size() / batch, width);
+    if (!impl_->fits({&key, &value})) throw std::runtime_error("SYCL MTP attention exceeds cache");
+    auto& q = *impl_->queue;
+    if (!state.device) state.device = std::make_shared<SyclAttentionState>(q, state);
+    state.device->reserve(q, state, 0, batch);
+    const auto& wk = impl_->matrix(key);
+    const auto& wv = impl_->matrix(value);
+    impl_->reserve(impl_->input, x.size());
+    impl_->reserve(impl_->up, batch * width);
+    impl_->reserve(impl_->activated, batch * width);
+    try {
+        q.copy(x.data(), impl_->input->data(), x.size());
+        impl_->project(key, wk, *impl_->input, *impl_->up, batch);
+        impl_->project(value, wv, *impl_->input, *impl_->activated, batch);
+        state.device->append(q, state, state.positions, batch, impl_->up->data(), impl_->activated->data());
+        q.wait_and_throw();
+    } catch (...) {
+        q.wait();
+        throw;
+    }
 }
 
 bool Weights::attention_block(const std::string& prefix, const Vec& x,
@@ -510,9 +594,14 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
     return true;
 }
 
+void commit_recurrent(RecurrentState& state, size_t keep) {
+    if (!state.device_memory) throw std::logic_error("No SYCL recurrent state to restore");
+    state.device_memory->select_prefix(keep);
+}
+
 bool Weights::recurrent_block(const std::string& prefix, PromptInput x,
                               size_t key_heads, size_t heads, float eps,
-                              std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch) {
+                              std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch, bool verify) {
     constexpr size_t dim = SyclDeltaState::dim;
     if (batch != 1 && (!is_prompt_batch(batch) || !can_batch() || x.size() % batch)) return false;
     if (!impl_->queue || !has(prefix + "attn_qkv_gate.weight") ||
@@ -557,7 +646,10 @@ bool Weights::recurrent_block(const std::string& prefix, PromptInput x,
         if (!x.resident) q.copy(x.host.data(), impl_->input->data(), x.size());
         impl_->project(qkv, wq, *impl_->input, *impl_->gate, batch);
         impl_->project(ba, wb, *impl_->input, *impl_->up, batch);
-        if (batch > 1) {
+        if (verify) {
+            state->prefill<true>(q, key_heads, heads, eps, batch, impl_->gate->data(), impl_->up->data(),
+                                 impl_->output->data(), impl_->activated->data());
+        } else if (batch > 1) {
             state->prefill(q, key_heads, heads, eps, batch, impl_->gate->data(), impl_->up->data(),
                            impl_->output->data(), impl_->activated->data());
         } else {
@@ -938,29 +1030,48 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
 // A cached vocabulary projection can reduce each tile on the GPU and
 // return all partial maxima in one copy. Cold and streaming projections
 // retain the regular chunked path so no in-flight weights can be evicted.
-int Weights::greedy(const std::string& name, const Vec& x) {
+int Weights::greedy(const std::string& name, const Vec& x, size_t draft_vocab) {
+    int id;
+    project_greedy(name, x, {&id, 1}, draft_vocab);
+    return id;
+}
+
+void Weights::greedy_batch(const std::string& name, const Vec& x, std::span<int> ids) {
+    // The target always checks the entire vocabulary, including rejected drafts.
+    project_greedy(name, x, ids, 0);
+}
+
+void Weights::project_greedy(const std::string& name, const Vec& x, std::span<int> ids, size_t draft_vocab) {
     const auto& t = impl_->get(name);
-    if (t.info->shape.size() != 2 || x.size() != size_t(t.width) || t.rows > INT32_MAX)
+    const size_t tokens = ids.size();
+    if ((tokens != 1 && tokens != 4) || t.info->shape.size() != 2 || !t.rows || t.rows > INT32_MAX ||
+        x.size() != tokens * size_t(t.width))
         throw std::runtime_error("Invalid vocabulary projection: " + name);
+    const size_t rows = draft_vocab ? std::min(t.rows, draft_vocab) : t.rows;
     const size_t batch = impl_->chunk / t.row_bytes;
     const auto cached = [&] {
-        if (!impl_->queue || !batch) return false;
-        for (size_t r = 0; r < t.rows; r += batch)
+        if (!impl_->queue || !batch || (tokens > 1 && !can_batch())) return false;
+        for (size_t r = 0; r < rows; r += batch)
             if (!impl_->index.contains(t.data + r * t.row_bytes)) return false;
         return true;
     };
     if (!cached()) {
-        const auto logits = mul(name, x);
-        if (logits.empty() || !std::all_of(logits.begin(), logits.end(), [](float v) { return std::isfinite(v); }))
-            throw std::runtime_error("Invalid Qwen4 logits");
-        return int(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        for (size_t i = 0; i < tokens; ++i) {
+            const auto first = x.begin() + i * t.width;
+            const auto logits = tokens == 1 ? mul(name, x) : mul(name, Vec(first, first + t.width));
+            const auto end = logits.begin() + rows;
+            if (!std::all_of(logits.begin(), end, [](float v) { return std::isfinite(v); }))
+                throw std::runtime_error("Invalid Qwen4 logits");
+            ids[i] = int(std::max_element(logits.begin(), end) - logits.begin());
+        }
+        return;
     }
 
     constexpr size_t lanes = 128, tile = lanes * 8;
     auto& q = *impl_->queue;
     impl_->reserve(impl_->input, x.size());
-    impl_->reserve(impl_->output, std::min(batch, t.rows));
-    const size_t capacity = t.rows / tile + t.rows / batch + 1;
+    impl_->reserve(impl_->output, tokens * std::min(batch, t.rows));
+    const size_t capacity = tokens * (rows / tile + rows / batch + 1);
     if (!impl_->maxima || impl_->maxima->size() < capacity) impl_->maxima.emplace(q, capacity);
     auto* partial = impl_->maxima->data();
     const auto* logits = impl_->output->data();
@@ -968,21 +1079,28 @@ int Weights::greedy(const std::string& name, const Vec& x) {
     size_t offset = 0;
     try {
         q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
-        for (size_t start = 0; start < t.rows; start += batch) {
-            const size_t n = std::min(batch, t.rows - start);
-            const auto& w = impl_->matrix(t, t.data + start * t.row_bytes, n * t.row_bytes);
-            tintero::intel::project(q, t.info->type, x.size(), {w.data(), w.size()}, *impl_->input,
-                                    *impl_->output, n, {.subgroup32 = impl_->subgroup32,
-                                                       .packed_iq4_xs = impl_->pack_iq4(t)});
+        for (size_t start = 0; start < rows; start += batch) {
+            // Keep cache keys and allocation sizes identical to a full projection.
+            const size_t count = std::min(batch, t.rows - start);
+            const auto& w = impl_->matrix(t, t.data + start * t.row_bytes, count * t.row_bytes);
+            const size_t n = std::min(batch, rows - start);
+            const bool packed = impl_->pack_iq4(t);
+            const size_t pitch = packed ? (n + 3) / 4 * 4 : n;
+            tintero::intel::project(q, t.info->type, t.width, {w.data(), pitch * t.row_bytes}, *impl_->input,
+                                    *impl_->output, pitch, {.count = tokens, .separate_inputs = tokens > 1,
+                                                           .subgroup32 = impl_->subgroup32, .tokens = tokens,
+                                                           .prompt = tokens > 1, .packed_iq4_xs = packed});
             const size_t groups = (n + tile - 1) / tile;
-            q.parallel_for(sycl::nd_range<1>(groups * lanes, lanes), [=](sycl::nd_item<1> it) {
-                const size_t group = it.get_group(0), lane = it.get_local_id(0);
+            const sycl::nd_range<2> tasks({tokens, groups * lanes}, {1, lanes});
+            q.parallel_for(tasks, [=](sycl::nd_item<2> it) {
+                const size_t token = it.get_group(0), group = it.get_group(1), lane = it.get_local_id(1);
                 const float inf = std::numeric_limits<float>::infinity();
                 float score = -inf;
                 int id = INT32_MAX;
                 for (size_t j = group * tile + lane; j < n && j < (group + 1) * tile; j += lanes) {
                     // Propagate any non-finite value to the host, even a losing logit.
-                    const float value = sycl::isfinite(logits[j]) ? logits[j] : inf;
+                    const float v = logits[token * pitch + j];
+                    const float value = sycl::isfinite(v) ? v : inf;
                     if (value > score) {
                         score = value;
                         id = int(start + j);
@@ -991,22 +1109,25 @@ int Weights::greedy(const std::string& name, const Vec& x) {
                 const float peak = sycl::reduce_over_group(it.get_group(), score, sycl::maximum<float>());
                 const int winner = sycl::reduce_over_group(it.get_group(), score == peak ? id : INT32_MAX,
                                                            sycl::minimum<int>());
-                if (!lane) partial[offset + group] = {peak, winner};
+                if (!lane) partial[(offset + group) * tokens + token] = {peak, winner};
             });
             offset += groups;
         }
-        q.memcpy(best.data(), partial, offset * sizeof(Impl::Candidate)).wait_and_throw();
+        q.copy(partial, best.data(), offset * tokens).wait_and_throw();
     } catch (...) {
         q.wait();
         throw;
     }
     // Tiles are ordered by token ID. Keep the first maximum across ties.
-    auto winner = best.front();
-    for (size_t i = 0; i < offset; ++i) {
-        if (!std::isfinite(best[i].score)) throw std::runtime_error("Invalid Qwen4 logits");
-        if (best[i].score > winner.score) winner = best[i];
+    for (size_t token = 0; token < tokens; ++token) {
+        auto winner = best[token];
+        for (size_t i = 0; i < offset; ++i) {
+            const auto candidate = best[i * tokens + token];
+            if (!std::isfinite(candidate.score)) throw std::runtime_error("Invalid Qwen4 logits");
+            if (candidate.score > winner.score) winner = candidate;
+        }
+        ids[token] = winner.id;
     }
-    return winner.id;
 }
 
 Vec Weights::mul(const std::string& name, const Vec& x, int expert) {

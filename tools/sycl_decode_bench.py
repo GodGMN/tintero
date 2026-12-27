@@ -26,6 +26,9 @@ def main():
     parser.add_argument("--config", type=Path, default=Path("docs/qwen4/sycl-b50-resident.json"))
     parser.add_argument("--exe", help="Override the executable from the preset")
     parser.add_argument("--no-xmx", action="store_true", help="Remove --xmx from the preset for comparison")
+    parser.add_argument("--mtp", action="store_true", help="Use the embedded predictor for greedy decoding")
+    parser.add_argument("--mtp-vocab", type=int,
+                        help="Use this many vocabulary rows for proposals only (0 uses all). Enables --mtp")
     parser.add_argument("--prompt", default="Explica en español cómo se forma un arcoíris en unas 60 palabras.")
     parser.add_argument("--max-context", type=int, help="Override the context for this benchmark only")
     source = parser.add_mutually_exclusive_group()
@@ -51,6 +54,15 @@ def main():
             args.extend(["--max-context", str(options.max_context)])
     if options.no_xmx:
         args = [arg for arg in args if arg != "--xmx"]
+    if options.mtp_vocab is not None:
+        if options.mtp_vocab < 0:
+            parser.error("--mtp-vocab must be nonnegative")
+        if "--mtp-vocab" in args:
+            args[args.index("--mtp-vocab") + 1] = str(options.mtp_vocab)
+        else:
+            args.extend(["--mtp-vocab", str(options.mtp_vocab)])
+    elif options.mtp and "--mtp" not in args and "--mtp-vocab" not in args:
+        args.append("--mtp")
     tokenizer, template = gguf_frontend(Path(args[args.index("--model") + 1]))
 
     def render(text):

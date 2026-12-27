@@ -23,10 +23,17 @@ public:
     // Advance one bounded chunk, leaving logits and sampling to the caller.
     size_t prefill(std::span<const int> tokens);
     int greedy_step(int token);
+    // Available for greedy requests on a model with a resident MTP layer.
+    void start_draft();
+    void stop_draft();
+    std::vector<int> verified_step(int token, size_t draft_vocab);
 #endif
     void reset();
 
 private:
+#ifdef TINTERO_SYCL
+    size_t advance_batch(std::span<const int> tokens, std::vector<Vec>* verified);
+#endif
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
