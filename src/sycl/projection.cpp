@@ -759,6 +759,25 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             if (!routes.subgroup32 || !routes.separate_inputs || routes.count != n ||
                 !qwen4::Weights::is_prompt_batch(n) || matrices != 1)
                 throw std::invalid_argument("Invalid SYCL prompt projection");
+            if constexpr (quant == qwen4::QUANT_Q6_K) {
+                // A 64 MiB Q6_K vocabulary chunk has 39,945 rows at this
+                // width. One subgroup per row also covers the partial chunk.
+                constexpr unsigned channels = 2048, bytes = channels / 256 * 210;
+                if (n == 4 && width == channels && weights.size() <= UINT32_MAX) {
+                    done = queue.parallel_for(sycl::nd_range<1>(rows * 32, 32),
+                                              [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                        const unsigned row = it.get_group(0), lane = it.get_local_id(0);
+                        const auto sums = q6_dot<4>(data + row * bytes, inputs, channels, lane);
+#pragma unroll
+                        for (unsigned t = 0; t < 4; ++t) {
+                            const float dot = sycl::reduce_over_group(it.get_sub_group(), sums.sums[t],
+                                                                      sycl::plus<float>());
+                            if (!lane) y[t * rows + row] = dot;
+                        }
+                    });
+                    return;
+                }
+            }
 #ifdef SYCL_EXT_INTEL_GRF_SIZE
             if constexpr (quant == qwen4::QUANT_Q4_K || quant == qwen4::QUANT_Q5_K ||
                           quant == qwen4::QUANT_Q6_K || quant == qwen4::QUANT_IQ4_XS) {

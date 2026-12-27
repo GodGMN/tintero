@@ -35,6 +35,7 @@ struct Weights::Impl {
     std::optional<std::vector<float, HostAllocator>> decode_output;
     std::optional<DeviceBuffer<float>> shared_logit;
     bool subgroup32 = false;
+    bool host_usm = false;
     bool half_attention = false;
     bool mtp = false;
     bool xmx = false, xmx8 = false;
@@ -129,7 +130,8 @@ struct Weights::Impl {
         queue.emplace(tintero::intel::make_queue(options.cpu));
         const auto device = queue->get_device();
         subgroup32 = tintero::intel::supports_subgroup32(device);
-        if (subgroup32 && device.has(sycl::aspect::usm_host_allocations))
+        host_usm = device.has(sycl::aspect::usm_host_allocations);
+        if (subgroup32 && host_usm)
             decode_output.emplace(HostAllocator(*queue));
         half_attention = device.has(sycl::aspect::fp16) &&
             device.get_info<sycl::info::device::max_work_group_size>() >= SyclAttentionState::dim;
@@ -172,7 +174,7 @@ struct Weights::Impl {
         const auto prefix = "blk." + std::to_string(layer) + ".";
         const auto excess = required - budget;
         size_t placed = 0;
-        if (queue->get_device().has(sycl::aspect::usm_host_allocations)) {
+        if (host_usm) {
             for (const char* suffix : {"nextn.eh_proj.weight", "nextn.hc_head_up.weight",
                                        "nextn.hc_head_down.weight", "indexer.k_proj.weight"}) {
                 if (!tensors.contains(prefix + suffix)) continue;
@@ -703,7 +705,7 @@ bool Weights::delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
 // Both prompt and decode wait for the upload before returning.
 std::span<float> Weights::mixer_input(size_t count) {
     auto& buffer = impl_->mixer_input;
-    if (impl_->queue && impl_->queue->get_device().has(sycl::aspect::usm_host_allocations)) {
+    if (impl_->host_usm) {
         if (!buffer) buffer.emplace(Impl::HostAllocator(*impl_->queue));
         buffer->resize(count);
         return *buffer;

@@ -88,7 +88,8 @@ struct Mixer {
         }
     }
 
-    void normalize(const Vec& residual, float* normalized) const {
+    // The destination is separate mixer scratch, never the source residual.
+    void normalize(const Vec& residual, float* __restrict normalized) const {
         auto apply = [&](size_t base, float squares) {
             const float scale = 1.0f / std::sqrt(squares / width + epsilon);
             for (int i = 0; i < width; ++i)
