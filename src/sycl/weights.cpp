@@ -24,6 +24,10 @@ struct Weights::Impl {
     Arch arch;
     std::vector<std::unique_ptr<strata::GgufFile>> files;
     std::unordered_map<std::string, Tensor> tensors;
+#ifdef __linux__
+    const Tensor* ple_table = nullptr;
+    size_t page_size = 0;
+#endif
     std::optional<sycl::queue> queue;
     using HostAllocator = sycl::usm_allocator<float, sycl::usm::alloc::host>;
     std::optional<std::vector<float, HostAllocator>> mixer_input;
@@ -111,6 +115,8 @@ struct Weights::Impl {
             const auto& table = it->second;
             const auto page = ::sysconf(_SC_PAGESIZE);
             if (page > 0) {
+                ple_table = &table;
+                page_size = size_t(page);
                 const auto offset = reinterpret_cast<uintptr_t>(table.data) % size_t(page);
                 ::madvise(const_cast<uint8_t*>(table.data) - offset, table.total_bytes + offset, MADV_RANDOM);
             }
@@ -384,6 +390,19 @@ Weights::~Weights() = default;
 
 bool Weights::can_batch() const {
     return impl_->subgroup32 && impl_->half_attention && !impl_->resident.empty();
+}
+
+void Weights::prefetch_ple_row(int64_t index) const {
+#ifdef __linux__
+    const auto* t = impl_->ple_table;
+    if (!t || index < 0 || size_t(index) >= t->rows) return;
+    const auto* row = t->data + size_t(index) * t->row_bytes;
+    const auto offset = reinterpret_cast<uintptr_t>(row) % impl_->page_size;
+    // Best effort only. The regular row lookup still validates and reads the data.
+    ::madvise(const_cast<uint8_t*>(row) - offset, offset + t->row_bytes, MADV_WILLNEED);
+#else
+    (void)index;
+#endif
 }
 
 bool Weights::attention_block(const std::string& prefix, const Vec& x,

@@ -67,10 +67,9 @@ PleState load_ple(Weights& w, const std::string& prefix, size_t hidden_size) {
     return s;
 }
 
-Vec hash_embedding(Weights& w, const PleState& s, int token, const std::deque<int>& history,
-                   std::span<const int> prefix = {}) {
-    Vec result;
-    result.reserve(s.width);
+template<class Visit>
+void visit_rows(const PleState& s, int token, std::span<const int> prefix, Visit visit) {
+    const auto& history = s.previous_tokens;
     // Multiplication is modulo 2^64. Each longer n-gram extends the previous XOR.
     uint64_t mixed = static_cast<uint64_t>(token) * static_cast<uint64_t>(s.multipliers[0]);
     bool cut = false;
@@ -83,10 +82,18 @@ Vec hash_embedding(Weights& w, const PleState& s, int token, const std::deque<in
         for (size_t g = 0; g < s.heads_per_ngram; ++g) {
             const size_t h = (back - 1) * s.heads_per_ngram + g;
             const auto idx = s.offsets[h] + static_cast<int64_t>(mixed % static_cast<uint64_t>(s.vocab_sizes[h]));
-            auto row = w.row("per_layer_token_embd.weight", idx);
-            result.insert(result.end(), row.begin(), row.end());
+            visit(idx);
         }
     }
+}
+
+Vec hash_embedding(Weights& w, const PleState& s, int token, std::span<const int> prefix = {}) {
+    Vec result;
+    result.reserve(s.width);
+    visit_rows(s, token, prefix, [&](int64_t idx) {
+        auto row = w.row("per_layer_token_embd.weight", idx);
+        result.insert(result.end(), row.begin(), row.end());
+    });
     if (s.table_scale != 1.0f) {
         for (float& x : result) {
             x *= s.table_scale;
@@ -171,13 +178,18 @@ Vec ple(Weights& w, int layer, const Vec& hidden, int token, int position, PleSt
     if (position == 0) {
         s = load_ple(w, prefix, hidden.size());
     }
-    const auto embedding = hash_embedding(w, s, token, s.previous_tokens);
+    const auto embedding = hash_embedding(w, s, token);
     const auto key = w.mul(prefix + "ple_key.weight", embedding);
     const auto value = w.mul(prefix + "ple_value.weight", embedding);
     return apply_ple(hidden, token, s, key, value);
 }
 
 #ifdef TINTERO_SYCL
+void prefetch_ple(Weights& w, const PleState& s, int token, std::span<const int> prefix) {
+    if (!s.multipliers.empty())
+        visit_rows(s, token, prefix, [&](int64_t idx) { w.prefetch_ple_row(idx); });
+}
+
 PleInputs prepare_ple(Weights& w, const PleState& s, std::span<const int> tokens, bool background) {
     const size_t n = tokens.size();
     PleInputs result{s.next_position, {tokens.begin(), tokens.end()}, Vec(n * s.width)};
@@ -185,7 +197,7 @@ PleInputs prepare_ple(Weights& w, const PleState& s, std::span<const int> tokens
     // this chunk. Only the ordered convolution below advances the state.
     auto lookup = [&](size_t t) {
         require(tokens[t] >= 0, "invalid text token");
-        const auto embedding = hash_embedding(w, s, tokens[t], s.previous_tokens, tokens.first(t));
+        const auto embedding = hash_embedding(w, s, tokens[t], tokens.first(t));
         std::copy(embedding.begin(), embedding.end(), result.values.begin() + t * s.width);
     };
     // A worker blocked on storage must not hold up the prompt task arena.

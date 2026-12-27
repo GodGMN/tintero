@@ -77,6 +77,7 @@ public:
         return n == 4 || n == 8 || n == 16 || n == 32 || n == 64 || n == 128 || n == prompt_batch;
     }
     bool can_batch() const;
+    void prefetch_ple_row(int64_t index) const;
     int greedy(const std::string& name, const Vec& x);
     bool attention_block(const std::string& prefix, const Vec& x,
                          std::span<const std::vector<int>> selections, AttentionState& state, Vec& output,

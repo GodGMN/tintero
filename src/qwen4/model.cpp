@@ -231,6 +231,9 @@ struct Model::Impl {
     Mixer head;
     std::string output;
     std::vector<Layer> layers;
+#ifdef TINTERO_SYCL
+    PleState* ple_state = nullptr;
+#endif
 
     static Mixer head_mixer(Weights& w, int width, int streams) {
         const float epsilon = w.number(w.key("attention.layer_norm_rms_epsilon"));
@@ -298,6 +301,9 @@ struct Model::Impl {
                 {}, {}, {}
             });
         }
+#ifdef TINTERO_SYCL
+        if (!ple_layers.empty()) ple_state = &layers[ple_layers.front()].ple_state;
+#endif
     }
 
     // TINTERO_QWEN4_DUMP_DIR: the reference leaves there the states of its last token, one
@@ -331,6 +337,10 @@ struct Model::Impl {
 
     Vec advance(int token, bool read_head) {
         Vec residual = embed_token(token);
+#ifdef TINTERO_SYCL
+        // Start independent page reads while the GPU evaluates the earlier layers.
+        if (ple_state) prefetch_ple(weights, *ple_state, token);
+#endif
         for (int i = 0; i < static_cast<int>(layers.size()); ++i) {
             Layer& layer = layers[i];
             if (layer.has_ple) {

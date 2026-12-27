@@ -35,6 +35,7 @@ struct PleState {
 Vec ple(Weights& weights, int layer, const Vec& hidden, int token, int position, PleState& state);
 
 #ifdef TINTERO_SYCL
+void prefetch_ple(Weights& weights, const PleState& state, int token, std::span<const int> prefix = {});
 PleInputs prepare_ple(Weights& weights, const PleState& state,
                       std::span<const int> tokens, bool background);
 bool ple_batch(Weights& weights, int layer, std::vector<Vec>& hidden, std::span<const int> tokens,
