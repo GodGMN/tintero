@@ -3067,3 +3067,37 @@ The long tests use a 32,768-position window. Each decode rate counts
 511 steps since prefill supplies the first ID. See `idxres*.log`,
 `indclean*.log` and `icl-tech-*.tech` in
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Lane-major Q4_K and Q5_K decode
+
+Commit `867f1c94` rearranges the dense resident weights once during
+upload. Each lane reads one word of low nibbles and, for Q5_K, a byte
+of high bits. Three words hold all sixteen six-bit factors. The two
+FP16 scales, input GGUFs, row strides and cache capacity stay unchanged.
+The decode and prompt paths consume the same packed weights.
+
+In a standalone projection with 2,048 inputs and 12,288 outputs the
+median fell from 111.51 to 88.72 µs for Q5_K and from 91.14 to 80.98 µs
+for Q4_K. Splitting the codes and factors into separate planes did
+not produce a repeatable additional gain. The Q6_K output projection
+also kept its original layout after testing several alternatives.
+
+For the engine comparison we used the same binary with packing toggled
+at upload. We ran control, Q5_K only, both, both, Q5_K only and control
+for direct decode, and control, both, both and control for MTP. Each
+process ran a 48-output warm-up followed by two independent 512-output
+requests using the list prompt. All 20 generations matched the direct
+reference. Rates below are medians of four runs per configuration.
+
+| Mode | Original, tok/s | Q5_K only | Both formats | Gain |
+| --- | ---: | ---: | ---: | ---: |
+| Direct | 57.169 | 57.931 | 58.142 | 1.7% |
+| Verified MTP | 86.992 | — | 89.298 | 2.7% |
+
+The production build without switches measured 59.104 and 58.940
+tok/s on the 41- and 256-token prompts with 48 outputs, and 58.419
+tok/s direct or 89.972 tok/s with MTP on the list (three warm runs).
+CPU CTest, the SYCL projection and GGUF tests passed. All 7,946,240
+logits from a 32-output diagnostic run matched `72bf4c78` byte for
+byte. Logs are under `benchmarks/b50-limit-72bf4c78/` on the B50 host
+(`kpack`, `kplane`, `q6new`, `kdab*`, `ixkd*`).
