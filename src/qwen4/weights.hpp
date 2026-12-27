@@ -184,27 +184,30 @@ public:
     const std::vector<std::string>& shard_paths() const;
 
 private:
+    struct Impl;
 #ifdef TINTERO_SYCL
     void project_greedy(const std::string& name, const Vec& x, std::span<int> ids, const DraftVocabulary* draft,
                         float* tile_gap = nullptr);
-    // A cached single-token router can consume the hidden vector before
-    // the mixer synchronizes, returning its logits and the injection factors.
+    // The host can select routed experts while the shared expert
+    // consumes the same mixed input on the in-order queue.
     struct Router {
-        std::string name, shared_name;
+        const std::string& prefix;
         Vec logits;
         const float* shared_logit = nullptr;
+        const float* shared_output = nullptr;
+        Impl* pending = nullptr;
+        ~Router();
     };
     bool mix(const std::string& down, const std::string& up, std::span<const float> x,
              size_t width, size_t batch, Vec& result, bool keep_hidden, Router* router,
              float* deferred_factors = nullptr);
-    Vec routed(const std::string& prefix, PromptInput hidden, size_t n, const Vec& logits,
-               const float* shared_logit = nullptr);
+    bool mul_batch(const std::string& name, PromptInput x, Vec& result, Router* router);
+    Vec routed(Router& router, PromptInput hidden, size_t n);
     // Batched or resident input has already been uploaded by the router.
     ExpertBatch expert_batch(const std::string& prefix, PromptInput x,
                              const std::vector<int>& ids, const Vec& scales, Vec& output, size_t batch,
-                             const float* shared_logit = nullptr);
+                             const Router* router = nullptr);
 #endif
-    struct Impl;
     std::unique_ptr<Impl> impl_;
 };
 

@@ -89,27 +89,27 @@ void add_scaled(Vec& sum, const Vec& output, float scale) {
 #ifdef TINTERO_SYCL
 Vec Weights::moe_batch(int layer, PromptInput hidden, size_t n) {
     const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
-    Vec logits;
-    if (!is_prompt_batch(n) || !mul_batch(prefix + "gate_inp.weight", hidden, logits)) return {};
-    return routed(prefix, hidden, n, logits);
+    Router router{prefix, {}};
+    if (!is_prompt_batch(n) || !mul_batch(prefix + "gate_inp.weight", hidden, router.logits, &router)) return {};
+    return routed(router, hidden, n);
 }
 
 Vec Weights::mix_moe(int layer, const std::string& down, const std::string& up,
                      std::span<const float> normalized, size_t width, Vec& inject) {
     const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
-    Router router{prefix + "gate_inp.weight", prefix + "gate_inp_shexp.weight", {}};
+    Router router{prefix, {}};
     if (!mix(down, up, normalized, width, 1, inject, true, &router)) return {};
     const Vec empty;
-    return routed(prefix, PromptInput(empty, width), 1, router.logits, router.shared_logit);
+    return routed(router, PromptInput(empty, width), 1);
 }
 
-Vec Weights::routed(const std::string& prefix, PromptInput hidden, size_t n, const Vec& logits,
-                    const float* shared_logit) {
+Vec Weights::routed(Router& router, PromptInput hidden, size_t n) {
+    const auto& logits = router.logits;
     const auto count = integer(key("expert_used_count"));
     if (count < 1 || count > 8) return {};
     Vec output;
-    // The router leaves hidden in the device input buffer. Only host work
-    // may intervene before the gate, up and shared projections consume it.
+    // The mixed input remains resident for both the shared expert
+    // and the subsequent routed projections.
     const size_t experts = logits.size() / n;
     std::vector<int> ids(n * count);
     Vec scales(n * count);
@@ -122,7 +122,8 @@ Vec Weights::routed(const std::string& prefix, PromptInput hidden, size_t n, con
     };
     if (n == 1) select(0);
     else tintero::intel::for_prompt_tokens(n, select);
-    if (expert_batch(prefix, hidden, ids, scales, output, n, shared_logit) != ExpertBatch::complete) return {};
+    if (expert_batch(router.prefix, hidden, ids, scales, output, n, &router) != ExpertBatch::complete) return {};
+    router.pending = nullptr; // The combined output read completed both paths.
     return output;
 }
 #endif

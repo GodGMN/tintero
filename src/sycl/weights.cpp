@@ -33,7 +33,7 @@ struct Weights::Impl {
     std::optional<std::vector<float, HostAllocator>> mixer_input;
     Vec mixer_fallback;
     std::optional<std::vector<float, HostAllocator>> decode_output;
-    std::optional<DeviceBuffer<float>> shared_logit;
+    std::optional<DeviceBuffer<float>> shared_logit, shared_hidden, shared_output;
     bool subgroup32 = false, bmg_tiles = false;
     bool host_usm = false;
     bool half_attention = false;
@@ -316,7 +316,7 @@ struct Weights::Impl {
     }
 
     // Small single-token results can be written straight to host USM.
-    // The in-order queue is drained before the host reads or reuses it.
+    // Wait for their producer before the host reads or reuses them.
     float* decode_target(size_t batch, size_t count) {
         if (batch != 1 || !decode_output) return nullptr;
         if (decode_output->size() < count) decode_output->resize(count);
@@ -400,9 +400,9 @@ struct Weights::Impl {
     // Append the shared expert gate to the router projection. Only the
     // routed scores cross PCIe. The extra row stays on the device until
     // the final mixture consumes it, with fixed_dot's exact reduction.
-    void project_router(const uint8_t* weights, const uint8_t* shared, const float* x, float* scores) {
+    sycl::event project_router(const uint8_t* weights, const uint8_t* shared, const float* x, float* scores) {
         auto* scalar = shared_logit->data();
-        queue->parallel_for(sycl::nd_range<1>(257 * 256, 256),
+        return queue->parallel_for(sycl::nd_range<1>(257 * 256, 256),
                             [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const unsigned lane = it.get_local_id(0), row = it.get_group(0);
             const auto* p = row == 256 ? shared : weights + row * 2048 * sizeof(float);
@@ -420,11 +420,10 @@ struct Weights::Impl {
     // One subgroup owns matching Q8 rows from both shared-expert matrices.
     // Reuse each input and write only the activated product.
     template<unsigned batch>
-    void shared_swiglu(const Tensor& gate_tensor, const Tensor& up_tensor) {
+    void shared_swiglu(const Tensor& gate_tensor, const Tensor& up_tensor, float* y) {
         const auto* wg = cached_weights(gate_tensor).data();
         const auto* wu = cached_weights(up_tensor).data();
         const auto* x = input->data();
-        auto* y = activated->data();
         queue->parallel_for(sycl::nd_range<1>(512 * 32, 32),
                             [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const unsigned lane = it.get_local_id(0), row = it.get_group(0);
@@ -450,6 +449,36 @@ struct Weights::Impl {
         });
     }
 
+    // Only borrow cached weights. Private outputs remain valid even
+    // if the routed expert scratch must grow before the queue drains.
+    void start_shared(Router& router, size_t batch) {
+        if (batch > 4 || !subgroup32 || resident.empty()) return;
+        const auto& sg = get(router.prefix + "gate_shexp.weight");
+        const auto& su = get(router.prefix + "up_shexp.weight");
+        const auto& sd = get(router.prefix + "down_shexp.weight");
+        const auto& ss = get(router.prefix + "gate_inp_shexp.weight");
+        const auto ready = [&](const Tensor& t, size_t columns, size_t rows) {
+            return t.info->shape.size() <= 2 && size_t(t.width) == columns &&
+                   t.rows == rows && cached_matrix(t);
+        };
+        if (sg.info->type != QUANT_Q8_0 || su.info->type != QUANT_Q8_0 ||
+            !ready(sg, 2048, 512) || !ready(su, 2048, 512) || !ready(sd, 512, 2048) ||
+            !ready(ss, 2048, 1)) return;
+        reserve(shared_hidden, 4 * 512);
+        reserve(shared_output, 4 * 2048);
+        if (batch == 1) shared_swiglu<1>(sg, su, shared_hidden->data());
+        else if (batch == 2) shared_swiglu<2>(sg, su, shared_hidden->data());
+        else shared_swiglu<4>(sg, su, shared_hidden->data());
+        project_cached(sd, *shared_hidden, *shared_output, batch);
+        if (!router.shared_logit) {
+            reserve(shared_logit, 4);
+            project_cached(ss, *input, *shared_logit, batch);
+            router.shared_logit = shared_logit->data();
+        }
+        router.shared_output = shared_output->data();
+        router.pending = this;
+    }
+
     ~Impl() {
         if (xmx) std::cerr << "SYCL xmx_attention_calls=" << xmx_calls << " xmx_attention_launches=" << xmx_launches << '\n';
         if (queue)
@@ -469,6 +498,12 @@ struct Weights::Impl {
         return *value;
     }
 };
+
+Weights::Router::~Router() {
+    // A fallback or an exception can skip the final output read. Finish
+    // use of the borrowed input before it can be resized or destroyed.
+    if (pending) pending->queue->wait();
+}
 
 Weights::Weights(const std::string& path, SyclOptions options)
     : impl_(std::make_unique<Impl>(path, options)) {}
@@ -824,13 +859,13 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
     const Tensor* gate = nullptr;
     const Tensor* shared = nullptr;
     if (router) {
-        gate = &impl_->get(router->name);
+        gate = &impl_->get(router->prefix + "gate_inp.weight");
         if (!keep_hidden || batch != 1 || !impl_->decode_output || !impl_->cached_matrix(*gate) ||
             gate->info->shape.size() != 2 || size_t(gate->width) != width) return false;
         router->logits.resize(gate->rows);
         if (width == 2048 && gate->rows == 256 && gate->info->type == QUANT_F32 &&
-            impl_->half_attention && has(router->shared_name)) {
-            const auto& t = impl_->get(router->shared_name);
+            impl_->half_attention && has(router->prefix + "gate_inp_shexp.weight")) {
+            const auto& t = impl_->get(router->prefix + "gate_inp_shexp.weight");
             if (t.info->type == QUANT_F32 && t.info->shape.size() <= 2 && t.width == 2048 &&
                 t.rows == 1 && impl_->cached_matrix(t)) {
                 if (!impl_->shared_logit) impl_->shared_logit.emplace(q, 1);
@@ -895,14 +930,17 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
         if (gate) {
             const auto& w = impl_->cached_weights(*gate);
             if (shared) {
-                impl_->project_router(w.data(), impl_->cached_weights(*shared).data(), dst, logits);
+                auto ready = impl_->project_router(w.data(), impl_->cached_weights(*shared).data(), dst, logits);
                 router->shared_logit = impl_->shared_logit->data();
+                impl_->start_shared(*router, 1);
+                ready.wait_and_throw();
+                std::copy_n(logits, router->logits.size(), router->logits.data());
             } else {
                 tintero::intel::project(q, gate->info->type, width, {w.data(), w.size()}, *output,
                                         {logits, gate->rows}, gate->rows,
                                         {.subgroup32 = true, .packed_dense = impl_->pack_dense(*gate)});
+                impl_->read_result(router->logits, logits, true);
             }
-            impl_->read_result(router->logits, logits, true);
             std::copy_n(factors, streams, result.data());
         } else {
             impl_->read_result(result, keep_hidden ? factors : dst, host || host_factors);
@@ -956,6 +994,10 @@ void Weights::download_mixer(Vec& hidden, size_t count) {
 }
 
 bool Weights::mul_batch(const std::string& name, PromptInput x, Vec& result) {
+    return mul_batch(name, x, result, nullptr);
+}
+
+bool Weights::mul_batch(const std::string& name, PromptInput x, Vec& result, Router* router) {
     const auto& matrix = impl_->get(name);
     const size_t batch = x.size() / matrix.width;
     if (!is_prompt_batch(batch) || x.size() % matrix.width || !can_batch() || !impl_->fits({&matrix}))
@@ -970,7 +1012,9 @@ bool Weights::mul_batch(const std::string& name, PromptInput x, Vec& result) {
     try {
         if (!x.resident) q.copy(x.host.data(), impl_->input->data(), x.size());
         impl_->project(matrix, weights, *impl_->input, *impl_->output, batch);
-        q.copy(impl_->output->data(), result.data(), result.size()).wait_and_throw();
+        auto ready = q.copy(impl_->output->data(), result.data(), result.size());
+        if (router && matrix.width == 2048) impl_->start_shared(*router, batch);
+        ready.wait_and_throw();
     } catch (...) {
         q.wait();
         throw;
@@ -980,7 +1024,7 @@ bool Weights::mul_batch(const std::string& name, PromptInput x, Vec& result) {
 
 Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInput x,
                                            const std::vector<int>& ids, const Vec& scales, Vec& output,
-                                           size_t batch, const float* shared_logit) {
+                                           size_t batch, const Router* router) {
     using tintero::intel::Routes;
     Routes routes;
     if (impl_->resident.empty() || ids.size() > routes.ids.size() || ids.empty() ||
@@ -1086,20 +1130,24 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
         routes.separate_inputs = true;
         project(down, impl_->activated, impl_->output);
         const float* logit = nullptr;
-        if (shared) {
+        const float* shared_values = g;
+        if (router && router->shared_output) {
+            shared_values = router->shared_output;
+            logit = router->shared_logit;
+        } else if (shared) {
             if (batch <= 4 && impl_->subgroup32 && width == 2048 && shared_width == 512 &&
                 sg.info->type == QUANT_Q8_0 && su.info->type == QUANT_Q8_0) {
-                if (batch == 1) impl_->shared_swiglu<1>(sg, su);
-                else if (batch == 2) impl_->shared_swiglu<2>(sg, su);
-                else impl_->shared_swiglu<4>(sg, su);
+                if (batch == 1) impl_->shared_swiglu<1>(sg, su, a);
+                else if (batch == 2) impl_->shared_swiglu<2>(sg, su, a);
+                else impl_->shared_swiglu<4>(sg, su, a);
             } else {
                 impl_->project_cached(sg, *impl_->input, *impl_->gate, batch);
                 impl_->project_cached(su, *impl_->input, *impl_->up, batch);
                 activate(batch * shared_width, shared_width, false);
             }
             impl_->project_cached(sd, *impl_->activated, *impl_->gate, batch);
-            if (shared_logit) {
-                logit = shared_logit;
+            if (router && router->shared_logit) {
+                logit = router->shared_logit;
             } else {
                 impl_->project_cached(ss, *impl_->input, *impl_->up, batch);
                 logit = impl_->up->data();
@@ -1122,7 +1170,7 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
                     const size_t slot = token * active + i;
                     value += routed[slot * width + col] * factors[slot];
                 }
-                if (logit) value += g[id[0]] * (1.0f / (1.0f + sycl::exp(-logit[token])));
+                if (logit) value += shared_values[id[0]] * (1.0f / (1.0f + sycl::exp(-logit[token])));
                 sum[id[0]] = value;
             });
         };
