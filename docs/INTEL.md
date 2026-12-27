@@ -2694,3 +2694,63 @@ and 186 of 186 active samples respectively (250 ms polling, at least
 65 W and a nonzero GPU clock). The median active clocks were 2,017
 and 1,950 MHz. Compare builds in alternating order after warm-up.
 The host keeps the scripts and logs in `benchmarks/b50-limit-72bf4c78/`.
+
+#### B50 single-token projections and PLE reads
+
+We measured the same greedy, resident, XMX-enabled Qwen4 checkpoint
+with a 2,048-token context and 13,824 MiB weight budget. Each entry is
+the median of three requests after one warm-up. The 41-token question
+has 48 outputs. The 62-token numbered list has 512 outputs. We count
+the first output in prompt time and the other 47 or 511 in decode time.
+
+| Cumulative change | 41-token question, tok/s | 512 outputs, tok/s |
+| --- | ---: | ---: |
+| `72bf4c78` control, warm round B | 50.66 | 50.22 |
+| `2b5d1da8` share Q8 inputs across mixer and shared expert rows | 51.34 | 50.65 |
+| `5be9443d` interleave resident IQ3_S expert rows | 51.80 | 51.20 |
+| `bc180c10` pack dense IQ4_XS codes per lane | 53.04 | 52.86 |
+| `95273acb` overlap independent PLE page reads | 52.74 | 52.23 |
+| `bd5eb31f` four-input K tiles and shorter IQ groups | 52.40 | 52.82 |
+
+All generated IDs matched the archived controls. Other 512-output
+control rounds reached 50.19, 50.06 and 49.82 tok/s. Small differences
+between successive rows are within the observed variation. Each IQ3_S
+quartet and each IQ4_XS block occupies the same bytes as in the GGUF.
+The loader permutes the data in place on the device. IQ4_XS uses an
+exact integer table of the 64 signed factors times 16 grid entries.
+The original half scale and FP32 accumulation order are preserved.
+
+On `bc180c10` the 20-ID numerical check (32 outputs), the 2,048-token
+and 4,096-token checks (48 outputs each) gave byte-for-byte identical
+FP32 logits to `72bf4c78`. This covers 31,784,960 logits across three
+runs. CPU CTest passed 3/3, GPU CTest 4/4, and the standalone FP16
+and INT8 matrix tests passed all four shapes. The 16,384 and 32,257
+token padded prompts matched all 512 output IDs each, at 48.45 and
+47.07 tok/s respectively in one run. At the 4,096-token probe the
+first and second requests of a single server can still differ from
+output 30 onward. Each request matched the corresponding cold or
+warm control. The first request populates the weight cache through
+fallback projections, so compare like cache states.
+
+On Linux the PLE table uses random access hints. As soon as a token
+is known, the same n-gram visitor used by the embedding lookup issues
+`MADV_WILLNEED` for the pages of the individual rows. A failed hint
+is harmless. The regular lookup always runs. To isolate storage latency
+we first warmed the model projections with eight steps, then replayed
+the same 600 pseudorandom input IDs three times, alternating the hint
+on and off in ABBA order and reversing it on the middle pass. No
+system-wide cache flush was used. We excluded the first 24 steps
+from each timing, leaving 288 samples per condition per pass.
+
+| PLE working set | Ordinary read, ms/step | Early page reads, ms/step |
+| --- | ---: | ---: |
+| First pass | 23.509 | 19.620 |
+| Replay 1 | 19.033 | 19.057 |
+| Replay 2 | 19.210 | 19.204 |
+
+All 600 greedy predictions agreed across all three passes, including
+the steps excluded from timing. This is a fixed-input latency probe.
+Use free generation for sustained throughput. The logs and reproducer
+are `plethree.log`, `plethree` and `pleprimed/` in the same experiment
+directory. The model files, global page cache settings and power limits
+were unchanged.
