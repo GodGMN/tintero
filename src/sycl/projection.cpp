@@ -122,7 +122,7 @@ void interleave_iq(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, size_t wi
     });
 }
 
-void pack_iq4_xs(sycl::queue& queue, DeviceBuffer<uint8_t>& weights) {
+static void pack_iq4_xs(sycl::queue& queue, DeviceBuffer<uint8_t>& weights) {
     constexpr unsigned bytes = 136;
     if (weights.size() % bytes) throw std::invalid_argument("Incomplete IQ4_XS block");
     auto* data = weights.data();
@@ -142,7 +142,60 @@ void pack_iq4_xs(sycl::queue& queue, DeviceBuffer<uint8_t>& weights) {
     }).wait_and_throw();
 }
 
-bool supports_q8_mixer_tiles(sycl::device device) {
+// The GGUF low and high bit planes are convenient on disk. A decode
+// subgroup instead reads one word and (for Q5_K) one byte per lane.
+// Both FP16 scales and all sixteen unsigned six-bit factors are exact.
+template<bool q5>
+static void pack_k(sycl::queue& queue, DeviceBuffer<uint8_t>& weights) {
+    constexpr unsigned bytes = q5 ? 176 : 144;
+    if (weights.size() % bytes) throw std::invalid_argument("Incomplete K block");
+    auto* data = weights.data();
+    queue.parallel_for(sycl::nd_range<1>(weights.size() / bytes * 32, 32),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        auto* p = data + it.get_group(0) * bytes;
+        const unsigned lane = it.get_local_id(0);
+        const auto* low = p + (q5 ? 48 : 16);
+        const unsigned high = q5 ? p[16 + lane] : 0;
+        uint64_t codes = 0;
+        uint32_t scales[3]{};
+#pragma unroll
+        for (unsigned g = 0; g < 8; ++g) {
+            unsigned v = (low[32 * (g / 2) + lane] >> (4 * (g % 2))) & 15;
+            if constexpr (q5) v |= ((high >> g) & 1) << 4;
+            codes |= uint64_t(v) << ((q5 ? 5 : 4) * g);
+            const unsigned a0 = p[4 + g % 4], z0 = p[8 + g % 4], az = p[12 + g % 4];
+            const unsigned a = g < 4 ? a0 & 63 : (az & 15) | ((a0 >> 6) << 4);
+            const unsigned z = g < 4 ? z0 & 63 : (az >> 4) | ((z0 >> 6) << 4);
+            // Five factors per word. Store the last minimum in the spare pairs of bits.
+            if (g < 5) {
+                scales[0] |= a << (6 * g);
+                scales[1] |= z << (6 * g);
+            } else {
+                scales[2] |= a << (6 * (g - 5));
+                if (g < 7) scales[2] |= z << (18 + 6 * (g - 5));
+                else {
+                    for (unsigned i = 0; i < 3; ++i) scales[i] |= ((z >> (2 * i)) & 3) << 30;
+                }
+            }
+        }
+        sycl::group_barrier(it.get_group());
+        if (!lane) std::memcpy(p + 4, scales, sizeof(scales));
+        const auto word = uint32_t(codes);
+        std::memcpy(p + 16 + 4 * lane, &word, sizeof(word));
+        if constexpr (q5) p[144 + lane] = codes >> 32;
+    }).wait_and_throw();
+}
+
+void pack_dense(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, uint32_t type) {
+    switch (type) {
+        case qwen4::QUANT_IQ4_XS: return pack_iq4_xs(queue, weights);
+        case qwen4::QUANT_Q4_K: return pack_k<false>(queue, weights);
+        case qwen4::QUANT_Q5_K: return pack_k<true>(queue, weights);
+        default: throw std::invalid_argument("Unsupported packed dense type");
+    }
+}
+
+bool supports_bmg_tiles(sycl::device device) {
 #ifdef SYCL_EXT_INTEL_GRF_SIZE
     namespace ex = sycl::ext::oneapi::experimental;
     return device.is_gpu() && device.ext_oneapi_architecture_is(ex::architecture::intel_gpu_bmg_g21);
@@ -511,6 +564,27 @@ std::array<float, 8> k_values(const uint8_t* p, size_t lane) {
                                       : (p[8 + 16 * g + lane % 16] >> (4 * (lane / 16))) & 15;
             w[g] = d * int(scaled_iq4[s * 16 + v]);
         }
+    } else if constexpr (packed) {
+        constexpr bool q5 = quant == qwen4::QUANT_Q5_K;
+        static_assert(q5 || quant == qwen4::QUANT_Q4_K);
+        const float m = qwen4::half_at(p + 2);
+        uint32_t scales[3], lo;
+        std::memcpy(scales, p + 4, sizeof(scales));
+        std::memcpy(&lo, p + 16 + 4 * lane, 4);
+        const unsigned hi = q5 ? p[144 + lane] : 0;
+#pragma unroll
+        for (unsigned g = 0; g < 8; ++g) {
+            const int a = g < 5 ? (scales[0] >> (6 * g)) & 63 : (scales[2] >> (6 * (g - 5))) & 63;
+            const int z = g < 5 ? (scales[1] >> (6 * g)) & 63 :
+                          g < 7 ? (scales[2] >> (18 + 6 * (g - 5))) & 63 :
+                          (scales[0] >> 30) | ((scales[1] >> 30) << 2) | ((scales[2] >> 30) << 4);
+            int q;
+            if constexpr (q5) {
+                // Only code 6 crosses from the 32-bit word into the high byte.
+                q = g < 6 ? (lo >> (5 * g)) & 31 : g == 6 ? (lo >> 30) | ((hi & 7) << 2) : hi >> 3;
+            } else q = (lo >> (4 * g)) & 15;
+            w[g] = d * a * q - m * z;
+        }
     } else {
         constexpr bool q5 = quant == qwen4::QUANT_Q5_K;
         static_assert(q5 || quant == qwen4::QUANT_Q4_K);
@@ -547,7 +621,7 @@ Dots<N> iq4_dot(const uint8_t* data, const float* x, size_t width, size_t lane) 
     return sum;
 }
 
-template<qwen4::Quant quant, size_t lanes = 32, size_t N = 1>
+template<qwen4::Quant quant, size_t lanes = 32, size_t N = 1, bool packed = false>
 Dots<N> block_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
     constexpr bool q8 = quant == qwen4::QUANT_Q8_0;
     constexpr bool q5 = quant == qwen4::QUANT_Q5_K;
@@ -562,7 +636,7 @@ Dots<N> block_dot(const uint8_t* data, const float* x, size_t width, size_t lane
             const float d = qwen4::half_at(p);
             sum.add(d * static_cast<int8_t>(p[2 + lane % 32]), x, width, b * block + lane % 32);
         } else {
-            const auto w = k_values<quant>(p, lane);
+            const auto w = k_values<quant, packed>(p, lane);
 #pragma unroll
             for (int g = 0; g < 8; ++g) sum.add(w[g], x, width, b * block + g * 32 + lane);
         }
@@ -894,7 +968,7 @@ bool dense_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, 
             if constexpr (quant == qwen4::QUANT_Q6_K) acc = q6_dot<n>(p, inputs + start * width, width, lane);
             else if constexpr (quant == qwen4::QUANT_IQ4_XS)
                 acc = iq4_dot<n, packed>(p, inputs + start * width, width, lane);
-            else acc = block_dot<quant, 32, n>(p, inputs + start * width, width, lane);
+            else acc = block_dot<quant, 32, n, packed>(p, inputs + start * width, width, lane);
 #pragma unroll
             for (size_t t = 0; t < n; ++t) {
                 float v = sycl::reduce_over_group(it.get_sub_group(), acc.sums[t], sycl::plus<float>());
@@ -993,7 +1067,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
         const size_t n = routes.tokens;
         const bool down = width == 8192 && rows == 260;
         const bool up = width == 256 && rows == 8192;
-        if (type != q8 || !routes.subgroup32 || routes.interleaved_iq || routes.packed_iq4_xs ||
+        if (type != q8 || !routes.subgroup32 || routes.interleaved_iq || routes.packed_dense ||
             matrices != 1 || routes.count != n || (!down && !up))
             throw std::invalid_argument("Invalid packed SYCL Q8 mixer");
         if (!routes.prompt && n == 1) {
@@ -1014,27 +1088,33 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
         if (up && n >= 16) return submit.template operator()<16>();
         return submit.template operator()<8>();
     }
-    if (routes.packed_iq4_xs) {
-        constexpr auto iq4 = qwen4::QUANT_IQ4_XS;
-        if (type != iq4 || !routes.subgroup32 || routes.interleaved_iq || matrices != 1 ||
+    if (routes.packed_dense) {
+        if (!routes.subgroup32 || routes.interleaved_iq || matrices != 1 ||
             rows % 4 || weights.size() > UINT32_MAX || routes.count != routes.tokens)
-            throw std::invalid_argument("Invalid packed IQ4_XS matrix");
-        if (!routes.prompt && routes.tokens == 1)
-            return dense_rows<iq4, true>(queue, data, inputs, y, width, rows, stride);
-        const auto n = routes.tokens;
-        if (!routes.prompt || !routes.separate_inputs || !qwen4::Weights::is_prompt_batch(n))
-            throw std::invalid_argument("Invalid packed IQ4_XS prompt");
+            throw std::invalid_argument("Invalid packed dense matrix");
+        auto submit = [&]<qwen4::Quant quant>() {
+            if (!routes.prompt && routes.tokens == 1)
+                return dense_rows<quant, true>(queue, data, inputs, y, width, rows, stride);
+            const auto n = routes.tokens;
+            if (!routes.prompt || !routes.separate_inputs || !qwen4::Weights::is_prompt_batch(n))
+                throw std::invalid_argument("Invalid packed dense prompt");
 #ifdef SYCL_EXT_INTEL_GRF_SIZE
-        namespace ex = sycl::ext::oneapi::experimental;
-        if (queue.get_device().ext_oneapi_architecture_is(ex::architecture::intel_gpu_bmg_g21)) {
-            if (n == 2) return k_prompt<iq4, true, 2>(queue, data, inputs, y, width, rows, stride, n);
-            if (n == 4) return k_prompt<iq4, true, 4>(queue, data, inputs, y, width, rows, stride, n);
-            return k_prompt<iq4, true>(queue, data, inputs, y, width, rows, stride, n);
-        }
+            if (supports_bmg_tiles(queue.get_device())) {
+                if (n == 2) return k_prompt<quant, true, 2>(queue, data, inputs, y, width, rows, stride, n);
+                if (n == 4) return k_prompt<quant, true, 4>(queue, data, inputs, y, width, rows, stride, n);
+                return k_prompt<quant, true>(queue, data, inputs, y, width, rows, stride, n);
+            }
 #endif
-        if (n == 2) dense_prompt<iq4, 2, false, true>(queue, data, inputs, y, width, rows, stride, 1, done);
-        else dense_prompt<iq4, 4, false, true>(queue, data, inputs, y, width, rows, stride, n / 4, done);
-        return done;
+            if (n == 2) dense_prompt<quant, 2, false, true>(queue, data, inputs, y, width, rows, stride, 1, done);
+            else dense_prompt<quant, 4, false, true>(queue, data, inputs, y, width, rows, stride, n / 4, done);
+            return done;
+        };
+        switch (type) {
+            case qwen4::QUANT_IQ4_XS: return submit.template operator()<qwen4::QUANT_IQ4_XS>();
+            case qwen4::QUANT_Q4_K: return submit.template operator()<qwen4::QUANT_Q4_K>();
+            case qwen4::QUANT_Q5_K: return submit.template operator()<qwen4::QUANT_Q5_K>();
+            default: throw std::invalid_argument("Unsupported packed dense type");
+        }
     }
     const size_t fanout = routes.separate_inputs ? 1 : routes.count / routes.tokens;
     const bool grouped = routes.tokens > 1 && !routes.grouped.empty() && rows % 2 == 0 &&

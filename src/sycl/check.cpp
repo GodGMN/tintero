@@ -146,7 +146,7 @@ void check_q8_mixer(sycl::queue& queue) {
     for (size_t i = 0; i < actual.size(); ++i) {
         if (expected[i] != actual[i]) throw std::runtime_error("Mismatched Q8 mixer at " + std::to_string(i));
     }
-    if (supports_q8_mixer_tiles(queue.get_device())) {
+    if (supports_bmg_tiles(queue.get_device())) {
         DeviceBuffer<uint8_t> wd(queue, down.size()), wu(queue, up.size());
         pack_q8_mixer(queue, down, wd, channels);
         pack_q8_mixer(queue, up, wu, rank);
@@ -352,16 +352,17 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
                                     input, result, rows, {.subgroup32 = true}).wait_and_throw();
             queue.copy(result.data(), outputs.data() + t * rows, rows).wait_and_throw();
         }
-        std::optional<DeviceBuffer<uint8_t>> iq4;
-        if (type == qwen4::QUANT_IQ4_XS && rows % 4 == 0) {
-            iq4.emplace(queue, weights.size());
-            queue.copy(weights.data(), iq4->data(), iq4->size()).wait_and_throw();
-            tintero::intel::pack_iq4_xs(queue, *iq4);
-            tintero::intel::project(queue, type, width, {iq4->data(), iq4->size()}, input, result, rows,
-                                    {.subgroup32 = true, .packed_iq4_xs = true}).wait_and_throw();
+        std::optional<DeviceBuffer<uint8_t>> tiled;
+        if (rows % 4 == 0 && (type == qwen4::QUANT_IQ4_XS || type == qwen4::QUANT_Q4_K ||
+                              type == qwen4::QUANT_Q5_K)) {
+            tiled.emplace(queue, weights.size());
+            queue.copy(weights.data(), tiled->data(), tiled->size()).wait_and_throw();
+            tintero::intel::pack_dense(queue, *tiled, type);
+            tintero::intel::project(queue, type, width, {tiled->data(), tiled->size()}, input, result, rows,
+                                    {.subgroup32 = true, .packed_dense = true}).wait_and_throw();
             queue.copy(result.data(), single.data(), rows).wait_and_throw();
             if (std::memcmp(single.data(), outputs.data() + (n - 1) * rows, rows * sizeof(float)))
-                throw std::runtime_error("Packed IQ4_XS decode differs from GGUF projection");
+                throw std::runtime_error("Packed dense decode differs from GGUF projection");
         }
         for (size_t batch = 2; batch <= n; batch *= 2) {
             tintero::intel::project(queue, type, width, {weights.data(), weights.size()},
@@ -370,16 +371,16 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
                                      .tokens = batch, .prompt = true}).wait_and_throw();
             std::vector<float> batched(batch * rows);
             queue.copy(batch_result.data(), batched.data(), batched.size()).wait_and_throw();
-            if (iq4) {
+            if (tiled) {
                 std::vector<float> packed(batched.size());
                 queue.fill(batch_result.data(), 0.0f, packed.size()).wait_and_throw();
-                tintero::intel::project(queue, type, width, {iq4->data(), iq4->size()},
+                tintero::intel::project(queue, type, width, {tiled->data(), tiled->size()},
                                         batch_input, batch_result, rows,
                                         {.count = batch, .separate_inputs = true, .subgroup32 = true,
-                                         .tokens = batch, .prompt = true, .packed_iq4_xs = true}).wait_and_throw();
+                                         .tokens = batch, .prompt = true, .packed_dense = true}).wait_and_throw();
                 queue.copy(batch_result.data(), packed.data(), packed.size()).wait_and_throw();
                 if (std::memcmp(packed.data(), batched.data(), packed.size() * sizeof(float)))
-                    throw std::runtime_error("Packed IQ4_XS prompt differs from GGUF projection");
+                    throw std::runtime_error("Packed dense prompt differs from GGUF projection");
             }
             for (size_t i = 0; i < batched.size(); ++i) {
                 if (!std::isfinite(batched[i]) || std::abs(batched[i] - outputs[i]) > 1e-5f * (1 + std::abs(outputs[i])))

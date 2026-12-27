@@ -34,7 +34,7 @@ struct Weights::Impl {
     Vec mixer_fallback;
     std::optional<std::vector<float, HostAllocator>> decode_output;
     std::optional<DeviceBuffer<float>> shared_logit;
-    bool subgroup32 = false, mixer_tiles = false;
+    bool subgroup32 = false, bmg_tiles = false;
     bool host_usm = false;
     bool half_attention = false;
     bool mtp = false;
@@ -135,8 +135,8 @@ struct Weights::Impl {
             decode_output.emplace(HostAllocator(*queue));
         half_attention = device.has(sycl::aspect::fp16) &&
             device.get_info<sycl::info::device::max_work_group_size>() >= SyclAttentionState::dim;
-        mixer_tiles = options.preload_experts && subgroup32 && half_attention &&
-                      tintero::intel::supports_q8_mixer_tiles(device);
+        bmg_tiles = options.preload_experts && subgroup32 && half_attention &&
+                    tintero::intel::supports_bmg_tiles(device);
         if (options.xmx) {
             if (!half_attention || !tintero::intel::supports_xmx_attention(device))
                 throw std::runtime_error("--xmx requires Intel GPU FP16 joint_matrix support for 4x16x16");
@@ -184,7 +184,7 @@ struct Weights::Impl {
                 if (t.info->shape.size() != 2 || t.total_bytes > chunk) continue;
                 auto& w = pinned.try_emplace(t.data, *queue, t.total_bytes, sycl::usm::alloc::host).first->second;
                 std::memcpy(w.data(), t.data, t.total_bytes);
-                if (pack_iq4(t)) tintero::intel::pack_iq4_xs(*queue, w);
+                if (pack_dense(t)) tintero::intel::pack_dense(*queue, w, t.info->type);
                 placed += t.total_bytes;
                 if (placed >= excess) break;
             }
@@ -250,7 +250,7 @@ struct Weights::Impl {
     // Only reformat a complete, cacheable dense matrix. Resident experts
     // and streamed chunks always keep their own layout.
     bool packed_mixer(const Tensor& t) const {
-        if (!mixer_tiles || t.info->type != QUANT_Q8_0 || t.info->shape.size() != 2 ||
+        if (!bmg_tiles || t.info->type != QUANT_Q8_0 || t.info->shape.size() != 2 ||
             t.total_bytes > std::min(budget, chunk)) return false;
         const auto& name = t.info->name;
         const bool down = t.width == 8192 && t.rows == 260 &&
@@ -260,8 +260,10 @@ struct Weights::Impl {
         return (down || up) && !pinned.contains(t.data);
     }
 
-    bool pack_iq4(const Tensor& t) const {
-        return subgroup32 && t.info->type == QUANT_IQ4_XS && t.info->shape.size() == 2 &&
+    bool pack_dense(const Tensor& t) const {
+        const auto type = t.info->type;
+        const bool tiled = bmg_tiles && (type == QUANT_Q5_K || type == QUANT_Q4_K);
+        return subgroup32 && (tiled || type == QUANT_IQ4_XS) && t.info->shape.size() == 2 &&
                t.rows % 4 == 0 && t.total_bytes <= std::min(budget, chunk);
     }
 
@@ -301,7 +303,7 @@ struct Weights::Impl {
             queue->memcpy(transient->data(), data, bytes).wait_and_throw();
             tintero::intel::pack_q8_mixer(*queue, *transient, buffer, t.width);
         } else queue->memcpy(buffer.data(), data, bytes).wait_and_throw();
-        if (pack_iq4(t)) tintero::intel::pack_iq4_xs(*queue, buffer);
+        if (pack_dense(t)) tintero::intel::pack_dense(*queue, buffer, t.info->type);
         cache.push_front({data, std::move(buffer)});
         index.emplace(data, cache.begin());
         cached += bytes;
@@ -356,7 +358,7 @@ struct Weights::Impl {
         return tintero::intel::project(*queue, t.info->type, t.width, {w.data(), w.size()}, src, dst, t.rows,
                                         {.count = batch, .separate_inputs = batch > 1,
                                          .subgroup32 = subgroup32, .tokens = batch,
-                                         .prompt = batch > 1, .packed_iq4_xs = pack_iq4(t),
+                                         .prompt = batch > 1, .packed_dense = pack_dense(t),
                                          .packed_q8 = packed_mixer(t)});
     }
 
@@ -897,7 +899,7 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
             } else {
                 tintero::intel::project(q, gate->info->type, width, {w.data(), w.size()}, *output,
                                         {logits, gate->rows}, gate->rows,
-                                        {.subgroup32 = true, .packed_iq4_xs = impl_->pack_iq4(*gate)});
+                                        {.subgroup32 = true, .packed_dense = impl_->pack_dense(*gate)});
             }
             impl_->read_result(router->logits, logits, true);
             std::copy_n(factors, streams, result.data());
@@ -1194,12 +1196,12 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
             const size_t count = std::min(batch, t.rows - start);
             const auto& w = impl_->matrix(t, t.data + start * t.row_bytes, count * t.row_bytes);
             const size_t n = std::min(batch, rows - start);
-            const bool packed = impl_->pack_iq4(t);
+            const bool packed = impl_->pack_dense(t);
             const size_t pitch = packed ? (n + 3) / 4 * 4 : n;
             tintero::intel::project(q, t.info->type, t.width, {w.data(), pitch * t.row_bytes}, *impl_->input,
                                     *impl_->output, pitch, {.count = tokens, .separate_inputs = tokens > 1,
                                                            .subgroup32 = impl_->subgroup32, .tokens = tokens,
-                                                           .prompt = tokens > 1, .packed_iq4_xs = packed});
+                                                           .prompt = tokens > 1, .packed_dense = packed});
             const size_t groups = (n + tile - 1) / tile;
             const sycl::nd_range<2> tasks({tokens, groups * lanes}, {1, lanes});
             q.parallel_for(tasks, [=](sycl::nd_item<2> it) {
@@ -1296,7 +1298,7 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
             tintero::intel::project(queue, t.info->type, x.size(), {device, bytes}, *input,
                                      {host ? host : output->data(), n}, n,
                                      {.subgroup32 = impl_->subgroup32, .interleaved_iq = interleaved,
-                                      .packed_iq4_xs = impl_->pack_iq4(t),
+                                      .packed_dense = impl_->pack_dense(t),
                                       .packed_q8 = impl_->packed_mixer(t)});
             if (host) impl_->read_result(result, host, true);
             else queue.memcpy(result.data() + start, output->data(), n * sizeof(float)).wait_and_throw();
