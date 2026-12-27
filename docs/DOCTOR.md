@@ -58,6 +58,43 @@ If no server is running, pass `--config` (and optionally `--model` and `--max-co
 
 On AMD HIP builds, `--no-bench` also runs `tintero --wmma-probe` without loading model weights and records the result under `build.wmma_probe`.
 
+### Optional local RAM limits
+
+Run this in the same execution environment as the intended worker. A terminal,
+a service and a container on one host can have different memory limits.
+
+```sh
+python3 tintero.py doctor --no-bench --memory-limits --out local-ram
+```
+
+Only this opt-in local probe adds `hardware.memory.cgroup_v2` to the JSON report
+and a line to the Markdown report. It reads the **doctor process** limits. It
+requires `--no-bench` and rejects `--url`. The option never changes the memory
+plan, starts a worker or loads weights. The usual hardware probes still run.
+
+On Linux, doctor maps its [cgroup v2 membership](https://man7.org/linux/man-pages/man7/cgroup_namespaces.7.html)
+to a [visible mount](https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html).
+For each visible group up to the mount, it subtracts that group's `memory.current`
+from its finite `memory.max`, flooring the result at zero. This includes sibling
+usage at a shared parent. `max_headroom_bytes` is the smallest such difference.
+`available_bytes` bounds it by the same unrounded `host_available_bytes` sample
+used by the RAM probe. `high_headroom_bytes` tracks the distance to
+[`memory.high`](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files)
+separately because this threshold signals pressure.
+
+| `status` | Interpretation |
+|---|---|
+| `limited` | At least one visible hard limit was measured. |
+| `no_visible_limit` | The visible hierarchy had no finite hard limit. The estimate uses host availability. |
+| `partial` | A subtree mount, hidden parents or incomplete counters can overstate headroom. The estimate requires a measured hard limit. |
+| `unavailable` | No usable v2 hierarchy or counters, including v1-only hosts. |
+| `unsupported` | Non-Linux platform. |
+
+Zero means observed exhaustion of that margin. `null` means no applicable reading.
+The estimate requires a host sample. Names, paths and raw errors stay out of the
+report. Concurrent allocations, reclaim and invisible ancestors can change the
+outcome of a real allocation. Never use this snapshot as an admission guarantee.
+
 ## RDNA 4 WMMA startup probe
 
 HIP builds of `tintero` and `tintero-glimmer` verify the Wave32 WMMA lane mapping on `gfx12*` GPUs before loading weights. The probe runs 6 single-1 basis products `A[r][k] * B[c][k]` on both `wmma_f32_16x16x16_f16_w32_gfx12` and `wmma_i32_16x16x16_iu8_w32_gfx12` and confirms each 1 lands at the expected `(lane, component)` slot. If a ROCm toolchain or target mismatch alters the layout, startup stops immediately with the expected and observed coordinates.
@@ -158,6 +195,7 @@ If no cold request succeeds, the depth is `error`. Mixed results are `partial`. 
 | `--warmup N` | `1` | Separate warmup requests before measured depths |
 | `--no-prefix-reuse` | off | Skip prefix-reuse follow-up requests |
 | `--no-bench` | off | Collect hardware, build, GGUF, and config without running inference |
+| `--memory-limits` | off | Include visible Linux cgroup v2 RAM margins in local `--no-bench` reports |
 | `--reasoning-effort LEVEL` | `server-default` | Override reasoning effort (`off`/`none`, `low`, `medium`, `high`, `max`) |
 | `--temperature F` | `0.0` | Sampling temperature (`0.0` = greedy) |
 | `--max-context N` | from preset | Override `--max-context` in managed `--config` mode |
