@@ -395,6 +395,7 @@ struct Weights::Impl {
 
     // One subgroup owns matching Q8 rows from both shared-expert matrices.
     // Reuse each input and write only the activated product.
+    template<unsigned batch>
     void shared_swiglu(const Tensor& gate_tensor, const Tensor& up_tensor) {
         const auto* wg = cached_weights(gate_tensor).data();
         const auto* wu = cached_weights(up_tensor).data();
@@ -405,15 +406,23 @@ struct Weights::Impl {
             const unsigned lane = it.get_local_id(0), row = it.get_group(0);
             const auto* g = wg + row * (2048 / 32 * 34);
             const auto* u = wu + row * (2048 / 32 * 34);
-            float gate_sum = 0, up_sum = 0;
+            float gate[batch]{}, up[batch]{};
 #pragma unroll 8
             for (unsigned i = lane; i < 2048; i += 32) {
-                gate_sum += unpack<QUANT_Q8_0>(g, i) * x[i];
-                up_sum += unpack<QUANT_Q8_0>(u, i) * x[i];
+                const float gv = unpack<QUANT_Q8_0>(g, i), uv = unpack<QUANT_Q8_0>(u, i);
+#pragma unroll
+                for (unsigned t = 0; t < batch; ++t) {
+                    const float v = x[t * 2048 + i];
+                    gate[t] += gv * v;
+                    up[t] += uv * v;
+                }
             }
-            gate_sum = sycl::reduce_over_group(it.get_sub_group(), gate_sum, sycl::plus<float>());
-            up_sum = sycl::reduce_over_group(it.get_sub_group(), up_sum, sycl::plus<float>());
-            if (!lane) y[row] = (gate_sum / (1.0f + sycl::exp(-gate_sum))) * up_sum;
+#pragma unroll
+            for (unsigned t = 0; t < batch; ++t) {
+                const float a = sycl::reduce_over_group(it.get_sub_group(), gate[t], sycl::plus<float>());
+                const float b = sycl::reduce_over_group(it.get_sub_group(), up[t], sycl::plus<float>());
+                if (!lane) y[t * 512 + row] = (a / (1.0f + sycl::exp(-a))) * b;
+            }
         });
     }
 
@@ -963,8 +972,9 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
     try {
         if (batch == 1 && !x.resident) q.memcpy(impl_->input->data(), x.host.data(), x.size() * sizeof(float));
         // Large prompt route tables and mixture weights exceed the B50's
-        // kernel parameter limit. The queue orders both uploads before use.
-        if (batch > 1) {
+        // kernel parameter limit. Up to four tokens of scales still fit
+        // in the kernel arguments, even at full fanout.
+        if (batch > 4) {
             if (!impl_->expert_scales) impl_->expert_scales.emplace(q, Routes::capacity);
             q.copy(scales.data(), impl_->expert_scales->data(), scales.size());
         }
@@ -990,9 +1000,10 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
         project(down, impl_->activated, impl_->output);
         const float* logit = nullptr;
         if (shared) {
-            if (batch == 1 && impl_->subgroup32 && width == 2048 && shared_width == 512 &&
+            if ((batch == 1 || batch == 4) && impl_->subgroup32 && width == 2048 && shared_width == 512 &&
                 sg.info->type == QUANT_Q8_0 && su.info->type == QUANT_Q8_0) {
-                impl_->shared_swiglu(sg, su);
+                if (batch == 1) impl_->shared_swiglu<1>(sg, su);
+                else impl_->shared_swiglu<4>(sg, su);
             } else {
                 impl_->project_cached(sg, *impl_->input, *impl_->gate, batch);
                 impl_->project_cached(su, *impl_->input, *impl_->up, batch);
@@ -1015,7 +1026,7 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
             if constexpr (!std::is_pointer_v<decltype(factors)>)
                 std::copy(scales.begin(), scales.end(), factors.begin());
             q.parallel_for(sycl::range<1>(x.size()), [=](sycl::id<1> id) {
-                constexpr bool single = !std::is_pointer_v<decltype(factors)>;
+                constexpr bool single = std::is_same_v<decltype(factors), std::array<float, Routes::max_active>>;
                 const size_t token = single ? 0 : id[0] / width;
                 const size_t col = single ? id[0] : id[0] % width;
                 float value = 0;
@@ -1028,6 +1039,7 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
             });
         };
         if (batch == 1) accumulate(std::array<float, Routes::max_active>{});
+        else if (batch <= 4) accumulate(std::array<float, 4 * Routes::max_active>{});
         else accumulate(impl_->expert_scales->data());
         impl_->read_result(output, sum, host != nullptr);
     } catch (...) {
