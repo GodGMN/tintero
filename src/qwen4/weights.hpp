@@ -110,10 +110,24 @@ public:
     bool delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
                     size_t key_heads, const Vec& decay, const Vec& update, Vec& output);
     std::span<float> mixer_input(size_t count);
-    // With keep_hidden, result contains only the injection factors.
-    // The following batched projection borrows the device input buffer.
+    // The following projection or fallback download waits for the mixer
+    // on the same queue. Its factors then remain valid until the next mix.
+    class PendingMix {
+        friend class Weights;
+        Weights* owner = nullptr;
+    public:
+        PendingMix() = default;
+        PendingMix(const PendingMix&) = delete;
+        PendingMix& operator=(const PendingMix&) = delete;
+        ~PendingMix();
+        std::span<const float> after_projection(const Vec& fallback);
+    };
+    // With keep_hidden the following projection borrows the device input.
+    // If pending is supplied, use pending->after_projection(result) to
+    // access the factors. Otherwise the factors are returned in result.
     bool mix_streams(const std::string& down, const std::string& up,
-                     std::span<const float> x, size_t width, size_t batch, Vec& result, bool keep_hidden = false);
+                     std::span<const float> x, size_t width, size_t batch, Vec& result, bool keep_hidden = false,
+                     PendingMix* pending = nullptr);
     bool mul_batch(const std::string& name, PromptInput x, Vec& result);
     Vec moe_batch(int layer, PromptInput hidden, size_t n);
     Vec mix_moe(int layer, const std::string& down, const std::string& up,

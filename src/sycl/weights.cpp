@@ -39,6 +39,7 @@ struct Weights::Impl {
     bool host_usm = false;
     bool half_attention = false;
     bool mtp = false;
+    std::optional<DeviceBuffer<float>> mix_factors;
     bool xmx = false, xmx8 = false;
     std::optional<DeviceBuffer<sycl::half>> split_scores, sparse_values;
     size_t xmx_calls = 0, xmx_launches = 0;
@@ -330,6 +331,8 @@ struct Weights::Impl {
             queue->memcpy(transient->data(), data, bytes).wait_and_throw();
             return *transient;
         }
+        // A resident mixer can still be reading its two cached matrices.
+        if (cached > budget - bytes) queue->wait_and_throw();
         while (cached > budget - bytes) {
             cached -= cache.back().buffer.size();
             index.erase(cache.back().key);
@@ -354,13 +357,16 @@ struct Weights::Impl {
     }
 
     void reserve(std::optional<DeviceBuffer<float>>& buffer, size_t count) {
-        if (!buffer || buffer->size() < count) buffer.emplace(*queue, count);
+        if (buffer && buffer->size() >= count) return;
+        // A subsequent projection can grow scratch borrowed by the mixer.
+        if (buffer) queue->wait_and_throw();
+        buffer.emplace(*queue, count);
     }
 
-    // Small single-token results can be written straight to host USM.
+    // Small decode results can be written straight to host USM.
     // Wait for their producer before the host reads or reuses them.
-    float* decode_target(size_t batch, size_t count) {
-        if (batch != 1 || !decode_output) return nullptr;
+    float* decode_target(size_t batch, size_t count, size_t max_batch = 1) {
+        if (batch > max_batch || !decode_output) return nullptr;
         if (decode_output->size() < count) decode_output->resize(count);
         return decode_output->data();
     }
@@ -882,10 +888,31 @@ std::span<float> Weights::mixer_input(size_t count) {
     return impl_->mixer_fallback;
 }
 
+Weights::PendingMix::~PendingMix() {
+    // An early return or exception skipped the dependent readback.
+    if (owner) owner->impl_->queue->wait();
+}
+
+std::span<const float> Weights::PendingMix::after_projection(const Vec& fallback) {
+    if (!owner) return fallback;
+    auto* data = owner->impl_->mix_factors->data();
+    owner = nullptr;
+    return {data, fallback.size()};
+}
+
 // A cold or partially evicted mixer goes through mul(), which populates the
 // cache. Once both matrices are present the entire chain can run in order.
 bool Weights::mix_streams(const std::string& down, const std::string& up,
-                          std::span<const float> x, size_t width, size_t batch, Vec& result, bool keep_hidden) {
+                          std::span<const float> x, size_t width, size_t batch, Vec& result, bool keep_hidden,
+                          PendingMix* pending) {
+    if (pending && keep_hidden && batch <= 4 && width == 2048 && x.size() == 4 * width * batch &&
+        impl_->bmg_tiles && impl_->host_usm) {
+        auto& buffer = impl_->mix_factors;
+        if (!buffer) buffer.emplace(*impl_->queue, 16, sycl::usm::alloc::host);
+        if (!mix(down, up, x, width, batch, result, true, nullptr, buffer->data())) return false;
+        pending->owner = this;
+        return true;
+    }
     return mix(down, up, x, width, batch, result, keep_hidden, nullptr);
 }
 
@@ -1064,10 +1091,15 @@ bool Weights::mul_batch(const std::string& name, PromptInput x, Vec& result, Rou
     impl_->reserve(impl_->output, result.size());
     try {
         if (!x.resident) q.copy(x.host.data(), impl_->input->data(), x.size());
-        impl_->project(matrix, weights, *impl_->input, *impl_->output, batch);
-        auto ready = q.copy(impl_->output->data(), result.data(), result.size());
+        auto* host = router ? impl_->decode_target(batch, result.size(), 4) : nullptr;
+        auto ready = [&] {
+            if (host) return impl_->project_to(matrix, weights, *impl_->input, {host, result.size()}, batch);
+            impl_->project(matrix, weights, *impl_->input, *impl_->output, batch);
+            return q.copy(impl_->output->data(), result.data(), result.size());
+        }();
         if (router && matrix.width == 2048) impl_->start_shared(*router, batch);
         ready.wait_and_throw();
+        if (host) std::copy_n(host, result.size(), result.data());
     } catch (...) {
         q.wait();
         throw;
@@ -1206,9 +1238,9 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
                 logit = impl_->up->data();
             }
         }
-        // Batched sums reuse the now-dead input. Decode can write to host USM.
+        // Short batches write to host USM. Larger ones reuse the now-dead input.
         const auto* routed = impl_->output->data();
-        auto* host = impl_->decode_target(batch, x.size());
+        auto* host = impl_->decode_target(batch, x.size(), 4);
         auto* sum = host ? host : impl_->input->data();
         const size_t active = routes.count / batch;
         auto accumulate = [&](auto factors) {
