@@ -2,6 +2,8 @@
 
 26 de diciembre de 2026 · [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · código revisado en `42a4c0eb`.
 
+**[Reutilización de pesos IQ2 entre bloques del mismo experto](REUSE.md).** En entradas de 8.192 tokens, procesar hasta cuatro bloques por onda mejoró el rendimiento activo entre un 7,89 % y un 9,02 % sobre K16 por forma e índice disperso. Las pausas térmicas impiden comparar estos tiempos con las tasas sostenidas de los ensayos anteriores.
+
 **[K16 por forma e índice disperso en la R9700](TILES.md).** Con 64.000 tokens, el prefill pasó de 2.565 a 2.606 tok/s (+1,58 %) en el mismo binario. Ajustar el trabajo por onda aportó un 1,05 % y seleccionar las claves en tres pasadas un 0,50 % por separado. Se conservó la puntuación original. Las salidas coincidieron con el prototipo rápido anterior.
 
 **[Perfil conjunto de K16 e IQ rápido en la R9700](PROFILE.md).** Con 64.000 tokens, el prototipo pasó de 2.272 a 2.569 tok/s (+13,09 %). Compartir las compuertas recurrentes aportó la mayor ganancia. Las otras mejoras fueron desenrollar K16, paralelizar la convolución respetando el orden FP32 y fusionar la cuantización con el reordenamiento de los expertos. La paridad se comprobó frente a K16 con IQ rápido.

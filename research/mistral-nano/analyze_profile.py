@@ -89,7 +89,7 @@ def family(k):
         return "K16"
     if k.startswith("pack_q6_"):
         return "pack_Q6"
-    if "full_dot" in k:
+    if "full_dot" in k or k.startswith("reuse::shared_dot"):
         return "IQ_dot"
     if "gather" in k:
         return "IQ_gather"
