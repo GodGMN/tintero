@@ -301,6 +301,41 @@ void disk(const Store::Shape& shape) {
     }
 }
 
+void recent_disk() {
+    Directory d;
+    const auto a = tokens(20000, 99);
+    Gpu gpu{q8};
+    {
+        Store store(q8, {0, 8192});
+        CHECK(store.open_disk({d.model.string()}, "test", 65536));
+        CHECK(!run(store, gpu, a).reused);
+    }
+    {
+        Store store(q8, {0, 8192});
+        CHECK(store.open_disk({d.model.string()}, "test", 65536));
+        const int end = Store::end(a.size());
+        CHECK(store.find(a).length == end);
+        // Change just the last FP16 block of the Q8 tail, preserving its size.
+        bool damaged = false;
+        for (const auto& f : d.files('r')) {
+            std::fstream file(f, std::ios::binary | std::ios::in | std::ios::out);
+            uint32_t index = 0;
+            file.seekg(32);
+            file.read(reinterpret_cast<char*>(&index), 4);
+            if (index != uint32_t(end / B - 1)) continue;
+            file.seekg(-1, std::ios::end);
+            const int byte = file.get();
+            file.seekp(-1, std::ios::end);
+            file.put(char(byte ^ 1));
+            CHECK(file.good());
+            damaged = true;
+        }
+        CHECK(damaged);
+        CHECK(run(store, gpu, a).reused == 16384);
+        CHECK(run(store, gpu, a).reused == end);
+    }
+}
+
 void write_failure() {
 #ifndef _WIN32
     if (!geteuid()) return;                                          // root ignores permissions
@@ -406,6 +441,8 @@ int main() {
             disk(shape);
             std::puts("PASS eviction to disk, restart, damaged files and disk budget");
         }
+        recent_disk();
+        std::puts("PASS recovery from damaged Q8 recent KV");
         write_failure();
         write_failure_before_restore();
         std::puts("PASS failed writes leave the RAM tier working and drop what only the disk had");
