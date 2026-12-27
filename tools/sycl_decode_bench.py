@@ -9,6 +9,8 @@ import threading
 from serve.frontend import effort_kwargs
 from serve.server import StrataEngine, engine_args, gguf_frontend
 
+QUESTION = "Explica en español cómo se forma un arcoíris en unas 60 palabras."
+
 
 def read_bytes(pid):
     """Linux storage reads charged to the engine, including decode."""
@@ -29,7 +31,7 @@ def main():
     parser.add_argument("--mtp", action="store_true", help="Use the embedded predictor for greedy decoding")
     parser.add_argument("--mtp-vocab", type=int,
                         help="Use this many vocabulary rows for proposals only (0 uses all). Enables --mtp")
-    parser.add_argument("--prompt", default="Explica en español cómo se forma un arcoíris en unas 60 palabras.")
+    parser.add_argument("--prompt", default=QUESTION)
     parser.add_argument("--max-context", type=int, help="Override the context for this benchmark only")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--pad-to", type=int, help="Prepend synthetic context to reach this many input tokens")
@@ -38,6 +40,11 @@ def main():
     parser.add_argument("--document-tokens", type=int, help="Use this many document tokens before chat formatting")
     parser.add_argument("--tokens", type=int, default=48)
     parser.add_argument("--runs", type=int, default=3, help="Timed repetitions after one warm-up")
+    parser.add_argument("--sustained", action="store_true",
+                        help="Warm up with the short default question and require all requested output tokens")
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--write-reference", type=Path, help="Save the input hash and greedy IDs after a successful run")
+    checks.add_argument("--reference", type=Path, help="Check all runs against a saved greedy reference")
     options = parser.parse_args()
     if options.tokens < 2 or options.runs < 1:
         parser.error("Choose at least two tokens and one timed repetition")
@@ -77,7 +84,6 @@ def main():
                 parser.error(f"The document only has {len(doc)} tokens")
             text = tokenizer.decode(doc[:options.document_tokens])
         ids = render(text + "\n" + options.prompt)
-        print("input", len(ids), "sha256", hashlib.sha256(json.dumps(ids).encode()).hexdigest(), flush=True)
     else:
         ids = render(options.prompt)
     length = options.pad_to if options.pad_to is not None else len(ids)
@@ -89,18 +95,41 @@ def main():
             parser.error(f"The rendered prompt already has {len(ids)} tokens")
         block = tokenizer.encode("La luz del sol se refleja en las gotas de lluvia. " * 32, parse_special=False)
         ids = (block * ((extra + len(block) - 1) // len(block)))[:extra] + ids
+    digest = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+    if options.document or options.sustained or options.reference or options.write_reference:
+        print("input", len(ids), "sha256", digest, flush=True)
+    reference = None
+    if options.reference:
+        record = json.loads(options.reference.read_text())
+        if (not isinstance(record, dict) or not isinstance(record.get("tokens"), list)
+                or not record["tokens"] or len(record["tokens"]) > options.tokens
+                or any(type(token) is not int or token < 0 for token in record["tokens"])):
+            parser.error("Expected a greedy reference saved with --write-reference")
+        if record.get("input_sha256") != digest or record.get("limit") != options.tokens:
+            parser.error("Reference prompt or generation limit differs")
+        reference = record["tokens"]
+        if options.sustained and len(reference) != options.tokens:
+            parser.error("The reference ended before the requested sustained length")
+    if options.sustained:
+        warm = render(QUESTION)
+        if "--max-context" in args and len(warm) + 47 > int(args[args.index("--max-context") + 1]):
+            parser.error("The configured context cannot hold the short warm-up")
     engine = StrataEngine(options.exe or cfg["exe"], args)
     speeds, prompts = [], []
 
-    def generate(inputs):
-        stream = engine.generate(inputs, options.tokens, {"temperature": 0}, threading.Event())
+    def generate(inputs, limit=options.tokens):
+        stream = engine.generate(inputs, limit, {"temperature": 0}, threading.Event())
         return [token for token in stream if token is not None]
 
     try:
-        if options.document:
+        if options.sustained:
+            # Populate the weight cache without processing the measured document.
+            generate(warm, 48)
+        elif options.document:
             # Warm weights and kernels using only the question.
             generate(render("\n" + options.prompt))
-        for i in range(options.runs + 1):
+        first = 1 if options.sustained else 0
+        for i in range(first, options.runs + 1):
             before = read_bytes(engine.proc.pid) if options.document else None
             output = generate(ids)
             timing = engine.last
@@ -108,12 +137,20 @@ def main():
                     or timing["prompt_tokens"] != len(ids) or timing["prompt_ms"] <= 0):
                 raise RuntimeError(f"Unusable timing or reused prompt: {timing}")
             speed = (len(output) - 1) * 1000 / timing["decode_ms"]
-            if i == 0:
+            if options.sustained and len(output) != options.tokens:
+                raise RuntimeError(f"Run {i} generated {len(output)} of {options.tokens} requested tokens")
+            if reference is None:
                 reference = output
+            elif output != reference:
+                common = min(len(reference), len(output))
+                mismatch = next((j for j in range(common) if output[j] != reference[j]), common)
+                expected = reference[mismatch] if mismatch < len(reference) else "end"
+                actual = output[mismatch] if mismatch < len(output) else "end"
+                raise RuntimeError(f"Greedy mismatch on run {i} at output {mismatch + 1}, "
+                                   f"expected {expected}, got {actual}")
+            if i == first:
                 print("tokens", json.dumps(output), flush=True)
-            else:
-                if output != reference:
-                    raise RuntimeError(f"Greedy tokens differ from the first run on run {i}: {output}")
+            if i:
                 speeds.append(speed)
                 prompts.append(timing["prompt_ms"])
             if options.document:
@@ -126,6 +163,9 @@ def main():
                 print(i or "warmup", timing, f"{speed:.3f} tok/s", flush=True)
     finally:
         engine.close()
+    if options.write_reference:
+        record = dict(input_sha256=digest, limit=options.tokens, tokens=reference)
+        options.write_reference.write_text(json.dumps(record) + "\n")
     prompt_ms = statistics.median(prompts)
     print(f"Median: {statistics.median(speeds):.3f} tok/s, prompt {prompt_ms:.2f} ms, "
           f"prefill {len(ids) * 1000 / prompt_ms:.3f} tok/s")

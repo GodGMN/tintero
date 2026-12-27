@@ -3426,3 +3426,40 @@ factor of the two- and four-input mixers with separate kernels.
 See `ifd2-d.log`, `ifd2-m.log`, `fdprod2*.log`, `audit-auditFD2.log`,
 `tiny-fdprod2.log`, `cwprod1512.log` and `isgiq.log` under
 `benchmarks/b50-limit-72bf4c78/` on the B50 host.
+
+### Repeating sustained greedy decode across builds
+
+Use `--sustained` with a prompt long enough to exhaust the requested
+output budget. A separate 41-token question warms the weights and
+kernels with up to 48 outputs. Each timed request then processes its
+entire prompt. An early stop, a reused prefix or different greedy IDs
+fails the run. The reference file records the SHA-256 of the rendered
+input ID list, the generation limit and all output IDs. Keep the
+model, context, warm-up and sampling settings the same across builds.
+
+```bash
+prompt='Escribe una lista numerada del 1 al 500 con una fruta o verdura en cada línea. Se admiten repeticiones. Empieza por el número 1.'
+bench=(.venv/bin/python -m tools.sycl_decode_bench --sustained --prompt "$prompt" --tokens 1536 --runs 2)
+"${bench[@]}" --exe "$stable" --write-reference /tmp/b50-1536.json
+"${bench[@]}" --exe "$candidate" --reference /tmp/b50-1536.json
+"${bench[@]}" --exe "$candidate" --mtp --reference /tmp/b50-1536.json
+```
+
+Set `stable` and `candidate` to the two executables. These runs used the
+62-token list request, the 2,048-position B50 preset, XMX and 13,824 MiB
+of cache on the stock card. Each decode interval covers 1,535 outputs
+after the first token. All 1,536 IDs matched on both repetitions of
+each build. MTP accepted 897 of 1,071 proposals each time.
+
+| Build and path | Run 1 (tok/s) | Run 2 (tok/s) | Median (tok/s) |
+| --- | ---: | ---: | ---: |
+| `72bf4c78` direct | 47.242 | 49.521 | 48.382 |
+| `453125ac` direct | 58.838 | 58.665 | 58.751 |
+| `453125ac` MTP | 93.454 | 93.555 | 93.504 |
+
+The two reference runs varied by 2.28 tok/s. The list is particularly
+predictable for MTP. Use the multilingual tasks as well when comparing
+proposal policies. The files on the B50 host are `hot-1536.json` and
+`hot-1536-{control,fd2,fd2m}.log` under `benchmarks/b50-limit-72bf4c78/`.
+Run `python3 -m unittest tools.test_sycl_decode_bench` for the
+comparison and error-path tests without a GPU.
