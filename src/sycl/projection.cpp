@@ -21,7 +21,7 @@ static void pack_quartets(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, si
     constexpr unsigned bytes = qwen4::iq_lowbit::block_bytes(quant);
     constexpr bool three = quant == qwen4::QUANT_IQ3_S;
     if ((width != 512 && width != 2048) || weights.size() % (4 * (width / 256) * bytes))
-        throw std::invalid_argument("Invalid IQ_S row quartet");
+        throw std::invalid_argument("Invalid IQ row quartet");
     const unsigned blocks = width / 256;
     const auto range = sycl::nd_range<1>(weights.size() / (4 * bytes) * 32, blocks * 32);
     auto* data = weights.data();
@@ -60,10 +60,62 @@ static void pack_quartets(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, si
     }).wait_and_throw();
 }
 
-void interleave_iq_s(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, size_t width, uint32_t type) {
-    if (type == qwen4::QUANT_IQ3_S) pack_quartets<qwen4::QUANT_IQ3_S>(queue, weights, width);
-    else if (type == qwen4::QUANT_IQ2_S) pack_quartets<qwen4::QUANT_IQ2_S>(queue, weights, width);
-    else throw std::invalid_argument("Invalid IQ_S quartet type");
+// A single load per lane fetches the two grid codes. Pairs of
+// two-byte aligned XXS blocks now have aligned 32-bit sign words.
+template<qwen4::Quant quant>
+static void pack_pairs(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, size_t width) {
+    constexpr bool two = quant == qwen4::QUANT_IQ2_XXS;
+    constexpr bool xs = quant == qwen4::QUANT_IQ2_XS;
+    constexpr unsigned codes = two ? 32 : 64;
+    constexpr unsigned bytes = 2 + codes + (xs ? 8 : 32);
+    static_assert(bytes == (quant == qwen4::QUANT_IQ3_XXS ? 98 : qwen4::iq_lowbit::block_bytes(quant)));
+    if ((width != 512 && width != 2048) || weights.size() % (2 * (width / 256) * bytes))
+        throw std::invalid_argument("Invalid IQ row pair");
+    const unsigned blocks = width / 256;
+    const auto range = sycl::nd_range<1>(weights.size() / (2 * bytes) * 32, blocks * 32);
+    auto* data = weights.data();
+    queue.parallel_for(range, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+        const unsigned block = item.get_local_id(0) / 32, lane = item.get_local_id(0) % 32;
+        auto* rows = data + item.get_group(0) * (2 * bytes * blocks);
+        uint32_t indices = 0, scales = 0;
+        uint8_t aux[2];
+#pragma unroll
+        for (unsigned r = 0; r < 2; ++r) {
+            const auto* p = rows + (r * blocks + block) * bytes;
+            uint16_t d;
+            std::memcpy(&d, p, 2);
+            scales |= uint32_t(d) << (16 * r);
+            if constexpr (two) {
+                indices |= uint32_t(p[2 + 8 * (lane / 4) + lane % 4]) << (8 * r);
+                aux[r] = p[6 + 8 * (lane / 4) + lane % 4];
+            } else {
+                uint16_t code;
+                std::memcpy(&code, p + 2 + 2 * lane, 2);
+                indices |= uint32_t(code) << (16 * r);
+                aux[r] = p[66 + (xs ? lane / 4 : lane)];
+            }
+        }
+        sycl::group_barrier(item.get_group());
+        auto* dst = rows + block * (2 * bytes);
+        constexpr unsigned size = two ? 2 : 4;
+        std::memcpy(dst + size * lane, &indices, size);
+        if constexpr (xs) {
+            if (lane % 4 == 0) std::memcpy(dst + 2 * codes + lane / 2, aux, 2);
+        } else {
+            for (unsigned r = 0; r < 2; ++r)
+                dst[2 * codes + 8 * (lane / 4) + 4 * r + lane % 4] = aux[r];
+        }
+        if (!lane) std::memcpy(dst + (bytes - 2) * 2, &scales, 4);
+    }).wait_and_throw();
+}
+
+void interleave_iq(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, size_t width, uint32_t type) {
+    qwen4::dispatch(type, [&](auto format) {
+        constexpr auto quant = decltype(format)::value;
+        if constexpr (iq_tile_rows(quant) == 2) pack_pairs<quant>(queue, weights, width);
+        else if constexpr (iq_tile_rows(quant) == 4) pack_quartets<quant>(queue, weights, width);
+        else throw std::invalid_argument("Invalid interleaved IQ type");
+    });
 }
 
 void pack_iq4_xs(sycl::queue& queue, DeviceBuffer<uint8_t>& weights) {
@@ -270,6 +322,55 @@ std::array<std::array<float, 8>, 4> iq_s_quartet(const uint8_t* p, unsigned lane
     return values;
 }
 
+template<qwen4::Quant quant>
+std::array<std::array<float, 8>, 2> iq_pair(const uint8_t* p, unsigned lane) {
+    using namespace qwen4::iq_lowbit;
+    constexpr bool two = quant == qwen4::QUANT_IQ2_XXS;
+    constexpr bool xs = quant == qwen4::QUANT_IQ2_XS;
+    constexpr unsigned off = two ? 64 : 128;
+    const unsigned group = lane / 4, sub = lane % 4;
+    uint32_t indices = 0, factors = 0, scales;
+    constexpr unsigned bytes = two ? 2 : 4;
+    std::memcpy(&indices, p + bytes * lane, bytes);
+    if constexpr (xs) std::memcpy(&factors, p + off + 2 * group, 2);
+    std::memcpy(&scales, p + off + (xs ? 16 : 64), 4);
+    std::array<std::array<float, 8>, 2> out;
+#pragma unroll
+    for (unsigned r = 0; r < 2; ++r) {
+        const unsigned code = indices >> ((two ? 8 : 16) * r);
+        uint32_t mask, sc;
+        if constexpr (xs) {
+            mask = even_parity((code >> 9) & 127);
+            sc = (factors >> (8 * r + 4 * (sub / 2))) & 15;
+        } else {
+            uint32_t aux;
+            std::memcpy(&aux, p + off + 8 * group + 4 * r, 4);
+            mask = even_parity((aux >> (7 * sub)) & 127);
+            sc = aux >> 28;
+        }
+        uint32_t lo, hi;
+        float d = half_bits_to_float(uint16_t(scales >> (16 * r))) * (0.5f + float(sc));
+        if constexpr (quant == qwen4::QUANT_IQ3_XXS) {
+            lo = qwen4::q4_iq3xxs_grid_at(uint8_t(code));
+            hi = qwen4::q4_iq3xxs_grid_at(uint8_t(code >> 8));
+            d *= 0.5f;
+        } else {
+            const auto grid = xs ? h_iq2xs_grid[code & 511] : h_iq2xxs_grid[code & 255];
+            lo = uint32_t(grid);
+            hi = uint32_t(grid >> 32);
+            d *= 0.25f;
+        }
+#pragma unroll
+        for (unsigned k = 0; k < 2; ++k) {
+            const auto word = signed_grid(k ? hi : lo, mask >> (4 * k));
+            const auto v = sycl::bit_cast<sycl::vec<int8_t, 4>>(word).template convert<float>();
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j) out[r][4 * k + j] = d * v[j];
+        }
+    }
+    return out;
+}
+
 // Reuse each activation across adjacent rows in tiled IQ projections.
 // Keep separate accumulators so neither the dot order nor the subgroup
 // reduction changes. Single-row projections also use this helper.
@@ -279,10 +380,11 @@ std::array<Dots<N>, Rows> iq_dot(const uint8_t* p, size_t stride,
                                  size_t width, unsigned lane) {
     constexpr int bytes = quant == qwen4::QUANT_IQ3_XXS ? 98 : qwen4::iq_lowbit::block_bytes(quant);
     std::array<Dots<N>, Rows> sums;
-    static_assert(!interleaved || ((quant == qwen4::QUANT_IQ3_S || quant == qwen4::QUANT_IQ2_S) && Rows == 4));
-    for (unsigned base = 0; base < width; base += 256, p += interleaved ? 4 * bytes : bytes) {
+    static_assert(!interleaved || Rows == iq_tile_rows(quant));
+    for (unsigned base = 0; base < width; base += 256, p += interleaved ? Rows * bytes : bytes) {
         std::array<std::array<float, 8>, Rows> weights;
-        if constexpr (interleaved) weights = iq_s_quartet<quant>(p, lane);
+        if constexpr (interleaved && Rows == 2) weights = iq_pair<quant>(p, lane);
+        else if constexpr (interleaved) weights = iq_s_quartet<quant>(p, lane);
         else {
 #pragma unroll
             for (size_t r = 0; r < Rows; ++r) weights[r] = iq_values<quant>(p + r * stride, lane);
@@ -723,7 +825,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
     sycl::event done;
     if (routes.packed_iq4_xs) {
         constexpr auto iq4 = qwen4::QUANT_IQ4_XS;
-        if (type != iq4 || !routes.subgroup32 || routes.interleaved_iq_s || matrices != 1 ||
+        if (type != iq4 || !routes.subgroup32 || routes.interleaved_iq || matrices != 1 ||
             rows % 4 || weights.size() > UINT32_MAX || routes.count != routes.tokens)
             throw std::invalid_argument("Invalid packed IQ4_XS matrix");
         if (!routes.prompt && routes.tokens == 1)
@@ -745,30 +847,32 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
     const bool grouped = routes.tokens > 1 && !routes.grouped.empty() && rows % 2 == 0 &&
         matrices <= 256 && std::has_single_bit(fanout) && width <= UINT32_MAX / Routes::capacity &&
         reinterpret_cast<uintptr_t>(inputs) % sizeof(sycl::float8) == 0;
-    if (routes.interleaved_iq_s) {
-        if ((type != qwen4::QUANT_IQ3_S && type != qwen4::QUANT_IQ2_S) || rows % 4 || !routes.subgroup32 ||
-            routes.prompt || weights.size() > UINT32_MAX || (width != 512 && width != 2048))
-            throw std::invalid_argument("Invalid interleaved IQ_S matrix");
+    if (routes.interleaved_iq) {
+        const auto tile = iq_tile_rows(type);
+        if (!tile || rows % tile || !routes.subgroup32 || routes.prompt || weights.size() > UINT32_MAX ||
+            (width != 512 && width != 2048))
+            throw std::invalid_argument("Invalid interleaved IQ matrix");
         if (!grouped) {
             // The common case passes eight expert IDs by value. Split
             // ungrouped prompt batches at the Level Zero parameter limit.
             auto submit = [&]<qwen4::Quant quant, size_t limit>() {
+                constexpr unsigned h = iq_tile_rows(quant);
                 const unsigned nr = rows, step = stride, w = width;
                 const bool separate = routes.separate_inputs;
                 for (size_t first = 0; first < routes.count; first += limit) {
                     std::array<int, limit> ids{};
                     const size_t count = std::min(limit, routes.count - first);
                     std::copy_n(routes.ids.begin() + first, count, ids.begin());
-                    const sycl::nd_range<2> tasks({count, rows / 4 * 32}, {1, 32});
+                    const sycl::nd_range<2> tasks({count, rows / h * 32}, {1, 32});
                     done = queue.parallel_for(tasks, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
-                        const unsigned slot = first + it.get_group(0), row = 4 * it.get_group(1);
+                        const unsigned slot = first + it.get_group(0), row = h * it.get_group(1);
                         const unsigned lane = it.get_local_id(1);
                         const auto* p = data + (unsigned(ids[it.get_group(0)]) * nr + row) * step;
                         const size_t column = limit == Routes::max_active ? (separate ? slot : 0) : slot / fanout;
                         const auto* x = inputs + column * w;
-                        auto sums = iq_dot<quant, 4, true>(p, step, std::array{x}, w, lane);
+                        auto sums = iq_dot<quant, h, true>(p, step, std::array{x}, w, lane);
 #pragma unroll
-                        for (unsigned r = 0; r < 4; ++r) {
+                        for (unsigned r = 0; r < h; ++r) {
                             const float v = sycl::reduce_over_group(it.get_sub_group(), sums[r].sums[0],
                                                                     sycl::plus<float>());
                             if (!lane) y[size_t(slot) * nr + row + r] = v;
@@ -776,12 +880,13 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                     });
                 }
             };
-            auto run = [&]<qwen4::Quant quant>() {
-                if (routes.tokens == 1) submit.template operator()<quant, Routes::max_active>();
-                else submit.template operator()<quant, 128>();
-            };
-            if (type == qwen4::QUANT_IQ3_S) run.template operator()<qwen4::QUANT_IQ3_S>();
-            else run.template operator()<qwen4::QUANT_IQ2_S>();
+            qwen4::dispatch(type, [&](auto format) {
+                constexpr auto quant = decltype(format)::value;
+                if constexpr (iq_tile_rows(quant)) {
+                    if (routes.tokens == 1) submit.template operator()<quant, Routes::max_active>();
+                    else submit.template operator()<quant, 128>();
+                }
+            });
             return done;
         }
     }
@@ -989,9 +1094,9 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                     // Four inputs need at most four columns per group.
                     // Avoid reserving registers for five to eight columns.
                     if (routes.four_slot_groups) {
-                        if constexpr (quant == qwen4::QUANT_IQ3_S || quant == qwen4::QUANT_IQ2_S) {
-                            if (routes.interleaved_iq_s) {
-                                submit.template operator()<4, true, true>();
+                        if constexpr (iq_tile_rows(quant)) {
+                            if (routes.interleaved_iq) {
+                                submit.template operator()<iq_tile_rows(quant), true, true>();
                                 return;
                             }
                         }
@@ -1005,9 +1110,9 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                     if (rows % 4 == 0 && queue.get_device().ext_oneapi_architecture_is(
                             ex::architecture::intel_gpu_bmg_g21)) {
                         const auto props = ex::properties{sycl::ext::intel::experimental::grf_size<256>};
-                        if constexpr (quant == qwen4::QUANT_IQ3_S || quant == qwen4::QUANT_IQ2_S) {
-                            if (routes.interleaved_iq_s) {
-                                submit.template operator()<4, true>(props);
+                        if constexpr (iq_tile_rows(quant)) {
+                            if (routes.interleaved_iq) {
+                                submit.template operator()<iq_tile_rows(quant), true>(props);
                                 return;
                             }
                         }
@@ -1015,9 +1120,9 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                         return;
                     }
 #endif
-                    if constexpr (quant == qwen4::QUANT_IQ3_S || quant == qwen4::QUANT_IQ2_S) {
-                        if (routes.interleaved_iq_s) {
-                            submit.template operator()<4, true>();
+                    if constexpr (iq_tile_rows(quant)) {
+                        if (routes.interleaved_iq) {
+                            submit.template operator()<iq_tile_rows(quant), true>();
                             return;
                         }
                     }

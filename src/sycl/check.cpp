@@ -261,24 +261,24 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
             constexpr size_t count = 44;
             const size_t height = rows / 8;
             const std::span<const uint8_t> matrices(weights.data(), height * 8 * stride);
-            const bool interleave = (type == qwen4::QUANT_IQ3_S || type == qwen4::QUANT_IQ2_S) &&
-                                    height % 4 == 0 && (width == 512 || width == 2048);
+            const auto tile = iq_tile_rows(type);
+            const bool interleave = tile && height % tile == 0 && (width == 512 || width == 2048);
             std::optional<DeviceBuffer<uint8_t>> packed;
             if (interleave) {
                 packed.emplace(queue, matrices.size());
                 queue.copy(matrices.data(), packed->data(), matrices.size()).wait_and_throw();
-                interleave_iq_s(queue, *packed, width, type);
+                interleave_iq(queue, *packed, width, type);
             }
             auto check_packed = [&](Routes current, const auto& input, auto& result, const auto& reference) {
                 if (!packed) return;
-                current.interleaved_iq_s = true;
+                current.interleaved_iq = true;
                 std::vector<float> actual(current.count * height);
                 queue.fill(result.data(), 0.0f, result.size()).wait_and_throw();
                 project(queue, type, width, {packed->data(), packed->size()}, input, result, height, current)
                     .wait_and_throw();
                 queue.copy(result.data(), actual.data(), actual.size()).wait_and_throw();
                 if (std::memcmp(reference.data(), actual.data(), actual.size() * sizeof(float)))
-                    throw std::runtime_error("Interleaved IQ_S result differs from GGUF projection");
+                    throw std::runtime_error("Interleaved IQ result differs from GGUF projection");
             };
             DeviceBuffer<float> xs(queue, count * width), ys(queue, count * height);
             inputs.resize(count * width);

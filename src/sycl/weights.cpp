@@ -56,7 +56,7 @@ struct Weights::Impl {
     std::optional<DeviceBuffer<uint8_t>> transient;
     struct Resident {
         DeviceBuffer<uint8_t> buffer;
-        bool interleaved_iq_s = false;
+        bool interleaved_iq = false;
         Resident(sycl::queue& queue, size_t bytes) : buffer(queue, bytes) {}
     };
     std::unordered_map<const uint8_t*, Resident> resident;
@@ -236,11 +236,11 @@ struct Weights::Impl {
             // Keep each expert intact even when mul() selects just one of
             // them. Other shapes retain their original GGUF layout.
             const auto rows = t->info->shape[1];
-            entry.interleaved_iq_s = subgroup32 && max_group >= 256 &&
-                (t->info->type == QUANT_IQ3_S || t->info->type == QUANT_IQ2_S) &&
-                (t->width == 512 || t->width == 2048) && rows % 4 == 0 &&
+            const auto tile = tintero::intel::iq_tile_rows(t->info->type);
+            entry.interleaved_iq = subgroup32 && max_group >= 256 && tile && rows % tile == 0 &&
+                (t->width == 512 || t->width == 2048) &&
                 rows * t->row_bytes <= chunk && t->total_bytes <= UINT32_MAX;
-            if (entry.interleaved_iq_s) tintero::intel::interleave_iq_s(*queue, dst, t->width, t->info->type);
+            if (entry.interleaved_iq) tintero::intel::interleave_iq(*queue, dst, t->width, t->info->type);
         }
         std::cerr << "SYCL resident_expert_bytes=" << required << " remaining_cache_bytes=" << budget << '\n';
     }
@@ -945,7 +945,7 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
     }
     auto project = [&](const Tensor& t, const auto& input, auto& output) {
         const auto& entry = impl_->resident.at(t.data);
-        routes.interleaved_iq_s = entry.interleaved_iq_s;
+        routes.interleaved_iq = entry.interleaved_iq;
         const auto& w = entry.buffer;
         tintero::intel::project(q, t.info->type, t.width, {w.data(), w.size()},
                                 *input, *output, t.info->shape[1], routes);
@@ -1187,10 +1187,10 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
             const auto* device = fixed == impl_->resident.end()
                 ? impl_->matrix(t, src, bytes).data()
                 : fixed->second.buffer.data() + (src - t.data);
-            const bool interleaved = fixed != impl_->resident.end() && fixed->second.interleaved_iq_s;
+            const bool interleaved = fixed != impl_->resident.end() && fixed->second.interleaved_iq;
             tintero::intel::project(queue, t.info->type, x.size(), {device, bytes}, *input,
                                      {host ? host : output->data(), n}, n,
-                                     {.subgroup32 = impl_->subgroup32, .interleaved_iq_s = interleaved,
+                                     {.subgroup32 = impl_->subgroup32, .interleaved_iq = interleaved,
                                       .packed_iq4_xs = impl_->pack_iq4(t)});
             if (host) impl_->read_result(result, host, true);
             else queue.memcpy(result.data() + start, output->data(), n * sizeof(float)).wait_and_throw();
