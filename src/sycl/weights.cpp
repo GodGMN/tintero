@@ -1032,9 +1032,9 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
 // A cached vocabulary projection can reduce each tile on the GPU and
 // return all partial maxima in one copy. Cold and streaming projections
 // retain the regular chunked path so no in-flight weights can be evicted.
-int Weights::greedy(const std::string& name, const Vec& x, size_t draft_vocab) {
+int Weights::greedy(const std::string& name, const Vec& x, size_t draft_vocab, float* tile_gap) {
     int id;
-    project_greedy(name, x, {&id, 1}, draft_vocab);
+    project_greedy(name, x, {&id, 1}, draft_vocab, tile_gap);
     return id;
 }
 
@@ -1043,7 +1043,9 @@ void Weights::greedy_batch(const std::string& name, const Vec& x, std::span<int>
     project_greedy(name, x, ids, 0);
 }
 
-void Weights::project_greedy(const std::string& name, const Vec& x, std::span<int> ids, size_t draft_vocab) {
+void Weights::project_greedy(const std::string& name, const Vec& x, std::span<int> ids, size_t draft_vocab,
+                             float* tile_gap) {
+    if (tile_gap) *tile_gap = std::numeric_limits<float>::infinity();
     const auto& t = impl_->get(name);
     const size_t tokens = ids.size();
     if ((tokens != 1 && tokens != 4) || t.info->shape.size() != 2 || !t.rows || t.rows > INT32_MAX ||
@@ -1129,6 +1131,16 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
             if (candidate.score > winner.score) winner = candidate;
         }
         ids[token] = winner.id;
+        if (tile_gap) {
+            // A cheap confidence signal for scheduling only. Another strong
+            // candidate in the winning tile can make this an overestimate.
+            float other = -std::numeric_limits<float>::infinity();
+            for (size_t i = 0; i < offset; ++i) {
+                const auto entry = best[i * tokens + token];
+                if (entry.id != winner.id) other = std::max(other, entry.score);
+            }
+            *tile_gap = winner.score - other;
+        }
     }
 }
 

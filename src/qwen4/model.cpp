@@ -286,7 +286,7 @@ struct Draft {
     }
 
     int advance(Weights& w, int token, const Vec& hidden, Vec& residual,
-                const std::string& output = {}, size_t draft_vocab = 0) {
+                const std::string& output = {}, size_t draft_vocab = 0, float* tile_gap = nullptr) {
         Vec x(2 * hidden.size());
         input(w, token, hidden, x.data());
         if (!w.mul_batch(projection, x, residual)) throw std::runtime_error("SYCL MTP projection");
@@ -309,7 +309,7 @@ struct Draft {
             inject = std::move(mix.inject);
         }
         combine(residual, ff, inject);
-        return w.greedy(output, head.read(w, residual).hidden, draft_vocab);
+        return w.greedy(output, head.read(w, residual).hidden, draft_vocab, tile_gap);
     }
 };
 #endif
@@ -444,11 +444,11 @@ struct Model::Impl {
         return residual;
     }
 
-    Vec advance(int token, bool read_head) {
+    Vec advance(int token, bool read_head, bool drafted = false) {
         Vec residual = embed_token(token);
 #ifdef TINTERO_SYCL
         // Start independent page reads while the GPU evaluates the earlier layers.
-        if (ple_state) prefetch_ple(weights, *ple_state, token);
+        if (ple_state && !drafted) prefetch_ple(weights, *ple_state, token);
 #endif
         for (int i = 0; i < static_cast<int>(layers.size()); ++i) {
             Layer& layer = layers[i];
@@ -497,8 +497,10 @@ struct Model::Impl {
         }
 #ifdef TINTERO_SYCL
         if (draft && draft->active) {
-            Vec ignored;
-            draft->advance(weights, token, draft->previous, ignored);
+            if (!drafted) {
+                Vec ignored;
+                draft->advance(weights, token, draft->previous, ignored);
+            }
             draft->previous = residual;
         }
 #endif
@@ -633,7 +635,7 @@ void Model::stop_draft() {
     }
 }
 
-std::vector<int> Model::verified_step(int token, size_t draft_vocab) {
+Model::Block Model::verified_step(int token, size_t draft_vocab) {
     auto& m = *impl_;
     if (!m.draft || !m.draft->active || m.draft->kv.positions != m.position ||
         !m.position || m.context_length - m.position < 4)
@@ -642,11 +644,15 @@ std::vector<int> Model::verified_step(int token, size_t draft_vocab) {
     auto& w = m.weights;
     std::array<int, 4> inputs{token};
     Vec y, z;
-    auto propose = [&](size_t i, const Vec& hidden, Vec& residual) {
+    auto propose = [&](size_t i, const Vec& hidden, Vec& residual, float* gap = nullptr) {
         if (m.ple_state) prefetch_ple(w, *m.ple_state, inputs[i], std::span(inputs).first(i));
-        inputs[i + 1] = d.advance(w, inputs[i], hidden, residual, m.output, draft_vocab);
+        inputs[i + 1] = d.advance(w, inputs[i], hidden, residual, m.output, draft_vocab, gap);
     };
-    propose(0, d.previous, y);
+    float gap;
+    propose(0, d.previous, y, &gap);
+    // At low confidence the remaining proposals and four target rows
+    // often cost more than a single step. The draft already consumed the seed.
+    if (gap < 4.0f) return {{w.greedy(m.output, m.advance(token, true, true))}, 1, 0};
     // Only the seed is guaranteed to have the correct preceding residual.
     Vec pool = d.kv.pool_sum;
     propose(1, y, z);
@@ -663,10 +669,10 @@ std::vector<int> Model::verified_step(int token, size_t draft_vocab) {
         auto hidden = m.head.read(w, residual).hidden;
         folded.insert(folded.end(), hidden.begin(), hidden.end());
     }
-    std::vector<int> ids(inputs.size());
-    w.greedy_batch(m.output, folded, ids);
+    Block result;
+    w.greedy_batch(m.output, folded, result.ids);
     size_t keep = 1;
-    while (keep < inputs.size() && ids[keep - 1] == inputs[keep]) ++keep;
+    while (keep < inputs.size() && result.ids[keep - 1] == inputs[keep]) ++keep;
     const auto rejected = inputs.size() - keep;
     for (size_t i = 0; i < m.layers.size(); ++i) {
         auto& layer = m.layers[i];
@@ -682,8 +688,9 @@ std::vector<int> Model::verified_step(int token, size_t draft_vocab) {
     // Restore the auxiliary KV with true hidden states for accepted inputs.
     for (size_t i = 1; i < keep; ++i) d.advance(w, inputs[i], residuals[i - 1], y);
     d.previous = std::move(residuals[keep - 1]);
-    ids.resize(keep);
-    return ids;
+    result.count = keep;
+    result.offered = inputs.size() - 1;
+    return result;
 }
 #endif
 

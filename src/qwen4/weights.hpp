@@ -82,7 +82,7 @@ public:
     bool mtp_enabled() const;
     void append_kv(const std::string& prefix, const Vec& x, AttentionState& state, size_t batch);
     void prefetch_ple_row(int64_t index) const;
-    int greedy(const std::string& name, const Vec& x, size_t draft_vocab = 0);
+    int greedy(const std::string& name, const Vec& x, size_t draft_vocab = 0, float* tile_gap = nullptr);
     void greedy_batch(const std::string& name, const Vec& x, std::span<int> ids);
     bool attention_block(const std::string& prefix, const Vec& x,
                          std::span<const std::vector<int>> selections, AttentionState& state, Vec& output,
@@ -179,7 +179,8 @@ public:
 
 private:
 #ifdef TINTERO_SYCL
-    void project_greedy(const std::string& name, const Vec& x, std::span<int> ids, size_t draft_vocab);
+    void project_greedy(const std::string& name, const Vec& x, std::span<int> ids, size_t draft_vocab,
+                        float* tile_gap = nullptr);
     // A cached single-token router can consume the hidden vector before
     // the mixer synchronizes, returning its logits and the injection factors.
     struct Router {

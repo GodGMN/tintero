@@ -4,6 +4,7 @@
 
 #include <memory>
 #ifdef TINTERO_SYCL
+#include <array>
 #include <span>
 #endif
 
@@ -26,7 +27,11 @@ public:
     // Available for greedy requests on a model with a resident MTP layer.
     void start_draft();
     void stop_draft();
-    std::vector<int> verified_step(int token, size_t draft_vocab);
+    struct Block {
+        std::array<int, 4> ids{};
+        size_t count = 0, offered = 0;
+    };
+    Block verified_step(int token, size_t draft_vocab);
 #endif
     void reset();
 

@@ -88,10 +88,10 @@ struct Session {
         auto prefilled = Clock::now();
         std::vector<int> out;
         const char* reason = "length";
-        std::vector<int> block;
+        qwen4::Model::Block block;
         size_t next = 0, accepted = 0, offered = 0;
         for (int i = 0; i < req.limit && !stop; ++i) {
-            if (i && drafting && next == block.size()) {
+            if (i && drafting && next == block.count) {
                 // A verification costs about two direct steps on the B50.
                 // Leave low-acceptance requests on the direct path after warm-up.
                 if (req.limit - i < 4 || (offered >= 24 && accepted * 3 < offered)) {
@@ -99,16 +99,16 @@ struct Session {
                     drafting = false;
                 } else {
                     block = model.verified_step(out.back(), draft_vocab);
-                    offered += 3;
+                    offered += block.offered;
                     next = 0;
                 }
             }
             if (i && !drafting) predict(out.back());
             if (stop) break;
             if (i && drafting) {
-                id = block[next++];
+                id = block.ids[next++];
                 // The last ID is the target's correction or bonus token.
-                if (next < block.size()) ++accepted;
+                if (next < block.count) ++accepted;
             }
             if (!greedy) {
                 if (logits.empty() || !std::all_of(logits.begin(), logits.end(), [](float v) { return std::isfinite(v); }))
