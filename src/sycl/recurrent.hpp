@@ -2,6 +2,8 @@
 
 #include "projection.hpp"
 #include "qwen4/weights.hpp"
+#include <algorithm>
+#include <array>
 #include <optional>
 
 namespace qwen4 {
@@ -18,10 +20,10 @@ struct SyclDeltaState {
     // Keep these FP32 operands until we know the accepted prefix. Replay
     // them on the next read, preserving both operations in their original
     // order. This avoids copying an entire matrix for every proposal.
-    std::optional<Buffer> prefixes;
+    std::array<std::optional<Buffer>, 2> prefixes;
+    unsigned next_prefix = 0;
     float* taps = nullptr;
     float* window = nullptr;
-    static constexpr size_t capacity = Weights::verification_limit;
 
     struct Updates {
         float* keys = nullptr;
@@ -130,14 +132,22 @@ struct SyclDeltaState {
         const auto previous = pending;
         pending.length = 0;
         if constexpr (verify) {
-            if (batch > capacity || !Weights::is_prompt_batch(batch))
+            if (batch > Weights::verification_limit || !Weights::is_prompt_batch(batch))
                 throw std::logic_error("Invalid SYCL verification length");
             // Alternate buffers. The convolution can write the new keys
             // while the preceding set of updates is still awaiting replay.
+            // Grow only the inactive buffer. The previous window and
+            // pending updates must survive until this batch reads them.
+            const size_t capacity = std::max(batch, Weights::draft_batch);
             const size_t size = (capacity + 3) * n + capacity * (key_heads * dim + width + heads);
-            if (!prefixes) prefixes.emplace(q, 2 * size);
-            auto* first = prefixes->data();
-            window = window == first ? first + size : first;
+            auto& target = prefixes[next_prefix];
+            if (!target || target->size() < size) {
+                // A preceding submission can still be replaying this buffer.
+                if (target) q.wait_and_throw();
+                target.emplace(q, size);
+            }
+            window = target->data();
+            next_prefix ^= 1;
             pending.keys = window + (capacity + 3) * n;
             pending.decay = pending.keys + capacity * key_heads * dim;
             pending.delta = pending.decay + capacity * heads;

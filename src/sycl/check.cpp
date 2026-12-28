@@ -429,7 +429,7 @@ void check_recurrence(sycl::queue& queue) {
     constexpr size_t channels = 2 * keys * State::dim + width;
     constexpr size_t stride = channels + width, cells = width * State::dim;
     // Prime the ring once, cross chunk boundaries, then resume one-token decode.
-    constexpr size_t tokens = 1 + 64 + 32 + 16 + 8 + 4 + 1;
+    constexpr size_t tokens = 1 + 3 * 128 + 64 + 32 + 16 + 8 + 4 + 1;
     std::mt19937 rng(934);
     std::uniform_real_distribution<float> random(-1, 1);
     std::vector<float> params(4 * channels + 2 * heads + State::dim);
@@ -441,7 +441,7 @@ void check_recurrence(sycl::queue& queue) {
     auto run = [&](bool batched, bool verify = false) {
         State state(queue, cells, channels, params);
         State::Buffer x(queue, raw.size()), b(queue, controls.size()), y(queue, tokens * width);
-        State::Buffer scratch(queue, 64 * channels);
+        State::Buffer scratch(queue, 128 * channels);
         queue.copy(raw.data(), x.data(), raw.size());
         queue.copy(controls.data(), b.data(), controls.size());
         size_t pos = 0;
@@ -453,7 +453,8 @@ void check_recurrence(sycl::queue& queue) {
             constexpr size_t cases[][2] = {
                 {2, 1}, {2, 2}, {3, 1}, {3, 2}, {3, 3}, {4, 1}, {4, 3}, {4, 2}, {4, 4},
                 {5, 1}, {5, 2}, {5, 3}, {5, 4}, {5, 5}, {8, 1}, {8, 8},
-                {16, 2}, {16, 4}, {16, 16}, {32, 2}, {32, 17}, {32, 32}
+                {16, 2}, {16, 4}, {16, 16}, {32, 2}, {32, 17}, {32, 32},
+                {64, 1}, {64, 63}, {64, 64}, {128, 1}, {128, 127}, {128, 128}
             };
             for (auto [batch, keep] : cases) {
                 // Restore controls overwritten by rejected proposals.
@@ -467,8 +468,9 @@ void check_recurrence(sycl::queue& queue) {
                        b.data() + pos * 2 * heads, y.data() + pos * width);
             ++pos;
         }
-        // Verification consumes the first 118 inputs, including two scalar steps.
-        const auto chunks = verify ? std::array{0, 0, 4, 1, 1, 1, 1} : std::array{1, 64, 32, 16, 8, 4, 1};
+        // Leave eight inputs after the last committed verification.
+        const auto chunks = verify ? std::array{0, 0, 0, 0, 0, 4, 1, 1, 1, 1}
+                                   : std::array{1, 128, 128, 128, 64, 32, 16, 8, 4, 1};
         for (size_t chunk : chunks) {
             if (batched && chunk > 1) {
                 state.prefill(queue, keys, heads, 1e-6f, chunk, x.data() + pos * stride,

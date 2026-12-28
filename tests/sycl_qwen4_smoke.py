@@ -172,7 +172,8 @@ def check_mtp(directory):
     prompt[5] = 127
     for tied in (False, True):
         base, _, _ = build_mini_qwen4(directory, merged_recurrent=True, attn_heads=8,
-                                       transform_tensors=zero_head if tied else None)
+                                       transform_tensors=zero_head if tied else None,
+                                       ctx_len=768 if tied else 512)
         model = directory / "mini-qwen4-emb-mtp.gguf"
         common = [*DEVICE, "--max-context", "48", "--preload-experts"]
         if not tied:
@@ -219,25 +220,32 @@ def check_mtp(directory):
         finally:
             engine.close()
         if tied:
-            # The target always picks zero. Two ordinary blocks provide the
-            # first match, then verify 8, 16, 16 and 32 positions in sequence.
-            args[args.index("--max-context") + 1] = "192"
-            engine = StrataEngine(ENGINE, [*args, "--mtp"])
-            try:
-                for mismatch in (None, 56, 71, 86):
-                    source = [0] * 97
-                    if mismatch is not None:
-                        source[mismatch] = 23
-                    stream = engine.generate(source, 96, {"temperature": 0}, threading.Event())
-                    actual = [t for t in stream if t is not None]
-                    hits = engine.last["drafts_accepted"]
-                    checks = engine.last["drafts_offered"]
-                    if actual != [0] * 96 or (mismatch is None and (hits, checks) != (84, 84)):
-                        raise AssertionError(f"Incorrect prompt continuation {actual} {engine.last}")
-                    if mismatch is not None and not 0 < hits < checks:
-                        raise AssertionError(f"Expected a rejected prompt suffix at {mismatch} {engine.last}")
-            finally:
-                engine.close()
+            # The target always picks zero. After two ordinary blocks,
+            # verify increasingly long prompt continuations. Reject at
+            # either end of the 64- and 128-row blocks, then resume lookup.
+            for length, expected_hits, mismatches in [
+                (96, 84, (None, 56, 71, 86)),
+                (384, 368, (None, 80, 142, 144, 270)),
+            ]:
+                args[args.index("--max-context") + 1] = str(2 * length)
+                engine = StrataEngine(ENGINE, [*args, "--mtp"])
+                try:
+                    for mismatch in mismatches:
+                        source = [0] * (length + 1)
+                        if mismatch is not None:
+                            source[mismatch] = 23
+                        stream = engine.generate(source, length, {"temperature": 0}, threading.Event())
+                        actual = [t for t in stream if t is not None]
+                        hits = engine.last["drafts_accepted"]
+                        checks = engine.last["drafts_offered"]
+                        if actual != [0] * length:
+                            raise AssertionError(f"Incorrect prompt continuation {actual} {engine.last}")
+                        if mismatch is None and (hits, checks) != (expected_hits, expected_hits):
+                            raise AssertionError(f"Unexpected verification counts at length {length} {engine.last}")
+                        if mismatch is not None and not 0 < hits < checks:
+                            raise AssertionError(f"Expected a rejected prompt suffix at {mismatch} {engine.last}")
+                finally:
+                    engine.close()
 
 
 def main():

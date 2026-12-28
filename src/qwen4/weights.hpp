@@ -74,7 +74,7 @@ public:
     };
     Weights(const std::string& path, SyclOptions options);
     static constexpr size_t prompt_batch = 256;
-    static constexpr size_t verification_limit = 32;
+    static constexpr size_t verification_limit = 128;
     static constexpr size_t draft_batch = 5; // One seed and up to four MTP proposals.
     static constexpr bool is_prompt_batch(size_t n) {
         return (n >= 2 && n <= draft_batch) || n == 8 || n == 16 || n == 32 || n == 64 ||

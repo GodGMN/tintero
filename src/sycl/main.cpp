@@ -58,7 +58,10 @@ struct PromptLookup {
             if (it == end) return {};
             next = size_t(it - prompt.begin()) + order;
         }
-        const size_t limit = matched >= 40 ? qwen4::Weights::verification_limit : matched >= 8 ? 16 : 8;
+        // Grow only after uninterrupted target confirmation. A mismatch
+        // resets the next lookup to the eight-row probe.
+        const size_t limit = matched >= 136 ? qwen4::Weights::verification_limit :
+                             matched >= 72 ? 64 : matched >= 40 ? 32 : matched >= 8 ? 16 : 8;
         const size_t n = std::bit_floor(std::min({limit, remaining, prompt.size() - next + 1}));
         const auto suffix = prompt.subspan(next, n - 1);
         next += n;

@@ -4167,3 +4167,37 @@ repeated runs of the same workload to resolve small kernel gains.
 
 See `pol-both-{dev,held}.paired` in
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Longer prompt continuations in greedy decode
+
+Literal copies can use a longer verification batch after repeated
+target confirmation. With eight matching IDs we start with eight
+rows, then permit 16, 32, 64 and 128 after runs of 8, 40, 72 and 136
+confirmed positions. A rejection resets the run. The ordinary MTP
+limit stays at four proposals. Recurrent layers grow only the
+inactive window, retaining the preceding convolution taps and
+updates until the next batch has read them.
+
+In a paired sweep of the copy and edit requests, increasing the cap
+from 32 to 128 gave 146.253 to 149.820 aggregate tok/s. All 1,770
+IDs per setting matched. The copy accounted for nearly all of the
+gain. Earlier growth cost more on edits with rejected continuations.
+
+| Input tokens | Outputs | Accepted / offered | MTP tok/s | Peak Xe resident KiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 497 | 416 | 403 / 403 | 218.788 | 15,114,000 |
+| 32,353 | 416 | 403 / 403 | 208.168 | 15,928,784 |
+
+These are literal copy requests, two runs at 497 and one at
+32,353 after warm-up. The longer prompt fills a 32,768-position
+context. Xe reported zero missing KiB. All 1,248 output IDs matched
+the corresponding direct runs of `72bf4c78`.
+
+The copy, edit and list audit matched 1,344 IDs and 333,742,080 FP32
+scores byte for byte, including 67 blocks with rejected proposals.
+CPU passed 3/3 and GPU 4/4 with XMX. Tests now exercise one row kept,
+one row rejected and full acceptance at widths 64 and 128.
+
+See `copypolicy.paired` (0 and 2), `cplong-mem-*.log`,
+`audit-cpl-replay.log` and `cplongA-{cpu,gpu}.log` under
+`benchmarks/b50-limit-72bf4c78/`.
