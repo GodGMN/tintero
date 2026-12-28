@@ -78,6 +78,23 @@ class DecodeBench(unittest.TestCase):
             self.measure([[1, 2, 3], [1, 2, 3], [1, 2]])
         self.engine.close.assert_called_once()
 
+    def test_arrival_windows_use_steps_and_skip_warmup(self):
+        times = [0, 10_000_000, 30_000_000, 60_000_000]
+        with patch.object(bench, "perf_counter_ns", side_effect=times * 2):
+            result = self.measure([[8], [1, 2, 3, 4], [1, 2, 3, 4]], "--sustained",
+                                  "--tokens", 4, "--window", 2, "--window", 3)
+        self.assertEqual(result.count("client window 2 (2 samples) min 40.000, median 53.333, max 66.667"), 2)
+        self.assertEqual(result.count("client window 3 (1 samples) min 50.000"), 2)
+        self.assertIn("Median: 75.000 tok/s", result)
+
+    def test_unmeasurable_windows(self):
+        for width in (-1, 0, 3):
+            with self.subTest(width=width), self.assertRaises(SystemExit):
+                self.measure([], "--window", width)
+            self.engine.generate.assert_not_called()
+        self.assertEqual(bench.arrival_window([1, 2], 2), "window 2 unavailable")
+        self.assertEqual(bench.arrival_window([1, 1], 1), "window 1 unavailable")
+
 
 if __name__ == "__main__":
     unittest.main()

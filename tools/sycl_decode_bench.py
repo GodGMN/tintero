@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import statistics
 import threading
+from time import perf_counter_ns
 
 from serve.frontend import effort_kwargs
 from serve.server import StrataEngine, engine_args, gguf_frontend
@@ -21,6 +22,16 @@ def read_bytes(pid):
     except OSError:
         pass
     return None
+
+
+def arrival_window(times, width):
+    """Report all overlapping spans of width decode steps after the first token."""
+    intervals = [b - a for a, b in zip(times, times[width:])]
+    if not intervals or min(intervals) <= 0:
+        return f"window {width} unavailable"
+    rates = [width * 1e9 / delta for delta in intervals]
+    return (f"window {width} ({len(rates)} samples) min {min(rates):.3f}, "
+            f"median {statistics.median(rates):.3f}, max {max(rates):.3f} tok/s")
 
 
 def main():
@@ -42,12 +53,16 @@ def main():
     parser.add_argument("--runs", type=int, default=3, help="Timed repetitions after one warm-up")
     parser.add_argument("--sustained", action="store_true",
                         help="Warm up with the short default question and require all requested output tokens")
+    parser.add_argument("--window", type=int, action="append", default=[], metavar="N",
+                        help="Measure client arrival rates across N decode steps. Repeat for multiple widths")
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument("--write-reference", type=Path, help="Save the input hash and greedy IDs after a successful run")
     checks.add_argument("--reference", type=Path, help="Check all runs against a saved greedy reference")
     options = parser.parse_args()
     if options.tokens < 2 or options.runs < 1:
         parser.error("Choose at least two tokens and one timed repetition")
+    if any(w < 1 or w >= options.tokens for w in options.window):
+        parser.error("--window must be positive and smaller than --tokens")
     if options.document_tokens is not None and (not options.document or options.document_tokens < 1):
         parser.error("--document-tokens requires --document and a positive token count")
     cfg = json.loads(options.config.read_text())
@@ -117,9 +132,15 @@ def main():
     engine = StrataEngine(options.exe or cfg["exe"], args)
     speeds, prompts = [], []
 
-    def generate(inputs, limit=options.tokens):
+    def generate(inputs, limit=options.tokens, arrivals=None):
         stream = engine.generate(inputs, limit, {"temperature": 0}, threading.Event())
-        return [token for token in stream if token is not None]
+        result = []
+        for token in stream:
+            if token is not None:
+                if arrivals is not None:
+                    arrivals.append(perf_counter_ns())
+                result.append(token)
+        return result
 
     try:
         if options.sustained:
@@ -131,7 +152,8 @@ def main():
         first = 1 if options.sustained else 0
         for i in range(first, options.runs + 1):
             before = read_bytes(engine.proc.pid) if options.document else None
-            output = generate(ids)
+            arrivals = [] if options.window and i else None
+            output = generate(ids, arrivals=arrivals)
             timing = engine.last
             if (len(output) < 2 or timing["decode_ms"] <= 0 or timing.get("reused", 0)
                     or timing["prompt_tokens"] != len(ids) or timing["prompt_ms"] <= 0):
@@ -161,6 +183,9 @@ def main():
                       f"read_bytes {reads}", flush=True)
             else:
                 print(i or "warmup", timing, f"{speed:.3f} tok/s", flush=True)
+            if arrivals is not None:
+                for width in options.window:
+                    print(i, "client", arrival_window(arrivals, width), flush=True)
     finally:
         engine.close()
     if options.write_reference:

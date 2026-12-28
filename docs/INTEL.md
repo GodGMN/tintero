@@ -4061,3 +4061,25 @@ is now inline so the standalone kernel tests can use it too.
 See `rwprompt.log`, `rw-v5.summary`, `r2-ab-m-*.log`, `r2-pp.log`,
 `recur2-{cpu,gpu}.log` and `audit-auditR2v5.log` in
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Measuring the rate delivered to the client
+
+Repeat `--window N` to report minimum, median and maximum rates
+over all overlapping intervals of N decode steps in each timed
+request. The client uses its own monotonic clock when it receives
+each token ID. Prompt progress and warm-up tokens are excluded.
+The main median continues to use engine decode time.
+
+For example, reuse the 1,536-output command and reference above.
+
+```bash
+"${bench[@]}" --exe "$candidate" --mtp --reference /tmp/b50-1536.json \
+    --window 128 --window 256 --window 512
+```
+
+A 512-step window spans 513 timestamps. With 1,536 outputs this
+gives 1,024 overlapping observations. They share most of their
+tokens, so use separate requests to measure run-to-run variation.
+Short windows are sensitive to MTP bursts and host scheduling.
+The tool reports an unavailable window when generation ends too
+soon or the clock cannot resolve every interval.
