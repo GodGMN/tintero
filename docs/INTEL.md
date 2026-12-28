@@ -1,6 +1,7 @@
 # Experimental Intel SYCL backend
 
 For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json),
+[installed decode results](#installed-b50-decode-results-at-f1e791ad),
 [direct decode](#b50-dense-projections-and-recurrent-decode),
 [XMX at short and long positions](#xmx-at-short-and-long-decode-positions-on-b50),
 [verified MTP decode](#b50-verified-mtp-decode),
@@ -5499,3 +5500,50 @@ python3 -m tools.sycl_decode_bench --sustained --tokens 512 --runs 3 \
 
 See `hysync-{d,m}.stats`, `hostAVX-*.log`, `hvCheck3-{cpu,gpu}.log`
 and `audit-hv3-audit.log` under `benchmarks/b50-limit-72bf4c78/`.
+
+### Installed B50 decode results at f1e791ad
+
+We installed this build in the Intel workspace after all three CPU
+and four GPU tests passed. Standalone XMX passed four FP16/INT8
+matrix shapes and six sparse attention cases. All 18 Python tests
+for the benchmark, traffic model and Xe monitor passed with the
+reference weights available. The resident presets still use XMX and
+a 13,824 MiB weight cache. Both MTP and host vocabulary scoring are
+opt-in. There was no change to the model files or card power limit.
+
+| Input IDs | Context limit | Prefill, tok/s | Direct decode, tok/s |
+| ---: | ---: | ---: | ---: |
+| 62 | 2,048 | 223.47 | 64.513 |
+| 16,384 | 32,768 | 313.59 | 61.995 |
+| 32,257 | 32,768 | 311.25 | 61.961 |
+
+These runs used 512 outputs on the numbered list, with synthetic
+padding for the longer prompts. The first line is a warm median,
+and the two longer requests each followed a 48-output warm-up.
+Every ID matched its saved reference. For 4,096 inputs the cold
+logits were identical to the cold control. Both builds showed the
+same first cold versus warm difference at ID 31. See
+[first-request consistency](#first-request-consistency-with-resident-projections).
+
+We then checked 1,536-output requests on the installed executable
+with `--sustained` and the saved direct IDs in `hot-1536.json`.
+The GPU vocabulary MTP entry uses the median of two runs. Each
+other entry is one run with Xe monitoring. These rates include
+the changing proposal acceptance over the longer generation.
+
+| Vocabulary | Direct, tok/s | Verified MTP, tok/s |
+| --- | ---: | ---: |
+| GPU | 63.663 | 114.394 |
+| GPU and CPU | 64.880 | 116.660 |
+
+All 7,680 timed output IDs matched. All 242 monitored samples
+reported PL2 and no nonresident device memory. Card power averaged
+70.0 W in each of the three monitored runs. Peak package and memory
+temperatures were 68 °C and 70 °C. These readings cover the card.
+The split also uses host power and memory bandwidth. The figures
+describe this machine and prompt at the factory power limit.
+
+See `verify-b50Stop1.log`, `b50Stop1512.log`, `b50Stop1-long512.log`,
+`full32-b50Stop1.log` and `installed-f1e791ad*.log` under
+`benchmarks/b50-limit-72bf4c78/`. The previous binaries and files
+are in `before-f1e791ad.tar` with checksums in `before-f1e791ad.json`.
