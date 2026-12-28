@@ -5269,3 +5269,44 @@ reuse. For free generation see the [continuous decode test](#continuous-decode-f
 The files `paper.py`, `paper{16,32}-*.{log,measure}`, `papercheck.py`
 and `paperquality.py` under `benchmarks/b50-limit-72bf4c78/`
 record the workload, full greedy outputs and measurements.
+
+### When to store a verified recurrent update
+
+The first input of a verification block always commits. We tested
+storing the state at that point and skipping the first update on the
+next replay. The first experiment kept one strategy per request.
+Storing early for five inputs improved the aggregate rate from
+119.442 to 119.898 tok/s. But even single-input steps, which never
+took the new branch, were 89 µs faster in those runs.
+
+We repeated the comparison on `a461d5f9` with the strategy changing
+every 16 blocks. Each position saw each of the four strategies eight
+times. All 32 generations of 512 IDs matched. The table uses all
+1,360 paired block positions for throughput. Mean changes and their
+standard errors use the 1,336 pairs left after skipping the first
+nine output positions and applying the 70–130% time filter per width.
+
+| Store after the first input | MTP, tok/s | Extra µs/block |
+| --- | ---: | ---: |
+| Current replay | 119.849 | 0 |
+| Always, omit its update record | 119.907 | −11.2 ± 8.6 |
+| Only after pending replay | 119.931 | −16.5 ± 8.5 |
+| Only for five inputs | 119.862 | −0.8 ± 8.3 |
+
+The apparent benefit for five inputs disappeared. We kept the original
+replay order. See `seedcommit-m.summary`, `seedpair-m.summary` and
+`seedShift.py` in `benchmarks/b50-limit-72bf4c78/`.
+
+### Ahead-of-time compilation for Battlemage
+
+We built identical sources from `534efa08` with the normal Level Zero
+JIT and with `-fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg"`.
+The native build passed 4/4 GPU checks. Two warm 512-output requests
+per process in A/B/B/A order gave medians of 64.005 and 64.167 tok/s
+for direct decode and 118.977 and 119.077 tok/s with MTP. All 8,192
+output IDs matched. This measures steady-state execution only.
+
+We retained the portable build. The native executable is useful for
+inspecting register use and spills, but the differences in these
+measurements are small. See `aot-dp-{d,m}-*.log`, `bmgAot1-gpu.log`
+and `bmgAot1-build/build.ninja` in `benchmarks/b50-limit-72bf4c78/`.
