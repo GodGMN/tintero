@@ -294,7 +294,7 @@ struct SyclDeltaState {
         auto* active = memory.data();
         // A group owns a full state row and retains the decayed values across
         // both reductions. Each lane loads four entries and writes them once.
-        q.parallel_for(sycl::nd_range<1>(width * lanes, lanes), [=](sycl::nd_item<1> item) {
+        auto evaluate = [=](sycl::nd_item<1> item, auto group) {
             const size_t row = item.get_group(0);
             const size_t lane = item.get_local_id(0);
             const size_t h = row / dim;
@@ -311,7 +311,7 @@ struct SyclDeltaState {
                 local[j] *= d[h];
                 prediction += local[j] * key[i];
             }
-            prediction = sycl::reduce_over_group(item.get_group(), prediction, sycl::plus<float>());
+            prediction = sycl::reduce_over_group(group, prediction, sycl::plus<float>());
             const float delta = (x[2 * key_heads * dim + row] - prediction) * u[h];
             float sum = 0;
             for (size_t j = 0; j < dim / lanes; ++j) {
@@ -320,9 +320,19 @@ struct SyclDeltaState {
                 values[i] = value;
                 sum += value * query[i];
             }
-            sum = sycl::reduce_over_group(item.get_group(), sum, sycl::plus<float>());
+            sum = sycl::reduce_over_group(group, sum, sycl::plus<float>());
             if (lane == 0) y[row] = sum;
-        });
+        };
+        const sycl::nd_range<1> tasks(width * lanes, lanes);
+        if (tintero::intel::supports_bmg_tiles(q.get_device())) {
+            // A whole row fits in one B50 subgroup. Use the same
+            // reduction as the short verification kernel above.
+            q.parallel_for(tasks, [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+                evaluate(item, item.get_sub_group());
+            });
+        } else {
+            q.parallel_for(tasks, [=](sycl::nd_item<1> item) { evaluate(item, item.get_group()); });
+        }
     }
 };
 

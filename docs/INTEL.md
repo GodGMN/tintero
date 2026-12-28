@@ -4683,3 +4683,26 @@ archived logit comparisons passed.
 See `cold-spot.log`, `prep-run.log`, `warm-pw1.log`,
 `audit/warm-pw1-*.engine` and `check-preW1.log` under
 `benchmarks/b50-limit-72bf4c78/`.
+
+### One subgroup per recurrent state row in direct decode
+
+On BMG G21 a 32-lane subgroup updates each 128-element state row.
+Both FP32 reductions use that subgroup explicitly. Other devices
+retain work-group reductions. The checker now returns immediately
+to direct decode after committing one, two, three or four inputs
+of a five-input verification and compares the resulting state and
+outputs with the sequential reference.
+
+Two rotations of ten variants over 512 outputs saved 81 ± 5 µs
+per direct step on 1,004 of 1,022 paired positions. Two and four
+rows per subgroup were slower than one here. Combining the state
+update and normalization in a larger work-group also lost time.
+For the separate A/B/B/A test against 534efa08, median direct
+throughput increased from 64.088 to 64.619 tokens/s. The four
+new runs ranged from 64.528 to 64.845. MTP changed from 119.185
+to 119.355 tokens/s on the same list. All 8,192 IDs matched.
+The three full-score checks matched 333,742,080 committed logits
+against 72bf4c78. CPU, GPU and standalone XMX checks passed.
+
+See `rdshape-{d,m}.summary`, `rfstep.log`, `rsg-ab-*.log` and
+`audit-rsg-audit.log` in `benchmarks/b50-limit-72bf4c78/`.

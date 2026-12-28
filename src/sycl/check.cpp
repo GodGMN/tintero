@@ -675,13 +675,22 @@ void check_recurrence(sycl::queue& queue) {
                                     b.data() + pos * 2 * heads, scratch.data(), y.data() + pos * width);
                 state.select_prefix(keep);
                 pos += keep;
+                // Resume direct decode immediately after each possible
+                // rejection in a five-row verification. Reload the one
+                // control row that the rejected suffix overwrote.
+                if (batch == 5 && keep < batch) {
+                    queue.copy(controls.data() + pos * 2 * heads, b.data() + pos * 2 * heads, 2 * heads);
+                    state.step(queue, keys, heads, 1e-6f, x.data() + pos * stride,
+                               b.data() + pos * 2 * heads, y.data() + pos * width);
+                    ++pos;
+                }
             }
             state.step(queue, keys, heads, 1e-6f, x.data() + pos * stride,
                        b.data() + pos * 2 * heads, y.data() + pos * width);
             ++pos;
         }
-        // Leave eight inputs after the last committed verification.
-        const auto chunks = verify ? std::array{0, 0, 0, 0, 0, 4, 1, 1, 1, 1}
+        // Finish the verification run with a four-row prompt batch.
+        const auto chunks = verify ? std::array{0, 0, 0, 0, 0, 0, 0, 0, 0, 4}
                                    : std::array{1, 128, 128, 128, 64, 32, 16, 8, 4, 1};
         for (size_t chunk : chunks) {
             if (batched && chunk > 1) {
