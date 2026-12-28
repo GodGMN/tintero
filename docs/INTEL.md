@@ -3,7 +3,11 @@
 For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json),
 [direct decode](#b50-dense-projections-and-recurrent-decode),
 [verified MTP decode](#b50-verified-mtp-decode),
-[sustained decode comparisons](#repeating-sustained-greedy-decode-across-builds)
+[sustained decode comparisons](#repeating-sustained-greedy-decode-across-builds),
+[16,384 continuous decode steps](#continuous-decode-from-16384-to-32768-positions),
+[arithmetic calibration](#b50-arithmetic-calibration-and-the-cost-of-a-direct-step),
+[streaming bandwidth](#streaming-reads-for-the-decode-workload),
+[Xe power and residency](#measuring-sustained-xe-performance-on-linux)
 and [prefill measurements](#b50-grouped-iq-loads-and-device-resident-mixer-outputs).
 The [default resident preset](qwen4/sycl-b50-resident.json) keeps a
 2,048-position context.
@@ -4743,8 +4747,9 @@ See `qwide8.log`, `qp8-copy-*.log`, `qp8-4k-d.log` and
 This run generated 16,385 greedy IDs from 16,384 input tokens. The
 first output comes from prefill. The remaining 16,384 steps fill the
 context exactly. Measurements below are one uninterrupted request per
-path after a separate 41-input warm-up with 48 outputs. The windows are
-32 disjoint intervals of 512 client arrivals after the first token.
+path after a separate 41-input warm-up with 48 outputs. The windows
+cover all 15,873 overlapping spans of 512 decode steps, measured
+between token arrivals at the client.
 
 | Version and path | Decode, tokens/s | Slowest window | Median window | Fastest window | Xe peak, KiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
