@@ -64,12 +64,27 @@ class XeTests(unittest.TestCase):
             return (t, t + 10, energy, freq, "pl2", 64, 65, 123, 0)
         data = [sample(0, 1), sample(10**9, 2, 2000), sample(2 * 10**9, 70000002, 2100),
                 sample(3 * 10**9, 0)]
-        result = describe(data, 50, 3 * 10**9 + 1)
+        result = describe(data, [50, 3 * 10**9 + 1])
         self.assertEqual(result["samples"], 2)
         self.assertEqual(result["card_w"], 70)
+        self.assertEqual(result["sampled_tokens"], 0)
+        self.assertNotIn("card_mj_per_token", result)
         self.assertEqual(result["median_mhz"], 2050)
         self.assertEqual(result["throttle"], {"pl2": 2})
-        self.assertNotIn("card_w", describe(data, 50, 4 * 10**9))
+        reset = describe(data, [50, 2 * 10**9, 4 * 10**9])
+        self.assertNotIn("card_w", reset)
+        self.assertNotIn("card_mj_per_token", reset)
+        self.assertEqual(reset["sampled_tokens"], 1)
+
+    def test_energy_counts_only_deliveries_inside_the_counter_interval(self):
+        samples = [(t, t + 10, energy, 2000, "pl2", 64, 65, 123, 0)
+                   for t, energy in ((100, 1000), (500000100, 35001000))]
+        arrivals = [50, 100, 100, 101, 250000100, 500000100, 500000100, 500000200]
+        result = describe(samples, arrivals)
+        self.assertEqual(result["card_w"], 70)
+        self.assertEqual(result["sampled_tokens"], 4)
+        self.assertEqual(result["sampled_tok_s"], 8)
+        self.assertEqual(result["card_mj_per_token"], 8750)
 
 
 if __name__ == "__main__":

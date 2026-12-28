@@ -1,4 +1,5 @@
 """Read Xe card sensors and the engine's DRM memory accounting on Linux."""
+from bisect import bisect_right
 from collections import Counter
 import json
 from pathlib import Path
@@ -39,20 +40,30 @@ def sensor(hwmon, name, label):
     raise ValueError(f"No {label} {name} sensor")
 
 
-def describe(samples, start, end):
+def describe(samples, arrivals):
     """Keep only complete samples between first and last token delivery."""
+    start, end = arrivals[0], arrivals[-1]
     span = [s for s in samples if start <= s[0] and s[1] <= end]
     if len(span) < 2:
         return {"unavailable": "need two Xe samples during decode"}
-    seconds = (span[-1][0] - span[0][0]) / 1e9
-    result = dict(samples=len(span), seconds=round(seconds, 3),
+    # Read the counter just after each sample's start timestamp. Count
+    # deliveries in (first, last] so MTP bursts stay in one interval.
+    first, last = span[0][0], span[-1][0]
+    seconds = (last - first) / 1e9
+    tokens = bisect_right(arrivals, last) - bisect_right(arrivals, first)
+    result = dict(samples=len(span), seconds=round(seconds, 3), sampled_tokens=tokens,
                   median_mhz=statistics.median(s[3] for s in span),
                   throttle=dict(Counter(s[4] for s in span)),
                   max_pkg_c=max(s[5] for s in span), max_vram_c=max(s[6] for s in span),
                   peak_resident_kib=max(s[7] for s in span), max_nonresident_kib=max(s[8] for s in span))
+    if seconds > 0:
+        result["sampled_tok_s"] = round(tokens / seconds, 3)
     # Do not infer the counter width when it wraps or the driver resets.
     if seconds > 0 and all(a[2] <= b[2] for a, b in zip(span, span[1:])):
-        result["card_w"] = round((span[-1][2] - span[0][2]) / 1e6 / seconds, 2)
+        microjoules = span[-1][2] - span[0][2]
+        result["card_w"] = round(microjoules / 1e6 / seconds, 2)
+        if tokens:
+            result["card_mj_per_token"] = round(microjoules / 1000 / tokens, 2)
     return result
 
 
@@ -108,4 +119,4 @@ class XeMonitor:
     def report(self, arrivals):
         if self.error is not None:
             return json.dumps({"unavailable": self.error})
-        return json.dumps(dict(pci=self.pci, **describe(self.samples, arrivals[0], arrivals[-1])))
+        return json.dumps(dict(pci=self.pci, **describe(self.samples, arrivals)))

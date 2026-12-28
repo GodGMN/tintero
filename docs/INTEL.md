@@ -4632,19 +4632,28 @@ about 250 ms apart. Only samples between the first and last token
 observed by the client count. `card_w` comes from the difference
 between card energy readings over the reported time span. The card
 counter includes all activity on that card. A counter reset or wrap
-suppresses the power estimate. `median_mhz` and `throttle` use
+suppresses the power and energy estimates. `median_mhz` and `throttle` use
 tile 0, GT 0. Package and VRAM temperatures are sampled maxima.
 `peak_resident_kib` and `max_nonresident_kib` cover VRAM region 0
 for the engine's DRM clients, counting each client only once. Zero
 sampled nonresident memory cannot rule out a brief eviction between
 samples.
 
+`sampled_tokens` counts client deliveries after the first counter
+timestamp through the last one, inclusive at the end. `sampled_tok_s`
+uses that same interval, which is shorter than the whole decode.
+`card_mj_per_token` divides the change in card energy by that count.
+It is omitted if there are no deliveries between the two readings.
+With MTP, a burst near either boundary can move several IDs into or
+out of the sample. Use long runs and the same prompt and output IDs
+for energy comparisons. Host energy is outside this measurement.
+
 The monitor selects the single Xe PCI address in the engine's
 `fdinfo`. Ambiguous devices, missing counters or too few samples
 produce an `unavailable` report. The timing and token checks still
 run. No card settings are changed. Tests use synthetic DRM entries,
-including duplicate descriptors, and a simulated energy counter
-reset. On the B50 host all 15 benchmark, traffic and sensor tests
+including duplicate descriptors, batched token arrivals and a simulated
+energy counter reset. On the B50 host all 17 benchmark, traffic and sensor tests
 passed.
 
 ### First-request consistency with resident projections
