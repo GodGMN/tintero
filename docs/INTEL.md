@@ -6,6 +6,7 @@ For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json),
 [verified MTP decode](#b50-verified-mtp-decode),
 [sustained decode comparisons](#repeating-sustained-greedy-decode-across-builds),
 [16,384 continuous decode steps](#continuous-decode-from-16384-to-32768-positions),
+[editing real Markdown](#editing-a-real-markdown-document-up-to-32k),
 [arithmetic calibration](#b50-arithmetic-calibration-and-the-cost-of-a-direct-step),
 [streaming bandwidth](#streaming-reads-for-the-decode-workload),
 [Xe power and residency](#measuring-sustained-xe-performance-on-linux)
@@ -5220,3 +5221,51 @@ matched. We discarded the change because the in-process gains did
 not transfer to the compiled candidate. See `resh-{d,m}.summary`,
 `shp-ab-*.log`, `shpr-v-*.log` and `rotstats.py` in
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Editing a real Markdown document up to 32K
+
+We took the first 16,302 and 32,175 content tokens from
+`git show 9dfeada8:docs/INTEL.md`. The chat template with thinking
+disabled and the instruction below added 82 IDs. The source was
+encoded without special tokens and inserted between the separately
+encoded header and footer. We put two line breaks after the instruction.
+
+> Copy the following Markdown document, replacing every occurrence of the lowercase word "prompt" with "input". Preserve every other word, space, line break and formatting character exactly. Return the resulting document only, starting at its first heading. Do not surround it with a code fence or add commentary.
+
+One run per cell used the 32,768-position context, XMX, a 13,824 MiB
+cache and a separate 41-input, 48-output warm-up. No input was reused.
+The generation limit was the remaining capacity including the first
+output from prefill. Rates exclude that first output. The 16K run
+ended at the model's end-of-turn token before reaching its limit.
+
+| Input IDs | Output IDs | Decode | Prefill, tok/s | Decode, tok/s | Accepted / offered |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 16,384 | 16,302 | 72bf4c78 direct | 285.22 | 47.723 | — |
+| 16,384 | 16,302 | 9dfeada8 MTP | 297.15 | 199.572 | 15,782 / 18,363 |
+| 16,384 | 16,302 | 2492333d MTP | 297.40 | 241.323 | 16,118 / 16,553 |
+| 32,257 | 512 | 72bf4c78 direct | 283.13 | 46.482 | — |
+| 32,257 | 512 | 9dfeada8 MTP | 295.11 | 210.901 | 486 / 493 |
+| 32,257 | 512 | 2492333d MTP | 296.66 | 211.443 | 486 / 493 |
+
+The two MTP builds matched every direct ID at both lengths.
+At 16K, learning short edits reduced rejected proposals from 2,581
+to 435 and elapsed decode time from 81.68 to 67.55 s. Across
+overlapping 512-step windows the minimum and median rates improved
+from 127.53 and 197.90 to 177.47 and 251.29 tok/s. Delivery is bursty
+when the target confirms long continuations. Peak sampled Xe
+residency was 15,937,576 KiB and no sample showed missing memory.
+
+Token equivalence checks the engine. We separately checked how
+well the model followed the instruction. In the 16K source, 51
+standalone lowercase occurrences of `prompt` became zero in the
+response. The `input` count rose from 31 to 82. The response
+differed on 15 of 1,009 lines from the literal replacement, including
+changes to capitalization, plurals and articles. The 32K response
+started with 136 characters of commentary and then copied 1,775
+characters before reaching its limit, without encountering a
+replacement in the copied text. These rates are specific to document
+reuse. For free generation see the [continuous decode test](#continuous-decode-from-16384-to-32768-positions).
+
+The files `paper.py`, `paper{16,32}-*.{log,measure}`, `papercheck.py`
+and `paperquality.py` under `benchmarks/b50-limit-72bf4c78/`
+record the workload, full greedy outputs and measurements.
