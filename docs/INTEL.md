@@ -4852,3 +4852,56 @@ GPU 4/4 and standalone XMX checks passed. The tile tests cover
 same-lane ties, separate rows, padding, a singleton and non-finite
 values. See `ztrial-{dev,held}.paired` (0 and 2), `twop-ab-m-*.log`
 and `audit-twop-audit.log` in `benchmarks/b50-limit-72bf4c78/`.
+
+### Limits of earlier routing and speculative state writes
+
+Three B50 trials used the same warm 62-token list and compared
+work at matching output positions. Each rate below uses all timed
+steps, before filtering. The paired time differences exclude the
+first nine positions and groups outside 70–130% of the median for
+their verification width. The uncertainty is the standard error
+of the paired differences. Negative times mean a saving.
+
+| Experiment | Path | Runs × IDs | Control, tok/s | Best trial, tok/s | Change per step or block, µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Select eight IDs on the device before the host reads the router | Direct | 15 × 512 | 64.457 | 63.935 | +128 ± 9 |
+| Specialize grouped gate and up for at most two uses of an expert | MTP | 20 × 512 | 119.614 | 119.698 | −20 ± 14 |
+| Keep a second copy of the recurrent matrices | MTP | 20 × 512 | 120.007 | 120.262 | −54 ± 13 |
+
+In the routing trial a single subgroup chose the experts. The
+host still computed the original softmax weights. Starting the IQ
+projection before the host finished routing did not cover the
+extra selection kernel. Limiting the number of live accumulators
+in grouped verification had little effect on elapsed time.
+
+A second recurrent matrix per layer lets the verifier select the
+new state directly when the whole block matches. Rejections still
+need the preceding state and the accepted updates. The extra write
+and 60 MiB of device memory bought only 0.21% on the list. We kept
+the original storage. All 28,160 output IDs matched across the
+three experiments.
+
+See `advr-d.summary` (0 and 3), `iqcap-m.summary` (0 and 1) and
+`rvdbl-m.summary` (0 and 1) under `benchmarks/b50-limit-72bf4c78/`.
+
+### Dense K projection limits on the B50
+
+An isolated sweep compared the resident Q4_K and Q5_K kernels with
+29 variants per shape. It varied rows per subgroup, register file
+size, loop unrolling, subgroups per work-group and the order in
+which integer codes and scale factors convert to FP32. We used
+deterministic synthetic blocks and activations, shuffled the test
+order, and measured nine passes after three warm-ups. Each pass
+timed 14 submissions for 2,048 inputs or 32 for 4,096 inputs.
+
+| Type and projection | Production, one vector, µs | Best alternative, µs | Production, five vectors, µs | Best alternative, µs |
+| --- | ---: | ---: | ---: | ---: |
+| Q4_K, 2,048 → 12,288 | 80.75 | 103.36 | 126.64 | 180.94 |
+| Q5_K, 2,048 → 12,288 | 85.95 | 101.49 | 132.33 | 176.24 |
+| Q4_K, 4,096 → 2,048 | 25.32 | 32.77 | 37.92 | 55.26 |
+| Q5_K, 4,096 → 2,048 | 31.03 | 34.38 | 41.03 | 55.49 |
+
+All 464 alternative outputs equalled their controls. The production
+kernels also won all two- and four-vector comparisons. The numbers
+are median times for a single projection. See `kshift{4,5}.cpp`
+and `kshift{4,5}.log` in `benchmarks/b50-limit-72bf4c78/`.
