@@ -389,34 +389,73 @@ struct Dots {
 
 // Each lane consumes eight values per Q6_K block in column order. Reuse
 // the half scale and packed low/high bits across groups of 32 columns.
+template<size_t N>
+void q6_block(const uint8_t* p, const float* x, size_t width, size_t lane, Dots<N>& sum) {
+    const float d = qwen4::half_at(p + 208);
+    for (int half = 0; half < 2; ++half) {
+        const int lo0 = p[half * 64 + lane];
+        const int lo1 = p[half * 64 + 32 + lane];
+        const int hi = p[128 + half * 32 + lane];
+        // Each pair of signed scales covers one group of 32 columns.
+        // Block stride is 210 bytes, so use unaligned word loads.
+        const auto* scales = p + 192 + 8 * half;
+        uint32_t first, second;
+        std::memcpy(&first, scales, 4);
+        std::memcpy(&second, scales + 4, 4);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int group = half * 4 + g;
+            const int low = ((g % 2 ? lo1 : lo0) >> (4 * (g / 2))) & 15;
+            const int high = (hi >> (2 * g)) & 3;
+            const int s = int8_t((g < 2 ? first : second) >> (16 * (g % 2) + 8 * (lane / 16)));
+            sum.add(d * s * ((low | (high << 4)) - 32), x, width, group * 32 + lane);
+        }
+    }
+}
+
 template<size_t N = 1>
 Dots<N> q6_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
     Dots<N> sum;
-    for (size_t b = 0; b < width / 256; ++b) {
-        const auto* p = data + b * 210;
-        const float d = qwen4::half_at(p + 208);
-        for (int half = 0; half < 2; ++half) {
-            const int lo0 = p[half * 64 + lane];
-            const int lo1 = p[half * 64 + 32 + lane];
-            const int hi = p[128 + half * 32 + lane];
-            // Each pair of signed scales covers one group of 32 columns.
-            // Block stride is 210 bytes, so use unaligned word loads.
-            const auto* scales = p + 192 + 8 * half;
-            uint32_t first, second;
-            std::memcpy(&first, scales, 4);
-            std::memcpy(&second, scales + 4, 4);
-#pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                const int group = half * 4 + g;
-                const int low = ((g % 2 ? lo1 : lo0) >> (4 * (g / 2))) & 15;
-                const int high = (hi >> (2 * g)) & 3;
-                const int s = int8_t((g < 2 ? first : second) >> (16 * (g % 2) + 8 * (lane / 16)));
-                sum.add(d * s * ((low | (high << 4)) - 32), x, width, b * 256 + group * 32 + lane);
-            }
-        }
-    }
+    for (size_t b = 0; b < width / 256; ++b)
+        q6_block(data + b * 210, x + b * 256, width, lane, sum);
     return sum;
 }
+
+#ifdef SYCL_EXT_INTEL_GRF_SIZE
+// Each subgroup verifies several tokens against four adjacent vocabulary
+// rows. A 64 MiB chunk can end mid-tile. Back up the last read and store
+// only its new rows so that no access crosses the allocation boundary.
+template<unsigned columns>
+sycl::event q6_rows(sycl::queue& queue, const uint8_t* data, const float* x, float* y, unsigned rows) {
+    constexpr unsigned height = 4, width = 2048, blocks = width / 256, bytes = blocks * 210;
+    auto kernel = [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const unsigned lane = it.get_local_id(0), start = it.get_group(0) * height;
+        const unsigned row = sycl::min(start, rows - height);
+        Dots<columns> sum[height];
+#pragma unroll 1
+        for (unsigned b = 0; b < blocks; ++b) {
+#pragma unroll
+            for (unsigned r = 0; r < height; ++r)
+                q6_block(data + (row + r) * bytes + b * 210, x + b * 256, width, lane, sum[r]);
+        }
+#pragma unroll
+        for (unsigned r = 0; r < height; ++r) {
+#pragma unroll
+            for (unsigned t = 0; t < columns; ++t) {
+                const float v = sycl::reduce_over_group(it.get_sub_group(), sum[r].sums[t], sycl::plus<float>());
+                if (!lane && row + r >= start) y[t * rows + row + r] = v;
+            }
+        }
+    };
+    const sycl::nd_range<1> tasks((rows + height - 1) / height * 32, 32);
+    if constexpr (columns >= 3) {
+        namespace ex = sycl::ext::oneapi::experimental;
+        return queue.parallel_for(tasks, ex::properties{sycl::ext::intel::experimental::grf_size<256>}, kernel);
+    } else {
+        return queue.parallel_for(tasks, kernel);
+    }
+}
+#endif
 
 // XXS sign/scale words have only two-byte alignment. Two halfword
 // loads avoid the cost of assembling four separate bytes on the B50.
@@ -1514,10 +1553,14 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                 throw std::invalid_argument("Invalid SYCL prompt projection");
             if constexpr (quant == qwen4::QUANT_Q6_K) {
                 // A 64 MiB Q6_K vocabulary chunk has 39,945 rows at this
-                // width. One subgroup per row also covers the partial chunk.
+                // width. Use single rows for small chunks and other devices.
                 constexpr unsigned channels = 2048, bytes = channels / 256 * 210;
                 if (n <= qwen4::Weights::draft_batch && width == channels && weights.size() <= UINT32_MAX) {
                     auto submit = [&]<unsigned columns>() {
+#ifdef SYCL_EXT_INTEL_GRF_SIZE
+                        if (rows >= 4 && supports_bmg_tiles(queue.get_device()))
+                            return q6_rows<columns>(queue, data, inputs, y, rows);
+#endif
                         return queue.parallel_for(sycl::nd_range<1>(rows * 32, 32),
                                                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
                             const unsigned row = it.get_group(0), lane = it.get_local_id(0);

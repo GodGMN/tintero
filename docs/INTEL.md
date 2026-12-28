@@ -3770,3 +3770,38 @@ including 51 blocks with rejections.
 See `ifth1.log`, `isix1.log`, `five-{check,held}.paired`,
 `q5-sensor-m-*.measure`, `quint1-{gpu,matrix}.log`, `quint2-cpu.log`
 and `audit-auditQ5v5.log` in `benchmarks/b50-limit-72bf4c78/`.
+
+### Sharing Q6_K vocabulary reads across verification inputs
+
+On BMG G21 one 32-lane subgroup can handle four consecutive rows of
+the 2,048-channel output projection for two to five inputs. All inputs
+reuse the unpacked weights. Three or more inputs use 256 GRFs. The
+last tile of a 39,945-row cache entry overlaps the preceding tile and
+only writes the previously uncovered rows. The allocation size and
+the single-input path stay unchanged.
+
+In the 384-output sweep, the median time for projecting the full
+vocabulary in a five-input block fell from 3.642 to 2.965 ms. Four
+runs per setting gave 107.000 and 109.532 tok/s for the control and
+selected setting. All five settings reproduced the 7,680 IDs in total.
+
+A separate ABBA comparison used two 512-output lists per process after
+a 48-output warm-up. These medians cover four lists per cell.
+
+| Mode | `c97f3382` (tok/s) | Four-row projection (tok/s) |
+| --- | ---: | ---: |
+| Direct | 61.2165 | 61.4640 |
+| Verified MTP | 106.9995 | 109.5525 |
+
+The MTP increase was 2.39%. Both builds accepted 337 of 389 proposals
+on each list. The direct figures are a control for run-to-run variation.
+The CPU and GPU suites passed 3/3 and 4/4 including XMX. The Q6_K
+test checks every tail length, the guard immediately after the output,
+and bitwise equality to independent single-input projections.
+The short and sparse captures matched. A separate list, copy and edit
+test matched 1,024 IDs and 254,279,680 FP32 logits byte for byte
+against `72bf4c78` with 51 blocks containing rejections.
+
+See `iqwt.log`, `qwr-ab-*.log`, `qwprod2-{cpu,gpu}.log`,
+`check-qwprod2.log` and `audit-auditQWv5.log` in
+`benchmarks/b50-limit-72bf4c78/`.

@@ -576,6 +576,26 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
                                      .tokens = batch, .prompt = true}).wait_and_throw();
             std::vector<float> batched(batch * rows);
             queue.copy(batch_result.data(), batched.data(), batched.size()).wait_and_throw();
+            if (type == qwen4::QUANT_Q6_K && width == 2048 && batch <= qwen4::Weights::draft_batch &&
+                tintero::intel::supports_bmg_tiles(queue.get_device())) {
+                // Check every possible four-row tail against single-input
+                // projections, including a guard after the last result.
+                for (size_t trim = 0; trim < 4 && trim < rows; ++trim) {
+                    const size_t count = rows - trim;
+                    constexpr float guard = -0x1p120f;
+                    queue.fill(batch_result.data(), guard, batch * count + 1);
+                    tintero::intel::project(queue, type, width, {weights.data(), count * stride},
+                                            batch_input, batch_result, count,
+                                            {.count = batch, .separate_inputs = true, .subgroup32 = true,
+                                             .tokens = batch, .prompt = true});
+                    std::vector<float> values(batch * count + 1);
+                    queue.copy(batch_result.data(), values.data(), values.size()).wait_and_throw();
+                    if (values.back() != guard) throw std::runtime_error("Q6_K projection overwrote tail guard");
+                    for (size_t t = 0; t < batch; ++t)
+                        if (std::memcmp(values.data() + t * count, outputs.data() + t * rows, count * sizeof(float)))
+                            throw std::runtime_error("Q6_K vocabulary tail differs from single projection");
+                }
+            }
             if (tiled) {
                 std::vector<float> packed(batched.size());
                 queue.fill(batch_result.data(), 0.0f, packed.size()).wait_and_throw();
