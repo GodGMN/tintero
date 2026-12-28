@@ -1042,15 +1042,19 @@ void mixer_up(sycl::queue& queue, const uint8_t* up, const float* active,
     });
 }
 
+enum class Wide { dense, mixer, router, control };
+
 // Wide mixers, expert routers and recurrent controls split each dot
 // across 256 lanes. Reuse each activation across adjacent rows without
 // changing channel order or the BMG G21 single-token reduction tree.
-template<qwen4::Quant quant, size_t N, bool packed_q8 = false, bool router = false>
+template<qwen4::Quant quant, size_t N, Wide mode = Wide::dense>
 sycl::event wide_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, float* y,
                         size_t columns, size_t count, size_t bytes, size_t tiles,
                         const uint8_t* shared = nullptr, float* shared_score = nullptr) {
-    constexpr size_t height = router && N > 1 ? 2 : 4, lanes = 256;
-    const size_t width = router ? 2048 : columns, rows = router ? 256 : count, stride = router ? 4096 : bytes;
+    constexpr bool router = mode == Wide::router, control = mode == Wide::control;
+    constexpr size_t height = (router && N > 1) || control ? 2 : 4, lanes = 256;
+    const size_t width = router || control ? 2048 : columns, rows = router ? 256 : count;
+    const size_t stride = router || control ? 4096 : bytes;
     const sycl::nd_range<2> range({tiles, (rows / height + router) * lanes}, {1, lanes});
     constexpr size_t groups = lanes / 32;
     return queue.submit([&](sycl::handler& cgh) {
@@ -1069,11 +1073,11 @@ sycl::event wide_prompt(sycl::queue& queue, const uint8_t* data, const float* in
                 }
             }
             Dots<N> acc[height];
-            constexpr unsigned steps = router ? (N == 1 ? 8 : 4) : 2;
+            constexpr unsigned steps = router && N == 1 ? 8 : height == 2 ? 4 : 2;
 #pragma unroll steps
             for (size_t j = lane; j < width; j += lanes) {
                 std::array<float, height> w;
-                if constexpr (packed_q8) w = mixer_values<8192>(data + row * stride, j);
+                if constexpr (mode == Wide::mixer) w = mixer_values<8192>(data + row * stride, j);
                 else {
 #pragma unroll
                     for (size_t r = 0; r < height; ++r)
@@ -1387,7 +1391,7 @@ std::vector<int> select_draft_pages(std::span<const int> recent, size_t prefix,
 sycl::event project_compact_router(sycl::queue& queue, const uint8_t* weights, const uint8_t* gate,
                                    const float* input, float* scores, float* gate_score, size_t batch) {
     auto submit = [&]<size_t n>() {
-        return wide_prompt<qwen4::QUANT_BF16, n, false, true>(
+        return wide_prompt<qwen4::QUANT_BF16, n, Wide::router>(
             queue, weights, input, scores, 2048, 256, 4096, 1, gate, gate_score);
     };
     if (batch == 1) return submit.template operator()<1>();
@@ -1850,7 +1854,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             throw std::invalid_argument("Invalid packed SYCL Q8 prompt");
         auto submit = [&]<size_t N>() {
             if constexpr (N <= 8) {
-                if (down) return wide_prompt<q8, N, true>(queue, data, inputs, y, width, rows, stride, n / N);
+                if (down) return wide_prompt<q8, N, Wide::mixer>(queue, data, inputs, y, width, rows, stride, n / N);
             }
             dense_prompt<q8, N, true, true>(queue, data, inputs, y, width, rows, stride, n / N, done);
             return done;
@@ -2038,6 +2042,15 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                 const auto* first = data + size_t(routes.ids[0]) * rows * stride;
                 constexpr size_t channels = q8 ? 8192 : 2048;
                 if (width == channels) {
+                    // Recurrent controls and indexer keys share each
+                    // input between two rows without changing reduction order.
+                    if constexpr (quant == qwen4::QUANT_BF16) {
+                        if ((rows == 64 || rows == 128) && supports_bmg_tiles(queue.get_device())) {
+                            done = wide_prompt<quant, 1, Wide::control>(
+                                queue, first, inputs, y, width, rows, stride, 1);
+                            return;
+                        }
+                    }
                     if (q8 && rows % 4 == 0)
                         done = q8_rows<8192, 256, 4>(queue, first, inputs, y, rows);
                     else

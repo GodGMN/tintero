@@ -4554,3 +4554,25 @@ traffic. The driver denied access to that counter on the test host.
 See `brpf.summary`, `t6stream-{d,m}.engine`, `bwsteps.txt`,
 `bw-layout-*.log` and `logical-*.sizes` under
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Short BF16 control projections
+
+For one 2,048-channel input and 64 or 128 outputs on BMG G21,
+recurrent controls and indexer keys share each input between
+two rows. The kernel uses the same eight-subgroup FP32 reduction
+as the router. A randomized test compares both shapes byte for
+byte against the uncompressed FP32 reference and checks a guard
+after the last output.
+
+In two rotations of ten modes the two-row kernel saved 89 ± 4 µs
+per direct step across 1,004 of 1,022 paired positions. In the
+separate A/B/B/A comparison against 845ec8a9 the median of four
+warm 512-token runs changed from 64.395 to 64.649 tokens/s direct
+and from 118.855 to 118.740 with MTP. The optimization targets
+single-input projections. There was no measurable advantage on
+the MTP workload. All 8,192 IDs matched, as did 333,742,080
+committed scores in the list, copy and edit audit. CPU, GPU and
+standalone XMX checks passed.
+
+See `strip-d.summary`, `ctrl-ab-*.log`, `check-ctrlprod.log`
+and `audit-ctrl-audit.log` in `benchmarks/b50-limit-72bf4c78/`.

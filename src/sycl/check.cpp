@@ -93,6 +93,16 @@ void check_compact_router(sycl::queue& queue) {
         throw std::runtime_error("Mismatched compact router or shared gate");
     constexpr size_t limit = qwen4::Weights::draft_batch;
     constexpr float guard = -0x1p120f;
+    // The first rows of this fixture also cover both BF16 control
+    // shapes. Compare with the corresponding uncompressed FP32 dots.
+    for (size_t n : {64, 128}) {
+        queue.fill(output.data(), guard, n + 1);
+        project(queue, qwen4::QUANT_BF16, width, {packed.data(), n * width * sizeof(uint16_t)},
+                input, {output.data(), n}, n, {.subgroup32 = true});
+        queue.copy(output.data(), actual.data(), n + 1).wait_and_throw();
+        if (actual[n] != guard || std::memcmp(expected.data(), actual.data(), n * sizeof(float)))
+            throw std::runtime_error("Mismatched BF16 control projection");
+    }
     DeviceBuffer<float> batch(queue, width * limit), combined(queue, limit * (rows + 1) + 1);
     std::vector<float> inputs(batch.size()), result(combined.size()), reference(combined.size());
     for (auto& v : inputs) v = random(rng);
