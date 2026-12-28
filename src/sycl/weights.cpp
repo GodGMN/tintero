@@ -321,6 +321,13 @@ struct Weights::Impl {
                t.info->name == "output.weight" && t.total_bytes > chunk;
     }
 
+    bool packed_block_output(const Tensor& t) const {
+        if (!resident_projections || !bmg_tiles || !subgroup32 || t.width != 4096 || t.rows != 2048 ||
+            t.info->type != QUANT_Q6_K || t.info->shape.size() != 2 || t.total_bytes > chunk) return false;
+        const auto& name = t.info->name;
+        return name.ends_with(".ssm_out.weight") || name.ends_with(".attn_output.weight");
+    }
+
     bool pack_dense(const Tensor& t) const {
         const auto type = t.info->type;
         const bool tiled = bmg_tiles && (type == QUANT_Q5_K || type == QUANT_Q4_K);
@@ -378,7 +385,8 @@ struct Weights::Impl {
             if (packed_shared(t)) tintero::intel::pack_q8_shared(*queue, *transient, buffer, t.width);
             else tintero::intel::pack_q8_mixer(*queue, *transient, buffer, t.width);
         } else queue->memcpy(buffer.data(), data, bytes).wait_and_throw();
-        if (packed_output(t)) tintero::intel::pack_q6_vocab(*queue, buffer);
+        if (packed_output(t) || packed_block_output(t))
+            tintero::intel::pack_q6_tiles(*queue, buffer, t.width);
         if (pack_dense(t)) tintero::intel::pack_dense(*queue, buffer, t.info->type);
         cache.push_front({data, std::move(buffer)});
         index.emplace(data, cache.begin());
@@ -440,6 +448,13 @@ struct Weights::Impl {
 
     sycl::event project_to(const Tensor& t, const DeviceBuffer<uint8_t>& w,
                            const DeviceBuffer<float>& src, std::span<float> dst, size_t batch = 1) {
+        if (packed_block_output(t)) {
+            if (!(batch == 1 || Weights::is_prompt_batch(batch)) || src.size() < batch * 4096 ||
+                dst.size() < batch * 2048 || w.size() != t.total_bytes)
+                throw std::invalid_argument("Invalid Q6_K block projection buffers");
+            return tintero::intel::project_q6_tiles(*queue, t.width, w.data(), src.data(), dst.data(),
+                                                     t.rows, t.rows, batch);
+        }
         if (bf16_attention(t) && (batch == 1 || Weights::is_prompt_batch(batch)) &&
             src.size() >= batch * 2048 && dst.size() >= batch * 512 && w.size() == t.total_bytes)
             return tintero::intel::project_bf16_rows(*queue, batch, src.data(), w.data(), dst.data());
@@ -1479,7 +1494,7 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
             const size_t stride = impl_->compact(t) ? t.row_bytes / 2 : t.row_bytes;
             const bool interleaved = impl_->packed_output(t);
             if (interleaved) {
-                tintero::intel::project_q6_vocab(q, w.data(), impl_->input->data(), impl_->output->data(),
+                tintero::intel::project_q6_tiles(q, t.width, w.data(), impl_->input->data(), impl_->output->data(),
                                                   count_rows, count, tokens);
             } else {
                 tintero::intel::project(q, impl_->device_type(t), t.width, {w.data(), pitch * stride}, *impl_->input,
@@ -1491,7 +1506,7 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
                 auto* ptrs = impl_->draft_pages->data();
                 q.copy(pages.data(), ptrs, pages.size());
                 if (interleaved) {
-                    tintero::intel::project_q6_vocab(q, nullptr, impl_->input->data(),
+                    tintero::intel::project_q6_tiles(q, t.width, nullptr, impl_->input->data(),
                                                       impl_->output->data() + count_rows, extra, extra, 1, ptrs);
                 } else {
                     tintero::intel::project_draft_pages(q, ptrs, pages.size(), impl_->input->data(),
@@ -1608,8 +1623,8 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
                 : fixed->second.buffer.data() + (src - t.data);
             const bool interleaved = fixed != impl_->resident.end() && fixed->second.interleaved_iq;
             const auto count = impl_->compact(t) ? bytes / 2 : bytes;
-            if (impl_->packed_output(t)) {
-                tintero::intel::project_q6_vocab(queue, device, input->data(), host ? host : output->data(),
+            if (impl_->packed_output(t) || impl_->packed_block_output(t)) {
+                tintero::intel::project_q6_tiles(queue, t.width, device, input->data(), host ? host : output->data(),
                                                   n, n, 1);
             } else {
                 tintero::intel::project(queue, impl_->device_type(t), x.size(), {device, count}, *input,

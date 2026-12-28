@@ -232,8 +232,8 @@ void check_draft_pages(sycl::queue& queue) {
             throw std::runtime_error("Mismatched SYCL draft projection");
     }
     if (supports_bmg_tiles(queue.get_device())) {
-        pack_q6_vocab(queue, weights);
-        project_q6_vocab(queue, nullptr, input.data(), output.data(), selected.size(), selected.size(), 1, pages.data());
+        pack_q6_tiles(queue, weights, width);
+        project_q6_tiles(queue, width, nullptr, input.data(), output.data(), selected.size(), selected.size(), 1, pages.data());
         std::vector<float> gathered(selected.size());
         queue.copy(output.data(), gathered.data(), gathered.size()).wait_and_throw();
         if (std::memcmp(gathered.data(), selected.data(), gathered.size() * sizeof(float)))
@@ -257,13 +257,13 @@ void check_draft_pages(sycl::queue& queue) {
             const size_t physical = rows - cut;
             DeviceBuffer<uint8_t> tile(queue, physical * stride);
             queue.copy(data.data(), tile.data(), tile.size());
-            pack_q6_vocab(queue, tile);
+            pack_q6_tiles(queue, tile, width);
             for (size_t n : {1, 2, 3, 4, 5, 8}) {
                 for (size_t trim = 0; trim < (n == 1 ? 8 : 1); ++trim) {
                     const size_t count = physical - trim;
                     constexpr float guard = -0x1p120f;
                     queue.fill(values.data(), guard, n * count + 1);
-                    project_q6_vocab(queue, tile.data(), batch.data(), values.data(), count, physical, n);
+                    project_q6_tiles(queue, width, tile.data(), batch.data(), values.data(), count, physical, n);
                     queue.copy(values.data(), actual.data(), n * count + 1).wait_and_throw();
                     if (actual[n * count] != guard) throw std::runtime_error("Packed Q6_K overwrote tail guard");
                     for (size_t t = 0; t < n; ++t)
@@ -274,6 +274,41 @@ void check_draft_pages(sycl::queue& queue) {
         }
     }
     std::cout << "Q6_K draft pages PASS\n";
+}
+
+void check_q6_block(sycl::queue& queue) {
+    using namespace tintero::intel;
+    if (!supports_bmg_tiles(queue.get_device())) return;
+    constexpr size_t width = 4096, rows = 2048, columns = 8;
+    constexpr float guard = -0x1p120f;
+    std::mt19937 rng(408);
+    std::vector<uint8_t> data(rows * width / 256 * 210);
+    for (size_t i = 0; i < data.size(); i += 210) {
+        for (size_t k = 0; k < 209; ++k) data[i + k] = uint8_t(rng());
+        data[i + 209] = 0x1b;
+    }
+    std::uniform_real_distribution<float> random(-1, 1);
+    std::vector<float> x(columns * width), reference(columns * rows), actual(reference.size() + 1);
+    for (auto& v : x) v = random(rng);
+    DeviceBuffer<uint8_t> weights(queue, data.size());
+    DeviceBuffer<float> input(queue, x.size()), single(queue, width), values(queue, actual.size());
+    queue.copy(data.data(), weights.data(), data.size());
+    queue.copy(x.data(), input.data(), x.size());
+    for (size_t t = 0; t < columns; ++t) {
+        queue.copy(x.data() + t * width, single.data(), width);
+        project(queue, qwen4::QUANT_Q6_K, width, {weights.data(), weights.size()},
+                single, {values.data(), rows}, rows, {.subgroup32 = true});
+        queue.copy(values.data(), reference.data() + t * rows, rows);
+    }
+    pack_q6_tiles(queue, weights, width);
+    for (size_t n : {1, 2, 3, 4, 5, 8}) {
+        queue.fill(values.data(), guard, n * rows + 1);
+        project_q6_tiles(queue, width, weights.data(), input.data(), values.data(), rows, rows, n);
+        queue.copy(values.data(), actual.data(), n * rows + 1).wait_and_throw();
+        if (actual[n * rows] != guard || std::memcmp(reference.data(), actual.data(), n * rows * sizeof(float)))
+            throw std::runtime_error("Mismatched Q6_K block projection");
+    }
+    std::cout << "Q6_K block output PASS\n";
 }
 
 void check_bf16_rows(sycl::queue& queue) {
@@ -996,6 +1031,7 @@ int main(int argc, char** argv) try {
         check_recurrence(queue);
         check_q8_mixer(queue);
         check_draft_pages(queue);
+        check_q6_block(queue);
         check_bf16_rows(queue);
         check_iq_swiglu(queue);
         check_half_scales(queue);

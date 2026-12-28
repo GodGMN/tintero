@@ -4458,3 +4458,29 @@ not justify changing the order.
 See `playVP.py`, `playvp.summary`, `playweighted.py`,
 `routew2-m.engine` and `rcheck-routew2-m` under
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Q6_K attention and recurrent outputs
+
+Seven recurrent output matrices and two attention output matrices
+use Q6_K at 4,096 inputs and 2,048 outputs. The resident B50 backend
+now uses the same four-row layout as the vocabulary, with sixteen
+256-channel blocks per row instead of eight. Each matrix is packed
+in place once. Their combined size stays at 61,931,520 bytes.
+A streaming cache or a different shape keeps the original path.
+
+The projection test checks the bits of every output against independent
+single-input projections on the original GGUF layout, including an
+output guard, for 1, 2, 3, 4, 5 and 8 inputs. CPU 3/3, GPU 4/4 and
+standalone XMX checks passed. On list, copy and edit, all 1,344 IDs
+and 333,742,080 committed FP32 scores matched 72bf4c78 across 67
+blocks with rejected suffixes.
+
+| 62 input + 512 output, warm median | 02498bca | Packed block outputs |
+| --- | ---: | ---: |
+| Direct, tokens/s | 63.829 | 64.459 |
+| MTP, tokens/s | 117.598 | 118.924 |
+
+Each A/B/B/A process generated two measured sequences after warm-up.
+All 8,192 generated IDs matched. See `q6block-ab-*.log`,
+`q6block-{cpu,gpu}.log` and `audit-q6block-audit.log` in
+`benchmarks/b50-limit-72bf4c78/`.

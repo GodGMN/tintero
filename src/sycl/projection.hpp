@@ -157,13 +157,15 @@ struct ExpertGroups {
 sycl::event project_bf16_rows(sycl::queue& queue, size_t count, const float* input,
                                const uint8_t* a, float* first, const uint8_t* b = nullptr, float* second = nullptr);
 
-// A slice of a 2,048-wide Q6_K vocabulary. Physical rows describe the
-// stored slice, rows the requested prefix. One to three trailing rows
-// remain in GGUF order. Optional draft pages start at four-row boundaries.
-void pack_q6_vocab(sycl::queue& queue, DeviceBuffer<uint8_t>& weights);
-void project_q6_vocab(sycl::queue& queue, const uint8_t* data, const float* x, float* y,
-                      unsigned rows, unsigned physical, unsigned tokens,
-                      const uint8_t* const* pages = nullptr);
+// Four interleaved rows per tile, in the same space as the GGUF
+// input. A 4,096-wide block output has 2,048 rows. A 2,048-wide
+// vocabulary can end with one to three rows left in GGUF order.
+// For a vocabulary slice, physical gives the allocation's row count,
+// rows the requested prefix. Draft pages start on tile boundaries.
+void pack_q6_tiles(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, unsigned width);
+sycl::event project_q6_tiles(sycl::queue& queue, unsigned width, const uint8_t* data,
+                             const float* x, float* y, unsigned rows, unsigned physical,
+                             unsigned tokens, const uint8_t* const* pages = nullptr);
 
 // Additional 16-row spans of the cached Q6_K vocabulary for draft
 // logits only. The target still projects every row in the original order.
