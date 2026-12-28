@@ -1,10 +1,10 @@
 #include "qwen4/model.hpp"
+#include "sycl/prompt_lookup.hpp"
 #include "ik2/ik2_metal_dispatch.h"
 #include "ik2/ik2_sampler.hpp"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <charconv>
 #include <chrono>
 #include <fstream>
@@ -39,38 +39,6 @@ struct Request {
     std::vector<int> prompt, stops;
     ik2::engine::SampleCfg sampling;
     std::mt19937_64 rng{std::random_device{}()};
-};
-
-// A span from this request's prompt can replace the auxiliary proposals.
-// Only the target model can accept those tokens, including after a long run.
-struct PromptLookup {
-    size_t next = 0, matched = 0;
-
-    std::span<const int> propose(std::span<const int> prompt, std::span<const int> out, size_t remaining) {
-        constexpr size_t order = 8;
-        if (out.size() < order || prompt.size() < order + 3 || remaining < 4) return {};
-        const auto key = out.last(order);
-        // Continue a verified run only when its bonus token also matched.
-        if (!matched || next + 3 > prompt.size() || prompt[next - 1] != out.back()) {
-            matched = 0;
-            const auto end = prompt.end() - 3;
-            const auto it = std::search(prompt.begin(), end, key.begin(), key.end());
-            if (it == end) return {};
-            next = size_t(it - prompt.begin()) + order;
-        }
-        // Grow only after uninterrupted target confirmation. A mismatch
-        // resets the next lookup to the eight-row probe.
-        const size_t limit = matched >= 136 ? qwen4::Weights::verification_limit :
-                             matched >= 72 ? 64 : matched >= 40 ? 32 : matched >= 8 ? 16 : 8;
-        const size_t n = std::bit_floor(std::min({limit, remaining, prompt.size() - next + 1}));
-        const auto suffix = prompt.subspan(next, n - 1);
-        next += n;
-        return suffix;
-    }
-
-    void commit(const qwen4::Model::Block& block) {
-        matched = block.count == block.offered + 1 ? matched + block.count : 0;
-    }
 };
 
 struct Session {
@@ -126,7 +94,7 @@ struct Session {
         const char* reason = "length";
         qwen4::Model::Block block;
         size_t next = 0, accepted = 0, offered = 0;
-        PromptLookup lookup;
+        tintero::intel::PromptLookup lookup;
         size_t draft_hits = 0, draft_checks = 0;
         for (int i = 0; i < req.limit && !stop; ++i) {
             if (i && drafting && next == block.count) {

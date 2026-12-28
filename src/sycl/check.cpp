@@ -1,6 +1,7 @@
 #include "intel_device.hpp"
 #include "pool_scores.hpp"
 #include "projection.hpp"
+#include "prompt_lookup.hpp"
 #include "recurrent.hpp"
 #include "ik2/gguf_reader.hpp"
 #include "qwen4/weight_codec.hpp"
@@ -215,6 +216,77 @@ void check_vocabulary_peaks(sycl::queue& queue) {
         if (std::isfinite(result[0].score)) throw std::runtime_error("Hidden non-finite vocabulary score");
     }
     std::cout << "Vocabulary peaks and alternatives PASS\n";
+}
+
+void check_prompt_lookup() {
+    using tintero::intel::PromptLookup;
+    using Block = qwen4::Model::Block;
+    std::array<int, 512> prompt;
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int(i);
+    const auto text = std::span(prompt);
+    auto require = [](bool ok) {
+        if (!ok) throw std::runtime_error("Incorrect prompt lookup proposal");
+    };
+    auto confirm = [](PromptLookup& lookup, size_t offered, size_t count, int last) {
+        Block block;
+        block.offered = offered;
+        block.count = count;
+        block.ids[count - 1] = last;
+        lookup.commit(block);
+    };
+    PromptLookup direct;
+    require(direct.propose(text, text.first(7), 16).empty());
+    require(direct.propose(text.first(10), text.first(8), 16).empty());
+    require(direct.propose(text, text.first(8), 3).empty());
+    size_t start = 8;
+    for (size_t n : {8, 16, 16, 32, 64, 128}) {
+        const auto suffix = direct.propose(text, text.first(start), 256);
+        require(suffix.size() == n - 1 && std::equal(suffix.begin(), suffix.end(), text.begin() + start));
+        confirm(direct, n - 1, n, prompt[start + n - 1]);
+        start += n;
+    }
+    require(direct.propose(text, text.first(start), 5).size() == 3);
+    PromptLookup end;
+    require(end.propose(text.first(11), text.first(8), 8).size() == 3);
+    confirm(end, 3, 4, 201);
+
+    // One replacement spans a block boundary. Do not apply it before
+    // the target confirms the three IDs immediately after the correction.
+    prompt[17] = prompt[20] = prompt[10];
+    PromptLookup replace;
+    require(replace.propose(text, text.first(8), 64).size() == 7);
+    confirm(replace, 7, 3, 900);
+    std::vector<int> out(prompt.begin(), prompt.begin() + 10);
+    out.insert(out.end(), {900, 901, 11, 12, 13});
+    require(replace.propose(text, std::span(out).first(13), 64).empty());
+    auto suffix = replace.propose(text, out, 64);
+    require(suffix.size() == 7 && suffix[3] == 900 && suffix[4] == 901 && suffix.back() == 19);
+    out.insert(out.end(), suffix.begin(), suffix.end());
+    out.push_back(900);
+    confirm(replace, 7, 8, 900);
+    suffix = replace.propose(text, out, 64);
+    require(suffix.size() == 15 && suffix[0] == 901 && suffix[1] == 21);
+    confirm(replace, 15, 1, 21);
+    require(prompt[17] == 10 && prompt[20] == 10);
+
+    // A correction at the bonus can reveal a deletion. A rejected
+    // deletion must never be attempted again in the same request.
+    PromptLookup erase;
+    prompt[21] = prompt[15];
+    require(erase.propose(text, text.first(8), 64).size() == 7);
+    confirm(erase, 7, 8, 16);
+    out.assign(prompt.begin(), prompt.begin() + 15);
+    out.insert(out.end(), prompt.begin() + 16, prompt.begin() + 19);
+    suffix = erase.propose(text, out, 64);
+    require(suffix.size() == 7 && suffix[0] == 19 && suffix[2] == 22);
+    confirm(erase, 7, 3, 15);
+    auto key = text.subspan(11, 8);
+    suffix = erase.propose(text, key, 64);
+    require(suffix.size() == 7 && suffix[2] == 15);
+    PromptLookup fresh;
+    suffix = fresh.propose(text, key, 64);
+    require(suffix.size() == 7 && suffix[2] == 15);
+    std::cout << "Prompt lookup edits PASS\n";
 }
 
 void check_draft_pages(sycl::queue& queue) {
@@ -1135,6 +1207,7 @@ int main(int argc, char** argv) try {
         check_recurrence(queue);
         check_q8_mixer(queue);
         check_vocabulary_peaks(queue);
+        check_prompt_lookup();
         check_draft_pages(queue);
         check_q6_block(queue);
         check_bf16_rows(queue);

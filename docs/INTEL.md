@@ -4994,3 +4994,46 @@ checking regressions with and without XMX.
 See `nomatrix.py`, `nx9df-*.log`, `t9df-*.log`, `xmcmp.py` and
 the corresponding `.measure` files in
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Learning short edits from verified prompt continuations
+
+A request with `--mtp` can reuse a repeated edit after the target
+corrects a proposed copy. The lookup waits for at least three
+unchanged IDs following the differing source ID. It can replace
+that one source ID with zero to three IDs from the accepted output.
+If the source ID already appeared in the output, the preceding
+source ID must match too. A failed prediction retires that edit for
+the request. The lookup keeps at most six edits and starts empty
+on each request. The target still checks every proposed token and
+supplies the bonus or correction.
+
+We compared the same greedy streams in three sets. Throughput is
+total decode steps divided by total decode time. Each set has one
+timed run per prompt per setting, up to 512 output IDs or EOS. The
+first two used modes 0 and 6 of the exploratory build. The last
+used `req9df` and the separate `lkProdA` build on previously unused
+prompts. The third set's direct references came from `72bf4c78`.
+
+| Editing tasks | Requests | Output IDs per setting | Previous MTP, tok/s | With edits, tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Development | 8 | 3,587 | 141.582 | 171.405 |
+| Second set | 10 | 4,482 | 140.313 | 182.981 |
+| Independent comparison | 10 | 4,848 | 132.239 | 153.852 |
+
+All IDs matched. On the independent set the target accepted
+4,143/5,105 proposals, up from 3,915/5,279. Repeated field renames
+rose from 120.165 to 237.119 tok/s. The `subset` task fell from
+184.25 to 180.55 tok/s. These are editing tasks. Free generation
+rarely has long spans to copy. On a literal 416-ID copy, both builds
+accepted 403/403 proposals. Four runs per build in A/B/B/A order
+gave medians of 241.975 and 241.841 tok/s.
+
+CPU passed 3/3 and GPU passed 4/4 including XMX. Unit cases include
+a deletion, an expansion split across verification blocks, a failed
+edit, the block growth thresholds and a short tail. All 333,742,080
+committed scores and 1,344 IDs matched the direct reference on the
+list, copy and edit audit, including 62 blocks with rejections.
+
+See `lkc-{dev,hold}.paired`, `farset-ref.paired`,
+`lk-{base,final}-far.paired`, `lkn-confirm-*.log`, `lkProdA-{cpu,gpu}.log`
+and `audit-lkn-audit.log` in `benchmarks/b50-limit-72bf4c78/`.
