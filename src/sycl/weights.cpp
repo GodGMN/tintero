@@ -644,8 +644,8 @@ bool Weights::attention_block(const std::string& prefix, PromptInput x,
     // caches retain the two independent indexer projections.
     const bool paired = ik && (iq ? impl_->fits({ik, iq, &query, &key, &value, &out})
                                   : impl_->fits({ik, &query, &key, &value, &out}));
-    if (x.resident && ((!paired && ik && batch == 1) || !impl_->input ||
-                        impl_->input->size() < std::max(x.size(), width * batch))) return false;
+    if (x.resident && ((!paired && ik && batch == 1) || !impl_->input || impl_->input->size() < x.size()))
+        return false;
     Vec index, single_keys, single_queries;
     float* host = nullptr;
     if (paired) {
@@ -673,7 +673,7 @@ bool Weights::attention_block(const std::string& prefix, PromptInput x,
     const auto& wk = impl_->matrix(key);
     const auto& wv = impl_->matrix(value);
     const auto& wo = impl_->matrix(out);
-    impl_->reserve(impl_->input, std::max(x.size(), width * batch));
+    if (!x.resident) impl_->reserve(impl_->input, std::max(x.size(), width * batch));
     impl_->reserve(impl_->gate, batch * 2 * width);
     impl_->reserve(impl_->up, batch * kv_width);
     impl_->reserve(impl_->activated, batch * kv_width);
@@ -702,6 +702,10 @@ bool Weights::attention_block(const std::string& prefix, PromptInput x,
         } else if (ik) {
             index_positions(state, single_keys, single_queries, selections, partial_pools);
         }
+        // Attention can be wider than all residual streams together.
+        // Q, K and V are the last readers of the resident mixer output.
+        // Only now may reserve wait for them and replace that allocation.
+        if (x.resident) impl_->reserve(impl_->input, width * batch);
         size_t max_selected = 0, visible = 0;
         for (size_t t = 0; t < batch; ++t) {
             const size_t n = selections[t].size();
