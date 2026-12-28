@@ -5063,3 +5063,54 @@ audit, including 67 blocks with rejected predictions.
 See `mxdir-d.summary` (0 and 1), `mixlate-d.summary`, `mxup-ab-*.log`,
 `mxUpP-{cpu,gpu}.log` and `audit-mxup-audit.log` in
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Energy per delivered token at the stock B50 limit
+
+We ran `9dfeada8` with the Xe monitor from `9c4ea65a`. Two warm
+runs per mode used the 62-ID numbered-list prompt, a 2,048-position
+context and 1,536 outputs. All 6,144 IDs matched the same saved
+direct reference. The card limit remained at 70 W.
+
+| Mode | Engine median, tok/s | Worst client window of 512, tok/s | Deliveries inside energy intervals | Card mJ/token |
+| --- | ---: | ---: | ---: | ---: |
+| Direct | 62.836 | 60.640 | 1,509 / 1,513 | 1,127.34 / 1,101.20 |
+| Verified MTP | 113.570 | 105.819 | 1,504 / 1,484 | 618.25 / 614.89 |
+
+The two energy intervals per mode correspond to runs one and two.
+Direct decode averaged 70.00 W in each interval and MTP 69.99 W.
+On this prompt the mean card energy per delivered token fell 44.7%.
+Host energy and prompt processing are outside the measurement.
+All 301 samples reported PL2. The highest sampled temperatures were
+68 °C for the package and 72 °C for memory. All sampled engine VRAM
+was resident. PL2 indicates a power constraint at this operating
+point. Kernel efficiency and the number of accepted proposals can
+still change the delivery rate.
+
+See `checkjoules-{d,m}.log` and `hot-1536.json` under
+`benchmarks/b50-limit-72bf4c78/`.
+
+### Direct B50 dispatch and IQ experiments
+
+We rotated kernel variants at matching output positions of the
+warm 62-ID list. The table gives raw rates over every timed step
+for the control and fastest alternative in each build. The last
+column uses paired samples after warm-up and outlier filtering.
+Positive times mean extra latency.
+
+| Trial | Requests × IDs | Control, tok/s | Best trial, tok/s | Extra µs/step |
+| --- | ---: | ---: | ---: | ---: |
+| Local grids and signs for IQ2_XXS, IQ2_XS and IQ3_XXS | 20 × 512 | 64.571 | 64.535 | 8.7 ± 4.6 |
+| Prefetch IQ3_S and IQ2_S gate and up blocks | 20 × 512 | 64.602 | 64.421 | 42.6 ± 9.2 |
+| Fuse IQ3_S and IQ2_S down with the weighted expert sum | 20 × 512 | 64.607 | 64.432 | 41.8 ± 7.3 |
+| Replay the mixer and recurrent projections in a SYCL graph | 15 × 512 | 64.614 | 64.040 | 124.8 ± 3.1 |
+
+All 38,400 output IDs matched. Each IQ trial had one control and
+nine alternatives. For the graph trial we cached four graphs per
+recurrent layer to handle convolution history and compared two
+queues and two wait methods. Reuse across steps did not make up
+for the replay cost. None of these alternatives was retained.
+
+See `xxgrid-d.summary` (0 and 8), `hint-d.summary` (0 and 6),
+`dsink-d.summary` (0 and 8) and `grr-d.summary` (0 and 2) in
+`benchmarks/b50-limit-72bf4c78/`. Uncertainties are standard errors
+of the paired time differences.
