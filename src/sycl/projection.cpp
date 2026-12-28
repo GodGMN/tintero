@@ -1683,7 +1683,7 @@ void mix_q8(sycl::queue& queue, const uint8_t* down, const uint8_t* up, const fl
             float* active, float* factors, float* hidden, bool packed) {
     if (packed) {
         mixer_down<1>(queue, down, x, active, factors);
-        q8_rows<256, 32, 4, MixStage::up, true>(queue, up, active, hidden, 8192, nullptr, x);
+        mixer_up<1>(queue, up, active, x, hidden);
         return;
     }
     // The last down group produces the four injection factors. The up

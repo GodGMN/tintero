@@ -5037,3 +5037,29 @@ list, copy and edit audit, including 62 blocks with rejections.
 See `lkc-{dev,hold}.paired`, `farset-ref.paired`,
 `lk-{base,final}-far.paired`, `lkn-confirm-*.log`, `lkProdA-{cpu,gpu}.log`
 and `audit-lkn-audit.log` in `benchmarks/b50-limit-72bf4c78/`.
+
+### One-input Q8 stream folding on the packed path
+
+The interleaved mixer now calls `mixer_up<1>` after `mixer_down<1>`.
+This uses the same stream folding kernel as short verification
+batches. It keeps the four gates in one subgroup and applies them
+in the original order. Unpacked Q8 matrices use the existing code.
+
+We rotated the dispatch at matching positions in 512-ID requests.
+The first comparison saved 50.0 ± 4.0 µs per step on 1,004 of 1,022
+paired positions. A second run with only those two paths measured
+64.141 and 64.358 tok/s over all steps in twelve requests. After
+excluding the first nine positions and outliers, the mean saving
+was 52.4 ± 2.1 µs on 3,012 of 3,066 pairs. Uncertainties are
+standard errors of paired differences.
+
+Process variation can hide this small gain. Four warm requests per
+build in A/B/B/A order gave medians of 64.270 and 64.293 tok/s in
+direct decode and 118.737 and 118.849 with MTP. CPU passed 3/3,
+GPU passed 4/4 including XMX. All 1,344 IDs and 333,742,080
+committed scores matched `72bf4c78` for the list, copy and edit
+audit, including 67 blocks with rejected predictions.
+
+See `mxdir-d.summary` (0 and 1), `mixlate-d.summary`, `mxup-ab-*.log`,
+`mxUpP-{cpu,gpu}.log` and `audit-mxup-audit.log` in
+`benchmarks/b50-limit-72bf4c78/`.
