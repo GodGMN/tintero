@@ -4484,3 +4484,73 @@ Each A/B/B/A process generated two measured sequences after warm-up.
 All 8,192 generated IDs matched. See `q6block-ab-*.log`,
 `q6block-{cpu,gpu}.log` and `audit-q6block-audit.log` in
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Streaming reads for the decode workload
+
+You can estimate the logical work of a warm direct step without
+loading the model onto the GPU. Use the first shard of the two-file
+reference preset, which contains all the projection weights. The
+tool checks the low words of each eligible FP32 router and charges
+BF16 storage only for lossless high-word copies. It counts eight
+experts per target layer and one read plus one write of each
+recurrent state. It excludes activation and KV traffic, token and
+PLE lookups and normalization. The number of multiply-accumulates
+(MACs) covers the matrix projections only.
+
+From the repository root, with oneAPI active and the preset model
+present, run the following. Choose a new sizes file for each run.
+
+```bash
+export ONEAPI_DEVICE_SELECTOR=level_zero:gpu OPENBLAS_NUM_THREADS=1
+tmpdir=$(mktemp -d)
+python3 -m tools.sycl_decode_traffic --visible 62 --sizes "$tmpdir/direct.txt"
+python3 -m tools.sycl_decode_traffic --visible 32257 --sizes "$tmpdir/long.txt"
+icpx -O3 -std=c++20 -fsycl -DTINTERO_SYCL -Isrc tests/sycl_b50_bandwidth.cpp -o "$tmpdir/b50-read"
+"$tmpdir/b50-read" --sizes "$tmpdir/direct.txt"
+"$tmpdir/b50-read" --sizes "$tmpdir/long.txt"
+```
+
+The optional file contains positive byte counts separated by
+whitespace. The benchmark rounds each read up to an 8 KiB work-group
+boundary and accepts 16 MiB to 4 GiB total after padding. It measures
+one continuous read and then disjoint reads of the same bytes,
+with one submission per entry. Each setting checks the result
+against the host before taking nine samples. Without a file it still
+runs the 16, 128 and 512 MiB sweep.
+
+On afda9c56, all 511 steps after prefill for the 62-token list
+had exactly the same 532 logical sizes in the same order as the
+GGUF estimate. The sum was 2,348,556,288 bytes and 3,311,222,784
+projection MACs. At 32,257 visible positions, the ten additional
+indexer query projections bring this to 2,369,527,808 bytes and
+3,321,708,544 MACs. In both cases the recurrent read and write
+are modelled as a single read of twice the state size.
+
+| Path | Blocks | Output IDs | Reads per block | Padded bytes in sample | One read, GB/s | Separate reads, GB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Direct | 511 | 511 | 532 | 2,349,056,000 | 220.25 | 205.61 |
+| MTP, 1 input | 35 | 35 | 553 | 2,423,693,312 | 220.27 | 205.47 |
+| MTP, 2 inputs | 45 | 74 | 553 | 2,567,421,952 | 220.66 | 206.08 |
+| MTP, 3 inputs | 5 | 10 | 574 | 2,734,292,992 | 220.91 | 206.62 |
+| MTP, 4 inputs | 2 | 7 | 601 | 3,003,990,016 | 220.93 | 206.92 |
+| MTP, 5 inputs | 85 | 385 | 622 | 3,254,288,384 | 220.92 | 207.41 |
+
+For each width we used the actual block closest to the mean
+logical size. The rates above are the best medians across the
+vector widths. Dividing the direct sample by 205.61 GB/s gives
+11.42 ms of streaming reads, equivalent to 87.5 steps/s. Weighting
+the MTP samples by the observed block counts gives a read-only
+equivalent of 212.7 output IDs/s. These are calibration figures.
+They assume disjoint reads, no cache reuse and no model computation.
+They cannot predict acceptance on a new workload or establish a
+hard throughput ceiling.
+
+In two warm runs the logical counters gave 148.7–149.0 GB/s at
+63.31–63.44 direct tokens/s, and 113.7–113.8 GB/s at 117.01–117.12
+with MTP. MTP used 971,530,754 logical bytes per output on this
+sequence. Only a hardware counter could measure the actual DRAM
+traffic. The driver denied access to that counter on the test host.
+
+See `brpf.summary`, `t6stream-{d,m}.engine`, `bwsteps.txt`,
+`bw-layout-*.log` and `logical-*.sizes` under
+`benchmarks/b50-limit-72bf4c78/`.
