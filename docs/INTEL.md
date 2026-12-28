@@ -4642,3 +4642,44 @@ run. No card settings are changed. Tests use synthetic DRM entries,
 including duplicate descriptors, and a simulated energy counter
 reset. On the B50 host all 15 benchmark, traffic and sensor tests
 passed.
+
+### First-request consistency with resident projections
+
+The optional `--preload-projections` flag on the SYCL executable
+or `tools.sycl_decode_bench` implies `--preload-experts`. It fills
+the same matrix cache that subsequent requests use, including the
+row-aligned slices of the vocabulary head. It skips unused predictor
+layers in direct mode and omits the indexer query when the context
+is entirely dense. A model must fit the conservative projection
+budget after expert placement. The default loading policy is unchanged.
+
+This option matters for comparing the first request with a warm
+engine. A cold mixer can take a different FP32 evaluation path
+until its weights are cached. For the first token of the 41-token
+prompt the largest difference across 80 residual vectors was
+0.000015259.
+Removing only the attention and FFN mixer weights, router and shared
+expert projections from the cache reproduced the cold result. Removing
+only the attention or recurrent projections left it unchanged.
+
+On the synthetic 4,096-token case, the first cold output diverged
+from the warm reference at ID 31 (one-based). Preloading the
+projections matched both times. In an exploratory run, load time
+went from 0.99 to 1.18 seconds, first prefill from 13.38 to 13.12
+seconds, and load plus first prefill from 14.37 to 14.30 seconds.
+Use this option for repeatability. Disk and OS cache state affect
+startup timing.
+
+For a separate validation, six fresh engines generated 512 outputs
+each on the 62-token list, the 4,096-token input and a 76-token
+math question, in direct and MTP modes. All 3,072 IDs and all
+762,839,040 committed FP32 scores matched a warm direct 72bf4c78
+reference. This includes 105 blocks with rejected proposals. In
+the 32K configuration the cache staged 1,865,293,824 projection
+bytes direct and 1,897,910,272 with MTP. The staged byte count
+did not increase during generation. CPU 3/3, GPU 4/4, XMX and
+archived logit comparisons passed.
+
+See `cold-spot.log`, `prep-run.log`, `warm-pw1.log`,
+`audit/warm-pw1-*.engine` and `check-preW1.log` under
+`benchmarks/b50-limit-72bf4c78/`.

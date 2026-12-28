@@ -29,6 +29,8 @@ def run(model, *flags, prompt=PROMPT, count=4, expect_xmx=None):
                             env=dict(os.environ, TINTERO_QWEN4_DUMP_LOGITS=str(dump)))
     if result.returncode:
         raise RuntimeError(result.stderr)
+    if "--preload-projections" in flags and not re.search(r"preloaded_projection_bytes=[1-9]", result.stderr):
+        raise AssertionError(f"Missing projection preload: {result.stderr}")
     if expect_xmx is not None:
         calls = re.search(r"xmx_attention_calls=(\d+)", result.stderr)
         if not calls or int(calls[1]) != expect_xmx:
@@ -61,7 +63,8 @@ def unpack_tensors(tensors):
 def compare(model, split, oracle):
     expected, ref = run(oracle, "--scalar-reference")
     for path, budget, flags in [(model, "512", []), (split, "1", []), (model, "0", []),
-                                (split, "512", ["--preload-experts"])]:
+                                (split, "512", ["--preload-experts"]),
+                                (split, "512", ["--preload-projections"])]:
         ids, logits = run(path, *DEVICE, "--cache-mib", budget, *flags)
         error = np.max(np.abs(logits - ref))
         print(path.name, budget, *flags, ids, "max_abs_error", error, flush=True)

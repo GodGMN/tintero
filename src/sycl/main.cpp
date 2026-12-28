@@ -254,17 +254,18 @@ int main(int argc, char** argv) try {
         } else if (arg == "--mtp") options.mtp = true;
         else if (arg == "--cpu") options.cpu = true;
         else if (arg == "--preload-experts") options.preload_experts = true;
+        else if (arg == "--preload-projections") options.preload_projections = true;
         else if (arg == "--xmx") options.xmx = true;
         else if (arg == "--scalar-reference") options.scalar_reference = true;
         else if (arg == "--serve") serve = true;
         else throw std::invalid_argument("Unknown argument: " + std::string(arg));
     }
     if (path.empty() || (serve && !req.prompt.empty()) || (!serve && req.prompt.empty()) ||
-        ((options.cpu || options.preload_experts || options.xmx) && options.scalar_reference) ||
+        ((options.cpu || options.preload_experts || options.preload_projections || options.xmx) && options.scalar_reference) ||
         (options.xmx && options.cpu))
         throw std::invalid_argument("Usage: tintero-qwen4-sycl --model FILE (--tokens IDS [--gen N] | --serve) "
                                     "[--cpu | --scalar-reference | --xmx] [--max-context N] [--cache-mib N] "
-                                    "[--preload-experts] [--mtp] [--mtp-vocab N]");
+                                    "[--preload-experts] [--preload-projections] [--mtp] [--mtp-vocab N]");
     options.max_context = context;
     qwen4::Weights weights(path, options);
     const auto maximum = weights.integer("qwen4exp.context_length");

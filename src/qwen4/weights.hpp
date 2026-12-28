@@ -71,6 +71,7 @@ public:
         bool xmx = false;
         bool mtp = false;
         int max_context = 0;
+        bool preload_projections = false;
     };
     Weights(const std::string& path, SyclOptions options);
     static constexpr size_t prompt_batch = 256;

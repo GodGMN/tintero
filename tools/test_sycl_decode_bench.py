@@ -35,11 +35,23 @@ class DecodeBench(unittest.TestCase):
         argv = ["bench", "--config", str(self.config), "--tokens", "3", "--runs", "2",
                 "--prompt", "abc", *map(str, options)]
         stdout = io.StringIO()
-        with patch.object(sys, "argv", argv), patch.object(bench, "StrataEngine", return_value=engine), \
+        with patch.object(sys, "argv", argv), patch.object(bench, "StrataEngine", return_value=engine) as launch, \
                 patch.object(bench, "gguf_frontend", return_value=(tokenizer, template)), \
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
             bench.main()
+        self.engine_args = launch.call_args.args[1]
         return stdout.getvalue()
+
+    def test_preload_projections(self):
+        outputs = [[4, 5], [1, 2, 3], [1, 2, 3]]
+        self.measure(outputs, "--sustained")
+        self.assertNotIn("--preload-projections", self.engine_args)
+        self.measure(outputs, "--sustained", "--preload-projections", "--mtp")
+        self.assertEqual(self.engine_args.count("--preload-projections"), 1)
+        self.assertIn("--mtp", self.engine_args)
+        self.config.write_text(json.dumps(dict(exe="sycl", args=["--model", "test.gguf", "--preload-projections"])))
+        self.measure(outputs, "--sustained", "--preload-projections")
+        self.assertEqual(self.engine_args.count("--preload-projections"), 1)
 
     def test_xe_monitor_skips_warmup(self):
         with patch.object(bench, "XeMonitor") as monitor:

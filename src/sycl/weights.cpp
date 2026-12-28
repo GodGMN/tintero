@@ -116,6 +116,7 @@ struct Weights::Impl {
                     throw std::runtime_error("Duplicate tensor: " + t.name);
             }
         }
+        if (options.preload_projections) options.preload_experts = true;
         if (options.mtp && (options.scalar_reference || options.cpu || !options.preload_experts))
             throw std::invalid_argument("SYCL MTP requires an Intel GPU and --preload-experts");
         if (options.scalar_reference) return;
@@ -160,7 +161,7 @@ struct Weights::Impl {
         mtp = options.mtp;
         if (mtp && !(subgroup32 && half_attention))
             throw std::runtime_error("SYCL MTP requires 32-lane subgroups and device FP16 attention");
-        if (options.preload_experts) preload(max_alloc, options.max_context);
+        if (options.preload_experts) preload(max_alloc, options.max_context, options.preload_projections);
     }
 
     bool compact(const Tensor& t) const {
@@ -190,7 +191,7 @@ struct Weights::Impl {
 
     // Include every projection that can enter the cache. Counting
     // unused draft weights without MTP gives a conservative upper bound.
-    size_t projection_bytes(int context) const {
+    size_t projection_bytes(int context, std::vector<const Tensor*>* plan) const {
         const auto* top = files.front()->get("qwen4exp.attention.indexer.top_k");
         const bool dense = context > 0 && top && context <= as_integer(*top, "attention.indexer.top_k");
         size_t required = 0;
@@ -202,6 +203,7 @@ struct Weights::Impl {
             const auto bytes = device_size(t);
             if (bytes > SIZE_MAX - required) throw std::runtime_error("SYCL projection size overflow");
             required += bytes;
+            if (plan) plan->push_back(&t);
         }
         return required;
     }
@@ -233,23 +235,25 @@ struct Weights::Impl {
 
     // Read expert tensors in physical file order. A single device allocation per
     // tensor avoids thousands of small allocations and unaligned disk accesses.
-    void preload(size_t max_alloc, int context) {
+    void preload(size_t max_alloc, int context, bool eager) {
         const auto blocks = as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count");
         const auto* auxiliary = files.front()->get("qwen4exp.nextn_predict_layers");
         const auto drafts = auxiliary ? as_integer(*auxiliary, "qwen4exp.nextn_predict_layers") : 0;
         if (blocks < 1 || blocks > INT32_MAX || drafts < 0 || drafts >= blocks)
             throw std::runtime_error("Invalid Qwen4 block count");
         if (mtp && drafts != 1) throw std::runtime_error("SYCL MTP requires one embedded prediction layer");
+        auto unused_draft = [&](const std::string& name) {
+            if (!drafts || mtp || !name.starts_with("blk.")) return false;
+            const auto end = name.find('.', 4);
+            return std::stoi(name.substr(4, end - 4)) >= blocks - drafts;
+        };
         size_t required = 0;
         std::vector<const Tensor*> selected;
         for (const auto& file : files) {
             const size_t first = selected.size();
             for (const auto& info : file->tensors()) {
                 if (info.shape.size() != 3 || !info.name.ends_with("_exps.weight")) continue;
-                if (drafts && !mtp && info.name.starts_with("blk.")) {
-                    const auto end = info.name.find('.', 4);
-                    if (std::stoi(info.name.substr(4, end - 4)) >= blocks - drafts) continue;
-                }
+                if (unused_draft(info.name)) continue;
                 const auto& t = get(info.name);
                 if (t.total_bytes > max_alloc || t.total_bytes > budget - required)
                     throw std::runtime_error("Experts exceed SYCL allocation or --cache-mib limit");
@@ -263,11 +267,13 @@ struct Weights::Impl {
         if (selected.empty()) throw std::runtime_error("No routed expert tensors found");
         budget -= required;
         plan_routers();
-        if (mtp) {
-            plan_draft(int(blocks - drafts), projection_bytes(context));
-            resident_projections = true;
-        } else if (bmg_tiles) {
-            resident_projections = projection_bytes(context) <= budget;
+        std::vector<const Tensor*> projections;
+        if (mtp || bmg_tiles || eager) {
+            const size_t bytes = projection_bytes(context, eager ? &projections : nullptr);
+            if (mtp) plan_draft(int(blocks - drafts), bytes);
+            resident_projections = mtp || bytes <= budget;
+            if (eager && !resident_projections)
+                throw std::runtime_error("Projections exceed remaining SYCL --cache-mib limit");
         }
         const auto max_group = queue->get_device().get_info<sycl::info::device::max_work_group_size>();
         for (const auto* t : selected) {
@@ -286,6 +292,22 @@ struct Weights::Impl {
                 (t->width == 512 || t->width == 2048) &&
                 rows * t->row_bytes <= chunk && t->total_bytes <= UINT32_MAX;
             if (entry.interleaved_iq) tintero::intel::interleave_iq(*queue, dst, t->width, t->info->type);
+        }
+        if (eager) {
+            // Populate the same entries as mul(), including row-aligned
+            // vocabulary slices. The first request can use the warm path.
+            std::sort(projections.begin(), projections.end(), [](const Tensor* a, const Tensor* b) {
+                return a->info->offset < b->info->offset;
+            });
+            for (const auto* t : projections) {
+                if (unused_draft(t->info->name)) continue;
+                const size_t bytes = (chunk / t->row_bytes) * t->row_bytes;
+                if (!bytes) throw std::runtime_error("Row exceeds SYCL chunk size: " + t->info->name);
+                for (size_t pos = 0; pos < t->total_bytes; pos += bytes)
+                    matrix(*t, t->data + pos, std::min(bytes, t->total_bytes - pos));
+            }
+            queue->wait_and_throw();
+            std::cerr << "SYCL preloaded_projection_bytes=" << cached << '\n';
         }
         std::cerr << "SYCL resident_expert_bytes=" << required << " remaining_cache_bytes=" << budget << '\n';
     }
