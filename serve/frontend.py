@@ -642,11 +642,31 @@ def _arg_value(value: str, declared) -> object:
         return value
 
 
-def call_name(body: str) -> str:
-    """The tool name of a call body (the text between <tool_call> and </tool_call>), in either form."""
+def _bare_name(body: str, names) -> str | None:
+    """The tool's name when a Qwen call lost its `<function=` (`NAME>` and then the parameters).  Only a tool the
+    request offers counts: any other text there stays malformed."""
+    head, end, _ = body.partition(">")
+    return head if end and head in names else None
+
+
+def _named_tag(text: str, names) -> str | None:
+    """The parameter when `text` opens with its name as the tag (`<path>` for `<parameter=path>`), else None.  Only a
+    parameter the tool's schema declares counts."""
+    if not text.startswith("<"):
+        return None
+    name, end, _ = text[1:].partition(">")
+    return name if end and name in names else None
+
+
+def call_name(body: str, tools=()) -> str:
+    """The tool name of a call body (the text between <tool_call> and </tool_call>), in either form.  `tools` are the
+    names the request offers (see _bare_name)."""
     body = body.strip()
     if body.startswith(FUNC_START):
         return body[len(FUNC_START):].split(">", 1)[0]
+    bare = _bare_name(body, tools)
+    if bare is not None:
+        return bare
     return body.split("<", 1)[0].strip()
 
 
@@ -663,10 +683,12 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     """A call body -> ToolCall, in GLM's form (`NAME<arg_key>K</arg_key><arg_value>V</arg_value>...`, what GLM-5.x
     writes: issue #5) or Qwen's (`<function=NAME>\\n<parameter=P>\\nVALUE\\n</parameter>...</function>`).  Values are
     JSON-decoded when the tool's schema says the parameter is not a string (or, without a schema, when they parse as
-    JSON objects/arrays/numbers/booleans)."""
+    JSON objects/arrays/numbers/booleans).  With a schema, two slips in Qwen's form are read as meant: a lost
+    `<function=` (`NAME>`) and a declared parameter's name as its tag (`<P>VALUE</P>`)."""
     body = body.strip()
     props = ((schema or {}).get("parameters") or {}).get("properties") or {}
-    if not body.startswith(FUNC_START):
+    bare = _bare_name(body, ((schema or {}).get("name"),))
+    if bare is None and not body.startswith(FUNC_START):
         name = call_name(body)
         rest = body[len(body.split("<", 1)[0]):]
         if not name or not (rest == "" or rest.lstrip().startswith(ARG_KEY)):
@@ -689,19 +711,25 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         return ToolCall(name=name, arguments=args)
     if ">" not in body:
         raise MalformedToolCall(body)
-    name = body[len(FUNC_START):body.index(">")]
+    name = bare if bare is not None else body[len(FUNC_START):body.index(">")]
     rest = body[body.index(">") + 1:]
     args = {}
-    while "<parameter=" in rest:
-        rest = rest[rest.index("<parameter=") + len("<parameter="):]
-        close = rest.find(">")
-        if close < 0 or "<" in rest[:close]:     # an unclosed <parameter= tag: malformed, as the other cases
-            raise MalformedToolCall(body)
-        pname = rest[:close]
-        rest = rest[close + 1:]
-        end = rest.find("</parameter>")
+    while True:
+        rest = rest.lstrip()
+        pname = _named_tag(rest, props)
+        if pname is not None:
+            rest, vend = rest[len(pname) + 2:], f"</{pname}>"
+        elif "<parameter=" in rest:
+            rest = rest[rest.index("<parameter=") + len("<parameter="):]
+            close = rest.find(">")
+            if close < 0 or "<" in rest[:close]:     # an unclosed <parameter= tag: malformed, as the other cases
+                raise MalformedToolCall(body)
+            pname, rest, vend = rest[:close], rest[close + 1:], "</parameter>"
+        else:
+            break
+        end = rest.find(vend)
         value = rest[:end] if end >= 0 else rest
-        rest = rest[end + len("</parameter>"):] if end >= 0 else ""
+        rest = rest[end + len(vend):] if end >= 0 else ""
         if value.startswith("\n"):
             value = value[1:]
         if value.endswith("\n"):
@@ -714,6 +742,11 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
                 args[pname] = json.loads(value)
             except ValueError:
                 args[pname] = value
+    if props and not args:       # the tool takes parameters and none was read, yet there is text: never drop it silently
+        for end in ("</function>", f"</{name}>"):
+            rest = rest.partition(end)[0]
+        if rest.strip():
+            raise MalformedToolCall(body)
     return ToolCall(name=name, arguments=args)
 
 
@@ -1114,6 +1147,10 @@ class OutputParser:
                     self._start_call(rest[a + len(FUNC_START):b], out, args)
                     self.sp += b + 1
                     self.ss = "between"
+                elif (bare := _bare_name(lead, self.schemas)) is not None:      # (its `<function=` is missing)
+                    self._start_call(bare, out, args)
+                    self.sp += len(rest) - len(lead) + len(bare) + 1
+                    self.ss = "between"
                 else:
                     # GLM: the name runs to the first tag (or the line's end); until one has arrived it may go on
                     b = min((i for i in (rest.find("<"), rest.find("\n", len(rest) - len(lead))) if i >= 0),
@@ -1148,11 +1185,13 @@ class OutputParser:
             elif self.ss == "between":
                 stripped = rest.lstrip()
                 self.sp += len(rest) - len(stripped)
-                if stripped.startswith("<parameter="):
+                named = _named_tag(stripped, self.sdeclared)
+                if named is not None or stripped.startswith("<parameter="):
                     b = stripped.find(">")
                     if b < 0:
                         return out
-                    pname = stripped[11:b]
+                    pname = stripped[11:b] if named is None else named
+                    self.vend = "</parameter>" if named is None else f"</{named}>"
                     args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
                     self.sfirst = False
                     self.sp += b + 1
@@ -1161,9 +1200,10 @@ class OutputParser:
                         self.ss, self.sval_started = "str", False
                     else:
                         self.ss = "raw"
-                elif stripped.startswith("</function>"):
+                elif (end := next((t for t in ("</function>", f"</{self.scall.name}>")
+                                   if stripped.startswith(t)), None)) is not None:
                     args("}")
-                    self.sp += len("</function>")
+                    self.sp += len(end)
                     self.ss = "done"
                 else:
                     return out          # a tag still arriving (or trailing text): wait
@@ -1410,7 +1450,7 @@ class OutputParser:
                 body = self.buf[:i]
                 self.buf = self.buf[i + len(CALL_END):]
                 try:
-                    call = parse_tool_call(body, self.schemas.get(call_name(body)))
+                    call = parse_tool_call(body, self.schemas.get(call_name(body, self.schemas)))
                 except MalformedToolCall as e:
                     # a call that does not parse never fails the whole answer (#613: 24K tokens lost to one): one
                     # already announced goes out as written so far, marked incomplete (as one the output ended

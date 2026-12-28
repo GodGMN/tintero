@@ -110,6 +110,68 @@ class GlmCalls(unittest.TestCase):
             self.assertEqual(json.loads(streamed), {"city": "Paris", "days": 3}, pieces)
 
 
+class QwenSlips(unittest.TestCase):
+    """Qwen's form with a slip: a lost `<function=`, or a parameter's name as its tag.  With names the request's tools
+    declare it is read as meant; other text is never dropped from a call without a word."""
+
+    WANT = {"city": "Paris", "days": 3}
+    BARE = "get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>"
+    NAMED = "<function=get_weather>\n<city>Paris</city>\n<days>3</days>\n</function>"
+
+    def check(self, body, name="get_weather", want=None):
+        want = self.WANT if want is None else want
+        text = "<tool_call>\n" + body + "\n</tool_call>"
+        whole = OutputParser(thinking=False, tools=TOOLS)
+        got = calls(whole.feed(text) + whole.finish())
+        self.assertEqual([(c.name, c.arguments) for c in got], [(name, want)], body)
+        for pieces in (None, 1, 3, 7):
+            ev = run(text, pieces)
+            self.assertEqual([(c.name, c.arguments) for c in calls(ev)], [(name, want)], (body, pieces))
+            self.assertEqual([e.call.name for e in ev if e.kind == "tool_start"], [name], (body, pieces))
+            streamed = "".join(e.text for e in ev if e.kind == "tool_args")
+            self.assertEqual(json.loads(streamed), want, (body, pieces))
+
+    def test_a_lost_function_tag(self):
+        self.check(self.BARE)
+
+    def test_a_parameter_name_as_its_tag(self):
+        self.check(self.NAMED)
+
+    def test_both_slips_and_the_tool_name_as_the_end_tag(self):
+        self.check("get_weather>\n<city>Paris</city>\n<days>3</days>\n</get_weather>")
+
+    def test_the_two_parameter_forms_mixed(self):
+        for body in ("<city>Paris</city>\n<parameter=days>\n3\n</parameter>",
+                     "<parameter=city>\nParis\n</parameter>\n<days>3</days>"):
+            self.check("<function=get_weather>\n" + body + "\n</function>")
+
+    def test_a_declared_name_inside_a_value_is_the_value(self):
+        self.check("<function=bash>\n<parameter=command>\necho '<command>x</command>'\n</parameter>\n</function>",
+                   "bash", {"command": "echo '<command>x</command>'"})
+
+    def test_a_tool_not_offered_stays_malformed(self):
+        body = self.BARE.replace("get_weather", "get_rain")
+        p = OutputParser(thinking=False, tools=TOOLS)
+        self.assertEqual(calls(p.feed("<tool_call>" + body + "</tool_call>") + p.finish()), [])
+        self.assertEqual(p.malformed, [body])
+
+    def test_text_that_is_no_parameter_is_not_dropped(self):
+        body = "<function=get_weather>\n<town>Paris</town>\n</function>"
+        for stream in (False, True):
+            p = OutputParser(thinking=False, tools=TOOLS, stream_tools=stream)
+            ev = p.feed("<tool_call>" + body + "</tool_call>") + p.finish()
+            self.assertEqual(p.malformed, [body])
+            if stream:                       # (announced before the text arrived: marked incomplete)
+                self.assertEqual([(e.call.name, e.complete) for e in ev if e.kind == "tool_call"], [("get_weather", False)])
+            else:
+                self.assertEqual(calls(ev), [])
+                self.assertIn(body, content(ev))
+
+    def test_a_call_without_arguments_still_works(self):
+        for body in ("<function=get_weather>\n</function>", "<function=get_weather>"):
+            self.check(body, want={})
+
+
 class QuotedCalls(unittest.TestCase):
     """A call quoted in the answer's code fence or inline code is text; at the top level it is a call."""
 
