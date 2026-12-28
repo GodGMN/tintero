@@ -44,6 +44,8 @@ def main():
                         help="Sample Linux Xe card power, clocks, temperatures and engine VRAM during decode")
     parser.add_argument("--preload-projections", action="store_true",
                         help="Load experts and cached projections before the first request")
+    parser.add_argument("--host-vocab", action="store_true",
+                        help="Split eligible B50 Q6_K vocabulary projections with an AVX-512 host")
     parser.add_argument("--mtp", action="store_true", help="Use the embedded predictor for greedy decoding")
     parser.add_argument("--mtp-vocab", type=int,
                         help="Use this many vocabulary rows for proposals only (0 uses all). Enables --mtp")
@@ -83,6 +85,8 @@ def main():
         args = [arg for arg in args if arg != "--xmx"]
     if options.preload_projections and "--preload-projections" not in args:
         args.append("--preload-projections")
+    if options.host_vocab and "--host-vocab" not in args:
+        args.append("--host-vocab")
     if options.mtp_vocab is not None:
         if options.mtp_vocab < 0:
             parser.error("--mtp-vocab must be nonnegative")

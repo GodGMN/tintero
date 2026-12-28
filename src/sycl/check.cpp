@@ -1,4 +1,5 @@
 #include "intel_device.hpp"
+#include "host_vocabulary.hpp"
 #include "pool_scores.hpp"
 #include "projection.hpp"
 #include "prompt_lookup.hpp"
@@ -14,6 +15,34 @@
 #include <string_view>
 
 namespace {
+
+void check_host_peaks() {
+    using Host = tintero::intel::HostVocabulary;
+    constexpr size_t tile = tintero::intel::vocabulary_tile;
+    constexpr size_t first = 5 * Host::chunk + 38 * tile;
+    constexpr size_t tail = Host::chunk - 38 * tile, n = Host::rows - first;
+    Host host;
+    host.scores.assign(2 * n, -3.0f);
+    host.scores[1] = -0.0f;
+    host.scores[3] = 0.0f;
+    host.scores[n + tail - 1] = 5;
+    host.scores[tail] = 7;
+    host.scores.back() = 9;
+    std::array<Host::Winner, 24> peaks;
+    auto check = [&] { return host.peaks(first, 2, peaks); };
+    if (check() != 11 || peaks[0].id != first + 1 || !std::signbit(peaks[0].score) ||
+        peaks[3].id != first + tail - 1 || peaks[4].id != first + tail ||
+        peaks[21].id != Host::rows - 1 || peaks[21].score != 9)
+        throw std::runtime_error("Mismatched host vocabulary peaks");
+    host.scores[tail + 1] = std::numeric_limits<float>::quiet_NaN();
+    try {
+        check();
+    } catch (const std::runtime_error&) {
+        std::cout << "Host vocabulary peaks PASS\n";
+        return;
+    }
+    throw std::runtime_error("Accepted non-finite host vocabulary logits");
+}
 
 void check_router_words() {
     using namespace tintero::intel;
@@ -397,6 +426,16 @@ void check_draft_pages(sycl::queue& queue) {
             project(queue, qwen4::QUANT_Q6_K, width, {weights.data(), weights.size()},
                     input, output, rows, {.subgroup32 = true});
             queue.copy(output.data(), reference.data() + t * rows, rows);
+        }
+        if (HostVocabulary::supported()) {
+            queue.wait_and_throw();
+            HostVocabulary host;
+            for (size_t n = 1; n <= HostVocabulary::max_batch; ++n) {
+                host.project(data, std::span(activation).first(n * width));
+                if (std::memcmp(host.scores.data(), reference.data(), n * rows * sizeof(float)))
+                    throw std::runtime_error("Mismatched AVX-512 and B50 Q6_K logits");
+            }
+            std::cout << "Host Q6_K vocabulary PASS\n";
         }
         // Physical tails stay in GGUF order. A shorter draft prefix
         // can also end inside a complete interleaved tile.
@@ -1219,6 +1258,7 @@ int main(int argc, char** argv) try {
     std::cout << (cpu ? "CPU " : "Intel GPU ") << device.get_info<sycl::info::device::name>()
               << " memory_bytes=" << device.get_info<sycl::info::device::global_mem_size>() << '\n';
     if (argc == first) {
+        check_host_peaks();
         check_router_words();
         check_mixture(queue);
         check_compact_router(queue);

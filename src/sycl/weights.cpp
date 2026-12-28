@@ -1,5 +1,6 @@
 #include "attention_block.hpp"
 #include "intel_device.hpp"
+#include "host_vocabulary.hpp"
 #include "projection.hpp"
 #include "recurrent.hpp"
 #include "qwen4/recurrent.hpp"
@@ -56,6 +57,7 @@ struct Weights::Impl {
     std::optional<DeviceBuffer<float>> expert_scales;
     std::optional<DeviceBuffer<float>> input, output, gate, up, activated;
     using Candidate = TargetTiles::Winner;
+    std::optional<tintero::intel::HostVocabulary> host_vocab;
     std::optional<DeviceBuffer<Candidate>> maxima;
     std::optional<DeviceBuffer<const uint8_t*>> draft_pages;
     std::optional<DeviceBuffer<uint8_t>> transient;
@@ -121,6 +123,8 @@ struct Weights::Impl {
         if (options.preload_projections) options.preload_experts = true;
         if (options.mtp && (options.scalar_reference || options.cpu || !options.preload_experts))
             throw std::invalid_argument("SYCL MTP requires an Intel GPU and --preload-experts");
+        if (options.host_vocab && (options.cpu || options.scalar_reference || !options.preload_experts))
+            throw std::invalid_argument("--host-vocab requires an Intel GPU and --preload-experts");
         if (options.scalar_reference) return;
 #ifdef __linux__
         // PLE probes unrelated rows of a large, file-backed hash table.
@@ -146,6 +150,15 @@ struct Weights::Impl {
             device.get_info<sycl::info::device::max_work_group_size>() >= SyclAttentionState::dim;
         bmg_tiles = options.preload_experts && subgroup32 && half_attention &&
                     tintero::intel::supports_bmg_tiles(device);
+        if (options.host_vocab) {
+#ifdef TINTERO_SYCL_TBB
+            if (!bmg_tiles || !tintero::intel::HostVocabulary::supported())
+                throw std::invalid_argument("--host-vocab requires BMG G21 and an AVX-512 host");
+            host_vocab.emplace();
+#else
+            throw std::invalid_argument("--host-vocab requires a SYCL build with TBB");
+#endif
+        }
         if (options.xmx) {
             if (!half_attention || !tintero::intel::supports_xmx_attention(device))
                 throw std::runtime_error("--xmx requires Intel GPU FP16 joint_matrix support for 4x16x16");
@@ -1550,13 +1563,23 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
     auto& best = target ? target->best : scratch;
     best.resize(capacity);
     size_t offset = 0;
+    using Host = tintero::intel::HostVocabulary;
+    auto* host = impl_->host_vocab && !draft && tokens <= Host::max_batch && rows == Host::rows &&
+                 batch == Host::chunk && t.row_bytes == Host::stride && impl_->packed_output(t)
+        ? &*impl_->host_vocab : nullptr;
+    // The first use of each width still runs the entire search on the
+    // device. Check every host score before enabling a shorter GPU prefix.
+    const size_t cut = host ? Host::prefix : rows;
+    const bool check = host && !host->checked[tokens];
+    const size_t gpu_rows = check ? rows : cut;
+    if (check) host->reference.resize((rows - cut) * tokens);
     try {
         q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
-        for (size_t start = 0; start < rows; start += batch) {
+        for (size_t start = 0; start < gpu_rows; start += batch) {
             // Keep cache keys and allocation sizes identical to a full projection.
             const size_t count = std::min(batch, t.rows - start);
             const auto& w = impl_->matrix(t, t.data + start * t.row_bytes, count * t.row_bytes);
-            const size_t count_rows = std::min(batch, rows - start);
+            const size_t count_rows = std::min(batch, gpu_rows - start);
             // Extra pages apply only to a single input and a single prefix
             // chunk. The compact order is ascending, so ties still favor
             // the lowest token ID. Convert the winning row back on the host.
@@ -1585,12 +1608,34 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
                                                          impl_->output->data() + count_rows);
                 }
             }
+            if (check && start + n > cut) {
+                const size_t first = std::max(cut, start);
+                for (size_t i = 0; i < tokens; ++i)
+                    q.copy(logits + i * pitch + (first - start),
+                           host->reference.data() + i * (rows - cut) + (first - cut), start + n - first);
+            }
             const size_t groups = (n + tile - 1) / tile;
             tintero::intel::vocabulary_peaks(q, logits, pitch, tokens, start, n,
                                               partial + offset * tokens, alternatives);
             offset += alternatives ? 2 * groups : groups;
         }
-        q.copy(partial, best.data(), offset * tokens).wait_and_throw();
+        // A copy to pageable memory can block. Submit it only after
+        // evaluating the tail concurrently with the queued device work.
+        const size_t device_peaks = offset * tokens;
+        if (host) {
+            host->project({t.data + cut * t.row_bytes, (rows - cut) * t.row_bytes}, x);
+            if (!check) offset += host->peaks(cut, tokens, std::span(best).subspan(device_peaks));
+        }
+        q.copy(partial, best.data(), device_peaks).wait_and_throw();
+        if (check) {
+            if (std::memcmp(host->scores.data(), host->reference.data(), host->reference.size() * sizeof(float))) {
+                std::cerr << "SYCL host vocabulary mismatch, reverting to full GPU projection\n";
+                impl_->host_vocab.reset();
+            } else {
+                host->checked[tokens] = true;
+                std::cerr << "SYCL host_vocab_verified=" << rows - cut << " batch=" << tokens << '\n';
+            }
+        }
     } catch (...) {
         q.wait();
         throw;

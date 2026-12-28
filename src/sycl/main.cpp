@@ -220,6 +220,7 @@ int main(int argc, char** argv) try {
             draft_vocab = size;
             options.mtp = true;
         } else if (arg == "--mtp") options.mtp = true;
+        else if (arg == "--host-vocab") options.host_vocab = true;
         else if (arg == "--cpu") options.cpu = true;
         else if (arg == "--preload-experts") options.preload_experts = true;
         else if (arg == "--preload-projections") options.preload_projections = true;
@@ -233,7 +234,7 @@ int main(int argc, char** argv) try {
         (options.xmx && options.cpu))
         throw std::invalid_argument("Usage: tintero-qwen4-sycl --model FILE (--tokens IDS [--gen N] | --serve) "
                                     "[--cpu | --scalar-reference | --xmx] [--max-context N] [--cache-mib N] "
-                                    "[--preload-experts] [--preload-projections] [--mtp] [--mtp-vocab N]");
+                                    "[--preload-experts] [--preload-projections] [--host-vocab] [--mtp] [--mtp-vocab N]");
     options.max_context = context;
     qwen4::Weights weights(path, options);
     const auto maximum = weights.integer("qwen4exp.context_length");

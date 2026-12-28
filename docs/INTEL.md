@@ -4,6 +4,7 @@ For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json),
 [direct decode](#b50-dense-projections-and-recurrent-decode),
 [XMX at short and long positions](#xmx-at-short-and-long-decode-positions-on-b50),
 [verified MTP decode](#b50-verified-mtp-decode),
+[optional CPU vocabulary split](#optional-host-vocabulary-projection-on-the-b50),
 [sustained decode comparisons](#repeating-sustained-greedy-decode-across-builds),
 [16,384 continuous decode steps](#continuous-decode-from-16384-to-32768-positions),
 [editing real Markdown](#editing-a-real-markdown-document-up-to-32k),
@@ -5439,3 +5440,62 @@ fastest IQ2_S run took 35.99 µs. Every output matched bit for bit.
 
 See `plane-{d,m}.summary`, `flat-ab-*.log`, `flat3-ab-*.log` and
 `bankGrid1.{cpp,log}` under `benchmarks/b50-limit-72bf4c78/`.
+
+### Optional host vocabulary projection on the B50
+
+The default presets still score the complete vocabulary on the GPU.
+For the 248,320-row Q6_K output matrix with width 2,048, the optional
+`--host-vocab` flag assigns the last 48,595 rows to the CPU. Five
+39,945-row chunks remain on the B50. The host reads 81,639,600 bytes
+per eligible projection from the original mapping. There is no new
+weight copy, and the GGUF quantization and device cache are unchanged.
+Both processors use the same normalized inputs and FP32 accumulation
+order. MTP proposals, uncached projections and batches above five
+rows retain their existing paths.
+
+This option needs a BMG G21 device, resident experts, a SYCL build with
+TBB, and an x86-64 host with AVX2, AVX-512F, F16C and FMA. It uses
+the existing six-thread arena. On the first use at each batch size
+from one to five, the engine also scores the entire vocabulary on the
+GPU and compares every CPU score bit for bit. A mismatch disables the
+split for the rest of the session and uses the full GPU result.
+A successful check logs `host_vocab_verified=48595` and the batch size.
+The two sets of tile winners remain in token order, including short
+tiles at the ends of chunks. Equal scores keep the lowest ID.
+
+On the Ryzen 9 9900X, submitting a copy to pageable host memory
+before calculating the CPU rows serialized the two processors. We
+submit that copy after the host projection. In a rotating test the
+median time for the single-input vocabulary stage was 2,019 µs for
+the GPU alone, 2,961 µs with the early copy and 1,618 µs with the
+deferred copy. The corresponding five-input times were 2,335, 3,637
+and 1,871 µs. Host memory traffic and CPU load can erase this gain.
+
+| Warm 62-input list, 512 outputs | GPU vocabulary | Split vocabulary |
+| --- | ---: | ---: |
+| Direct median, tok/s | 64.463 | 66.078 |
+| MTP median, tok/s | 119.665 | 121.810 |
+
+These A/B/B/A measurements used two timed requests per process
+after warm-up, four runs per setting and mode. CPU tests also ran
+during part of this comparison. All 8,192 output IDs
+matched. The separate list, copy and edit audit matched 1,344 IDs
+and 333,742,080 committed scores, including 62 verification blocks
+with rejected proposals. The B50 projection tests also compared all
+one- through five-input CPU logits with the device for a randomized
+fixture. The peak tests cover signed zero, ties and non-finite scores.
+
+To compare on a different host, warm up both processes and reuse the
+same direct reference. Add `--mtp` to the second command to measure
+verified generation. The reference file contains all output IDs.
+
+```bash
+PROMPT='Escribe una lista numerada del 1 al 500 con una fruta o verdura en cada línea. Se admiten repeticiones. Empieza por el número 1.'
+python3 -m tools.sycl_decode_bench --sustained --tokens 512 --runs 3 \
+    --prompt "$PROMPT" --write-reference direct.json
+python3 -m tools.sycl_decode_bench --sustained --tokens 512 --runs 3 \
+    --prompt "$PROMPT" --host-vocab --reference direct.json
+```
+
+See `hysync-{d,m}.stats`, `hostAVX-*.log`, `hvCheck3-{cpu,gpu}.log`
+and `audit-hv3-audit.log` under `benchmarks/b50-limit-72bf4c78/`.

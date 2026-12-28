@@ -53,6 +53,18 @@ class DecodeBench(unittest.TestCase):
         self.measure(outputs, "--sustained", "--preload-projections")
         self.assertEqual(self.engine_args.count("--preload-projections"), 1)
 
+    def test_host_vocabulary_is_opt_in(self):
+        outputs = [[4, 5], [1, 2, 3], [1, 2, 3]]
+        self.measure(outputs, "--sustained")
+        self.assertNotIn("--host-vocab", self.engine_args)
+        self.measure(outputs, "--sustained", "--host-vocab", "--mtp")
+        self.assertEqual(self.engine_args.count("--host-vocab"), 1)
+        self.assertIn("--mtp", self.engine_args)
+        self.config.write_text(json.dumps(dict(exe="sycl", args=["--model", "test.gguf", "--host-vocab"])))
+        self.measure(outputs, "--sustained", "--host-vocab")
+        self.assertEqual(self.engine_args.count("--host-vocab"), 1)
+        self.assertNotIn("--mtp", self.engine_args)
+
     def test_xe_monitor_skips_warmup(self):
         with patch.object(bench, "XeMonitor") as monitor:
             monitor.return_value.__enter__.return_value.report.return_value = '{"samples": 2}'
