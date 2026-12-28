@@ -5,6 +5,8 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+- Qwen tool calls no longer lose their arguments without a word. A parameter written as `<path>value</path>` instead of `<parameter=path>`, or a call that lost its `<function=`, is read as meant when the request's tools declare those names. Any other text in place of the parameters makes the call malformed, as it already does in GLM's form.
+
 - One multi-arch HIP image (`gfx1100`, `gfx1151`, `gfx1201`) for several containers per machine: `--build-arg TINTERO_VISION=yes` adds `tintero-vision` (CPU and HIP), `TINTERO_INSTANCE` gives each container its own prefix-cache, slot-spill and vision-cache directories, `TINTERO_VISION`, `TINTERO_START_UNLOADED`, `TINTERO_IDLE_UNLOAD_S` and `TINTERO_BACKEND` set the preset from the environment, and the Docker health check accepts a `start_unloaded` container waiting unloaded. [Multi-container service](docs/HIP-PORT.md#multi-container-service).
 
 - CMake now checks that the OpenMP it finds links. On Windows HIP with MSYS2 on `PATH`, Clang was paired with GNU libgomp and the build failed at link time with undefined `__kmpc_*` symbols; it now builds without the AVX2 host lane and warns (#286).
