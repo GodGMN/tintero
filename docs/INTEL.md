@@ -3852,3 +3852,48 @@ cases. They included 51 blocks with rejections.
 
 See `mup-ab-*.log`, `foldM1-{cpu,gpu}.log`, `check-foldM1.log` and
 `audit-auditFupv5.log` under `benchmarks/b50-limit-72bf4c78/`.
+
+### Decode traffic and arithmetic at 32K and 2K
+
+Two diagnostic builds use `225c50a9` before the Q8_0 gate fusion.
+The event trace used 32,257 input tokens and 512 outputs. Both direct
+and MTP reproduced their 512 direct reference IDs. In direct decode,
+169 profiled steps averaged 808 device events and 15.20 ms of device
+time. The full vocabulary took 2.04 ms, both stream mixer projections
+2.22 ms, the IQ3_S expert projections 1.73 ms and the tiled attention
+score and value gather 0.41 ms. In 20 five-input verification blocks,
+the IQ3_S projections took 4.46 ms and tiled attention scoring and
+gathering took 1.42 ms per block, including auxiliary predictions.
+Event tracing adds overhead. Its times serve to rank kernel costs.
+
+We also counted the work requested by the engine without timing
+individual kernels. Each run warmed up separately and used the
+62-token list in a 2,048-position context with 512 outputs. Counts
+exclude the first output and include the predictor and rejected rows.
+We count one set of matrix bytes per projection tile, once per group
+of routed columns for IQ experts, plus reads and writes of the FP32
+recurrent matrix. The dot count uses two operations per weight per
+input, even when several inputs share a weight read.
+
+| Per emitted decode token | Direct | Verified MTP |
+| --- | ---: | ---: |
+| Projection and recurrent matrix bytes | 2,348,556,288 | 996,535,025 |
+| Of which routed expert bytes | 378,404,864 | 252,737,099 |
+| Of which full target vocabulary bytes | 417,177,600 | 142,052,647 |
+| Dot product operations, billions | 6.622 | 7.619 |
+| Two warm runs, tok/s | 60.647, 60.549 | 108.095, 108.238 |
+| Logical bandwidth, GB/s | 142.43, 142.20 | 107.72, 107.86 |
+| Dot products, TFLOP/s | 0.402, 0.401 | 0.824, 0.825 |
+
+At 337 accepted proposals out of 389, the grouped path evaluated
+15.0% more dot product operations while requesting 57.6% fewer
+matrix bytes per emitted token. Grouping by expert accounted for
+252.7 MB per output versus 429.0 MB if the same routed rows had been
+read independently. Acceptance and expert reuse vary with the text.
+
+These logical counts exclude KV traffic, activations, dequantization
+work, nonlinearities and hardware cache behavior. Multiplying by
+throughput gives a workload rate. Comparing it with the standalone
+read or arithmetic test cannot establish a hardware token-rate limit.
+See `tmq32-{d,m}.summary`, `bq6.summary`, `tbytes2.py` and the
+`timeQ8` and `traffic1` sources in `benchmarks/b50-limit-72bf4c78/`.
