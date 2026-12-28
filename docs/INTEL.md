@@ -4281,3 +4281,44 @@ All 1,024 IDs and 254,279,680 FP32 target scores matched
 See `igs512.summary` (0 and 2), `pairconf.summary`, `ipair-ab-*.log`,
 `gstage-m.summary`, `pairG1-{cpu,gpu}.log` and `audit-auditPGv5.log`
 under `benchmarks/b50-limit-72bf4c78/`.
+
+### Isolating SYCL submission time from the work on the B50
+
+An instrumented build of `e04242fb` recorded the in-order command
+stream for six direct steps of the 512-token list (positions 80,
+91, 111, 132, 205 and 296). Each step had 788 commands including
+88 explicit transfers. Capture saved the actual host inputs and
+the initial contents of all 30 recurrent matrices. Before each replay
+it restored those matrices outside the timed interval. The timer
+included submission and the final queue wait.
+
+The first and last passes compared the final partial maxima and
+all recurrent matrices byte for byte with the recorded step. All
+four variants passed. The table shows medians across the six steps,
+each measured in 11 shuffled passes after three warm-ups.
+
+| Submission | Explicit copies | Submit, µs | Elapsed, ms |
+| --- | --- | ---: | ---: |
+| In order | Host buffers | 1,247 | 15.866 |
+| In order | Device buffers | 1,293 | 15.621 |
+| SYCL graph | Host buffers | 3.6 | 15.531 |
+| SYCL graph | Device buffers | 3.7 | 15.313 |
+
+Much of the host submission time overlaps execution. Even with
+all inputs known, the graph saved about 0.34 ms per direct step
+with host buffers. Building it took a median 1.71 ms. Three
+five-input verification blocks, including the predictor, took
+32.430 ms in order and 31.689 ms as graphs with host buffers.
+Real generation still needs new routing decisions, attention indices
+and rejection handling. These fixed replays cannot generate new
+tokens or establish a hard hardware limit.
+
+A smaller reusable graph with the Q8 mixer, upload and router
+reduced host submission from 5.99 to 1.55 µs for one input. Including
+the dependent wait, elapsed time increased from 39.80 to 40.43 µs.
+At five inputs it increased from 64.84 to 65.45 µs. Keep ordinary
+in-order submission in the engine.
+
+See `playM2.py`, `pdl2.engine`, `pml2.engine`, `playstat.py`,
+`play2.summary` and `graphmix1.log` in
+`benchmarks/b50-limit-72bf4c78/`.
