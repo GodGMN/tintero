@@ -31,15 +31,17 @@ inline bool supports_xmx_attention(const sycl::device& device, size_t m = xmx_he
 // Large sparse batches load selected rows directly into matrix B. Dense
 // attention and the compact single-query buffer use a regular strided load.
 // Short sparse batches use [token, strip, key, column within strip].
-// Each 16-column strip is a contiguous full x 16 matrix.
-template<size_t M, bool indexed, bool strips = false, bool fixed = false>
+// Each 16-column strip is a contiguous full x 16 matrix. For the
+// B50 packed path each column holds two consecutive FP16 keys.
+template<size_t M, bool indexed, bool strips = false, bool fixed = false, bool packed = false>
 inline void xmx_attention_values(sycl::queue& q, size_t n_heads, size_t n_kv, size_t head_dim,
                                  size_t n_keys, const sycl::half* rows, size_t row_stride,
                                  const sycl::half* split, float* work, size_t batch,
                                  const int* ids, size_t pitch) {
-    // The short B50 strip path has at most four queries. Its offsets
+    // The short B50 strip path has at most five queries. Its offsets
     // fit in 32 bits and the full-key loop always visits 128 tiles.
     static_assert(!fixed || (strips && !indexed));
+    static_assert(!packed || fixed);
     using Index = std::conditional_t<fixed, unsigned, size_t>;
     constexpr Index tile = xmx_tile;
     const Index heads = fixed ? 16 : n_heads, kv_heads = fixed ? 2 : n_kv, dim = fixed ? 256 : head_dim;
@@ -56,7 +58,8 @@ inline void xmx_attention_values(sycl::queue& q, size_t n_heads, size_t n_kv, si
         const Index channel = h / (heads / kv_heads) * dim + col;
         const auto* values = rows + (strips ? (token * kv_heads * dim + channel) * full : channel);
         mx::joint_matrix<SG, sycl::half, mx::use::a, M, tile, mx::layout::row_major> a;
-        mx::joint_matrix<SG, sycl::half, mx::use::b, tile, tile, mx::layout::row_major> b;
+        constexpr auto layout = packed ? mx::layout::ext_intel_packed : mx::layout::row_major;
+        mx::joint_matrix<SG, sycl::half, mx::use::b, tile, tile, layout> b;
         mx::joint_matrix<SG, float, mx::use::accumulator, M, tile> acc;
         mx::joint_matrix_fill(sg, acc, 0.0f);
         constexpr unsigned steps = fixed ? 4 : 1;
@@ -72,7 +75,7 @@ inline void xmx_attention_values(sycl::queue& q, size_t n_heads, size_t n_kv, si
             } else {
                 const auto v = sycl::address_space_cast<sycl::access::address_space::global_space,
                                                          sycl::access::decorated::no>(values + stride * j);
-                mx::joint_matrix_load(sg, b, v, stride);
+                mx::joint_matrix_load(sg, b, v, packed ? 2 * stride : stride);
             }
 #pragma unroll
             for (Index part = 0; part < 2; ++part) {

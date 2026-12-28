@@ -4,6 +4,7 @@
 #include "xmx_attention.hpp"
 #include "qwen4/attention.hpp"
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <type_traits>
@@ -138,14 +139,25 @@ struct SyclAttentionState {
                     // all rows of a 16-column XMX strip contiguous.
                     if (gathered && h % (query_heads / key_heads) == 0) {
                         constexpr Index tile = tintero::intel::xmx_tile;
+                        // Compact B50 scores already read two or four keys.
+                        // Store each pair together in the VNNI order used
+                        // by XMX. The causal tail stays outside the strip.
+                        constexpr Index step = fixed ? 2 : 1;
+                        static_assert(keys % step == 0);
 #pragma unroll
-                        for (Index r = 0; r < keys; ++r) {
+                        for (Index r = 0; r < keys; r += step) {
                             if (j + r >= packed_rows) continue;
 #pragma unroll
                             for (Index i = lane; i < dim; i += lanes) {
                                 const Index col = h / (query_heads / key_heads) * dim + i;
                                 const Index strip = col / tile * tile * packed_rows;
-                                gathered[token * packed_rows * stride + strip + (j + r) * tile + col % tile] = rows[r][stride + i];
+                                const Index offset = token * packed_rows * stride + strip + (j + r) * tile;
+                                if constexpr (fixed) {
+                                    const sycl::half2 pair(rows[r][stride + i], rows[r + 1][stride + i]);
+                                    std::memcpy(gathered + offset + 2 * (col % tile), &pair, sizeof(pair));
+                                } else {
+                                    gathered[offset + col % tile] = rows[r][stride + i];
+                                }
                             }
                         }
                     }
@@ -276,11 +288,12 @@ struct SyclAttentionState {
             }
             auto values = [&]<size_t M>() {
                 if (gathered && tiled) {
-                    auto strips = [&]<bool fixed>() {
-                        tintero::intel::xmx_attention_values<M, false, true, fixed>(q, heads, kv_heads, dim,
+                    auto strips = [&]<bool fixed, bool packed = false>() {
+                        tintero::intel::xmx_attention_values<M, false, true, fixed, packed>(q, heads, kv_heads, dim,
                             full, gathered, tintero::intel::xmx_tile, split, work, batch, nullptr, 0);
                     };
-                    if (full == 2048 && heads == 16 && kv_heads == 2 && dim == 256 && batch <= Weights::draft_batch)
+                    if (compact) strips.template operator()<true, true>();
+                    else if (full == 2048 && heads == 16 && kv_heads == 2 && dim == 256 && batch <= Weights::draft_batch)
                         strips.template operator()<true>();
                     else strips.template operator()<false>();
                 } else if (ids && !gathered) {

@@ -116,6 +116,25 @@ void check_sparse_values(sycl::queue& queue, size_t full, size_t batch) {
         };
         if (run(nullptr) != run(strips.data())) throw std::runtime_error("Mismatched sparse XMX strips");
     }
+    if (full == 2048 && tintero::intel::supports_bmg_tiles(queue.get_device())) {
+        // Check the physical strip too. A matching mistake in the
+        // gather and the matrix load could hide behind equal outputs.
+        std::vector<sycl::half> cache(device.cache->size()), packed(strips.size());
+        queue.copy(device.cache->data(), cache.data(), cache.size());
+        queue.copy(strips.data(), packed.data(), packed.size()).wait_and_throw();
+        constexpr size_t tile = tintero::intel::xmx_tile;
+        for (size_t t = 0; t < batch; ++t) {
+            for (size_t row = 0; row < full; ++row) {
+                const size_t pos = selected[t * pitch + row];
+                for (size_t c = 0; c < width; ++c) {
+                    const size_t strip = (t * width + c / tile * tile) * full;
+                    const size_t i = strip + (row / 2 * tile + c % tile) * 2 + row % 2;
+                    if (packed[i] != cache[(2 * pos + 1) * width + c])
+                        throw std::runtime_error("Mismatched packed XMX value");
+                }
+            }
+        }
+    }
     std::cout << "Sparse XMX " << batch << " x " << full << " PASS\n";
 }
 } // namespace

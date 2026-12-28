@@ -4391,3 +4391,33 @@ committed scores, including 67 blocks with rejected proposals.
 
 See `rotr-m.summary`, `routerg-ab-*.log`, `rprojA-{cpu,gpu}.log` and
 `audit-rproj-audit.log` in `benchmarks/b50-limit-72bf4c78/`.
+
+### Packed sparse values on the B50
+
+For the 2,048-key compact selection above, the score kernel already
+reads either two or four successive selected keys. It now writes a
+pair of FP16 values for each channel into the 16-column strip. XMX
+can load operand B in Intel packed layout with a stride of 32 half
+elements. The split probabilities, FP32 accumulator and causal tail
+are unchanged. Other selections continue to use row-major strips.
+The standalone test compares every packed entry against the selected
+cache row as well as comparing the final attention output with the
+indexed path for batches of one through five.
+
+At 4,096 input tokens we alternated layouts at the same positions
+in one warm process. All nine 512-token runs matched. For direct
+generation, packing B reduced mean step time by 96 ± 11 µs across
+502 paired steps after filtering outliers. With MTP the reduction
+was 324 ± 46 µs per verification block across 149 pairs. Here ±
+is the standard error of paired differences. Grouping probabilities
+by channel tile or forcing M8 for single queries did not help.
+
+We then ran the production build and afda9c56 in A/B/B/A order
+with 4,096 input tokens and 512 generated tokens per trial. Median
+decode changed from 61.148 to 61.750 tokens/s in direct mode and
+from 118.301 to 119.662 with MTP. All 4,096 generated IDs matched
+the references and verification accepted 358 of 407 proposals
+each time. CPU, GPU and XMX checks passed, including the cold
+4,096-position comparison. See `vnni-{d,m}.summary`,
+`vprod-ab-{d,m}.log` and `check-vpprod.log` in
+`benchmarks/b50-limit-72bf4c78/`.
