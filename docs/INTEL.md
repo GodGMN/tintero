@@ -4914,3 +4914,44 @@ All 464 alternative outputs equalled their controls. The production
 kernels also won all two- and four-vector comparisons. The numbers
 are median times for a single projection. See `kshift{4,5}.cpp`
 and `kshift{4,5}.log` in `benchmarks/b50-limit-72bf4c78/`.
+
+### Where a B50 decode step spends device time
+
+We profiled the 62-token list on an experimental build (`pts4`)
+with the shared queue, two draft peaks per tile and the short Q8
+up kernel also selected for one input. Each request followed the
+41-token warm-up with 48 outputs. Both 512-ID streams matched the
+direct reference. Profiling changes submission and synchronization
+costs. Use these samples to choose kernels to investigate, and use
+uninstrumented runs to compare throughput.
+
+We sorted events from both queues by device start time and counted
+each interval once. The sample includes 169 direct steps and 22
+five-input verification blocks. Each such block includes proposal
+generation, verification and state recovery. A block can deliver
+fewer than five tokens after rejection.
+
+| Mean per sampled unit | Direct step | Five-input block |
+| --- | ---: | ---: |
+| Recorded events | 778 | 1,103 |
+| Device busy, ms | 13.946 | 25.468 |
+| Gaps between events, ms | 5.713 | 8.161 |
+| Q8 stream mixers, ms | 2.141 | 3.055 |
+| Full Q6_K vocabulary projection, ms | 1.946 | 2.146 |
+| IQ3_S expert gate and up, ms | 0.828 | 2.064 |
+| IQ3_S expert down, ms | 0.819 | 2.113 |
+| IQ2_S expert gate and up, ms | 0.354 | 1.029 |
+| IQ2_S expert down, ms | 0.097 | 0.258 |
+| Shared expert projections, ms | 0.869 | 1.271 |
+| Recurrent state kernels, ms | 0.492 | 0.882 |
+
+The kernel rows are selected parts of device busy time. The
+vocabulary row includes all six 39,945-row chunks and the 8,650-row
+tail. It excludes the separate peak reduction and the predictor's
+smaller search. The full projection costs about 0.20 ms more for
+five inputs than for one. The two IQ3_S stages together cost
+2.53 ms more. Which experts the inputs share matters when comparing
+different prompts.
+
+See `pts4.py`, `p4qa-{d,m}.engine`, `p4qa-{d,m}.summary` and
+`p4total.py` in `benchmarks/b50-limit-72bf4c78/`.
