@@ -152,6 +152,11 @@ struct ExpertGroups {
     }
 };
 
+// BMG G21, row-major 512 by 2048 BF16. An optional second
+// matrix shares the submission and writes to a separate buffer.
+sycl::event project_bf16_rows(sycl::queue& queue, size_t count, const float* input,
+                               const uint8_t* a, float* first, const uint8_t* b = nullptr, float* second = nullptr);
+
 // A slice of a 2,048-wide Q6_K vocabulary. Physical rows describe the
 // stored slice, rows the requested prefix. One to three trailing rows
 // remain in GGUF order. Optional draft pages start at four-row boundaries.

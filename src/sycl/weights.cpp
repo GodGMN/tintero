@@ -433,8 +433,16 @@ struct Weights::Impl {
             throw std::runtime_error("Invalid SYCL projection: " + t.info->name);
     }
 
+    bool bf16_attention(const Tensor& t) const {
+        return bmg_tiles && subgroup32 && t.info->type == QUANT_BF16 && t.info->shape.size() == 2 &&
+               t.width == 2048 && t.rows == 512;
+    }
+
     sycl::event project_to(const Tensor& t, const DeviceBuffer<uint8_t>& w,
                            const DeviceBuffer<float>& src, std::span<float> dst, size_t batch = 1) {
+        if (bf16_attention(t) && (batch == 1 || Weights::is_prompt_batch(batch)) &&
+            src.size() >= batch * 2048 && dst.size() >= batch * 512 && w.size() == t.total_bytes)
+            return tintero::intel::project_bf16_rows(*queue, batch, src.data(), w.data(), dst.data());
         return tintero::intel::project(*queue, device_type(t), t.width, {w.data(), w.size()}, src, dst, t.rows,
                                         {.count = batch, .separate_inputs = batch > 1,
                                          .subgroup32 = subgroup32, .tokens = batch,
@@ -445,6 +453,19 @@ struct Weights::Impl {
     void project(const Tensor& t, const DeviceBuffer<uint8_t>& w,
                  const DeviceBuffer<float>& src, DeviceBuffer<float>& dst, size_t batch = 1) {
         project_to(t, w, src, {dst.data(), dst.size()}, batch);
+    }
+
+    // Both attention paths have already checked the matrix dimensions
+    // and reserved the same input and two independent scratch buffers.
+    void project_kv(const Tensor& key, const DeviceBuffer<uint8_t>& wk,
+                    const Tensor& value, const DeviceBuffer<uint8_t>& wv, size_t batch) {
+        if (bf16_attention(key) && bf16_attention(value)) {
+            tintero::intel::project_bf16_rows(*queue, batch, input->data(), wk.data(), up->data(),
+                                              wv.data(), activated->data());
+        } else {
+            project(key, wk, *input, *up, batch);
+            project(value, wv, *input, *activated, batch);
+        }
     }
 
     void project_result(const Tensor& t, const DeviceBuffer<uint8_t>& w,
@@ -640,8 +661,7 @@ void Weights::append_kv(const std::string& prefix, const Vec& x, AttentionState&
     impl_->reserve(impl_->activated, batch * width);
     try {
         q.copy(x.data(), impl_->input->data(), x.size());
-        impl_->project(key, wk, *impl_->input, *impl_->up, batch);
-        impl_->project(value, wv, *impl_->input, *impl_->activated, batch);
+        impl_->project_kv(key, wk, value, wv, batch);
         state.device->append(q, state, state.positions, batch, impl_->up->data(), impl_->activated->data());
         q.wait_and_throw();
     } catch (...) {
@@ -727,8 +747,7 @@ bool Weights::attention_block(const std::string& prefix, PromptInput x,
             if (!host) ready = q.copy(dst, index.data(), count);
         }
         impl_->project(query, wq, *impl_->input, *impl_->gate, batch);
-        impl_->project(key, wk, *impl_->input, *impl_->up, batch);
-        impl_->project(value, wv, *impl_->input, *impl_->activated, batch);
+        impl_->project_kv(key, wk, value, wv, batch);
 
         // Wait just for the indexer, then update the host pools while
         // the in-order queue computes the full Q, K and V projections.

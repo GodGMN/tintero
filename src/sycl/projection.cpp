@@ -1522,6 +1522,51 @@ void project_q6_vocab(sycl::queue& queue, const uint8_t* data, const float* x, f
     throw std::invalid_argument("Invalid Q6_K verification size");
 }
 
+// Common BF16 indexer and attention K/V matrices. A subgroup
+// reads a row once and shares it across up to eight query positions.
+template<unsigned N, bool paired>
+static sycl::event bf16_rows(sycl::queue& queue, const uint8_t* a, const float* input, float* first,
+                              const uint8_t* b, float* second, size_t tiles) {
+    constexpr unsigned width = 2048, rows = 512, jobs = paired ? rows * 2 : rows;
+    return queue.parallel_for(sycl::nd_range<1>(tiles * jobs * 32, 32),
+                              [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const unsigned lane = it.get_local_id(0), job = it.get_group(0);
+        const unsigned base = job / jobs * N, row = job % rows;
+        const bool other = paired && job % jobs >= rows;
+        const auto* w = (other ? b : a) + row * (width * 2);
+        auto* out = other ? second : first;
+        Dots<N> sums;
+#pragma unroll 8
+        for (unsigned j = lane; j < width; j += 32) {
+            const float weight = qwen4::unpack<qwen4::QUANT_BF16>(w, j);
+#pragma unroll
+            for (unsigned t = 0; t < N; ++t) sums.sums[t] += weight * input[(base + t) * width + j];
+        }
+#pragma unroll
+        for (unsigned t = 0; t < N; ++t) {
+            const float dot = sycl::reduce_over_group(it.get_sub_group(), sums.sums[t], sycl::plus<float>());
+            if (!lane) out[(base + t) * rows + row] = dot;
+        }
+    });
+}
+
+sycl::event project_bf16_rows(sycl::queue& queue, size_t count, const float* input,
+                               const uint8_t* a, float* first, const uint8_t* b, float* second) {
+    if ((b == nullptr) != (second == nullptr))
+        throw std::invalid_argument("Incomplete paired BF16 projection");
+    auto submit = [&]<unsigned N>() {
+        return b ? bf16_rows<N, true>(queue, a, input, first, b, second, count / N)
+                 : bf16_rows<N, false>(queue, a, input, first, b, second, count / N);
+    };
+    if (count == 1) return submit.template operator()<1>();
+    if (count == 2) return submit.template operator()<2>();
+    if (count == 3) return submit.template operator()<3>();
+    if (count == 4) return submit.template operator()<4>();
+    if (count == 5) return submit.template operator()<5>();
+    if (count && !(count % 8)) return submit.template operator()<8>();
+    throw std::invalid_argument("Invalid SYCL BF16 row count");
+}
+
 void project_draft_pages(sycl::queue& queue, const uint8_t* const* pages, size_t count,
                          const float* input, float* logits) {
     constexpr unsigned width = 2048, stride = width / 256 * 210;

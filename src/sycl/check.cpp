@@ -255,6 +255,44 @@ void check_draft_pages(sycl::queue& queue) {
     std::cout << "Q6_K draft pages PASS\n";
 }
 
+void check_bf16_rows(sycl::queue& queue) {
+    using namespace tintero::intel;
+    if (!supports_bmg_tiles(queue.get_device())) return;
+    constexpr size_t width = 2048, rows = 512, limit = 16;
+    constexpr float guard = -0x1p120f;
+    std::mt19937 rng(2031);
+    std::uniform_real_distribution<float> random(-1, 1);
+    std::vector<uint16_t> weights(2 * rows * width);
+    for (auto& v : weights) v = uint16_t(std::bit_cast<uint32_t>(random(rng)) >> 16);
+    std::vector<float> x(limit * width);
+    for (auto& v : x) v = random(rng);
+    DeviceBuffer<uint8_t> matrices(queue, weights.size() * sizeof(uint16_t));
+    DeviceBuffer<float> input(queue, x.size()), single(queue, limit * rows + 1);
+    DeviceBuffer<float> first(queue, single.size()), second(queue, single.size()), ref(queue, limit * rows);
+    const auto* key = matrices.data();
+    const auto* value = key + rows * width * 2;
+    std::vector<float> got(single.size()), expected(ref.size());
+    queue.memcpy(matrices.data(), weights.data(), matrices.size());
+    queue.copy(x.data(), input.data(), x.size());
+    for (size_t n : {1, 2, 3, 4, 5, 8, 16}) {
+        for (auto* buf : {&single, &first, &second}) queue.fill(buf->data(), guard, n * rows + 1);
+        project_bf16_rows(queue, n, input.data(), key, single.data());
+        project_bf16_rows(queue, n, input.data(), key, first.data(), value, second.data());
+        auto compare = [&](const uint8_t* w, const DeviceBuffer<float>& result) {
+            project(queue, qwen4::QUANT_BF16, width, {w, width * rows * 2}, input, ref, rows,
+                    {.count = n, .separate_inputs = n > 1, .subgroup32 = true, .tokens = n, .prompt = n > 1});
+            queue.copy(ref.data(), expected.data(), n * rows);
+            queue.copy(result.data(), got.data(), n * rows + 1).wait_and_throw();
+            if (got[n * rows] != guard || std::memcmp(got.data(), expected.data(), n * rows * sizeof(float)))
+                throw std::runtime_error("Mismatched BF16 attention projection");
+        };
+        compare(key, single);
+        compare(key, first);
+        compare(value, second);
+    }
+    std::cout << "BF16 attention rows PASS\n";
+}
+
 void check_iq_swiglu(sycl::queue& queue) {
     using namespace tintero::intel;
     if (!supports_subgroup32(queue.get_device()) ||
@@ -937,6 +975,7 @@ int main(int argc, char** argv) try {
         check_recurrence(queue);
         check_q8_mixer(queue);
         check_draft_pages(queue);
+        check_bf16_rows(queue);
         check_iq_swiglu(queue);
         check_half_scales(queue);
         check_routes(queue);

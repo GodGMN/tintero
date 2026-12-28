@@ -4322,3 +4322,46 @@ in-order submission in the engine.
 See `playM2.py`, `pdl2.engine`, `pml2.engine`, `playstat.py`,
 `play2.summary` and `graphmix1.log` in
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Sharing BF16 key and value work on BMG G21
+
+The target has ten attention layers with 512 by 2,048 BF16 keys and
+values. One subgroup projects a row for up to eight inputs in order.
+Keys and values share a submission with separate buffers. Indexer
+queries of the same shape can use the single-matrix kernel. Other
+sizes and types retain their existing paths, including the draft's
+Q4_K keys and values.
+
+We first rotated kernels at matching steps in one process. With
+three passes per variant, 1,506 of 1,533 direct positions and 507
+of 516 MTP blocks passed the timing filter. The mean paired savings
+were 24 ± 8 µs per direct token and 243 ± 17 µs per verification
+block (standard errors). For five inputs the saving was 328 µs.
+
+Separate builds used A/B/B/A order, with a 41-token prompt and
+48 warm-up outputs at each start, then two 62-token requests with
+512 outputs apiece. The table gives medians of four runs per build.
+Each row has its own control. The direct BF16 difference changed
+sign across the two protocols and is small compared with the
+variation across starts.
+
+| Increment | Decode | Control tok/s | Candidate tok/s |
+| --- | --- | ---: | ---: |
+| Q6_K vocabulary on `547f9890` | Direct | 62.279 | 63.934 |
+| Q6_K vocabulary on `547f9890` | MTP | 112.373 | 115.285 |
+| Paired IQ projections on `a46df462` | MTP | 117.404 | 118.295 |
+| BF16 projections on `762f3ad1` | Direct | 63.701 | 63.601 |
+| BF16 projections on `762f3ad1` | MTP | 115.473 | 116.037 |
+
+All measured IDs matched. All three builds passed CPU 3/3 and
+GPU 4/4 including XMX. Each audit reproduced the 512-token list,
+416-token copy and 416-token edit, including 67 rejected blocks
+and all 333,742,080 committed FP32 target scores, bit for bit
+against `72bf4c78`. A separate device check compares single and
+paired BF16 results with the generic projection and checks the
+output guards.
+
+See `kvb-{d,m}.summary`, `bfkv0.log`, `{q6prod,pairq6,bfkv-ab}-*.log`,
+`{outQ6A,outPG6,kvbProdA}-{cpu,gpu}.log` and
+`audit-{q6prod,pairq6,bfkv}-audit.log` in
+`benchmarks/b50-limit-72bf4c78/`.
