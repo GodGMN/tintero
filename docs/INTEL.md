@@ -5162,3 +5162,61 @@ the original predictor.
 See `feed-eval.run`, `feed-eval.stats`, `rFeed2.py`,
 `feedrun.py` and `rfeedanalysis.py` under
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Five uses of the same expert on B50
+
+Up to five inputs can request the same expert during verification.
+We compared reading one set of IQ weights for all five inputs
+against the existing four-input group followed by a single input.
+Each alternative preserved the eight selected experts per token
+and their accumulation order.
+
+| Grouping when all five inputs select an expert | MTP tok/s | Paired time change per block, µs |
+| --- | ---: | ---: |
+| Four then one | 121.463 | 0 |
+| Five, default register allocation | 116.210 | +1130 ± 58 |
+| Five, 256 registers for both projections | 121.070 | +79 ± 14 |
+| Three then two | 121.450 | +2 ± 12 |
+
+These are raw rates from nine modes rotated across 27 warm
+512-output list generations. All 13,824 IDs matched the direct
+reference. The last column gives means and standard errors on
+501 of 510 matched blocks after filtering, including blocks shorter
+than five. We kept the four-input grouping. See `slot5D.py`,
+`slot5-m.log` and `slot5-m.summary` (0, 1, 2, 9) under
+`benchmarks/b50-limit-72bf4c78/`.
+
+### Reordering the sparse key cache
+
+We arranged two, four or eight adjacent channels
+per lane in the sparse key cache, optionally doing the same for
+the queries. With explicit FP32 fused multiply-add, all six layouts
+matched the ordinary indexed result at one through five query
+rows. For five queries and eight-head tiles the best alternative
+took 207.21 µs against 202.16 µs for the existing layout. One and
+two queries had small wins that did not carry over to three or
+more. We kept the original layout. See `kqmat3.py` and
+`kqFma.mat` under `benchmarks/b50-limit-72bf4c78/`.
+
+### Checking shared Q8 changes across processes
+
+A shorter unroll for grouped shared projections saved 66 ± 13 µs
+per verification block in a rotating in-process test. For a single
+input a longer unroll with two subgroups per work-group saved
+23 ± 3 µs per step. We combined the two candidates and compared
+them against 9dfeada8 using independent processes, with two warm
+512-output requests after a 48-output warm-up in each process.
+Each build ran in eight processes per decoding mode.
+
+| Path | Original median, tok/s | Candidate median, tok/s | Paired change |
+| --- | ---: | ---: | ---: |
+| Direct | 64.403 | 64.306 | −0.19% ± 0.07% |
+| MTP | 120.560 | 119.949 | −0.44% ± 0.06% |
+
+For the last column, pair adjacent processes in counterbalanced
+order. Use the harmonic mean of each process's two rates and the
+mean and standard error of the log ratios. All 32,768 generated IDs
+matched. We discarded the change because the in-process gains did
+not transfer to the compiled candidate. See `resh-{d,m}.summary`,
+`shp-ab-*.log`, `shpr-v-*.log` and `rotstats.py` in
+`benchmarks/b50-limit-72bf4c78/`.
