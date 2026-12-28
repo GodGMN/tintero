@@ -4083,3 +4083,33 @@ tokens, so use separate requests to measure run-to-run variation.
 Short windows are sensitive to MTP bursts and host scheduling.
 The tool reports an unavailable window when generation ends too
 soon or the clock cannot resolve every interval.
+
+### The IQ4_XS scale grid in shared local memory
+
+On BMG G21, a 512-lane work-group now copies the 1,024 FP32 table
+entries once and shares them among 16 subgroups. The single-token
+path processes two rows per subgroup and unrolls four blocks.
+For two or three inputs it processes four rows and uses 256 GRFs.
+Other batch sizes and incomplete work-groups retain the old kernels.
+
+For a 2,048 by 12,288 projection, one input fell from 97.71 to
+85.52 µs and two inputs from 115.69 to 99.03 µs. At five inputs
+the four-row variant cost 174.14 µs against 145.76 µs, so extending
+it across the whole verification range would lose throughput.
+
+With kernels rotated across matching positions, 1,506 of 1,533
+direct pairs passed the same warm-up and outlier filter as the IQ3_S
+test. The mean saving was 129.1 µs per step. On `dbb7b9a5`, separate
+A/B/B/A processes with four warm 512-output requests per version
+and path measured a median of 61.112 to 61.837 tok/s direct and
+109.856 to 110.118 tok/s with MTP. The gain was mainly in direct
+decode. All 8,192 IDs matched.
+
+CPU passed 3/3 and GPU 4/4 including XMX. The projection tests now
+cover both a full four-row tile and a matrix that tiles only on the
+two-row path. The list, copy and edit audit matched all 1,024 IDs
+and 254,279,680 FP32 target scores against `72bf4c78`.
+
+See `sli4.log`, `sliq-{d,m}.summary`, `sl-ab-*.log`,
+`slimA-{cpu,gpu}.log` and `audit-auditSLv5.log` in
+`benchmarks/b50-limit-72bf4c78/`.

@@ -716,8 +716,8 @@ constexpr auto scaled_iq4 = [] {
 }();
 
 // Each lane owns one channel in each of the eight 32-channel groups.
-template<qwen4::Quant quant, bool packed = false>
-std::array<float, 8> k_values(const uint8_t* p, size_t lane) {
+template<qwen4::Quant quant, bool packed = false, class Table = decltype(scaled_iq4)>
+std::array<float, 8> k_values(const uint8_t* p, size_t lane, const Table& table = scaled_iq4) {
     std::array<float, 8> w;
     const float d = qwen4::half_at(p + (quant == qwen4::QUANT_Q6_K ? 208 : 0));
     if constexpr (quant == qwen4::QUANT_Q6_K) {
@@ -744,7 +744,7 @@ std::array<float, 8> k_values(const uint8_t* p, size_t lane) {
             } else s = iq4_factor(first, second, g);
             const unsigned v = packed ? (codes >> (4 * g)) & 15
                                       : (p[8 + 16 * g + lane % 16] >> (4 * (lane / 16))) & 15;
-            w[g] = d * scaled_iq4[s * 16 + v];
+            w[g] = d * table[s * 16 + v];
         }
     } else if constexpr (packed) {
         constexpr bool q5 = quant == qwen4::QUANT_Q5_K;
@@ -825,6 +825,60 @@ Dots<N> block_dot(const uint8_t* data, const float* x, size_t width, size_t lane
     }
     return sum;
 }
+
+#ifdef SYCL_EXT_INTEL_GRF_SIZE
+// Stage the 4 KiB scale grid once for 16 subgroups. A single input uses
+// two rows with more unrolling. With two or three inputs reuse each load
+// across four rows and request the large register file.
+template<unsigned N>
+sycl::event local_iq4(sycl::queue& q, const uint8_t* data, const float* inputs, float* y,
+                      unsigned width, unsigned rows, unsigned stride) {
+    constexpr unsigned lanes = 512;
+    constexpr unsigned height = N == 1 ? 2 : 4;
+    constexpr unsigned unroll = N == 1 ? 4 : 1;
+    const sycl::nd_range<1> range(rows / height * 32, lanes);
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> table(scaled_iq4.size(), h);
+        auto kernel = [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const unsigned lane = it.get_local_id(0) % 32;
+            const unsigned row = it.get_global_id(0) / 32 * height;
+#pragma unroll
+            for (unsigned i = it.get_local_id(0); i < scaled_iq4.size(); i += lanes) table[i] = scaled_iq4[i];
+            sycl::group_barrier(it.get_group(), sycl::memory_scope::work_group);
+            Dots<N> sums[height];
+#pragma unroll unroll
+            for (unsigned b = 0; b < width / 256; ++b) {
+                std::array<float, 8> weights[height];
+#pragma unroll
+                for (unsigned r = 0; r < height; ++r)
+                    weights[r] = k_values<qwen4::QUANT_IQ4_XS, true>(data + (row + r) * stride + b * 136, lane, table);
+#pragma unroll
+                for (unsigned g = 0; g < 8; ++g) {
+#pragma unroll
+                    for (unsigned t = 0; t < N; ++t) {
+                        float x = inputs[t * width + b * 256 + g * 32 + lane];
+#pragma unroll
+                        for (unsigned r = 0; r < height; ++r) sums[r].sums[t] += weights[r][g] * x;
+                    }
+                }
+            }
+#pragma unroll
+            for (unsigned t = 0; t < N; ++t) {
+                sycl::vec<float, height> values;
+#pragma unroll
+                for (unsigned r = 0; r < height; ++r)
+                    values[r] = sycl::reduce_over_group(it.get_sub_group(), sums[r].sums[t], sycl::plus<float>());
+                if (!lane) std::memcpy(y + t * rows + row, &values, height * sizeof(float));
+            }
+        };
+        if constexpr (N == 1) h.parallel_for(range, kernel);
+        else {
+            namespace ex = sycl::ext::oneapi::experimental;
+            h.parallel_for(range, ex::properties{sycl::ext::intel::experimental::grf_size<256>}, kernel);
+        }
+    });
+}
+#endif
 
 #ifdef SYCL_EXT_INTEL_GRF_SIZE
 // Four adjacent rows share each activation. A short tail or verification
@@ -1569,13 +1623,24 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             rows % 4 || weights.size() > UINT32_MAX || routes.count != routes.tokens)
             throw std::invalid_argument("Invalid packed dense matrix");
         auto submit = [&]<qwen4::Quant quant>() {
-            if (!routes.prompt && routes.tokens == 1)
+            if (!routes.prompt && routes.tokens == 1) {
+#ifdef SYCL_EXT_INTEL_GRF_SIZE
+                if constexpr (quant == qwen4::QUANT_IQ4_XS) {
+                    if (rows % 32 == 0 && supports_bmg_tiles(queue.get_device()))
+                        return local_iq4<1>(queue, data, inputs, y, width, rows, stride);
+                }
+#endif
                 return dense_rows<quant, true>(queue, data, inputs, y, width, rows, stride);
+            }
             const auto n = routes.tokens;
             if (!routes.prompt || !routes.separate_inputs || !qwen4::Weights::is_prompt_batch(n))
                 throw std::invalid_argument("Invalid packed dense prompt");
 #ifdef SYCL_EXT_INTEL_GRF_SIZE
             if (supports_bmg_tiles(queue.get_device())) {
+                if constexpr (quant == qwen4::QUANT_IQ4_XS) {
+                    if (rows % 64 == 0 && n == 2) return local_iq4<2>(queue, data, inputs, y, width, rows, stride);
+                    if (rows % 64 == 0 && n == 3) return local_iq4<3>(queue, data, inputs, y, width, rows, stride);
+                }
                 if (n == 2) return k_prompt<quant, true, 2>(queue, data, inputs, y, width, rows, stride, n);
                 if (n == 3) return k_prompt<quant, true, 3>(queue, data, inputs, y, width, rows, stride, n);
                 if (n == 4) return k_prompt<quant, true, 4>(queue, data, inputs, y, width, rows, stride, n);

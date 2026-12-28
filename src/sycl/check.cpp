@@ -890,6 +890,9 @@ int main(int argc, char** argv) try {
         fixture(queue, qwen4::QUANT_Q4_K, 36);
         fixture(queue, qwen4::QUANT_Q5_K, 36);
         fixture(queue, qwen4::QUANT_IQ4_XS, 36);
+        // Full IQ4_XS work groups and a height that tiles only for a single input.
+        fixture(queue, qwen4::QUANT_IQ4_XS, 64, 8);
+        fixture(queue, qwen4::QUANT_IQ4_XS, 96, 7);
         // An even height outside the four-row tile selects paired K rows
         // and the single-row IQ4_XS fallback.
         fixture(queue, qwen4::QUANT_Q4_K, 34, 8);
