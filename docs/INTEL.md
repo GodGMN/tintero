@@ -3805,3 +3805,27 @@ against `72bf4c78` with 51 blocks containing rejections.
 See `iqwt.log`, `qwr-ab-*.log`, `qwprod2-{cpu,gpu}.log`,
 `check-qwprod2.log` and `audit-auditQWv5.log` in
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Cold technical documents with five-input verification
+
+These measurements use `c97f3382`, before the four-row Q6_K change.
+We froze the document, chat input and reference outputs separately
+for each length. The query asks for a Spanish summary of technical
+limitations with units and figures. The text comes from the earlier
+snapshot of the Intel, API, benchmark and Qwen4 guides. Every run used
+a fresh engine, XMX, a 13,824 MiB cache, a 32,768-position limit and
+a short warm-up. The cold read hint only applied to the private PLE
+file used by this test.
+
+| Input | Mode | Prefill (tok/s) | Decode (tok/s) | Accepted / offered | IDs matched |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 16,384 | Direct | 293.28 | 56.643 | — | 512 |
+| 16,384 | MTP | 287.67 | 79.083 | 267 / 367 | 512 |
+| 32,257 | Direct | 291.89 | 57.094 | — | 512 |
+| 32,257 | MTP | 288.03 | 84.179 | 284 / 363 | 512 |
+
+Each cell is one cold run. The two continuations differ, including
+their proposal acceptance rates. The `72bf4c78` direct controls ran at
+44.505 and 44.588 tok/s on these same inputs. See `ref.tech`,
+`q5cold-d.tech`, `q5cold-m.tech` and `technical.py` in
+`benchmarks/b50-limit-72bf4c78/` on the B50 host.
