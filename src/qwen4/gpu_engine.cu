@@ -7276,6 +7276,42 @@ __device__ __forceinline__ void dot_iq_q8_1_rows(const uint8_t* __restrict__ w_r
     for (int t = 0; t < NT; ++t) out[t] = warp_reduce_sum(sum[t]);
 }
 
+#ifndef STRATA_USE_HIP
+// One block shares a bucket of Q8_1 activations across eight output rows.
+template <Quant Q>
+__global__ void iq3_down_512_kernel(const uint8_t* weights, size_t row_bytes, size_t expert_bytes,
+                                     const int8_t* mid, const __half2* scales, const int* offsets,
+                                     const int* active, const int* n_active, const int* slots, float* out) {
+    if (blockIdx.y >= *n_active) return;
+    const int expert = active[blockIdx.y];
+    const int first = offsets[expert], count = offsets[expert + 1] - first;
+    const int lane = threadIdx.x, row = blockIdx.x * 8 + threadIdx.y;
+    const int tid = threadIdx.y * 32 + lane;
+    __shared__ int2 x[8 * 64];
+    __shared__ __half2 ds[8 * 16];
+    for (int i = tid; i < count * 64; i += 256)
+        x[i] = reinterpret_cast<const int2*>(mid)[first * 64 + i];
+    if (tid < count * 16) ds[tid] = scales[first * 16 + tid];
+    __syncthreads();
+    const auto* w = weights + size_t(slots ? slots[expert] : expert) * expert_bytes + row * row_bytes;
+    int t = 0;
+    for (; t + 1 < count; t += 2) {
+        const int ids[] = {t, t + 1};
+        float values[2];
+        dot_iq_q8_1_rows<Q, 2>(w, reinterpret_cast<const int8_t*>(x), ds, ids, 512, lane, values);
+        if (!lane) {
+            out[(first + t) * 2048 + row] = values[0];
+            out[(first + t + 1) * 2048 + row] = values[1];
+        }
+    }
+    if (t < count) {
+        float value[1];
+        dot_iq_q8_1_rows<Q, 1>(w, reinterpret_cast<const int8_t*>(x), ds, &t, 512, lane, value);
+        if (!lane) out[(first + t) * 2048 + row] = value[0];
+    }
+}
+#endif
+
 // (kMaxSmemGateUpRowBytes, kMaxSmemDownRowBytes, and ldcs_row_to_smem moved above grouped_miss kernels)
 
 // Fused gate + up __dp4a dot product reading d_hidden_q8/d_hidden_ds ONCE for both gate and up across NT tokens.
@@ -12262,6 +12298,7 @@ struct DecodeGrid {
     bool single_k = false;
     bool batch_k = false;
     bool packed_q5 = false;
+    bool cuda_q5 = false;
 
     constexpr int blocks(int count, int warps) const {
         return pad && count == 2048 / warps ? count + 4 : count;
@@ -12293,14 +12330,13 @@ void launch_gemv(const TensorView& tv, const uint8_t* w_ptr, const float* d_x, f
     const int blocks = grid.rows(N, warps);
     dispatch_quant(tv.type, [&](auto tag) {
         constexpr Quant q = decltype(tag)::value;
-#ifdef STRATA_USE_HIP
         if constexpr (q == QUANT_Q5_K || q == QUANT_Q6_K) {
-            if (grid.single_k && K == 2048)
+            const bool fixed = grid.single_k || (q == QUANT_Q5_K && grid.cuda_q5);
+            if (fixed && K == 2048)
                 return gemv_quant_kernel<q, 2048><<<blocks, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N);
-            if (grid.single_k && K == 4096)
+            if (fixed && K == 4096)
                 return gemv_quant_kernel<q, 4096><<<blocks, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N);
         }
-#endif
         gemv_quant_kernel<q><<<blocks, dim3(32, warps), 0, s>>>(w_ptr, tv.row_bytes, d_x, d_y, K, N);
     });
 }
@@ -12395,6 +12431,12 @@ void with_k_gemv_shape(int M, int K, DecodeGrid grid, F launch) {
                     if (K == 2048) return launch(nt, std::integral_constant<int, 2048>{});
                 }
             }
+        }
+#endif
+#ifndef STRATA_USE_HIP
+        if constexpr (Q == QUANT_Q5_K) {
+            if (grid.cuda_q5 && K == 2048) return launch(nt, std::integral_constant<int, 2048>{});
+            if (grid.cuda_q5 && K == 4096) return launch(nt, std::integral_constant<int, 4096>{});
         }
 #endif
         launch(nt, std::integral_constant<int, 0>{});
@@ -13383,6 +13425,7 @@ struct GpuModel::Impl {
     int df_heads = 0, df_kv_heads = 0, df_head_dim = 0, df_rope_dim = 0;
     int df_ff = 0, df_conv_k = 2, df_conv_g = 16;
     int df_sel_rank = 0, df_sel_topk = 16;
+    const bool df_confidence = env_flag("TINTERO_QWEN4_DFLASH_ADAPTIVE");
     int df_window = 0, df_kv_cap = 0, df_mask_id = 0;
     int df_n_taps = 0, df_ctx_len = 0;
     bool df_causal = true, df_softcap_post = false;
@@ -13581,6 +13624,13 @@ struct GpuModel::Impl {
     bool cuda_pk_moe_m1 = false;
     bool cuda_fused_moe_q8 = false;
     bool cuda_iq_down_dp4a = false;
+#ifndef STRATA_USE_HIP
+    const bool iq3_down_q8 = env_flag("TINTERO_QWEN4_IQ3_DOWN_Q8");
+    const bool side_gate = env_flag("TINTERO_QWEN4_SIDE_GATE");
+    const bool q5_decode_q8 = env_flag("TINTERO_QWEN4_Q5_DECODE_Q8");
+    const bool side_route = env_flag("TINTERO_QWEN4_SIDE_ROUTE");
+    const bool q5_fixed = env_flag("TINTERO_QWEN4_Q5_FIXED");
+#endif
     bool rdna4_decode = false;
     bool reuse_attention_scratch = false;
     int qsa_prompt_end = 0;
@@ -13650,8 +13700,14 @@ struct GpuModel::Impl {
     bool reading_prompt = false;
 
     DecodeGrid decode_grid() const {
+#ifndef STRATA_USE_HIP
+        DecodeGrid grid;
+        grid.cuda_q5 = q5_fixed && !reading_prompt;
+        return grid;
+#else
         return {rdna4_decode && (!reading_prompt || verifying), rdna4_k_gemv && verifying,
                 rdna4_decode_projections && rdna4_k_gemv && !reading_prompt, rdna4_batch_rows && rdna4_k_gemv, packed_q5};
+#endif
     }
 
     bool split_prompt_gemm = false;
@@ -16893,6 +16949,17 @@ struct GpuModel::Impl {
         }
 #endif
         const bool allow_k_q8 = use_dense_q8(tv.width);
+#ifndef STRATA_USE_HIP
+        if (q5_decode_q8 && !reading_prompt && !exact_rows && !has_mtp && !has_dflash &&
+            M == 1 && tensor_cores && cc_major >= 8 && allow_k_q8 && tv.on_gpu && !tv.lora &&
+            tv.type == QUANT_Q5_K && tv.width == 2048 && width == tv.width && tv.rows > 1024 &&
+            d_x == d_hidden.as<float>() && (reinterpret_cast<uintptr_t>(tv.data) & 3) == 0) {
+            ensure_hidden_q8(1);
+            gemv_q5k_q8_1_multi_rows_kernel<1, 2048><<<(tv.rows + 3) / 4, dim3(32, 4), 0, stream>>>(
+                tv.data, tv.row_bytes, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), d_y, tv.width, tv.rows);
+            return;
+        }
+#endif
         if (exact_rows && M >= 2 && tv.on_gpu) {
             if (M <= kGemvMaxTokens) {
 #ifndef STRATA_USE_HIP
@@ -17735,15 +17802,36 @@ struct GpuModel::Impl {
                                  M >= 1 && M <= kGemvMaxTokens && L.ba_merged &&
                                  L.ssm_beta_alpha.on_gpu && !L.ssm_beta_alpha.lora &&
                                  (L.qkv_merged ? L.attn_qkv_gate.on_gpu : (L.attn_qkv.on_gpu && L.attn_gate.on_gpu));
+#ifndef STRATA_USE_HIP
+        const bool split_gate = side_gate && gdn_side_ba && M == 1 && !reading_prompt &&
+                                L.qkv_merged && !L.attn_qkv_gate.lora && L.attn_qkv_gate.rows == ssm_ch + ssm_vw &&
+                                ssm_ch > 1024 && ssm_vw > 1024 && L.attn_qkv_gate.type == QUANT_Q5_K &&
+                                !q5_decode_q8;
+#endif
         if (gdn_side_ba) {
             check_cuda(cudaEventRecord(qsa_fork_ev, stream), "record gdn ba fork");
             check_cuda(cudaStreamWaitEvent(qsa_stream, qsa_fork_ev, 0), "wait gdn ba fork");
             launch_linear(cublas, L.ssm_beta_alpha, plain_hidden(L), d_ba.as<float>(), M,
                           d_dequant_ws, d_dense_stage, qsa_stream, nullptr, cc_major,
                           nullptr, nullptr, is_sm89_plus(), false, false, decode_grid());
+#ifndef STRATA_USE_HIP
+            if (split_gate) {
+                TensorView gate = L.attn_qkv_gate;
+                gate.rows = ssm_vw;
+                launch_gemv(gate, gate.data + ssm_ch * gate.row_bytes, d_hidden.as<float>(),
+                            d_qkv_gate.as<float>() + ssm_ch, qsa_stream, decode_grid());
+            }
+#endif
             check_cuda(cudaEventRecord(qsa_join_ev, qsa_stream), "record gdn ba join");
         }
         if (L.qkv_merged) {
+#ifndef STRATA_USE_HIP
+            if (split_gate) {
+                TensorView qkv = L.attn_qkv_gate;
+                qkv.rows = ssm_ch;
+                launch_gemv(qkv, qkv.data, d_hidden.as<float>(), d_qkv_gate.as<float>(), stream, decode_grid());
+            } else
+#endif
             dense_linear(L.attn_qkv_gate, d_hidden.as<float>(), d_qkv_gate.as<float>(), M);
         } else {
             dense_linear(L.attn_qkv, d_hidden.as<float>(), d_qkv.as<float>(), M);
@@ -18960,6 +19048,16 @@ struct GpuModel::Impl {
         } else {
             project(L.gate_inp, d_hidden.as<float>(), d_router_logits.as<float>());
         }
+#ifndef STRATA_USE_HIP
+        const bool parallel_route = side_route && !cached && !L.remote && use_wave_router(M) &&
+                                    !batch_decode && !batch_verify && M <= 8 && qsa_stream && !reading_prompt;
+        if (parallel_route) {
+            check_cuda(cudaEventRecord(qsa_fork_ev, stream), "record router fork");
+            check_cuda(cudaStreamWaitEvent(qsa_stream, qsa_fork_ev, 0), "wait router fork");
+            launch_moe_route8(d_router_logits.as<float>(), d_exp_ids.as<int>(), d_exp_w.as<float>(), M, qsa_stream);
+            check_cuda(cudaEventRecord(qsa_join_ev, qsa_stream), "record router join");
+        } else
+#endif
         route_experts(M, d_exp_ids.as<int>(), d_exp_w.as<float>());
 
         auto shared_expert = [&] {
@@ -19223,6 +19321,9 @@ struct GpuModel::Impl {
         }
 
         shared_expert();
+#ifndef STRATA_USE_HIP
+        if (parallel_route) check_cuda(cudaStreamWaitEvent(stream, qsa_join_ev, 0), "wait router join");
+#endif
 
         const TensorView& gate_tv = L.moe_fused ? L.gate_up_exps : L.gate_exps;
         const TensorView& up_tv = L.moe_fused ? L.gate_up_exps : L.up_exps;
@@ -20008,6 +20109,17 @@ struct GpuModel::Impl {
                     dispatch_quant(L.down_exps.type, [&](auto tag) {
                         using Q = decltype(tag);
                         if constexpr (is_iq_dp4a_type(Q::value)) {
+#ifndef STRATA_USE_HIP
+                            if constexpr (Q::value == QUANT_IQ3_S || Q::value == QUANT_IQ3_XXS) {
+                                if (iq3_down_q8 && M <= 8 && width == 2048 && ff_dim == 512) {
+                                    iq3_down_512_kernel<Q::value><<<dim3(256, max_active), dim3(32, 8), 0, stream>>>(
+                                        L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
+                                        d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(), d_exp_offsets.as<int>(),
+                                        d_active_experts.as<int>(), d_n_active.as<int>(), slots_of, slot_buf.as<float>());
+                                    return;
+                                }
+                            }
+#endif
                             if (M == 2) {
                                 moe_grouped_down_slot_iq_q8_kernel<Q::value, 2><<<dim3((width + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
                                     L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
@@ -26777,7 +26889,7 @@ struct GpuModel::Impl {
                         token, n_draft, std::min(df_sel_topk, vocab), df_sel_rank,
                         df_logit_scale, df_softcap, df_softcap_post,
                         sample ? temperature : 0.0, sample ? d_df_uniforms.as<double>() : nullptr,
-                        d_df_steps.as<dflash2_k::SelectorStepOut>(),
+                        df_confidence, d_df_steps.as<dflash2_k::SelectorStepOut>(),
                         anchor_ptr, temp_ptr);
                 } else {
                     throw std::runtime_error("Qwen4 GPU: unsupported DFlash2 selector quant type");
@@ -26813,6 +26925,7 @@ struct GpuModel::Impl {
         for (int r = 0; r < n_draft; ++r) {
             DraftStep& st = out.steps[r];
             st.token = steps_src[r].token;
+            st.confidence = steps_src[r].confidence;
             st.n_candidates = tk;
             for (int k = 0; k < tk; ++k) {
                 st.cand_ids[k] = steps_src[r].cand_ids[k];

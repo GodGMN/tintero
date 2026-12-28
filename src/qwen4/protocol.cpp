@@ -847,6 +847,9 @@ struct Session {
                                   (env_flag("TINTERO_QWEN4_SUFFIX_FIRST") || dflash_look_on);
         const bool deep_spec_on = dflash_drafting && (req.sampling.temp <= 0.0 || coupled) &&
                                   env_flag("TINTERO_QWEN4_DEEP_SPEC");
+        const bool adaptive_dflash = dflash_drafting && req.sampling.temp <= 0.0 && !deep_spec_on &&
+                                     env_flag("TINTERO_QWEN4_DFLASH_ADAPTIVE");
+        const double confidence = adaptive_dflash ? dflash_min_p() : 0.0;
         DeepSpec deep_spec;
         SuffixDraft suffix;
         int suffix_confirm_wins = 0, suffix_direct_wins = 0, suffix_extra_proposed = 0, suffix_extra_accepted = 0;
@@ -1080,7 +1083,8 @@ struct Session {
                     }
                     batch = gpu_model->draft_block(
                         id, n_draft, sample_draft ? req.sampling.temp : 0.0, sample_draft ? uniforms : nullptr);
-                    got = batch.verify_count(draft_cutoff);
+                    got = adaptive_dflash ? batch.confident_prefix(confidence > 0.0 ? confidence : 0.35)
+                                          : batch.verify_count(draft_cutoff);
                     df2_n = got;
                     for (int k = 0; k < got; ++k) seq[k + 1] = batch.steps[k].token;
                     if (dflash_look_on && use_suffix && got > 0 && got < look_cap) {

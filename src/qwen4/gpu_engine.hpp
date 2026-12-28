@@ -28,11 +28,21 @@ struct DraftStep {
     int n_candidates = 0;
     int cand_ids[kMaxCandidates] = {};
     double cand_probs[kMaxCandidates] = {};
+    float confidence = 1.0f;
 };
 
 struct DraftBatch {
     std::vector<DraftStep> steps;
     bool probabilistic = false;
+
+    int confident_prefix(double threshold) const {
+        double product = 1.0;
+        for (int i = 0; i < static_cast<int>(steps.size()); ++i) {
+            product *= steps[i].confidence;
+            if (!(product >= threshold)) return i ? i : 1;
+        }
+        return static_cast<int>(steps.size());
+    }
 
     // Always verify the first proposal. Stop before a low-probability
     // sampled token because later proposals depend on that token.
