@@ -3927,3 +3927,32 @@ audit matched `72bf4c78` exactly, including 51 blocks with rejections.
 See `pfast-{ser,held}.paired` (modes 0 and 2), `joint-ab-*.log`,
 `jointA-{cpu,gpu}.log` and `audit-auditJv5.log` under
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Sharing the output head and replaying accepted MTP rows
+
+For two to five verification inputs, the unmerged four-stream
+output head can project the normalized rows together. Activation
+and folding keep the scalar stream order. The auxiliary KV replay
+can also share projections for supported counts of accepted inputs.
+It skips a previously consumed seed and restores only the committed
+prefix from the target residuals. Prompt lookup still replays the
+seed. Three replay inputs use two projections of eight and four
+streams, avoiding an unsupported twelve-stream batch.
+
+On the 62-token list, an instrumented version reduced median head
+time from 0.338 to 0.125 ms and replay from 0.524 to 0.307 ms over
+272 five-row blocks per mode. A clean A/B/B/A against `225c50a9`
+with the same margin policy on both sides measured 109.971 and
+110.485 tok/s (medians of four warm 512-output runs per version). Each run
+accepted 337 of 389 proposals. The experiment isolates this change
+from the subsequent mixer and margin changes.
+
+One earlier variant preserved the IDs but changed 27,294,425
+target scores by up to 1.91e-6 and was discarded. The retained
+version matched all 254,279,680 FP32 target scores and 1,024 IDs
+against `72bf4c78` for the list, copy and edit cases. CPU passed
+3/3 and GPU passed 4/4 including XMX.
+
+See `ibatchhd.engine`, `mcost5.py`, `hfold-ab-*.log`,
+`foldQ1-{cpu,gpu}.log`, `audit-auditHPv5.log` and
+`audit-auditFQv5.log` under `benchmarks/b50-limit-72bf4c78/`.

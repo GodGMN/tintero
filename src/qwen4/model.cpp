@@ -152,6 +152,46 @@ struct Mixer {
     }
 #endif
 
+    void activate(Vec& low) const {
+        const float mean = 1.0f / streams;
+        for (auto& value : low) {
+            value *= mean;
+            value *= sigmoid(value);
+        }
+    }
+
+    void fold(const float* normalized, const float* gate, float* hidden) const {
+        for (int stream = 0; stream < streams; ++stream) {
+            const size_t base = static_cast<size_t>(stream) * width;
+            for (int i = 0; i < width; ++i)
+                hidden[i] += normalized[base + i] * sigmoid(gate[base + i]);
+        }
+        const float mean = 1.0f / streams;
+        for (int i = 0; i < width; ++i) hidden[i] *= mean;
+    }
+
+#ifdef TINTERO_SYCL
+    // The target head only needs a hidden vector per verified row.
+    // Share its two projections and keep the original stream order.
+    bool read_head(Weights& weights, const std::vector<Vec>& residuals, Vec& hidden) const {
+        const size_t n = residuals.size(), channels = size_t(width) * streams;
+        if (plain || merged || !inject.empty() || n > Weights::draft_batch || streams != 4 || width != 2048)
+            return false;
+        Vec x(n * channels), low, gate;
+        tintero::intel::for_prompt_tokens(n, [&](size_t i) {
+            normalize(residuals[i], x.data() + i * channels);
+        });
+        if (!weights.mul_batch(down, x, low)) return false;
+        activate(low);
+        if (!weights.mul_batch(up, low, gate)) return false;
+        hidden.assign(n * width, 0.0f);
+        tintero::intel::for_prompt_tokens(n, [&](size_t i) {
+            fold(x.data() + i * channels, gate.data() + i * channels, hidden.data() + i * width);
+        });
+        return true;
+    }
+#endif
+
     Mix read(Weights& weights, const Vec& residual) const {
 #ifdef TINTERO_SYCL
         if (merged && !plain) {
@@ -180,22 +220,10 @@ struct Mixer {
         for (auto& value : scatter) {
             value = 2.0f * sigmoid(value * mean);
         }
-        for (auto& value : low) {
-            value *= mean;
-            value *= sigmoid(value);
-        }
-
+        activate(low);
         const Vec gate = weights.mul(up, low);
         Vec hidden(width, 0.0f);
-        for (int stream = 0; stream < streams; ++stream) {
-            const size_t base = static_cast<size_t>(stream) * width;
-            for (int i = 0; i < width; ++i) {
-                hidden[i] += normalized[base + i] * sigmoid(gate[base + i]);
-            }
-        }
-        for (auto& value : hidden) {
-            value *= mean;
-        }
+        fold(normalized.data(), gate.data(), hidden.data());
         return {std::move(hidden), std::move(scatter)};
     }
 };
@@ -267,18 +295,24 @@ struct Draft {
 
     // A prompt only needs this layer's KV history. Process all four
     // streams in the same projection, with one target residual of lag.
-    void prime(Weights& w, std::span<const int> tokens, const std::vector<Vec>& residuals) {
-        const size_t n = tokens.size(), channels = previous.size();
-        const size_t step = std::min(n, Weights::prompt_batch / head.streams);
+    void prime(Weights& w, std::span<const int> tokens, const std::vector<Vec>& residuals,
+               bool seeded = false) {
+        const size_t first_token = seeded ? 1 : 0;
+        const size_t n = tokens.size() - first_token, channels = previous.size();
+        // Four streams per input require a supported projection batch.
+        // Replay three accepted inputs as two projections of eight and four.
+        const size_t step = std::bit_floor(std::min(n, Weights::prompt_batch / head.streams));
         Vec inputs(2 * channels * step), projected;
         std::vector<Vec> rows(n);
         for (size_t start = 0; start < n; start += step) {
-            tintero::intel::for_prompt_tokens(step, [&](size_t i) {
-                const size_t t = start + i;
+            const size_t count = std::min(step, n - start);
+            inputs.resize(2 * channels * count);
+            tintero::intel::for_prompt_tokens(count, [&](size_t i) {
+                const size_t t = first_token + start + i;
                 input(w, tokens[t], t ? residuals[t - 1] : previous, inputs.data() + 2 * channels * i);
             });
             if (!w.mul_batch(projection, inputs, projected)) throw std::runtime_error("SYCL MTP prompt projection");
-            for (size_t i = 0; i < step; ++i) {
+            for (size_t i = 0; i < count; ++i) {
                 const auto first = projected.begin() + i * channels;
                 rows[start + i].assign(first, first + channels);
             }
@@ -720,10 +754,12 @@ Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const
     std::vector<Vec> residuals;
     advance_batch(inputs, &residuals);
     Vec folded;
-    folded.reserve(inputs.size() * m.width);
-    for (const auto& residual : residuals) {
-        auto hidden = m.head.read(w, residual).hidden;
-        folded.insert(folded.end(), hidden.begin(), hidden.end());
+    if (!m.head.read_head(w, residuals, folded)) {
+        folded.reserve(inputs.size() * m.width);
+        for (const auto& residual : residuals) {
+            auto hidden = m.head.read(w, residual).hidden;
+            folded.insert(folded.end(), hidden.begin(), hidden.end());
+        }
     }
     Block result;
     w.greedy_batch(m.output, folded, std::span(result.ids).first(inputs.size()), d.tiles);
@@ -742,13 +778,14 @@ Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const
         }
     }
     m.position -= int(rejected);
-    // Prompt continuations bypassed the auxiliary model, including its
-    // seed. Restore only accepted entries, using the true target states.
-    // The four-stream prime projection requires a power-of-two batch.
-    if (!continuation.empty() && !rejected && std::has_single_bit(inputs.size())) {
-        d.prime(w, inputs, residuals);
+    // Restore only accepted entries, using the true target states.
+    // The draft already consumed its seed unless prompt lookup ran.
+    const bool seeded = continuation.empty();
+    const size_t replay = keep - size_t(seeded);
+    if (Weights::is_prompt_batch(replay)) {
+        d.prime(w, inputs.first(keep), residuals, seeded);
     } else {
-        for (size_t i = continuation.empty() ? 1 : 0; i < keep; ++i)
+        for (size_t i = seeded ? 1 : 0; i < keep; ++i)
             d.advance(w, inputs[i], i ? residuals[i - 1] : d.previous, y);
     }
     d.previous = std::move(residuals[keep - 1]);
