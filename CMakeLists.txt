@@ -269,6 +269,8 @@ if(TINTERO_ENABLE_CUDA)
 endif()
 
 if(STRATA_BUILD_TESTS)
+  add_executable(nemochonk_vision_test tests/nemochonk_vision_test.cpp)
+  add_test(NAME nemochonk_vision_test COMMAND nemochonk_vision_test)
   add_executable(nemochonk_cache_test tests/nemochonk_cache_test.cpp)
   add_test(NAME nemochonk_cache_test COMMAND nemochonk_cache_test)
   add_executable(nemochonk_overlap_test tests/nemochonk_overlap_test.cpp)

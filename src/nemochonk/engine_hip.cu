@@ -649,7 +649,7 @@ struct Engine::Impl {
         write(w.streams, b.ffn, w.out, w.extra, n, w.mv.stream);
     }
 
-    void chunk(std::span<const int> tokens, Pass pass) {
+    void chunk(std::span<const int> tokens, Pass pass, std::span<const ImageRows> images = {}) {
         const int n = int(tokens.size());
         const size_t stride = model.input.stride / vocab;
         for (int t = 0; t < n; ++t)
@@ -660,7 +660,7 @@ struct Engine::Impl {
         w.mv.verifying = verify;
         // Transfer per-row positions alongside the embeddings. Only capture
         // the configured window width, avoiding extra graphs for short tails.
-        const bool graph = graphs.enabled && (n == 1 || (verify && n == steps+1));
+        const bool graph = images.empty() && graphs.enabled && (n == 1 || (verify && n == steps+1));
         if (graph) {
             for (int i = 0; i < n; ++i) {
                 int position = pos+i;
@@ -678,15 +678,16 @@ struct Engine::Impl {
         };
         if (!graph || !graphs.replay(pos+n, n, pass == Pass::greedy, w.mv.stream, capture))
 #endif
-            compute(n, pos+n, nullptr, pass);
+            compute(n, pos+n, nullptr, pass, images);
         pos += n;
     }
 
     // During capture visible bounds the grid. Kernels read the actual
     // zero-based position from the upload, including after prefix restore.
-    void compute(int n, int visible, const int* position, Pass pass) {
+    void compute(int n, int visible, const int* position, Pass pass, std::span<const ImageRows> images = {}) {
         const bool verify = pass == Pass::verify;
         embed<<<n,256, 0, w.mv.stream>>>(w.embeddings, w.streams);
+        overlay_images(images, pos, n, w.x, w.streams, w.mv.stream);
         for (int l = 0; l < layers; ++l) {
             const Layer& b = model.block[l];
             State& s = states[l];
@@ -863,7 +864,7 @@ struct Engine::Impl {
     }
 
     std::vector<float> forward(std::span<const int> tokens, bool logits, std::span<float> hidden_rows,
-                               Pass pass = Pass::forward) {
+                               Pass pass = Pass::forward, std::span<const ImageRows> images = {}) {
         const bool verify = pass == Pass::verify;
         pending = 0;
         if (!hidden_rows.empty() && hidden_rows.size() != tokens.size()*width)
@@ -875,7 +876,7 @@ struct Engine::Impl {
         size_t n = 0;
         while (!tokens.empty()) {
             n = std::min(tokens.size(), size_t(batch));
-            chunk(tokens.first(n), pass);
+            chunk(tokens.first(n), pass, images);
             if (!hidden_rows.empty()) {
                 if (!verify) read(w.streams, model.read, model.norm, w.x, n);
                 check(cudaMemcpy(hidden_rows.data(), w.x, n*width*sizeof(float), cudaMemcpyDeviceToHost));
@@ -902,6 +903,11 @@ int Engine::capacity() const { return impl_->context; }
 int Engine::batch_size() const { return impl_->batch; }
 size_t Engine::cache_bytes() const { return impl_->slot_bytes; }
 Traffic Engine::traffic() const { return impl_->stats; }
+std::vector<float> Engine::prefill_images(std::span<const int> tokens, bool logits,
+                                           std::span<const ImageRows> images) {
+    return impl_->forward(tokens, logits, {}, Impl::Pass::forward, images);
+}
+
 std::vector<float> Engine::forward(std::span<const int> t, bool logits, std::span<float> states) {
     return impl_->forward(t, logits, states);
 }

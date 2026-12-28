@@ -784,7 +784,7 @@ struct Engine::Impl {
         w.mv(b.expand, w.x, w.extra, n);
     }
 
-    void chunk(std::span<const int> tokens, bool record_verify = false) {
+    void chunk(std::span<const int> tokens, bool record_verify = false, std::span<const ImageRows> images = {}) {
         const int n = int(tokens.size());
         const bool use_doorbell = (n == 1 && hybrid.doorbell_enabled);
         if (use_doorbell) {
@@ -801,6 +801,7 @@ struct Engine::Impl {
             std::memcpy(embeddings.data() + t*stride, model.input.data + tokens[t]*stride, stride);
         upload(w.embeddings, embeddings.data(), n*stride);
         embed<<<n,256>>>(w.embeddings, w.streams);
+        overlay_images(images, pos, n, w.x, w.streams, nullptr);
         int rec_idx = 0;
         for (int l = 0; l < layers; ++l) {
             const Layer& b = model.block[l];
@@ -843,7 +844,7 @@ struct Engine::Impl {
         pos += n;
     }
 
-    std::vector<float> forward(std::span<const int> tokens, bool logits) {
+    std::vector<float> forward(std::span<const int> tokens, bool logits, std::span<const ImageRows> images = {}) {
         if (tokens.empty() || tokens.size() > size_t(context-pos))
             throw std::invalid_argument("NemoChonk context exceeded or empty input");
         for (int token : tokens)
@@ -853,7 +854,7 @@ struct Engine::Impl {
         size_t n = 0;
         while (!tokens.empty()) {
             n = std::min(tokens.size(), size_t(batch));
-            chunk(tokens.first(n));
+            chunk(tokens.first(n), false, images);
             tokens = tokens.subspan(n);
         }
         if (!logits) return {};
@@ -929,6 +930,11 @@ int Engine::capacity() const { return impl_->context; }
 int Engine::batch_size() const { return impl_->batch; }
 size_t Engine::cache_bytes() const { return impl_->slot_bytes; }
 Traffic Engine::traffic() const { return impl_->stats; }
+std::vector<float> Engine::prefill_images(std::span<const int> tokens, bool logits,
+                                           std::span<const ImageRows> images) {
+    return impl_->forward(tokens, logits, images);
+}
+
 std::vector<float> Engine::forward(std::span<const int> t, bool logits) { return impl_->forward(t, logits); }
 bool Engine::verify_supported() const { return impl_->verify_ready; }
 int Engine::verify_max_tokens() const { return impl_->verify_ready ? std::min(kVerifyMaxTokens, impl_->batch) : 1; }

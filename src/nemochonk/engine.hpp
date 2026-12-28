@@ -10,6 +10,8 @@
 
 namespace nemo {
 
+struct ImageRows;
+
 struct Limits {
     size_t vram = SIZE_MAX, cache = SIZE_MAX, ram = SIZE_MAX;
     int batch = 128;
@@ -26,6 +28,8 @@ public:
     ~Engine();
 
     void reset();
+    std::vector<float> prefill_images(std::span<const int> tokens, bool logits,
+                                      std::span<const ImageRows> images);
     int position() const;
     int capacity() const;
     int batch_size() const;

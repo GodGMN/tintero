@@ -1,7 +1,34 @@
-"""Mistral v15 text conversations shared by the DMix and IQ2_XXS GGUFs."""
+"""Mistral v15 conversations shared by the DMix and IQ2_XXS GGUFs."""
 import json
 
 from serve.frontend import Event, OutputParser, ToolCall
+
+
+def validate_projector(projector):
+    expected = {"clip.projector_type": "pixtral", "clip.vision.projection_dim": 3072,
+                "clip.vision.patch_size": 14, "clip.vision.spatial_merge_size": 2,
+                "clip.vision.block_count": 30, "clip.vision.embedding_length": 2048}
+    for key, value in expected.items():
+        if projector.metadata.get(key) != value:
+            raise ValueError(f"NemoChonk needs a Pixtral projector with {key}={value}")
+    if not any(t.name == "v.token_embd.img_break" and t.shape == [3072] for t in projector.tensors):
+        raise ValueError("NemoChonk projector lacks the Pixtral row break embedding")
+
+
+def expand_images(ids, media):
+    counts = [n for kind, n in media if kind == "image"]
+    out, index = [], 0
+    for i, token in enumerate(ids):
+        if token == 10:
+            if ids[i+1:i+2] != [13] or index >= len(counts):
+                raise ValueError("NemoChonk image markers do not match the pictures")
+            out.extend([10] * counts[index])
+            index += 1
+        else:
+            out.append(token)
+    if index != len(counts) or index != len(media):
+        raise ValueError("NemoChonk image count does not match the prompt")
+    return out
 
 
 def render(messages, tools, effort):
@@ -16,10 +43,12 @@ def render(messages, tools, effort):
         for part in body:
             if part["type"] == "text":
                 pieces.append(part["text"])
+            elif part["type"] == "image" and message["role"] == "user":
+                pieces.append("[IMG][IMG_END]")
             elif part["type"] == "thinking":
                 pieces.extend(("[THINK]", part["thinking"], "[/THINK]"))
             else:
-                raise ValueError("NemoChonk supports text messages only")
+                raise ValueError("NemoChonk accepts still images in user messages only")
         return "".join(pieces)
 
     parts = ["<s>"]
