@@ -53,7 +53,7 @@ struct Weights::Impl {
     std::optional<DeviceBuffer<tintero::intel::ExpertGroup>> expert_groups;
     std::optional<DeviceBuffer<float>> expert_scales;
     std::optional<DeviceBuffer<float>> input, output, gate, up, activated;
-    struct Candidate { float score; int id; };
+    using Candidate = TargetTiles::Winner;
     std::optional<DeviceBuffer<Candidate>> maxima;
     std::optional<DeviceBuffer<const uint8_t*>> draft_pages;
     std::optional<DeviceBuffer<uint8_t>> transient;
@@ -1279,33 +1279,41 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
 // Host-side page IDs are valid for one speculative block. Resolve
 // device addresses separately each time, after checking the cache.
 Weights::DraftVocabulary Weights::draft_vocabulary(const std::string& name, size_t limit,
-                                                    std::span<const int> recent) const {
+                                                    std::span<const int> recent,
+                                                    const TargetTiles& previous) const {
     DraftVocabulary result{limit, {}};
     if (recent.empty()) return result;
     const auto& t = impl_->get(name);
-    constexpr size_t prefix = 24576;
+    constexpr size_t prefix = 16384;
     const auto chunk = impl_->chunk / t.row_bytes;
     if (t.info->type != QUANT_Q6_K || t.width != 2048 || t.rows <= limit ||
         !impl_->bmg_tiles || chunk < prefix || limit < prefix) return result;
-    return {prefix, tintero::intel::select_draft_pages(recent, prefix, t.rows, chunk), true};
+    return {prefix, tintero::intel::select_draft_pages(recent, prefix, t.rows, chunk, previous), true};
 }
 
 // A cached vocabulary projection can reduce each tile on the GPU and
 // return all partial maxima in one copy. Cold and streaming projections
 // retain the regular chunked path so no in-flight weights can be evicted.
-int Weights::greedy(const std::string& name, const Vec& x, const DraftVocabulary* draft, float* tile_gap) {
+int Weights::greedy(const std::string& name, const Vec& x, const DraftVocabulary* draft,
+                    float* tile_gap, TargetTiles* target) {
     int id;
-    project_greedy(name, x, {&id, 1}, draft, tile_gap);
+    project_greedy(name, x, {&id, 1}, draft, tile_gap, target);
     return id;
 }
 
-void Weights::greedy_batch(const std::string& name, const Vec& x, std::span<int> ids) {
+void Weights::greedy_batch(const std::string& name, const Vec& x, std::span<int> ids,
+                           TargetTiles& target) {
     // The target always checks the entire vocabulary, including rejected drafts.
-    project_greedy(name, x, ids, nullptr);
+    project_greedy(name, x, ids, nullptr, nullptr, &target);
 }
 
 void Weights::project_greedy(const std::string& name, const Vec& x, std::span<int> ids, const DraftVocabulary* draft,
-                             float* tile_gap) {
+                             float* tile_gap, TargetTiles* target) {
+    if (target) {
+        target->best.clear();
+        target->rows = ids.size();
+        target->last = 0;
+    }
     if (tile_gap) *tile_gap = std::numeric_limits<float>::infinity();
     const auto& t = impl_->get(name);
     const size_t tokens = ids.size();
@@ -1365,7 +1373,9 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
     if (!impl_->maxima || impl_->maxima->size() < capacity) impl_->maxima.emplace(q, capacity);
     auto* partial = impl_->maxima->data();
     const auto* logits = impl_->output->data();
-    std::vector<Impl::Candidate> best(capacity);
+    std::vector<Impl::Candidate> scratch;
+    auto& best = target ? target->best : scratch;
+    best.resize(capacity);
     size_t offset = 0;
     try {
         q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
@@ -1419,6 +1429,7 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
         q.wait();
         throw;
     }
+    best.resize(offset * tokens);
     // Tiles are ordered by token ID. Keep the first maximum across ties.
     for (size_t token = 0; token < tokens; ++token) {
         auto winner = best[token];

@@ -1087,17 +1087,37 @@ bool dense_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, 
 } // namespace
 
 std::vector<int> select_draft_pages(std::span<const int> recent, size_t prefix,
-                                    size_t rows, size_t chunk) {
+                                    size_t rows, size_t chunk,
+                                    const qwen4::Weights::TargetTiles& previous) {
     std::vector<int> pages;
     if (chunk < draft_page || prefix > chunk || prefix % draft_page) return pages;
-    pages.reserve(recent.size());
-    for (int id : recent) {
-        if (id < 0 || size_t(id) < prefix || size_t(id) >= rows) continue;
+    constexpr size_t candidates = 16;
+    pages.reserve(recent.size() + candidates);
+    auto include = [&](int id) {
+        if (id < 0 || size_t(id) < prefix || size_t(id) >= rows) return;
         // A 64 MiB cache entry ends partway through a 256-row page.
         // Align to its own start and skip incomplete pages at either end.
         const size_t start = size_t(id) / chunk * chunk;
         const size_t row = start + (id - start) / draft_page * draft_page;
         if (row + draft_page <= std::min(rows, start + chunk)) pages.push_back(int(row));
+    };
+    for (int id : recent) include(id);
+    // Another tile may have contained a strong alternative. Reuse its
+    // winner without a second vocabulary projection. Ignore rows after
+    // rejection, including high scores on an uncommitted continuation.
+    if (previous.last < previous.rows) {
+        std::vector<qwen4::Weights::TargetTiles::Winner> peaks;
+        peaks.reserve(previous.best.size() / previous.rows);
+        for (size_t i = previous.last; i < previous.best.size(); i += previous.rows) {
+            const auto peak = previous.best[i];
+            if (peak.id >= 0 && size_t(peak.id) >= prefix && size_t(peak.id) < rows)
+                peaks.push_back(peak);
+        }
+        const auto end = peaks.begin() + std::min(candidates, peaks.size());
+        std::partial_sort(peaks.begin(), end, peaks.end(), [](const auto& a, const auto& b) {
+            return a.score == b.score ? a.id < b.id : a.score > b.score;
+        });
+        for (auto it = peaks.begin(); it != end; ++it) include(it->id);
     }
     std::sort(pages.begin(), pages.end());
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());

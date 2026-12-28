@@ -3463,3 +3463,42 @@ proposal policies. The files on the B50 host are `hot-1536.json` and
 `hot-1536-{control,fd2,fd2m}.log` under `benchmarks/b50-limit-72bf4c78/`.
 Run `python3 -m unittest tools.test_sycl_decode_bench` for the
 comparison and error-path tests without a GPU.
+
+### Reusing accepted target scores for MTP proposals
+
+With automatic `--mtp`, the proposal head starts with 16,384 rows on
+the resident 2,048-wide Q6_K configuration. To the recent IDs it adds
+up to 16 winners of 1,024-row target tiles outside this prefix, in
+descending score order with lower IDs first on ties. The existing
+128-page cap, chunk boundaries and 256-row page size still apply.
+Only the row that supplied the last emitted target ID can contribute.
+A request reset clears the snapshot. The target still searches all
+248,320 rows. Direct decode and explicit `--mtp-vocab` keep their
+previous behavior.
+
+The table reports total decode steps divided by total decode time
+for 512 outputs per prompt. Each prompt ran all four policies in
+one warm engine with varying order. The first eight prompts covered
+lists, prose, code, math, JSON, science and Chinese. The other nine
+included Japanese, Russian, French, Catalan, Spanish, Chinese, C++,
+SQL and YAML. All 34,816 output IDs matched the direct references.
+
+| Prefix rows | Extra tile winners | First 8 (tok/s) | Held-out 9 (tok/s) |
+| ---: | ---: | ---: | ---: |
+| 24,576 | 0 | 80.496 | 74.504 |
+| 24,576 | 16 | 81.751 | 75.277 |
+| 16,384 | 16 | 81.796 | 75.522 |
+| 16,384 | 24 | 81.433 | 74.920 |
+
+The selected policy improved the geometric means by 1.71% and 1.42%.
+It accepted 1,989/2,615 and 1,936/2,700 proposals respectively. The
+clean build generated the 512-token list at 95.719, 95.717 and 95.702
+tok/s with 296/346 proposals accepted in each run. These figures
+depend on the prompt.
+
+The CPU suite, SYCL projection and GGUF tests and miniature XMX
+generation passed. A separate instrumented build reproduced all
+254,279,680 emitted FP32 scores from `72bf4c78` byte for byte on the
+list, copy and edit requests, including 52 blocks with rejections.
+See `tpc.paired`, `tpd.paired`, `tpv-list.log` and `audit-auditTP.log`
+under `benchmarks/b50-limit-72bf4c78/` on the B50 host.

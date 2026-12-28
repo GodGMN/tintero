@@ -132,7 +132,8 @@ struct ExpertGroups {
 // logits only. The target still projects every row in the original order.
 constexpr size_t draft_page = 256, max_draft_pages = 128;
 std::vector<int> select_draft_pages(std::span<const int> recent, size_t prefix,
-                                    size_t rows, size_t chunk);
+                                    size_t rows, size_t chunk,
+                                    const qwen4::Weights::TargetTiles& previous = {});
 void project_draft_pages(sycl::queue& queue, const uint8_t* const* pages, size_t count,
                          const float* input, float* logits);
 

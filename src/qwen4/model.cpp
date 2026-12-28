@@ -234,6 +234,7 @@ struct Draft {
     AttentionState kv;
     Vec previous;
     std::vector<std::array<Vec, Weights::verification_limit - 1>> target_pools;
+    Weights::TargetTiles tiles;
     bool active = false;
 
     Draft(Weights& w, int index, const Mixer& target, const std::string& p)
@@ -630,7 +631,9 @@ size_t Model::advance_batch(std::span<const int> tokens, std::vector<Vec>* verif
 }
 
 int Model::greedy_step(int token) {
-    return impl_->weights.greedy(impl_->output, impl_->advance(token, true));
+    auto& d = impl_->draft;
+    return impl_->weights.greedy(impl_->output, impl_->advance(token, true), nullptr, nullptr,
+                                 d && d->active ? &d->tiles : nullptr);
 }
 
 void Model::start_draft() {
@@ -643,6 +646,7 @@ void Model::start_draft() {
 void Model::stop_draft() {
     if (impl_->draft) {
         impl_->draft->active = false;
+        impl_->draft->tiles = {};
         impl_->draft->kv = {};
     }
 }
@@ -664,7 +668,7 @@ Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const
     };
     Vec y;
     if (continuation.empty()) {
-        const auto vocab = w.draft_vocabulary(m.output, draft_vocab, recent);
+        const auto vocab = w.draft_vocabulary(m.output, draft_vocab, recent, d.tiles);
         auto propose = [&](size_t i, const Vec& hidden, Vec& residual, float* gap = nullptr) {
             prefetch(i);
             inputs[i + 1] = d.advance(w, inputs[i], hidden, residual, m.output, &vocab, gap);
@@ -674,7 +678,7 @@ Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const
         // The gap between vocabulary tiles estimates confidence. A
         // marginal proposal is cheaper to check with two target rows.
         if (gap < (vocab.adaptive ? 1.0f : 3.5f))
-            return {{w.greedy(m.output, m.advance(token, true, true))}, 1, 0};
+            return {{w.greedy(m.output, m.advance(token, true, true), nullptr, nullptr, &d.tiles)}, 1, 0};
         if (gap < 5.0f) {
             inputs = inputs.first(2);
             prefetch(1);
@@ -705,9 +709,10 @@ Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const
         folded.insert(folded.end(), hidden.begin(), hidden.end());
     }
     Block result;
-    w.greedy_batch(m.output, folded, std::span(result.ids).first(inputs.size()));
+    w.greedy_batch(m.output, folded, std::span(result.ids).first(inputs.size()), d.tiles);
     size_t keep = 1;
     while (keep < inputs.size() && result.ids[keep - 1] == inputs[keep]) ++keep;
+    d.tiles.last = keep - 1;
     const auto rejected = inputs.size() - keep;
     for (size_t i = 0; i < m.layers.size(); ++i) {
         auto& layer = m.layers[i];

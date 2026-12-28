@@ -87,9 +87,18 @@ public:
         std::vector<int> pages;
         bool adaptive = false;
     };
-    DraftVocabulary draft_vocabulary(const std::string& name, size_t limit, std::span<const int> recent) const;
-    int greedy(const std::string& name, const Vec& x, const DraftVocabulary* draft = nullptr, float* tile_gap = nullptr);
-    void greedy_batch(const std::string& name, const Vec& x, std::span<int> ids);
+    // A tile-major snapshot of the last full target search. last is
+    // the accepted output row whose alternatives can guide the next block.
+    struct TargetTiles {
+        struct Winner { float score; int id; };
+        std::vector<Winner> best;
+        size_t rows = 0, last = 0;
+    };
+    DraftVocabulary draft_vocabulary(const std::string& name, size_t limit, std::span<const int> recent,
+                                     const TargetTiles& previous) const;
+    int greedy(const std::string& name, const Vec& x, const DraftVocabulary* draft = nullptr,
+               float* tile_gap = nullptr, TargetTiles* target = nullptr);
+    void greedy_batch(const std::string& name, const Vec& x, std::span<int> ids, TargetTiles& target);
     // A resident prompt input borrows the mixer's device output until
     // the next projection. A scalar fallback can still download it.
     struct PromptInput {
@@ -201,7 +210,7 @@ private:
     struct Impl;
 #ifdef TINTERO_SYCL
     void project_greedy(const std::string& name, const Vec& x, std::span<int> ids, const DraftVocabulary* draft,
-                        float* tile_gap = nullptr);
+                        float* tile_gap, TargetTiles* target);
     // The host can select routed experts while the shared expert
     // consumes the same mixed input on the in-order queue.
     struct Router {

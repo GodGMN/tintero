@@ -122,6 +122,26 @@ void check_draft_pages(sycl::queue& queue) {
     if (capped.size() != max_draft_pages || capped.front() != int(draft_page) ||
         capped.back() != int(max_draft_pages * draft_page))
         throw std::runtime_error("Mismatched SYCL draft page limit");
+    // Two accepted rows, followed by two rejections. Neither the first
+    // row nor the rejected high scores may supply next-step candidates.
+    qwen4::Weights::TargetTiles tiles;
+    tiles.rows = 4;
+    tiles.last = 1;
+    for (int i = 0; i < 21; ++i) {
+        const int id = i == 0 ? 1 : int(prefix + i * draft_page);
+        tiles.best.insert(tiles.best.end(), {{100, 39945}, {i == 0 || i == 20 ? 3.0f : 1.0f, id},
+                                             {100, 40201}, {100, 79890}});
+    }
+    const int seen[] = {int(prefix + 2 * draft_page), int(prefix + 19 * draft_page)};
+    std::vector<int> expected_pages;
+    for (int i = 1; i <= 15; ++i) expected_pages.push_back(int(prefix + i * draft_page));
+    expected_pages.push_back(seen[1]);
+    expected_pages.push_back(int(prefix + 20 * draft_page));
+    if (select_draft_pages(seen, prefix, vocab, chunk, tiles) != expected_pages)
+        throw std::runtime_error("Mismatched accepted SYCL draft pages");
+    tiles.last = tiles.rows;
+    if (select_draft_pages(seen, prefix, vocab, chunk, tiles) != std::vector<int>{seen[0], seen[1]})
+        throw std::runtime_error("Used an unaccepted SYCL target row");
     if (!supports_subgroup32(queue.get_device())) return;
 
     constexpr size_t width = 2048, rows = 4 * draft_page, stride = width / 256 * 210;
