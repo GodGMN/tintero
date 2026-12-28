@@ -719,8 +719,8 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         pname = _named_tag(rest, props)
         if pname is not None:
             rest, vend = rest[len(pname) + 2:], f"</{pname}>"
-        elif "<parameter=" in rest:
-            rest = rest[rest.index("<parameter=") + len("<parameter="):]
+        elif rest.startswith("<parameter="):
+            rest = rest[len("<parameter="):]
             close = rest.find(">")
             if close < 0 or "<" in rest[:close]:     # an unclosed <parameter= tag: malformed, as the other cases
                 raise MalformedToolCall(body)
@@ -728,8 +728,9 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         else:
             break
         end = rest.find(vend)
-        value = rest[:end] if end >= 0 else rest
-        rest = rest[end + len(vend):] if end >= 0 else ""
+        if end < 0:
+            raise MalformedToolCall(body)
+        value, rest = rest[:end], rest[end + len(vend):]
         if value.startswith("\n"):
             value = value[1:]
         if value.endswith("\n"):
@@ -742,11 +743,8 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
                 args[pname] = json.loads(value)
             except ValueError:
                 args[pname] = value
-    if props and not args:       # the tool takes parameters and none was read, yet there is text: never drop it silently
-        for end in ("</function>", f"</{name}>"):
-            rest = rest.partition(end)[0]
-        if rest.strip():
-            raise MalformedToolCall(body)
+    if rest.rstrip() not in ("", "</function>", f"</{name}>"):
+        raise MalformedToolCall(body)
     return ToolCall(name=name, arguments=args)
 
 
@@ -1192,6 +1190,10 @@ class OutputParser:
                         return out
                     pname = stripped[11:b] if named is None else named
                     self.vend = "</parameter>" if named is None else f"</{named}>"
+                    # A recovered tag is tentative until paired. Don't send an irreversible
+                    # argument delta containing the next parameter or the function close.
+                    if named is not None and stripped.find(self.vend, b + 1) < 0:
+                        return out
                     args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
                     self.sfirst = False
                     self.sp += b + 1

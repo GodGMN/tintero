@@ -155,17 +155,34 @@ class QwenSlips(unittest.TestCase):
         self.assertEqual(calls(p.feed("<tool_call>" + body + "</tool_call>") + p.finish()), [])
         self.assertEqual(p.malformed, [body])
 
+    def check_malformed(self, params, partial):
+        body = f"<function=get_weather>{params}</function>"
+        text = f"<tool_call>{body}</tool_call>"
+        for stream, strict in ((False, False), (True, False), (True, True)):
+            for step in (1, 3, 7, len(text)):
+                with self.subTest(params=params, stream=stream, strict=strict, step=step):
+                    p = OutputParser(thinking=False, tools=TOOLS, stream_tools=stream, strict_tools=strict)
+                    ev = []
+                    for i in range(0, len(text), step):
+                        ev.extend(p.feed(text[i:i + step]))
+                    ev.extend(p.finish())
+                    self.assertEqual(p.malformed, [body])
+                    if stream:
+                        self.assertEqual([(e.call.name, e.complete) for e in ev if e.kind == "tool_call"],
+                                         [("get_weather", False)])
+                        self.assertEqual(json.loads("".join(e.text for e in ev if e.kind == "tool_args")), partial)
+                    else:
+                        self.assertEqual(calls(ev), [])
+                        self.assertIn(body, content(ev))
+
+    def test_unclosed_named_value_does_not_stream_markup(self):
+        self.check_malformed("<city>Paris<days>3</days>", {})
+        self.check_malformed("<city>Paris</city><days>3", {"city": "Paris"})
+
     def test_text_that_is_no_parameter_is_not_dropped(self):
-        body = "<function=get_weather>\n<town>Paris</town>\n</function>"
-        for stream in (False, True):
-            p = OutputParser(thinking=False, tools=TOOLS, stream_tools=stream)
-            ev = p.feed("<tool_call>" + body + "</tool_call>") + p.finish()
-            self.assertEqual(p.malformed, [body])
-            if stream:                       # (announced before the text arrived: marked incomplete)
-                self.assertEqual([(e.call.name, e.complete) for e in ev if e.kind == "tool_call"], [("get_weather", False)])
-            else:
-                self.assertEqual(calls(ev), [])
-                self.assertIn(body, content(ev))
+        self.check_malformed("<town>Paris</town>", {})
+        self.check_malformed("<city>Paris</city><duration>3</duration>", {"city": "Paris"})
+        self.check_malformed("<town>Paris</town><parameter=days>3</parameter>", {})
 
     def test_a_call_without_arguments_still_works(self):
         for body in ("<function=get_weather>\n</function>", "<function=get_weather>"):
