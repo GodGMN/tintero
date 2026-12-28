@@ -1288,7 +1288,9 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
                 sum[id[0]] = value;
             });
         };
-        if (batch == 1) accumulate(std::array<float, Routes::max_active>{});
+        if (impl_->bmg_tiles && active == 8 && width == 2048 && batch <= 4) {
+            tintero::intel::mix_experts(q, routed, scales, shared_values, logit, sum);
+        } else if (batch == 1) accumulate(std::array<float, Routes::max_active>{});
         else if (batch <= 4) accumulate(std::array<float, 4 * Routes::max_active>{});
         else accumulate(impl_->expert_scales->data());
         impl_->read_result(output, sum, host != nullptr);

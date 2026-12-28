@@ -1265,6 +1265,21 @@ void mix_q8(sycl::queue& queue, const uint8_t* down, const uint8_t* up, const fl
     q8_rows<256, 32, 4, MixStage::up>(queue, up, active, hidden, 8192, nullptr, x);
 }
 
+// Dynamic indexing of the eight captured IDs puts the whole array
+// in private memory on BMG. Select between constant indices instead.
+template<typename T, size_t N>
+static unsigned expert_id(const std::array<T, N>& ids, unsigned slot) {
+    if constexpr (N == 8) {
+        const unsigned a = slot & 1 ? ids[1] : ids[0];
+        const unsigned b = slot & 1 ? ids[3] : ids[2];
+        const unsigned c = slot & 1 ? ids[5] : ids[4];
+        const unsigned d = slot & 1 ? ids[7] : ids[6];
+        return slot & 4 ? (slot & 2 ? d : c) : (slot & 2 ? b : a);
+    } else {
+        return unsigned(ids[slot]);
+    }
+}
+
 void expert_swiglu(sycl::queue& queue, uint32_t type, const uint8_t* gate, const uint8_t* up,
                    const float* x, float* y, std::span<const int, Routes::max_active> experts) {
     if (!iq_tile_rows(type)) throw std::invalid_argument("Invalid SYCL IQ SwiGLU type");
@@ -1279,7 +1294,7 @@ void expert_swiglu(sycl::queue& queue, uint32_t type, const uint8_t* gate, const
             const sycl::nd_range<2> tasks({Routes::max_active, rows / height * 32}, {1, 32});
             queue.parallel_for(tasks, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
                 const unsigned slot = it.get_group(0), row = it.get_group(1) * height, lane = it.get_local_id(1);
-                const unsigned base = (ids[slot] * rows + row) * stride;
+                const unsigned base = (expert_id(ids, slot) * rows + row) * stride;
                 float g[height]{}, u[height]{};
                 // Expand one tile at a time. Both dots share the activation
                 // loads and retain the channel order of separate projections.
@@ -1307,6 +1322,43 @@ void expert_swiglu(sycl::queue& queue, uint32_t type, const uint8_t* gate, const
             });
         }
     });
+}
+
+void mix_experts(sycl::queue& queue, const float* routed, std::span<const float> scales,
+                 const float* shared, const float* logit, float* output) {
+    constexpr unsigned width = 2048, active = 8;
+    auto submit = [&]<unsigned n>() {
+        std::array<float, active * n> weights;
+        std::copy(scales.begin(), scales.end(), weights.begin());
+        queue.parallel_for(sycl::range<1>(n * width), [=](sycl::id<1> id) {
+            const unsigned token = id[0] / width, col = id[0] % width;
+            // Keep each weight at a constant register index. Explicit FMA
+            // prevents reassociation of the first two products on BMG.
+            auto dot = [&](unsigned t) {
+                float value = 0;
+#pragma unroll
+                for (unsigned i = 0; i < active; ++i) {
+                    const unsigned k = t * active + i;
+                    value = sycl::fma(routed[k * width + col], weights[k], value);
+                }
+                return value;
+            };
+            float value;
+            if (n == 1 || token == 0) value = dot(0);
+            else if (n == 2 || token == 1) value = dot(1);
+            else if (n == 3 || token == 2) value = dot(2);
+            else value = dot(3);
+            if (logit) value += shared[id[0]] * (1.0f / (1.0f + sycl::exp(-logit[token])));
+            output[id[0]] = value;
+        });
+    };
+    switch (scales.size()) {
+        case active: return submit.template operator()<1>();
+        case 2 * active: return submit.template operator()<2>();
+        case 3 * active: return submit.template operator()<3>();
+        case 4 * active: return submit.template operator()<4>();
+        default: throw std::invalid_argument("Invalid SYCL mixture size");
+    }
 }
 
 sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
@@ -1423,7 +1475,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                     done = queue.parallel_for(tasks, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
                         const unsigned slot = first + it.get_group(0), row = h * it.get_group(1);
                         const unsigned lane = it.get_local_id(1);
-                        const auto* p = data + (unsigned(ids[it.get_group(0)]) * nr + row) * step;
+                        const auto* p = data + (expert_id(ids, it.get_group(0)) * nr + row) * step;
                         const size_t column = limit == Routes::max_active ? (separate ? slot : 0) : slot / fanout;
                         const auto* x = inputs + column * w;
                         auto sums = iq_dot<quant, h, true>(p, step, std::array{x}, w, lane);

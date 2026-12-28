@@ -3669,3 +3669,41 @@ continuations. CPU CTest passed 3/3 and GPU CTest passed 4/4.
 The logs are `sbitab-*`, `sbsh-ab-*`, `check-sbsh1.log`,
 `sbsh1-{cpu,gpu}.log` and `audit-auditSBv3.log` under
 `benchmarks/b50-limit-72bf4c78/` on the test host.
+
+### Keeping the eight expert IDs and mixture coefficients in registers
+
+The single-token IQ kernels select one of eight captured IDs with
+constant indices. The 2,048-channel mixture also selects the eight
+weights for each token at constant indices, for up to four tokens.
+For IQ3_S the Intel BMG offline binary reported zero private bytes
+for the fused gate and up, the eight-route down projection and the
+specialized mixture. The previous kernels reported 2,048, 3,072 and
+2,560 bytes respectively for one input. These are compiler metadata,
+not measurements of DRAM traffic.
+
+A first version unrolled the mixture with ordinary multiply-adds.
+Its 512 greedy IDs matched, but the BMG compiler reversed the first
+two products and the logits changed. The accepted version uses
+explicit FP32 FMA in route order. A regression test constructs binary
+fractions with denominator 65,536, evaluates each multiply-add in
+double and rounds once to float. This also avoids relying on the host
+compiler to fuse a reference expression.
+
+Both runs below used the same list, 41-token warm-up, two 512-output
+generations per process and the regular JIT. Each cell is a median
+over four generations. The second run moved the mixture to the
+projection library for direct testing and reversed the order.
+
+| Order | Path | `2cba2435` (tok/s) | Constant indices (tok/s) |
+| --- | --- | ---: | ---: |
+| ABBA | Direct | 60.240 | 60.879 |
+| ABBA | MTP | 96.243 | 96.975 |
+| BAAB | Direct | 60.918 | 61.087 |
+| BAAB | MTP | 97.108 | 97.423 |
+
+All 32 lists matched. CPU CTest passed 3/3 and GPU CTest passed
+4/4 including XMX. Both builds reproduced the short and sparse
+captures and all 254,279,680 committed logits from the separate
+list, copy and edit check bit for bit. See `ord-ab-*`, `fma-ab-*`,
+`ordered1-{cpu,gpu}.log`, `check-ordered1.log`, `audit-auditORDv3.log`
+and `audit-auditFMAv3.log` in `benchmarks/b50-limit-72bf4c78/`.

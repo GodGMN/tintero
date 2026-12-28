@@ -151,6 +151,11 @@ void project_draft_pages(sycl::queue& queue, const uint8_t* const* pages, size_t
 void expert_swiglu(sycl::queue& queue, uint32_t type, const uint8_t* gate, const uint8_t* up,
                    const float* x, float* y, std::span<const int, Routes::max_active> experts);
 
+// Mix eight routed outputs of width 2,048 per token. A null logit
+// skips the shared output. Capture the route weights before returning.
+void mix_experts(sycl::queue& queue, const float* routed, std::span<const float> scales,
+                 const float* shared, const float* logit, float* output);
+
 // One row-major matrix per expert. The default selects a single dense matrix.
 // Output must be USM accessible from the queue until the event completes.
 sycl::event project(sycl::queue& queue, uint32_t type, size_t width,

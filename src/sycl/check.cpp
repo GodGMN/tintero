@@ -30,6 +30,37 @@ void check_router_words() {
     std::cout << "FP32 router high words PASS\n";
 }
 
+void check_mixture(sycl::queue& queue) {
+    using namespace tintero::intel;
+    constexpr size_t width = 2048, active = 8, tokens = 4;
+    std::mt19937 rng(481);
+    // All products and partial sums fit exactly in a double. Round
+    // once per route, independent of host FMA support and contraction.
+    auto sample = [&] { return float(int(rng() % 131071) - 65535) * 0x1p-16f; };
+    std::vector<float> routed(tokens * active * width), scales(tokens * active);
+    for (auto& x : routed) x = sample();
+    for (auto& x : scales) x = std::abs(sample());
+    std::vector<float> expected(tokens * width), actual(tokens * width);
+    for (size_t t = 0; t < tokens; ++t) {
+        for (size_t i = 0; i < active; ++i) {
+            const auto k = t * active + i;
+            for (size_t j = 0; j < width; ++j) {
+                auto& v = expected[t * width + j];
+                v = float(double(routed[k * width + j]) * scales[k] + v);
+            }
+        }
+    }
+    DeviceBuffer<float> data(queue, routed.size()), out(queue, actual.size());
+    queue.copy(routed.data(), data.data(), data.size());
+    for (size_t n = 1; n <= tokens; ++n) {
+        mix_experts(queue, data.data(), std::span(scales).first(n * active), nullptr, nullptr, out.data());
+        queue.copy(out.data(), actual.data(), n * width).wait_and_throw();
+        if (std::memcmp(expected.data(), actual.data(), n * width * sizeof(float)))
+            throw std::runtime_error("Mismatched ordered SYCL expert mixture");
+    }
+    std::cout << "Ordered SYCL expert mixture PASS\n";
+}
+
 void check_compact_router(sycl::queue& queue) {
     using namespace tintero::intel;
     if (!supports_bmg_tiles(queue.get_device()) || !supports_subgroup32(queue.get_device()) ||
@@ -769,6 +800,7 @@ int main(int argc, char** argv) try {
               << " memory_bytes=" << device.get_info<sycl::info::device::global_mem_size>() << '\n';
     if (argc == first) {
         check_router_words();
+        check_mixture(queue);
         check_compact_router(queue);
         check_pool_scores();
         check_recurrence(queue);
