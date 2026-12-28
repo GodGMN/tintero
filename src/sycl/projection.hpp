@@ -152,6 +152,14 @@ struct ExpertGroups {
     }
 };
 
+// A slice of a 2,048-wide Q6_K vocabulary. Physical rows describe the
+// stored slice, rows the requested prefix. One to three trailing rows
+// remain in GGUF order. Optional draft pages start at four-row boundaries.
+void pack_q6_vocab(sycl::queue& queue, DeviceBuffer<uint8_t>& weights);
+void project_q6_vocab(sycl::queue& queue, const uint8_t* data, const float* x, float* y,
+                      unsigned rows, unsigned physical, unsigned tokens,
+                      const uint8_t* const* pages = nullptr);
+
 // Additional 16-row spans of the cached Q6_K vocabulary for draft
 // logits only. The target still projects every row in the original order.
 constexpr size_t draft_page = 16, max_draft_pages = 2048;

@@ -1389,6 +1389,139 @@ sycl::event project_compact_router(sycl::queue& queue, const uint8_t* weights, c
         queue, weights, input, scores, 2048, 256, 4096, 1, gate, gate_score);
 }
 
+// Four rows occupy 6,720 bytes. Each of the eight 256-channel blocks
+// contributes six planes of 32 words (four bytes per lane), 16 words of
+// signed factors and four FP16 scales. Keep the three regions contiguous.
+void pack_q6_vocab(sycl::queue& queue, DeviceBuffer<uint8_t>& weights) {
+    constexpr unsigned size = 8 * 210, tile_bytes = size * 4;
+    if (weights.size() % size) throw std::invalid_argument("Invalid Q6_K output stride");
+    auto* data = weights.data();
+    const unsigned tiles = weights.size() / tile_bytes;
+    if (!tiles) return;
+    queue.parallel_for(sycl::nd_range<1>(tiles * 256, 256),
+                       [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+        const unsigned block = item.get_local_id(0) / 32, lane = item.get_local_id(0) % 32;
+        auto* tile = data + item.get_group(0) * tile_bytes;
+        uint32_t codes[6]{}, scales = 0;
+        uint64_t halves = 0;
+#pragma unroll
+        for (unsigned r = 0; r < 4; ++r) {
+            const auto* p = tile + r * size + block * 210;
+#pragma unroll
+            for (unsigned k = 0; k < 6; ++k) {
+                // Flip the sign bit of each unsigned six-bit code.
+                const uint32_t byte = p[k * 32 + lane] ^ (k >= 4 ? 0xaa : 0);
+                codes[k] |= byte << (r * 8);
+            }
+            if (lane < 16)
+                scales |= unsigned(p[192 + lane % 8 * 2 + lane / 8]) << (8 * r);
+            if (!lane) {
+                uint16_t scale;
+                std::memcpy(&scale, p + 208, 2);
+                halves |= uint64_t(scale) << (16 * r);
+            }
+        }
+        // Every old field is now private to one lane. Reuse the tile in place.
+        sycl::group_barrier(item.get_group());
+#pragma unroll
+        for (unsigned k = 0; k < 6; ++k)
+            std::memcpy(tile + block * 768 + (k * 32 + lane) * 4, &codes[k], 4);
+        if (lane < 16) std::memcpy(tile + 6144 + block * 64 + lane * 4, &scales, 4);
+        if (!lane) std::memcpy(tile + 6656 + block * 8, &halves, 8);
+    }).wait_and_throw();
+}
+
+template<unsigned N, bool indirect = false>
+void vocab_tile(sycl::queue& queue, const uint8_t* data, const float* input, float* output,
+                unsigned rows, unsigned physical, unsigned tokens, const uint8_t* const* pages) {
+    constexpr unsigned width = 2048, bytes = 1680;
+    static_assert(draft_page % 4 == 0);
+    const unsigned packed = physical / 4 * 4;
+    const unsigned tasks = (std::min(packed, rows) + 3) / 4 + (rows > packed ? rows - packed : 0);
+    const sycl::nd_range<2> range({tokens / N, tasks * 32}, {1, 32});
+    auto kernel = [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+        const unsigned first = it.get_group(0) * N, index = it.get_group(1), lane = it.get_local_id(1);
+        const auto* x = input + first * width;
+        auto* y = output + first * rows;
+        const unsigned row = index * 4;
+        if constexpr (!indirect) {
+            if (row >= packed) {
+                const unsigned tail = packed + (index - packed / 4);
+                const auto dots = q6_dot<N>(data + tail * bytes, x, width, lane);
+#pragma unroll
+                for (unsigned t = 0; t < N; ++t) {
+                    const float sum = sycl::reduce_over_group(it.get_sub_group(), dots.sums[t], sycl::plus<float>());
+                    if (!lane) y[t * rows + tail] = sum;
+                }
+                return;
+            }
+        }
+        const auto* tile = indirect ? pages[row / draft_page] + (row % draft_page) * bytes : data + row * bytes;
+        Dots<N> dots[4];
+#pragma unroll 1
+        for (unsigned b = 0; b < 8; ++b) {
+            sycl::half4 hf;
+            std::memcpy(&hf, tile + 6656 + b * 8, 8);
+            const auto d = hf.convert<float>() * 0.25f;
+            uint32_t words[6];
+#pragma unroll
+            for (unsigned k = 0; k < 6; ++k)
+                std::memcpy(words + k, tile + b * 768 + k * 128 + lane * 4, 4);
+            const auto* scales = tile + 6144 + b * 64 + lane / 16 * 32;
+#pragma unroll
+            for (unsigned j = 0; j < 8; ++j) {
+                uint32_t packed_scale;
+                std::memcpy(&packed_scale, scales + 4 * j, 4);
+                const unsigned k = j % 4;
+                const uint32_t word = words[j / 4 * 2 + k % 2];
+                const uint32_t lo = k < 2 ? word << 2 : word >> 2;
+                const uint32_t hi = words[4 + j / 4] << (6 - 2 * k);
+                // Each byte represents four times the signed code. The
+                // product with its int8 factor fits int16, and multiplying
+                // by the FP16 scale divided by four is exact in FP32.
+                const uint32_t q = (lo & 0x3c3c3c3cu) | (hi & 0xc0c0c0c0u);
+                using Bytes = sycl::vec<int8_t, 4>;
+                const auto values = sycl::bit_cast<Bytes>(q).convert<int16_t>();
+                const auto factors = sycl::bit_cast<Bytes>(packed_scale).convert<int16_t>();
+                const auto weights = d * (factors * values).convert<float>();
+#pragma unroll
+                for (unsigned r = 0; r < 4; ++r) dots[r].add(weights[r], x, width, b * 256 + j * 32 + lane);
+            }
+        }
+#pragma unroll
+        for (unsigned r = 0; r < 4; ++r) {
+#pragma unroll
+            for (unsigned t = 0; t < N; ++t) {
+                const float sum = sycl::reduce_over_group(it.get_sub_group(), dots[r].sums[t], sycl::plus<float>());
+                if (!lane && row + r < rows) y[t * rows + row + r] = sum;
+            }
+        }
+    };
+#ifdef SYCL_EXT_INTEL_GRF_SIZE
+    if constexpr (N >= 4) {
+        namespace ex = sycl::ext::oneapi::experimental;
+        queue.parallel_for(range, ex::properties{sycl::ext::intel::experimental::grf_size<256>}, kernel);
+    } else
+#endif
+    {
+        queue.parallel_for(range, kernel);
+    }
+}
+
+void project_q6_vocab(sycl::queue& queue, const uint8_t* data, const float* x, float* y, unsigned rows,
+                   unsigned physical, unsigned tokens, const uint8_t* const* pages) {
+    if (!rows || rows > physical || !tokens || (pages && (tokens != 1 || rows % draft_page)) ||
+        (!pages && !data)) throw std::invalid_argument("Invalid Q6_K vocabulary slice");
+    if (pages) return vocab_tile<1, true>(queue, nullptr, x, y, rows, physical, 1, pages);
+    auto run = [&]<unsigned n>() { vocab_tile<n>(queue, data, x, y, rows, physical, tokens, nullptr); };
+    if (tokens == 1) return run.template operator()<1>();
+    if (tokens == 2) return run.template operator()<2>();
+    if (tokens == 3) return run.template operator()<3>();
+    if (tokens == 5) return run.template operator()<5>();
+    if (!(tokens % 4)) return run.template operator()<4>();
+    throw std::invalid_argument("Invalid Q6_K verification size");
+}
+
 void project_draft_pages(sycl::queue& queue, const uint8_t* const* pages, size_t count,
                          const float* input, float* logits) {
     constexpr unsigned width = 2048, stride = width / 256 * 210;

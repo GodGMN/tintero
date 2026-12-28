@@ -38,7 +38,7 @@ struct Weights::Impl {
     bool subgroup32 = false, bmg_tiles = false;
     bool host_usm = false;
     bool half_attention = false;
-    bool mtp = false;
+    bool mtp = false, resident_projections = false;
     std::optional<DeviceBuffer<float>> mix_factors;
     bool xmx = false, xmx8 = false;
     std::optional<DeviceBuffer<sycl::half>> split_scores, sparse_values;
@@ -188,10 +188,9 @@ struct Weights::Impl {
         if (!compact_routers.empty()) std::cerr << "SYCL compact_routers=" << compact_routers.size() << '\n';
     }
 
-    // Keep every target projection resident even when sparse attention
-    // starts to use its index queries. Only the optional prediction layer
-    // can spill to pinned USM. Its matrices retain their original precision.
-    void plan_draft(int layer, int context) {
+    // Include every projection that can enter the cache. Counting
+    // unused draft weights without MTP gives a conservative upper bound.
+    size_t projection_bytes(int context) const {
         const auto* top = files.front()->get("qwen4exp.attention.indexer.top_k");
         const bool dense = context > 0 && top && context <= as_integer(*top, "attention.indexer.top_k");
         size_t required = 0;
@@ -204,6 +203,12 @@ struct Weights::Impl {
             if (bytes > SIZE_MAX - required) throw std::runtime_error("SYCL projection size overflow");
             required += bytes;
         }
+        return required;
+    }
+
+    // Only the optional prediction layer can spill to pinned USM.
+    // Its matrices retain their original precision.
+    void plan_draft(int layer, size_t required) {
         if (required <= budget) return;
         const auto prefix = "blk." + std::to_string(layer) + ".";
         const auto excess = required - budget;
@@ -258,7 +263,12 @@ struct Weights::Impl {
         if (selected.empty()) throw std::runtime_error("No routed expert tensors found");
         budget -= required;
         plan_routers();
-        if (mtp) plan_draft(int(blocks - drafts), context);
+        if (mtp) {
+            plan_draft(int(blocks - drafts), projection_bytes(context));
+            resident_projections = true;
+        } else if (bmg_tiles) {
+            resident_projections = projection_bytes(context) <= budget;
+        }
         const auto max_group = queue->get_device().get_info<sycl::info::device::max_work_group_size>();
         for (const auto* t : selected) {
             auto& entry = resident.try_emplace(t->data, *queue, t->total_bytes).first->second;
@@ -301,6 +311,14 @@ struct Weights::Impl {
         const bool up = t.width == 2048 && t.rows == 512 &&
             (name.ends_with("gate_shexp.weight") || name.ends_with("up_shexp.weight"));
         return (down || up) && !pinned.contains(t.data);
+    }
+
+    bool packed_output(const Tensor& t) const {
+        // Each 64 MiB slice packs independently. Avoid repacking on each
+        // token when the projection cache has to stream the vocabulary.
+        return resident_projections && bmg_tiles && subgroup32 && t.width == 2048 &&
+               t.info->type == QUANT_Q6_K && t.info->shape.size() == 2 &&
+               t.info->name == "output.weight" && t.total_bytes > chunk;
     }
 
     bool pack_dense(const Tensor& t) const {
@@ -360,6 +378,7 @@ struct Weights::Impl {
             if (packed_shared(t)) tintero::intel::pack_q8_shared(*queue, *transient, buffer, t.width);
             else tintero::intel::pack_q8_mixer(*queue, *transient, buffer, t.width);
         } else queue->memcpy(buffer.data(), data, bytes).wait_and_throw();
+        if (packed_output(t)) tintero::intel::pack_q6_vocab(*queue, buffer);
         if (pack_dense(t)) tintero::intel::pack_dense(*queue, buffer, t.info->type);
         cache.push_front({data, std::move(buffer)});
         index.emplace(data, cache.begin());
@@ -1380,6 +1399,8 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
             if (row < 0 || size_t(row) < rows || size_t(row) + page > t.rows)
                 throw std::invalid_argument("Invalid SYCL draft page");
             const size_t start = size_t(row) / batch * batch;
+            if (impl_->packed_output(t) && (row - start) % 4)
+                throw std::invalid_argument("Misaligned packed Q6_K draft page");
             const auto it = impl_->index.find(t.data + start * t.row_bytes);
             if (it == impl_->index.end()) break;
             const auto& buffer = it->second->buffer;
@@ -1418,15 +1439,26 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
             const bool packed = impl_->pack_dense(t);
             const size_t pitch = packed ? (count_rows + 3) / 4 * 4 : count_rows;
             const size_t stride = impl_->compact(t) ? t.row_bytes / 2 : t.row_bytes;
-            tintero::intel::project(q, impl_->device_type(t), t.width, {w.data(), pitch * stride}, *impl_->input,
-                                    *impl_->output, pitch, {.count = tokens, .separate_inputs = tokens > 1,
-                                                           .subgroup32 = impl_->subgroup32, .tokens = tokens,
-                                                           .prompt = tokens > 1, .packed_dense = packed});
+            const bool interleaved = impl_->packed_output(t);
+            if (interleaved) {
+                tintero::intel::project_q6_vocab(q, w.data(), impl_->input->data(), impl_->output->data(),
+                                                  count_rows, count, tokens);
+            } else {
+                tintero::intel::project(q, impl_->device_type(t), t.width, {w.data(), pitch * stride}, *impl_->input,
+                                        *impl_->output, pitch, {.count = tokens, .separate_inputs = tokens > 1,
+                                                               .subgroup32 = impl_->subgroup32, .tokens = tokens,
+                                                               .prompt = tokens > 1, .packed_dense = packed});
+            }
             if (extra) {
                 auto* ptrs = impl_->draft_pages->data();
                 q.copy(pages.data(), ptrs, pages.size());
-                tintero::intel::project_draft_pages(q, ptrs, pages.size(), impl_->input->data(),
-                                                     impl_->output->data() + count_rows);
+                if (interleaved) {
+                    tintero::intel::project_q6_vocab(q, nullptr, impl_->input->data(),
+                                                      impl_->output->data() + count_rows, extra, extra, 1, ptrs);
+                } else {
+                    tintero::intel::project_draft_pages(q, ptrs, pages.size(), impl_->input->data(),
+                                                         impl_->output->data() + count_rows);
+                }
             }
             const size_t groups = (n + tile - 1) / tile;
             const sycl::nd_range<2> tasks({tokens, groups * lanes}, {1, lanes});
@@ -1538,11 +1570,16 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
                 : fixed->second.buffer.data() + (src - t.data);
             const bool interleaved = fixed != impl_->resident.end() && fixed->second.interleaved_iq;
             const auto count = impl_->compact(t) ? bytes / 2 : bytes;
-            tintero::intel::project(queue, impl_->device_type(t), x.size(), {device, count}, *input,
-                                     {host ? host : output->data(), n}, n,
-                                     {.subgroup32 = impl_->subgroup32, .interleaved_iq = interleaved,
-                                      .packed_dense = impl_->pack_dense(t),
-                                      .packed_q8 = impl_->packed_mixer(t), .shared_q8 = impl_->packed_shared(t)});
+            if (impl_->packed_output(t)) {
+                tintero::intel::project_q6_vocab(queue, device, input->data(), host ? host : output->data(),
+                                                  n, n, 1);
+            } else {
+                tintero::intel::project(queue, impl_->device_type(t), x.size(), {device, count}, *input,
+                                         {host ? host : output->data(), n}, n,
+                                         {.subgroup32 = impl_->subgroup32, .interleaved_iq = interleaved,
+                                          .packed_dense = impl_->pack_dense(t),
+                                          .packed_q8 = impl_->packed_mixer(t), .shared_q8 = impl_->packed_shared(t)});
+            }
             if (host) impl_->read_result(result, host, true);
             else queue.memcpy(result.data() + start, output->data(), n * sizeof(float)).wait_and_throw();
         }

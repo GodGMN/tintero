@@ -4201,3 +4201,48 @@ one row rejected and full acceptance at widths 64 and 128.
 See `copypolicy.paired` (0 and 2), `cplong-mem-*.log`,
 `audit-cpl-replay.log` and `cplongA-{cpu,gpu}.log` under
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Interleaving four Q6_K output rows without expanding the cache
+
+The 2,048 by 248,320 vocabulary consumes 417,177,600 bytes. Each
+64 MiB slice packs complete four-row tiles in place. A tile holds
+6,144 bytes of codes, 512 bytes of factors and 64 bytes of FP16
+scales. The low and high bit planes now provide four codes at once.
+Flipping the high bit of each unsigned code during packing leaves
+a signed byte representing four times the original signed value.
+Its product with the signed factor fits in INT16. Multiplication by
+one quarter of the scale is exact in FP32. Every activation still
+enters the same FP32 accumulator and the same subgroup reduction.
+
+One to three trailing rows keep their GGUF layout. The prefix for
+an MTP proposal can also stop inside a packed tile. The implementation
+uses the stored extent to decode the tile and the requested extent
+to bound the writes. Pages start at multiples of four rows relative
+to the start of their slice. Repacking is restricted to resident
+BMG G21 configurations so that a streaming cache avoids this cost
+on each token.
+
+On the two reference shards, the conservative plan reserves
+1,874,841,600 bytes at 2K and 1,897,910,272 at 32K. With 13,824 MiB
+and MTP enabled this leaves 58,732,544 and 35,663,872 bytes in the
+projection cache respectively. Direct decode has more space because
+it omits the auxiliary layer's experts.
+
+The kernel comparison used `54ee3d41` in A/B/B/A order, a 41-token
+warm-up and two 512-token list generations per process. All 8,192
+output IDs matched. The rates below are medians of four runs.
+
+| Path | GGUF order, tok/s | Four rows, tok/s | Change |
+| --- | ---: | ---: | ---: |
+| Direct | 61.430 | 63.182 | +2.85% |
+| MTP | 111.146 | 114.282 | +2.82% |
+
+The projection checker covered tails of every length, partial prefixes,
+reordered draft pages, batches of 1–5 and 8, and a guard past the last
+output. GPU passed 4/4 including XMX. All 254,279,680 target logits
+and 1,024 IDs matched `72bf4c78` byte for byte, including 54 blocks
+with rejections. CPU passed 3/3 after adding the cache capacity check.
+
+See `quad-ab-*.log`, `oq3-gpu.log`, `audit-oq-ab-audit.log`,
+`outQ6A-cpu.log` and `projplan.log` under
+`benchmarks/b50-limit-72bf4c78/`.

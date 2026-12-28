@@ -210,6 +210,48 @@ void check_draft_pages(sycl::queue& queue) {
         if (!std::isfinite(selected[i]) || selected[i] != full[row])
             throw std::runtime_error("Mismatched SYCL draft projection");
     }
+    if (supports_bmg_tiles(queue.get_device())) {
+        pack_q6_vocab(queue, weights);
+        project_q6_vocab(queue, nullptr, input.data(), output.data(), selected.size(), selected.size(), 1, pages.data());
+        std::vector<float> gathered(selected.size());
+        queue.copy(output.data(), gathered.data(), gathered.size()).wait_and_throw();
+        if (std::memcmp(gathered.data(), selected.data(), gathered.size() * sizeof(float)))
+            throw std::runtime_error("Mismatched packed Q6_K draft pages");
+
+        constexpr size_t columns = 8;
+        DeviceBuffer<float> batch(queue, width * columns), values(queue, rows * columns + 1);
+        std::vector<float> activation(batch.size()), reference(rows * columns), actual(values.size());
+        for (auto& v : activation) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+        queue.copy(activation.data(), batch.data(), batch.size());
+        queue.copy(data.data(), weights.data(), data.size());
+        for (size_t t = 0; t < columns; ++t) {
+            queue.copy(activation.data() + t * width, input.data(), width);
+            project(queue, qwen4::QUANT_Q6_K, width, {weights.data(), weights.size()},
+                    input, output, rows, {.subgroup32 = true});
+            queue.copy(output.data(), reference.data() + t * rows, rows);
+        }
+        // Physical tails stay in GGUF order. A shorter draft prefix
+        // can also end inside a complete interleaved tile.
+        for (size_t cut = 0; cut < 4; ++cut) {
+            const size_t physical = rows - cut;
+            DeviceBuffer<uint8_t> tile(queue, physical * stride);
+            queue.copy(data.data(), tile.data(), tile.size());
+            pack_q6_vocab(queue, tile);
+            for (size_t n : {1, 2, 3, 4, 5, 8}) {
+                for (size_t trim = 0; trim < (n == 1 ? 8 : 1); ++trim) {
+                    const size_t count = physical - trim;
+                    constexpr float guard = -0x1p120f;
+                    queue.fill(values.data(), guard, n * count + 1);
+                    project_q6_vocab(queue, tile.data(), batch.data(), values.data(), count, physical, n);
+                    queue.copy(values.data(), actual.data(), n * count + 1).wait_and_throw();
+                    if (actual[n * count] != guard) throw std::runtime_error("Packed Q6_K overwrote tail guard");
+                    for (size_t t = 0; t < n; ++t)
+                        if (std::memcmp(reference.data() + t * rows, actual.data() + t * count, count * sizeof(float)))
+                            throw std::runtime_error("Mismatched Q6_K vocabulary projection");
+                }
+            }
+        }
+    }
     std::cout << "Q6_K draft pages PASS\n";
 }
 
