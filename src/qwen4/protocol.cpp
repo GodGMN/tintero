@@ -860,6 +860,7 @@ struct Session {
                 suffix.enable_edit_tracking();
         }
         int drafted = 0, accepted = 0;
+        int mtp_chains = 0, mtp_short = 0;
         int spec_rounds = 0;
         const bool draft_trace = env_flag("TINTERO_QWEN4_DRAFT_TRACE");
         constexpr int kMaxDflashVerify = 16;
@@ -1279,6 +1280,10 @@ struct Session {
                 } else {
                     proposed = gpu_model->draft_multi(id, count, limit_vocab, direct && fast_verify && rid.empty(), &out);
                 }
+                if (spec_metrics_on && count > 1) {
+                    ++mtp_chains;
+                    if (int(proposed.size()) < count) ++mtp_short;
+                }
             }
             const auto t_d1 = Clock::now();
             if (!suffix_only) usable_drafts = direct;
@@ -1402,6 +1407,8 @@ struct Session {
         }
         const double prompt_ms = std::chrono::duration<double, std::milli>(prefilled - start).count();
         const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - prefilled).count();
+        if (mtp_chains)
+            std::fprintf(stderr, "qwen4 MTP chains: requested=%d shortened=%d\n", mtp_chains, mtp_short);
         if (spec_metrics_on)
             tintero::write_spec_metrics(stderr, "qwen4", stream ? "serve" : "cli", out.size(),
                                        {{dflash_drafting ? "dflash2" : suffix_only ? "suffix" : "mtp", &metrics}});

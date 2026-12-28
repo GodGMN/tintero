@@ -67,6 +67,7 @@ SAFE_RUNTIME_ENV_KEYS = frozenset({
     "TINTERO_QWEN4_NO_GRAPH", "TINTERO_QWEN4_CACHE_GRAPH", "TINTERO_QWEN4_CACHE_GRAPH_AFTER",
     "TINTERO_QWEN4_MTP_GRAPH", "TINTERO_QWEN4_VERIFY_GRAPH", "TINTERO_QWEN4_MTP_COND_GRAPH",
     "TINTERO_QWEN4_DOORBELL", "TINTERO_QWEN4_ZERO_COPY",
+    "TINTERO_QWEN4_DRAFT_PROXY", "TINTERO_QWEN4_DRAFT_PROXY_K",
     "TINTERO_QWEN4_HEAD_PROXY", "TINTERO_QWEN4_HEAD_PROXY_BITS", "TINTERO_QWEN4_HEAD_PROXY_K",
     "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_HOST_CACHE_MIB",
     "TINTERO_QWEN4_DOORBELL_SPIN", "TINTERO_QWEN4_DOORBELL_DOWN_Q8",
@@ -297,6 +298,7 @@ ALLOWED_DIAGNOSTICS_KEYS = frozenset({
     "expert_cache_gpu_experts", "expert_cache_total_experts", "expert_cache_gib", "expert_cache_overlap",
     "host_pool_experts", "host_pool_total_experts", "host_pool_gib", "host_pool_tier",
     "host_pool_fallback_reason", "host_pool_requested_gib", "host_pool_backed_off_gib",
+    "mtp_confidence", "mtp_chains", "mtp_shortened",
     "mtp_draft_vocab_fixed", "mtp_draft_vocab_fifo", "mtp_draft_vocab_total",
     "expert_cache_summary", "expert_traffic", "host_store_summary", "ple_stats",
     "cache_trace_summary", "spec_metrics", "wmma_probe", "gpu1",
@@ -1496,6 +1498,10 @@ _RE_HOST_STORE = re.compile(
 _RE_PLE = re.compile(
     r"qwen4 PLE\s+([^:]+):\s+(\d+)\s+rows,\s+(\d+)\s+cache hits,\s+(\d+)\s+grouped file reads"
 )
+_RE_MTP_CONFIDENCE = re.compile(
+    r"Qwen4 MTP confidence: source=(proxy|full) steps=(\d+) min_p=(\d+(?:\.\d+)?(?:e-?\d+)?) gate=(on|off)"
+)
+_RE_MTP_CHAINS = re.compile(r"qwen4 MTP chains: requested=(\d+) shortened=(\d+)")
 _RE_CACHE_TRACE = re.compile(
     r"qwen4 cache trace:\s+tokens=(\d+)\s+misses=(\d+)\s+uploaded_mib=([0-9.]+)\s+disk_mib=([0-9.]+)\s+rows=(\d+)"
 )
@@ -1633,6 +1639,17 @@ def parse_engine_log(lines: list[str], source: str = "engine_log") -> dict[str, 
                 "cache_hits": int(m.group(3)),
                 "grouped_file_reads": int(m.group(4)),
             }
+            out["available"] = True
+            continue
+        m = _RE_MTP_CONFIDENCE.search(line)
+        if m:
+            out["mtp_confidence"] = {"source": m[1], "steps": int(m[2]), "min_p": float(m[3]), "enabled": m[4] == "on"}
+            out["available"] = True
+            continue
+        m = _RE_MTP_CHAINS.search(line)
+        if m:
+            out["mtp_chains"] = out.get("mtp_chains", 0) + int(m[1])
+            out["mtp_shortened"] = out.get("mtp_shortened", 0) + int(m[2])
             out["available"] = True
             continue
         m = _RE_CACHE_TRACE.search(line)
@@ -3168,6 +3185,12 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append(
                 f"- KV cache: `{diag['kv_cache_mode']}`, mapped `{_fmt(diag.get('kv_mapped_gib'), ' GiB', 2)}` for `{_fmt(diag.get('kv_mapped_ctx'))}/{_fmt(diag.get('kv_max_ctx'))}` ctx, elastic=`{_fmt(diag.get('kv_elastic_mode'))}`{est}"
             )
+        gate = diag.get("mtp_confidence")
+        if gate:
+            lines.append(f"- MTP confidence gate {'on' if gate['enabled'] else 'off'}, source `{gate['source']}`, "
+                         f"min_p `{gate['min_p']:g}`, max steps `{gate['steps']}`")
+        if diag.get("mtp_chains"):
+            lines.append(f"- MTP chains shorter than requested: {diag['mtp_shortened']}/{diag['mtp_chains']}")
         ecs = diag.get("expert_cache_summary")
         if isinstance(ecs, dict):
             hr = f"{ecs['hit_rate'] * 100:.1f}%" if ecs.get("hit_rate") is not None else "N/A"

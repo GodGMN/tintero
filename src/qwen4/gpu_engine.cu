@@ -21,6 +21,7 @@
 #include "iq_lowbit.cuh"
 #include "lora.hpp"
 #include "mixer.cuh"
+#include "mtp_argmax.cuh"
 #include "moe_down.cuh"
 #include "moe_route.cuh"
 #include "pk_moe.hpp"
@@ -12241,35 +12242,6 @@ __global__ void mtp_input_kernel(const float* __restrict__ embed, const float* _
     }
 }
 
-// The first index of the largest logit.
-__global__ void argmax_kernel(const float* __restrict__ logits, int n, int* __restrict__ result) {
-    float best = -INFINITY;
-    int at = n;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        if (logits[i] > best) {
-            best = logits[i];
-            at = i;
-        }
-    }
-    __shared__ float s_best[1024];
-    __shared__ int s_at[1024];
-    s_best[threadIdx.x] = best;
-    s_at[threadIdx.x] = at;
-    __syncthreads();
-    for (int step = blockDim.x / 2; step > 0; step >>= 1) {
-        if (threadIdx.x < step) {
-            const float other = s_best[threadIdx.x + step];
-            const int other_at = s_at[threadIdx.x + step];
-            if (other > s_best[threadIdx.x] || (other == s_best[threadIdx.x] && other_at < s_at[threadIdx.x])) {
-                s_best[threadIdx.x] = other;
-                s_at[threadIdx.x] = other_at;
-            }
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) *result = s_at[0];
-}
-
 __global__ void swiglu_inplace_kernel(float* __restrict__ gate, const float* __restrict__ up, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -13394,7 +13366,7 @@ struct GpuModel::Impl {
     GpuBuf d_group_hidden, d_group_chain, d_group_pool, d_group_scores, d_group_aux, d_group_hist, d_group_picks;
     GpuBuf d_mtp_chain_h;     // chained MTP residual for multi-step drafting (steps j >= 1)
     GpuBuf d_mtp_pool_sum_save; // saved MTP block pool_sum before chained draft steps
-    GpuBuf d_mtp_cat, d_draft_id, d_draft_pick, d_mtp_chain_state;
+    GpuBuf d_mtp_cat, d_draft_pick, d_mtp_chain_state;
     std::vector<int> mtp_backlog;   // verified tokens the MTP block has not read yet
     // State snapshots after each token 0..M-2 of a verified block (mtp_steps slots for MTP, df_max_n for DFlash2).
     GpuBuf d_ple_prev_first;
@@ -14813,6 +14785,12 @@ struct GpuModel::Impl {
             }
         }
 
+        if (has_mtp && !has_dflash) {
+            std::fprintf(stderr, "tintero: Qwen4 MTP confidence: source=%s steps=%d min_p=%.7g gate=%s\n",
+                         active_draft_proxy && active_draft_proxy->ready() ? "proxy" : "full",
+                         mtp_steps, mtp_min_p, mtp_steps > 1 && mtp_min_p > 0.0f ? "on" : "off");
+        }
+
         if (active_draft_proxy && !draft_size) {
             if (const char* v = std::getenv("TINTERO_QWEN4_DRAFT_VOCAB")) {
                 char* end = nullptr;
@@ -15163,7 +15141,6 @@ struct GpuModel::Impl {
             d_mtp_h.zero(stream);
             d_mtp_chain_h.alloc(size_t(ch) * sizeof(float));
             if (!compact_mtp) d_mtp_cat.alloc(rows * 2 * ch * sizeof(float));
-            d_draft_id.alloc(sizeof(int));
             d_draft_pick.alloc(sizeof(DraftPick));
             d_mtp_chain_state.alloc(sizeof(MtpChainState));
 #if !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
@@ -27133,8 +27110,12 @@ struct GpuModel::Impl {
             pick = run_head_proxy_pick(*active_draft_proxy, mtp_output, d_hidden.as<float>(), limit);
         } else {
             launch_linear(cublas, mtp_output, d_hidden.as<float>(), d_logits.as<float>(), 1, d_dequant_ws, d_dense_stage, stream, tile_ws(M));
-            argmax_kernel<<<1, 1024, 0, stream>>>(d_logits.as<float>(), vocab, d_draft_id.as<int>());
-            check_cuda(cudaMemcpyAsync(&pick.id, d_draft_id.ptr, sizeof(int), cudaMemcpyDeviceToHost, stream), "copy draft");
+            DraftPick* dp = d_draft_pick.as<DraftPick>();
+            const bool confidence = mtp_min_p > 0.0f && mtp_steps > 1;
+            mtp_argmax_kernel<<<1, 1024, 0, stream>>>(d_logits.as<float>(), vocab, &dp->id,
+                                                     confidence ? &dp->prob : nullptr);
+            check_cuda(cudaMemcpyAsync(&pick, dp, confidence ? sizeof(DraftPick) : sizeof(int),
+                                       cudaMemcpyDeviceToHost, stream), "copy draft");
             check_cuda(cudaStreamSynchronize(stream), "sync draft");
         }
         if (M >= 1 && M <= kGemvMaxTokens) mtp_warm_gen[M] = GpuBuf::generation + 1;

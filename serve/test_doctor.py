@@ -655,6 +655,8 @@ class DoctorSafeRuntimeEnvTests(unittest.TestCase):
             "TINTERO_QWEN4_DOORBELL": "0",
             "TINTERO_QWEN4_ZERO_COPY": "1",
             "TINTERO_QWEN4_PREFIX_BRANCH": "1",
+            "TINTERO_QWEN4_DRAFT_PROXY": "0",
+            "TINTERO_QWEN4_DRAFT_PROXY_K": "2048",
             "TINTERO_QWEN4_HEAD_PROXY": "1",
             "TINTERO_QWEN4_HEAD_PROXY_BITS": "4",
             "TINTERO_QWEN4_HEAD_PROXY_K": "64",
@@ -781,6 +783,18 @@ class DoctorGgufAndLogTests(unittest.TestCase):
                  (("PROFILE", "1"), ("HOST", "0"), ("MIB", "4096"), ("TILE", "256"))}
         self.assertEqual(D.safe_runtime_env(knobs), knobs)
         self.assertEqual(D.safe_runtime_env({"TINTERO_QWEN4_GPU1_HOST": "/private/secret"}), {})
+
+    def test_mtp_confidence_and_observed_chain_lengths(self):
+        diag = D.parse_engine_log([
+            "tintero: Qwen4 MTP confidence: source=full steps=5 min_p=0.55 gate=on",
+            "qwen4 MTP chains: requested=10 shortened=7",
+            "qwen4 MTP chains: requested=3 shortened=0",
+        ])
+        self.assertEqual(diag["mtp_confidence"], {"source": "full", "steps": 5, "min_p": 0.55, "enabled": True})
+        self.assertEqual((diag["mtp_shortened"], diag["mtp_chains"]), (7, 13))
+        diag = D.parse_engine_log(["tintero: Qwen4 MTP confidence: source=proxy steps=1 min_p=0.75 gate=off"])
+        self.assertFalse(diag["mtp_confidence"]["enabled"])
+        self.assertNotIn("mtp_chains", diag)
 
     def test_parse_engine_log_extracts_allowlisted_counters_only(self):
         log_lines = [
