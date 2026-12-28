@@ -128,7 +128,7 @@ int main() try {
     check<1, 32, int8_t, int32_t>(queue, "INT8");
     check<8, 32, int8_t, int32_t>(queue, "INT8");
     check_sparse_values(queue, 256, 4);
-    for (size_t batch : {1, 2, 4}) check_sparse_values(queue, 2048, batch);
+    for (size_t batch : {1, 2, 3, 4}) check_sparse_values(queue, 2048, batch);
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

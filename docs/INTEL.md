@@ -3574,3 +3574,37 @@ scores from `72bf4c78` byte for byte. The cold 4K output differs from
 the warm service reference, as in the original build. Compare the
 same warm-up state. See `widebase-gpu.log`, `widevf-gpu.log`,
 `widevf-matrix.log` and `widevf-4096.log` in the same directory.
+
+### Verifying two proposals in a three-input batch
+
+The automatic B50 MTP path now evaluates the current token and two
+proposals together when the second margin is at least 2 and below 5.
+The first margin must reach 3 to request the second proposal. Below 1
+the target steps directly. Other cases still verify one or three
+proposals. Explicit vocabulary settings retain their previous policy.
+Only verification takes an exact three-input chunk. Ordinary prompt
+chunks still use powers of two.
+
+Each prompt ran the policies in varying order with a fixed set of 512
+reference IDs. The aggregate divides the total number of decode steps
+by the sum of decode times. The geometric mean gives equal weight to
+each prompt's relative speed.
+
+| Set | Previous aggregate | New aggregate | Geometric mean gain | Accepted / offered, new |
+| --- | ---: | ---: | ---: | ---: |
+| 8 prompts | 80.784 tok/s | 82.186 tok/s | 1.65% | 2,012 / 2,647 |
+| 9 held-out prompts | 74.300 tok/s | 75.190 tok/s | 1.02% | 1,986 / 2,765 |
+
+A more aggressive policy accepted 2,036 of 2,807 proposals on the
+first set but averaged 80.636 tok/s. All runs reproduced the direct
+IDs. The selected build generated the 512-token list at 98.226,
+97.869 and 97.972 tok/s with 300 of 353 proposals accepted each time.
+
+The projection, mixer, recurrent replay and sparse value tests now
+cover three inputs. All three CPU and four GPU tests passed, as did
+the standalone XMX matrix checks and miniature MTP rejection and tie
+tests. The list, copy and edit audit matched 254,279,680 FP32 target
+scores byte for byte against `72bf4c78` with 54 rejected or partially
+accepted blocks across the three requests. See `tri2a.paired`,
+`tri2b.paired`, `triwide-list.log` and `audit-auditTRv3.log` under
+`benchmarks/b50-limit-72bf4c78/` on the B50 host.

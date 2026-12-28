@@ -548,7 +548,8 @@ size_t Model::prefill(std::span<const int> tokens) {
 size_t Model::advance_batch(std::span<const int> tokens, std::vector<Vec>* verified) {
     if (tokens.empty()) return 0;
     // Use smaller kernels at the tail without padding KV or recurrent state.
-    const size_t n = std::bit_floor(std::min(tokens.size(), Weights::prompt_batch));
+    // Verification passes an exact candidate count, including three.
+    const size_t n = verified ? tokens.size() : std::bit_floor(std::min(tokens.size(), Weights::prompt_batch));
     auto& m = *impl_;
     // Warm the cache and initialize layer state with a normal token first.
     if ((!verified && n < 4) || !m.position || !Weights::is_prompt_batch(n) || !m.weights.can_batch()) {
@@ -679,7 +680,7 @@ Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const
         // marginal proposal is cheaper to check with two target rows.
         if (gap < (vocab.adaptive ? 1.0f : 3.5f))
             return {{w.greedy(m.output, m.advance(token, true, true), nullptr, nullptr, &d.tiles)}, 1, 0};
-        if (gap < 5.0f) {
+        if (gap < (vocab.adaptive ? 3.0f : 5.0f)) {
             inputs = inputs.first(2);
             prefetch(1);
         } else {
@@ -688,6 +689,11 @@ Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const
             propose(1, y, z, &gap);
             if (gap < (vocab.adaptive ? 2.0f : 3.0f)) {
                 inputs = inputs.first(2);
+            } else if (vocab.adaptive && gap < 5.0f) {
+                // Check two proposals when confidence in the second is
+                // moderate. Leave the third for the next target state.
+                inputs = inputs.first(3);
+                prefetch(2);
             } else {
                 propose(2, z, y);
                 prefetch(3);
@@ -727,7 +733,8 @@ Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const
     m.position -= int(rejected);
     // Prompt continuations bypassed the auxiliary model, including its
     // seed. Restore only accepted entries, using the true target states.
-    if (!continuation.empty() && !rejected) {
+    // The four-stream prime projection requires a power-of-two batch.
+    if (!continuation.empty() && !rejected && std::has_single_bit(inputs.size())) {
         d.prime(w, inputs, residuals);
     } else {
         for (size_t i = continuation.empty() ? 1 : 0; i < keep; ++i)

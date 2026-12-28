@@ -521,6 +521,7 @@ struct Weights::Impl {
         reserve(shared_output, 4 * 2048);
         if (batch == 1) shared_swiglu<1>(sg, su, shared_hidden->data());
         else if (batch == 2) shared_swiglu<2>(sg, su, shared_hidden->data());
+        else if (batch == 3) shared_swiglu<3>(sg, su, shared_hidden->data());
         else shared_swiglu<4>(sg, su, shared_hidden->data());
         project_cached(sd, *shared_hidden, *shared_output, batch);
         if (!router.shared_logit) {
@@ -987,7 +988,7 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
             const auto* wb = impl_->cached_weights(b).data();
             tintero::intel::mix_q8(q, wa, wb, src, active, factors, dst, impl_->packed_mixer(a));
         } else {
-            if ((batch == 2 || batch == 4) && width == 2048 && streams == 4 &&
+            if ((batch >= 2 && batch <= 4) && width == 2048 && streams == 4 &&
                 rank == 256 && impl_->packed_mixer(a)) {
                 const auto* wa = impl_->cached_weights(a).data();
                 tintero::intel::mix_q8_down(q, wa, src, active, factors, batch);
@@ -1234,6 +1235,7 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
                 sg.info->type == QUANT_Q8_0 && su.info->type == QUANT_Q8_0) {
                 if (batch == 1) impl_->shared_swiglu<1>(sg, su, a);
                 else if (batch == 2) impl_->shared_swiglu<2>(sg, su, a);
+                else if (batch == 3) impl_->shared_swiglu<3>(sg, su, a);
                 else impl_->shared_swiglu<4>(sg, su, a);
             } else {
                 impl_->project_cached(sg, *impl_->input, *impl_->gate, batch);

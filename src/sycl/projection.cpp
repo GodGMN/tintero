@@ -1147,6 +1147,7 @@ void project_draft_pages(sycl::queue& queue, const uint8_t* const* pages, size_t
 void mix_q8_down(sycl::queue& queue, const uint8_t* down, const float* input, float* active,
                  float* factors, size_t batch) {
     if (batch == 2) mixer_down<2>(queue, down, input, active, factors);
+    else if (batch == 3) mixer_down<3>(queue, down, input, active, factors);
     else if (batch == 4) mixer_down<4>(queue, down, input, active, factors);
     else throw std::invalid_argument("Invalid SYCL Q8 down batch");
 }
@@ -1253,6 +1254,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             return done;
         };
         if (n == 2) return submit.template operator()<2>();
+        if (n == 3) return submit.template operator()<3>();
         if (n == 4) return submit.template operator()<4>();
         if (up && n >= 16) return submit.template operator()<16>();
         return submit.template operator()<8>();
@@ -1270,11 +1272,13 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
 #ifdef SYCL_EXT_INTEL_GRF_SIZE
             if (supports_bmg_tiles(queue.get_device())) {
                 if (n == 2) return k_prompt<quant, true, 2>(queue, data, inputs, y, width, rows, stride, n);
+                if (n == 3) return k_prompt<quant, true, 3>(queue, data, inputs, y, width, rows, stride, n);
                 if (n == 4) return k_prompt<quant, true, 4>(queue, data, inputs, y, width, rows, stride, n);
                 return k_prompt<quant, true>(queue, data, inputs, y, width, rows, stride, n);
             }
 #endif
             if (n == 2) dense_prompt<quant, 2, false, true>(queue, data, inputs, y, width, rows, stride, 1, done);
+            else if (n == 3) dense_prompt<quant, 3, false, true>(queue, data, inputs, y, width, rows, stride, 1, done);
             else dense_prompt<quant, 4, false, true>(queue, data, inputs, y, width, rows, stride, n / 4, done);
             return done;
         };
@@ -1357,7 +1361,9 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                             }
                         });
                     };
-                    done = n == 2 ? submit.template operator()<2>() : submit.template operator()<4>();
+                    if (n == 2) done = submit.template operator()<2>();
+                    else if (n == 3) done = submit.template operator()<3>();
+                    else done = submit.template operator()<4>();
                     return;
                 }
             }
@@ -1368,6 +1374,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                 if (rows % 4 == 0 &&
                     queue.get_device().ext_oneapi_architecture_is(ex::architecture::intel_gpu_bmg_g21)) {
                     if (n == 2) done = k_prompt<quant, false, 2>(queue, data, inputs, y, width, rows, stride, n);
+                    else if (n == 3) done = k_prompt<quant, false, 3>(queue, data, inputs, y, width, rows, stride, n);
                     else if (n == 4) done = k_prompt<quant, false, 4>(queue, data, inputs, y, width, rows, stride, n);
                     else done = k_prompt<quant>(queue, data, inputs, y, width, rows, stride, n);
                     return;
@@ -1393,7 +1400,9 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
 #endif
             constexpr bool small_tile = quant == qwen4::QUANT_Q8_0 || quant == qwen4::QUANT_BF16 ||
                                         quant == qwen4::QUANT_F32;
-            if (n == 2 ? submit.template operator()<2>() : n == 4 ? submit.template operator()<4>() :
+            if (n == 2 ? submit.template operator()<2>() :
+                n == 3 ? submit.template operator()<3>() :
+                n == 4 ? submit.template operator()<4>() :
                 (n == 8 || small_tile) ? submit.template operator()<8>() : submit.template operator()<16>()) return;
         }
         // Routers, recurrent controls and wide Q8 mixers have too few
