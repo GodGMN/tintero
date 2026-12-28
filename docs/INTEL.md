@@ -5346,3 +5346,36 @@ in the short and sparse checks matched byte for byte.
 See `pr4k-{d,m}-4096.summary`, `position-pair-{d,m}.summary`,
 `posP1-cpu.log` and `check-posP1.log` in
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Learning a second edit in the same verification block
+
+When the target has confirmed three unchanged IDs after a correction,
+a later mismatch in the same output can start a second edit. Keep the
+first correction and wait for evidence after the second. Each step
+consumes one of the six request-local edit slots. All proposed tokens
+still go through the full target model.
+
+The comparison used separate processes based on `a461d5f9`, a 48-ID
+warm-up and the same 512-output limit. The rates combine all timed
+tokens and decode times. Each process reproduced the 12,917 direct
+reference IDs, including early stops.
+
+| Editing prompts | Before, tok/s | After, tok/s | Accepted / offered after |
+| --- | ---: | ---: | ---: |
+| 8 development | 169.994 | 170.323 | 3,163 / 3,679 |
+| 10 held out | 182.113 | 200.927 | 4,172 / 4,457 |
+| 10 additional | 152.895 | 152.754 | 4,140 / 5,105 |
+
+Almost all the improvement came from one held-out request with
+two repeated substitutions. It went from 409/680 to 495/502 accepted
+proposals and from 113.003 to 237.110 tok/s. The additional set lost
+three accepted proposals. CPU CTest passed 3/3, GPU CTest 4/4. The
+lookup tests cover a partial second correction and two corrections
+confirmed together. A local ASan/UBSan run exercised 1,409,689
+lookup decisions on 16,000 randomized prompts.
+
+A separate repeat of the original single-edit change with production
+binaries measured 140.346 to 169.500 tok/s on development prompts
+and 139.733 to 182.759 tok/s on the held-out set. See
+`lk-final-re-*.paired`, `lk-chain-ab-*.paired` and
+`lkChainB-{cpu,gpu}.log` in `benchmarks/b50-limit-72bf4c78/`.

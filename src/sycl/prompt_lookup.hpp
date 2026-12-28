@@ -52,8 +52,10 @@ class PromptLookup {
         Edit edit;
         for (size_t n = 0; n <= edit.to.size() && n + 3 <= suffix.size(); ++n) {
             const auto rest = suffix.subspan(n);
-            if (rest.size() > prompt.size() - pos - 1 ||
-                !std::equal(rest.begin(), rest.end(), prompt.begin() + pos + 1)) continue;
+            if (rest.size() > prompt.size() - pos - 1) continue;
+            const auto common = std::mismatch(rest.begin(), rest.end(), prompt.begin() + pos + 1);
+            const size_t kept = common.first - rest.begin();
+            if (kept < 3) continue;
 
             edit.from = prompt[pos];
             edit.length = n;
@@ -72,8 +74,13 @@ class PromptLookup {
             }
             if (used == edits.size()) return false;
             edits[used++] = edit;
-            next = {pos + 1 + rest.size(), 0};
-            return true;
+            next = {pos + 1 + kept, 0};
+            if (kept == rest.size()) return true;
+
+            // One verified block can contain another correction after
+            // the unchanged span. Each step consumes one of six slots.
+            mismatch = Mismatch{next.pos, out.size() - (rest.size() - kept)};
+            return resume(prompt, out);
         }
         return false;
     }

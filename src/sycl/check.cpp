@@ -286,6 +286,25 @@ void check_prompt_lookup() {
     PromptLookup fresh;
     suffix = fresh.propose(text, key, 64);
     require(suffix.size() == 7 && suffix[2] == 15);
+    // One target block can include another correction before we check
+    // for a match again. Require three unchanged IDs after each edit.
+    PromptLookup pair;
+    prompt[17] = 17;
+    prompt[21] = 21;
+    prompt[24] = 15;
+    require(pair.propose(text, text.first(8), 64).size() == 7);
+    confirm(pair, 7, 3, 900);
+    out.assign(prompt.begin(), prompt.begin() + 19);
+    out[10] = 900;
+    out[15] = 902;
+    require(pair.propose(text, std::span(out).first(18), 64).empty());
+    suffix = pair.propose(text, out, 64);
+    require(suffix.size() == 7 && suffix[0] == 19 && suffix[1] == 900 && suffix[5] == 902);
+    PromptLookup both;
+    require(both.propose(text, text.first(8), 64).size() == 7);
+    confirm(both, 7, 3, 900);
+    const auto combined = both.propose(text, out, 64);
+    require(std::equal(suffix.begin(), suffix.end(), combined.begin(), combined.end()));
     std::cout << "Prompt lookup edits PASS\n";
 }
 
