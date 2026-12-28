@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <limits>
 #include <optional>
+#include <type_traits>
 
 namespace qwen4 {
 
@@ -102,67 +103,80 @@ struct SyclAttentionState {
 
         constexpr size_t lanes = 32;
         const bool tiled = subgroup32 && (heads / kv_heads) % 4 == 0 && pitch >= (batch == 1 ? 16 : 256);
+        // A 2,048-key selection has up to three additional causal keys.
+        // At the B50 context limit all offsets here fit in 32 bits.
+        const bool compact = tiled && selected && gathered && full == 2048 && budget == 2048 &&
+                             pool == 4 && pitch <= 2051 && batch <= Weights::draft_batch &&
+                             heads == 16 && kv_heads == 2 && dim == 256 && first_pos + batch <= 32768 &&
+                             tintero::intel::supports_bmg_tiles(q.get_device());
         if (tiled) {
             // Reuse a key across query heads and each query across
             // consecutive selections. Preserve each lane's channel order.
-            auto score = [&]<size_t shared, size_t keys>() {
-                const size_t tiles = (pitch + keys - 1) / keys;
-                q.parallel_for(sycl::nd_range<3>({batch, heads / shared, tiles * lanes}, {1, 1, lanes}),
+            auto score = [&]<size_t shared, size_t keys, bool fixed = false>() {
+                using Index = std::conditional_t<fixed, unsigned, size_t>;
+                const Index row_pitch = pitch, query_heads = fixed ? 16 : heads, key_heads = fixed ? 2 : kv_heads;
+                const Index query_width = query_heads * dim, stride = key_heads * dim;
+                const Index packed_rows = fixed ? 2048 : full;
+                const size_t tiles = (row_pitch + keys - 1) / keys;
+                q.parallel_for(sycl::nd_range<3>({batch, query_heads / shared, tiles * lanes}, {1, 1, lanes}),
                                [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
-                    const size_t token = it.get_group(0), h = it.get_group(1) * shared;
-                    const size_t lane = it.get_local_id(2), j = it.get_group(2) * keys;
-                    const size_t visible = length(token);
+                    const Index token = it.get_group(0), h = it.get_group(1) * shared;
+                    const Index lane = it.get_local_id(2), j = it.get_group(2) * keys;
+                    const Index visible = fixed ? 2048 + ((first_pos + token + 1) & 3) : length(token);
                     if (j >= visible) return;
-                    const auto* base = kv + h / (heads / kv_heads) * dim;
+                    const auto* base = kv + h / (query_heads / key_heads) * dim;
                     const sycl::half* rows[keys];
 #pragma unroll
-                    for (size_t r = 0; r < keys; ++r) {
+                    for (Index r = 0; r < keys; ++r) {
                         // Repeat the first valid key in an incomplete tile.
-                        const size_t index = j + r < visible ? j + r : j;
-                        const size_t pos = ids ? size_t(ids[token * pitch + index]) : index;
-                        rows[r] = base + 2 * pos * width;
+                        const Index index = j + r < visible ? j + r : j;
+                        const Index pos = ids ? Index(ids[token * row_pitch + index]) : index;
+                        rows[r] = base + 2 * pos * stride;
                     }
                     // During sparse decode the first group of query heads
                     // for each KV head also packs its selected values. Keep
                     // all rows of a 16-column XMX strip contiguous.
-                    if (gathered && h % (heads / kv_heads) == 0) {
-                        constexpr size_t tile = tintero::intel::xmx_tile;
+                    if (gathered && h % (query_heads / key_heads) == 0) {
+                        constexpr Index tile = tintero::intel::xmx_tile;
 #pragma unroll
-                        for (size_t r = 0; r < keys; ++r) {
-                            if (j + r >= full) continue;
+                        for (Index r = 0; r < keys; ++r) {
+                            if (j + r >= packed_rows) continue;
 #pragma unroll
-                            for (size_t i = lane; i < dim; i += lanes) {
-                                const size_t col = h / (heads / kv_heads) * dim + i;
-                                const size_t strip = col / tile * tile * full;
-                                gathered[token * full * width + strip + (j + r) * tile + col % tile] = rows[r][width + i];
+                            for (Index i = lane; i < dim; i += lanes) {
+                                const Index col = h / (query_heads / key_heads) * dim + i;
+                                const Index strip = col / tile * tile * packed_rows;
+                                gathered[token * packed_rows * stride + strip + (j + r) * tile + col % tile] = rows[r][stride + i];
                             }
                         }
                     }
                     float dots[keys][shared] = {};
 #pragma unroll
-                    for (size_t i = lane; i < dim; i += lanes) {
+                    for (Index i = lane; i < dim; i += lanes) {
                         float values[keys];
 #pragma unroll
-                        for (size_t r = 0; r < keys; ++r) values[r] = float(rows[r][i]);
+                        for (Index r = 0; r < keys; ++r) values[r] = float(rows[r][i]);
 #pragma unroll
-                        for (size_t t = 0; t < shared; ++t) {
-                            const float query = work[token * hidden + (h + t) * dim + i];
+                        for (Index t = 0; t < shared; ++t) {
+                            const float query = work[token * query_width + (h + t) * dim + i];
 #pragma unroll
-                            for (size_t r = 0; r < keys; ++r) dots[r][t] += query * values[r];
+                            for (Index r = 0; r < keys; ++r) dots[r][t] += query * values[r];
                         }
                     }
 #pragma unroll
-                    for (size_t t = 0; t < shared; ++t) {
+                    for (Index t = 0; t < shared; ++t) {
 #pragma unroll
-                        for (size_t r = 0; r < keys; ++r) {
+                        for (Index r = 0; r < keys; ++r) {
                             float dot = sycl::reduce_over_group(it.get_sub_group(), dots[r][t], sycl::plus<float>());
                             if (!lane && j + r < visible)
-                                scores[(token * heads + h + t) * pitch + j + r] = dot * (1.0f / 16.0f);
+                                scores[(token * query_heads + h + t) * row_pitch + j + r] = dot * (1.0f / 16.0f);
                         }
                     }
                 });
             };
-            if (batch > 1 && (heads / kv_heads) % 8 == 0) score.template operator()<8, 4>();
+            if (compact) {
+                if (batch <= 2) score.template operator()<8, 2, true>();
+                else score.template operator()<8, 4, true>();
+            } else if (batch > 1 && (heads / kv_heads) % 8 == 0) score.template operator()<8, 4>();
             else if (batch == 1) score.template operator()<4, 2>();
             else score.template operator()<4, 1>();
         } else {
@@ -181,34 +195,75 @@ struct SyclAttentionState {
         }
 
         constexpr size_t group = 128;
-        q.parallel_for(sycl::nd_range<2>({batch, heads * group}, {1, group}), [=](sycl::nd_item<2> it) {
-            const size_t token = it.get_group(0), h = token * heads + it.get_group(1);
-            const size_t visible = length(token);
-            auto* row = scores + h * pitch;
-            const size_t lane = it.get_local_id(1);
-            float peak = -std::numeric_limits<float>::infinity();
-            for (size_t j = lane; j < visible; j += group) peak = sycl::fmax(peak, row[j]);
-            peak = sycl::reduce_over_group(it.get_group(), peak, sycl::maximum<float>());
-            float total = 0;
-            for (size_t j = lane; j < visible; j += group) {
-                row[j] = sycl::exp(row[j] - peak);
-                total += row[j];
-            }
-            total = sycl::reduce_over_group(it.get_group(), total, sycl::plus<float>());
-            for (size_t j = lane; j < visible; j += group) {
-                const float p = row[j] / total;
-                if (j < full) {
-                    // Store the FP16 rounding residual separately to retain
-                    // small probabilities in the FP32 matrix accumulation.
-                    const size_t index = 2 * h * full + j;
+        if (compact) {
+            // Keep the 16 complete scores per lane in registers. Include
+            // the partial pool last, as in the general softmax below.
+            q.parallel_for(sycl::nd_range<2>({batch, heads * group}, {1, group}), [=](sycl::nd_item<2> it) {
+                constexpr size_t count = 2048 / group;
+                const size_t token = it.get_group(0), h = token * heads + it.get_group(1);
+                const size_t lane = it.get_local_id(1);
+                const bool tail = lane < ((first_pos + token + 1) & 3);
+                auto* row = scores + h * pitch + lane;
+                float values[count];
+                float peak = -std::numeric_limits<float>::infinity();
+#pragma unroll
+                for (unsigned j = 0; j < count; ++j) {
+                    values[j] = row[j * group];
+                    peak = sycl::fmax(peak, values[j]);
+                }
+                if (tail) peak = sycl::fmax(peak, row[2048]);
+                peak = sycl::reduce_over_group(it.get_group(), peak, sycl::maximum<float>());
+                float total = 0, last = 0;
+#pragma unroll
+                for (unsigned j = 0; j < count; ++j) {
+                    values[j] = sycl::exp(values[j] - peak);
+                    total += values[j];
+                }
+                if (tail) {
+                    last = sycl::exp(row[2048] - peak);
+                    total += last;
+                }
+                total = sycl::reduce_over_group(it.get_group(), total, sycl::plus<float>());
+#pragma unroll
+                for (unsigned j = 0; j < count; ++j) {
+                    const float p = values[j] / total;
+                    const size_t index = 4096 * h + lane + j * group;
                     const sycl::half hi(p);
                     split[index] = hi;
-                    split[index + full] = sycl::half(p - float(hi));
-                } else {
-                    row[j] = p;
+                    split[index + 2048] = sycl::half(p - float(hi));
                 }
-            }
-        });
+                if (tail) row[2048] = last / total;
+            });
+        } else {
+            q.parallel_for(sycl::nd_range<2>({batch, heads * group}, {1, group}), [=](sycl::nd_item<2> it) {
+                const size_t token = it.get_group(0), h = token * heads + it.get_group(1);
+                const size_t visible = length(token);
+                auto* row = scores + h * pitch;
+                const size_t lane = it.get_local_id(1);
+                float peak = -std::numeric_limits<float>::infinity();
+                for (size_t j = lane; j < visible; j += group) peak = sycl::fmax(peak, row[j]);
+                peak = sycl::reduce_over_group(it.get_group(), peak, sycl::maximum<float>());
+                float total = 0;
+                for (size_t j = lane; j < visible; j += group) {
+                    row[j] = sycl::exp(row[j] - peak);
+                    total += row[j];
+                }
+                total = sycl::reduce_over_group(it.get_group(), total, sycl::plus<float>());
+                for (size_t j = lane; j < visible; j += group) {
+                    const float p = row[j] / total;
+                    if (j < full) {
+                        // Store the FP16 rounding residual separately to retain
+                        // small probabilities in the FP32 matrix accumulation.
+                        const size_t index = 2 * h * full + j;
+                        const sycl::half hi(p);
+                        split[index] = hi;
+                        split[index + full] = sycl::half(p - float(hi));
+                    } else {
+                        row[j] = p;
+                    }
+                }
+            });
+        }
 
         // Queries have no further readers. Reuse their space for the result.
         if (full) {

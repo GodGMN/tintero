@@ -4113,3 +4113,35 @@ and 254,279,680 FP32 target scores against `72bf4c78`.
 See `sli4.log`, `sliq-{d,m}.summary`, `sl-ab-*.log`,
 `slimA-{cpu,gpu}.log` and `audit-auditSLv5.log` in
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Short sparse attention at the 32K boundary
+
+For 16 query heads, two KV heads of width 256 and 512 selected
+four-token pools, the complete selection has 2,048 positions. Up to
+three more keys form a causal tail. The BMG G21 XMX path now uses
+32-bit offsets in score and gather for this shape up to position
+32,768 and at most five query rows. Each softmax lane keeps its
+16 full scores in registers, then handles the tail in the original
+order. It still writes the FP16 high part and FP16 correction.
+All other shapes use the general path.
+
+With a 4,096-token padded prompt, rotating kernels across repeated
+512-output requests gave 58.465 to 58.932 tok/s direct and 106.266
+to 107.043 with MTP. At matched positions the mean savings were
+136.9 µs per direct step and 212.0 µs per verification block after
+filtering. We also compared separate processes with 32,257 inputs
+and 512 outputs on `225c50a9`. The two control runs measured 57.906
+and 58.173 direct tok/s. The two candidate runs measured 58.231
+and 58.681. All four runs used the full 32,768 positions, reproduced
+the same IDs and staged 1,865,293,824 bytes without eviction.
+
+Across prompts of 2,044 and 4,096 tokens, all 320 IDs and 79,462,400
+emitted scores matched `72bf4c78` byte for byte, including 20 blocks
+with rejections. CPU passed 3/3 and GPU 4/4. The standalone XMX test
+also matched gathered and ordinary values for one through five query
+rows. The cold 4K full-logit dump matched the cold reference. Its
+known difference from a second warm request remains.
+
+See `satsa-{d,m}.summary`, `sat32-d.log`, `audit-auditSATv5.log`,
+`satprodA-cpu.log`, `satprodB-gpu.log` and `check-satprodB.log` in
+`benchmarks/b50-limit-72bf4c78/`.
