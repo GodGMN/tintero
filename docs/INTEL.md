@@ -2,6 +2,7 @@
 
 For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json),
 [direct decode](#b50-dense-projections-and-recurrent-decode),
+[XMX at short and long positions](#xmx-at-short-and-long-decode-positions-on-b50),
 [verified MTP decode](#b50-verified-mtp-decode),
 [sustained decode comparisons](#repeating-sustained-greedy-decode-across-builds),
 [16,384 continuous decode steps](#continuous-decode-from-16384-to-32768-positions),
@@ -4955,3 +4956,41 @@ different prompts.
 
 See `pts4.py`, `p4qa-{d,m}.engine`, `p4qa-{d,m}.summary` and
 `p4total.py` in `benchmarks/b50-limit-72bf4c78/`.
+
+### XMX at short and long decode positions on B50
+
+The `9dfeada8` engine and `72bf4c78` used the same two GGUF shards,
+13,824 MiB cache, resident experts and greedy settings. We removed
+`--xmx` to test the ordinary SYCL attention path. The default B50
+preset enables XMX. Each process generated 48 warm-up tokens before
+the timed list requests. The short case uses a 2,048-position context.
+The long cases use synthetic padding and a 32,768-position context.
+Rates in tokens/s cover the 511 steps after the first token of each
+request.
+
+| Prompt IDs | 72bf4c78 without XMX | 9dfeada8 without XMX | 9dfeada8 with XMX | 9dfeada8 with XMX and MTP |
+| ---: | ---: | ---: | ---: | ---: |
+| 62 | 48.100 | 59.953 | 64.407 | 119.727 |
+| 16,384 | 32.474 | 38.207 | 61.936 | 115.133 |
+| 32,257 | 32.031 | 38.129 | 61.957 | 114.018 |
+
+Short results are medians of two runs without XMX and three with
+XMX. Long results are one run per cell. At the two longer lengths,
+direct decode with XMX delivered 62.1% and 62.5% more tokens/s
+than the same build with XMX disabled. These runs differ in some
+greedy decisions. They measure the effect on end-to-end generation.
+MTP accepted 341/402, 346/407 and 339/404 proposals respectively.
+Peak monitored Xe residency was 15,450,344 KiB (14.73 GiB) with
+long-context MTP. No monitored sample had missing residency.
+
+Each build comparison within an attention mode preserved all 512
+greedy token IDs at every length. With XMX, MTP also matched direct
+decode. Across attention modes the short sequences agreed. On both
+builds the first different token was number 358 at 16,384 and
+number 242 at 32,257, counting from one. Each subsequent step then
+conditions on a different history. Keep separate references when
+checking regressions with and without XMX.
+
+See `nomatrix.py`, `nx9df-*.log`, `t9df-*.log`, `xmcmp.py` and
+the corresponding `.measure` files in
+`benchmarks/b50-limit-72bf4c78/`.
