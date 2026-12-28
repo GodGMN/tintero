@@ -1581,6 +1581,49 @@ static unsigned expert_id(const std::array<T, N>& ids, unsigned slot) {
     }
 }
 
+void expert_gate_up(sycl::queue& queue, uint32_t type, const uint8_t* gate, const uint8_t* up,
+                    const float* x, float* g, float* u, std::span<const ExpertGroup> groups) {
+    if (!iq_tile_rows(type) || groups.empty()) throw std::invalid_argument("Invalid paired IQ projection");
+    const auto* jobs = groups.data();
+    qwen4::dispatch(type, [&](auto format) {
+        constexpr auto quant = decltype(format)::value;
+        if constexpr (iq_tile_rows(quant)) {
+            constexpr unsigned rows = 512, width = 2048, height = iq_tile_rows(quant);
+            constexpr unsigned bytes = quant == qwen4::QUANT_IQ3_XXS ? 98 : qwen4::iq_lowbit::block_bytes(quant);
+            constexpr unsigned stride = width / 256 * bytes;
+            // Adjacent jobs process gate and up without doubling the
+            // number of live accumulators in a subgroup.
+            const sycl::nd_range<2> tasks({groups.size() * 2, rows / height * 32}, {1, 32});
+            queue.parallel_for(tasks, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+                const unsigned job = it.get_group(0), row = it.get_group(1) * height, lane = it.get_local_id(1);
+                const auto task = jobs[job / 2];
+                const auto* p = (job % 2 ? up : gate) + (task.id * rows + row) * stride;
+                auto* dst = job % 2 ? u : g;
+                auto evaluate = [&]<size_t count>() {
+                    std::array<const float*, count> columns;
+#pragma unroll
+                    for (unsigned i = 0; i < count; ++i)
+                        columns[i] = x + (unsigned(task.slots[i]) / Routes::max_active) * width;
+                    const auto sums = iq_dot<quant, height, true>(p, stride, columns, width, lane);
+#pragma unroll
+                    for (unsigned i = 0; i < count; ++i) {
+                        sycl::vec<float, height> result;
+#pragma unroll
+                        for (unsigned r = 0; r < height; ++r)
+                            result[r] = sycl::reduce_over_group(it.get_sub_group(), sums[r].sums[i],
+                                                               sycl::plus<float>());
+                        if (!lane) std::memcpy(dst + task.slots[i] * rows + row, &result, height * sizeof(float));
+                    }
+                };
+                if (task.slots[3]) evaluate.template operator()<4>();
+                else if (task.slots[2]) evaluate.template operator()<3>();
+                else if (task.slots[1]) evaluate.template operator()<2>();
+                else evaluate.template operator()<1>();
+            });
+        }
+    });
+}
+
 void expert_swiglu(sycl::queue& queue, uint32_t type, const uint8_t* gate, const uint8_t* up,
                    const float* x, float* y, std::span<const int, Routes::max_active> experts) {
     if (!iq_tile_rows(type)) throw std::invalid_argument("Invalid SYCL IQ SwiGLU type");

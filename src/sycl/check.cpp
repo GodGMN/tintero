@@ -294,6 +294,33 @@ void check_iq_swiglu(sycl::queue& queue) {
         queue.copy(g, expected.data(), count);
         queue.copy(fused.data(), actual.data(), count).wait_and_throw();
         if (actual != expected) throw std::runtime_error("Mismatched IQ SwiGLU type " + std::to_string(type));
+
+        // Slots repeat within and across inputs. Groups longer than
+        // four split into multiple jobs and may end with a partial job.
+        constexpr size_t limit = qwen4::Weights::draft_batch;
+        DeviceBuffer<float> batch_x(queue, limit * width), ref(queue, limit * count);
+        DeviceBuffer<float> first(queue, limit * count), second(queue, limit * count);
+        DeviceBuffer<ExpertGroup> device(queue, limit * Routes::max_active);
+        std::vector<float> batch(limit * width), reference(limit * count), paired(limit * count);
+        for (auto& v : batch) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+        queue.copy(batch.data(), batch_x.data(), batch.size());
+        for (size_t n = 2; n <= limit; ++n) {
+            Routes plan{.count = n * Routes::max_active, .subgroup32 = true, .tokens = n, .interleaved_iq = true};
+            for (size_t i = 0; i < plan.count; ++i) plan.ids[i] = int(i % 3);
+            ExpertGroups groups;
+            groups.upload(queue, plan, device);
+            expert_gate_up(queue, type, wg.data(), wu.data(), batch_x.data(), first.data(), second.data(),
+                           plan.grouped);
+            auto compare = [&](const auto& weights, const auto& result) {
+                project(queue, type, width, {weights.data(), size}, batch_x, ref, rows, plan);
+                queue.copy(ref.data(), reference.data(), n * count);
+                queue.copy(result.data(), paired.data(), n * count).wait_and_throw();
+                if (std::memcmp(reference.data(), paired.data(), n * count * sizeof(float)))
+                    throw std::runtime_error("Mismatched paired IQ projection type " + std::to_string(type));
+            };
+            compare(wg, first);
+            compare(wu, second);
+        }
     }
     std::cout << "IQ expert SwiGLU PASS\n";
 }

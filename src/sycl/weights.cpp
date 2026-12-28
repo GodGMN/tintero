@@ -1248,12 +1248,18 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
                 a[i] = (g[j] / (1.0f + sycl::exp(-g[j]))) * u[j];
             });
         };
-        if (!fused && batch == 1 && width == 2048 && hidden == 512 && routes.count == Routes::max_active &&
-            gate.info->type == up.info->type && impl_->resident.at(gate.data).interleaved_iq &&
-            impl_->resident.at(up.data).interleaved_iq) {
+        const bool pair = !fused && batch <= draft_batch && width == 2048 && hidden == 512 &&
+            routes.count == batch * Routes::max_active && gate.info->type == up.info->type &&
+            impl_->resident.at(gate.data).interleaved_iq && impl_->resident.at(up.data).interleaved_iq;
+        if (pair && batch == 1) {
             tintero::intel::expert_swiglu(q, gate.info->type, impl_->resident.at(gate.data).buffer.data(),
                                           impl_->resident.at(up.data).buffer.data(), impl_->input->data(), a,
                                           std::span(ids).first<Routes::max_active>());
+        } else if (pair && impl_->bmg_tiles && routes.four_slot_groups && !routes.grouped.empty()) {
+            tintero::intel::expert_gate_up(q, gate.info->type, impl_->resident.at(gate.data).buffer.data(),
+                                           impl_->resident.at(up.data).buffer.data(), impl_->input->data(),
+                                           g, impl_->up->data(), routes.grouped);
+            activate(count, hidden, false);
         } else {
             project(gate, impl_->input, impl_->gate);
             if (!fused) project(up, impl_->input, impl_->up);

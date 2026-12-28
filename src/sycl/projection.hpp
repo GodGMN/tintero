@@ -169,6 +169,11 @@ std::vector<int> select_draft_pages(std::span<const int> recent, size_t prefix,
 void project_draft_pages(sycl::queue& queue, const uint8_t* const* pages, size_t count,
                          const float* input, float* logits);
 
+// Two to five inputs with eight 2,048 x 512 IQ experts each. The two
+// matrices share the layout and the validated groups of up to four slots.
+void expert_gate_up(sycl::queue& queue, uint32_t type, const uint8_t* gate, const uint8_t* up,
+                    const float* x, float* g, float* u, std::span<const ExpertGroup> groups);
+
 // One input and eight 2,048 x 512 gate/up pairs. Both resident matrices
 // must use the same interleaved IQ layout and validated expert IDs.
 void expert_swiglu(sycl::queue& queue, uint32_t type, const uint8_t* gate, const uint8_t* up,

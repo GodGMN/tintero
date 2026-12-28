@@ -4246,3 +4246,38 @@ with rejections. CPU passed 3/3 after adding the cache capacity check.
 See `quad-ab-*.log`, `oq3-gpu.log`, `audit-oq-ab-audit.log`,
 `outQ6A-cpu.log` and `projplan.log` under
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Sharing the IQ gate and up dispatch during verification
+
+For two to five inputs on BMG G21, submit both interleaved IQ
+projections in the same ND-range. Adjacent jobs read the same list
+of at most four route slots. Each subgroup still computes only one
+matrix. Keep the existing SwiGLU step and grouped down projection.
+The checker compares both outputs with separate projections, including
+repeated expert IDs that require several jobs.
+
+Two trials alternated implementations at the same positions of a
+512-token greedy list. All timings below include the draft and the
+target. The last column gives the mean paired change after removing
+the first nine positions and observations outside 70–130% of the
+median for that batch width on either path.
+
+| Trial | Separate, tok/s | Paired, tok/s | Retained blocks | Change per block |
+| --- | ---: | ---: | ---: | ---: |
+| Five variants, three passes | 108.903 | 110.010 | 510 / 522 | −271 µs |
+| Two variants, six passes | 110.577 | 111.686 | 1,014 / 1,032 | −262 µs |
+
+For five inputs the second trial saved 382 µs per block. The effect
+is small enough to disappear across processes. A separate A/B/B/A
+on `foldM1` and `pairG1` gave 111.513 and 111.439 tok/s. Staging
+the IQ3_S and IQ2_S tables in local memory during verification
+reduced all nine variants to 109.662–113.328 tok/s against 113.974.
+The direct one-input path keeps its own local tables.
+
+The isolated change passed CPU 3/3 and GPU 4/4 including XMX.
+All 1,024 IDs and 254,279,680 FP32 target scores matched
+`72bf4c78` byte for byte, including 51 rejected blocks.
+
+See `igs512.summary` (0 and 2), `pairconf.summary`, `ipair-ab-*.log`,
+`gstage-m.summary`, `pairG1-{cpu,gpu}.log` and `audit-auditPGv5.log`
+under `benchmarks/b50-limit-72bf4c78/`.
