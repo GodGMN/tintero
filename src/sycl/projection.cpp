@@ -6,10 +6,6 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
-#if __has_include(<sycl/ext/intel/experimental/grf_size_properties.hpp>)
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
-#include <sycl/ext/oneapi/experimental/device_architecture.hpp>
-#endif
 
 namespace tintero::intel {
 
@@ -234,15 +230,6 @@ void pack_dense(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, uint32_t typ
         case qwen4::QUANT_Q5_K: return pack_k<true>(queue, weights);
         default: throw std::invalid_argument("Unsupported packed dense type");
     }
-}
-
-bool supports_bmg_tiles(sycl::device device) {
-#ifdef SYCL_EXT_INTEL_GRF_SIZE
-    namespace ex = sycl::ext::oneapi::experimental;
-    return device.is_gpu() && device.ext_oneapi_architecture_is(ex::architecture::intel_gpu_bmg_g21);
-#else
-    return false;
-#endif
 }
 
 void pack_q8_shared(sycl::queue& queue, const DeviceBuffer<uint8_t>& input,

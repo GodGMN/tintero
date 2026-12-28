@@ -29,18 +29,22 @@ struct SyclDeltaState {
         float* delta = nullptr;
         size_t length = 0;
 
-        template<size_t N>
-        void replay(float (&values)[N], size_t row, size_t lane, size_t heads, size_t key_heads) const {
+        template<size_t rows, size_t N>
+        void replay(float (&values)[rows][N], size_t row, size_t lane, size_t heads, size_t key_heads) const {
             static_assert(N * 32 == dim);
             const size_t h = row / dim;
 #pragma unroll 1
             for (unsigned t = 0; t < length; ++t) {
                 const auto* key = keys + (t * key_heads + h % key_heads) * dim;
-                const float a = decay[t * heads + h], d = delta[t * heads * dim + row];
+                const float a = decay[t * heads + h];
 #pragma unroll
-                for (unsigned j = 0; j < N; ++j) {
-                    values[j] *= a;
-                    values[j] += d * key[lane + j * 32];
+                for (unsigned r = 0; r < rows; ++r) {
+                    const float d = delta[t * heads * dim + row + r];
+#pragma unroll
+                    for (unsigned j = 0; j < N; ++j) {
+                        values[r][j] *= a;
+                        values[r][j] += d * key[lane + j * 32];
+                    }
                 }
             }
         }
@@ -192,50 +196,75 @@ struct SyclDeltaState {
             }
         });
 
-        // One subgroup owns a state row for the full chunk. The two
-        // reductions per token keep the same FP32 channel order as decode.
-        constexpr size_t lanes = 32;
-        q.parallel_for(sycl::nd_range<1>(width * lanes, lanes),
-                       [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
-            const size_t row = item.get_group(0), lane = item.get_local_id(0), h = row / dim;
-            auto* values = state_data + row * dim;
-            float state[dim / lanes];
-            for (size_t j = 0; j < dim / lanes; ++j) state[j] = values[lane + j * lanes];
-            if (previous.length) {
-                previous.replay(state, row, lane, heads, key_heads);
-                // The next speculative pass starts here. Normal prompt
-                // chunks and scalar steps commit their own final state.
-                if constexpr (verify)
-                    for (size_t j = 0; j < dim / lanes; ++j) values[lane + j * lanes] = state[j];
-            }
+        // A subgroup can reuse the query, key and controls
+        // across adjacent rows. Preserve the FP32 order within each row.
+        auto submit = [&]<unsigned rows>() {
+            constexpr unsigned lanes = 32, columns = dim / lanes;
+            static_assert(dim % rows == 0);
+            q.parallel_for(sycl::nd_range<1>(width / rows * lanes, lanes),
+                           [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+                const size_t row = item.get_group(0) * rows, lane = item.get_local_id(0), h = row / dim;
+                auto* values = state_data + row * dim;
+                float state[rows][columns];
+#pragma unroll
+                for (unsigned r = 0; r < rows; ++r)
+                    for (unsigned j = 0; j < columns; ++j)
+                        state[r][j] = values[r * dim + lane + j * lanes];
+                auto store = [&] {
+#pragma unroll
+                    for (unsigned r = 0; r < rows; ++r)
+                        for (unsigned j = 0; j < columns; ++j)
+                            values[r * dim + lane + j * lanes] = state[r][j];
+                };
+                if (previous.length) {
+                    previous.replay(state, row, lane, heads, key_heads);
+                    // Later proposals must remain private until accepted.
+                    if constexpr (verify) store();
+                }
 #pragma unroll 1
-            for (size_t pos = 0; pos < batch; ++pos) {
-                const auto* input = filtered + pos * n;
-                const auto* query = input + (h % key_heads) * dim;
-                const auto* key = query + key_heads * dim;
-                const size_t control = pos * 2 * heads + h;
-                float prediction = 0;
-                for (size_t j = 0; j < dim / lanes; ++j) {
-                    state[j] *= alpha[control];
-                    prediction += state[j] * key[lane + j * lanes];
+                for (size_t pos = 0; pos < batch; ++pos) {
+                    const auto* input = filtered + pos * n;
+                    const auto* query = input + (h % key_heads) * dim;
+                    const auto* key = query + key_heads * dim;
+                    const size_t control = pos * 2 * heads + h;
+                    float prediction[rows]{}, delta[rows], sum[rows]{};
+#pragma unroll
+                    for (unsigned r = 0; r < rows; ++r) {
+                        for (unsigned j = 0; j < columns; ++j) {
+                            state[r][j] *= alpha[control];
+                            prediction[r] += state[r][j] * key[lane + j * lanes];
+                        }
+                    }
+#pragma unroll
+                    for (unsigned r = 0; r < rows; ++r) {
+                        const float p = sycl::reduce_over_group(item.get_sub_group(), prediction[r],
+                                                                sycl::plus<float>());
+                        delta[r] = (input[2 * key_heads * dim + row + r] - p) * beta[control];
+                    }
+#pragma unroll
+                    for (unsigned r = 0; r < rows; ++r) {
+                        for (unsigned j = 0; j < columns; ++j) {
+                            const size_t i = lane + j * lanes;
+                            state[r][j] += delta[r] * key[i];
+                            sum[r] += state[r][j] * query[i];
+                        }
+                    }
+#pragma unroll
+                    for (unsigned r = 0; r < rows; ++r) {
+                        const float v = sycl::reduce_over_group(item.get_sub_group(), sum[r], sycl::plus<float>());
+                        if (!lane) {
+                            output[pos * width + row + r] = v;
+                            if constexpr (verify) current_updates.delta[pos * width + row + r] = delta[r];
+                        }
+                    }
                 }
-                prediction = sycl::reduce_over_group(item.get_sub_group(), prediction, sycl::plus<float>());
-                const float delta = (input[2 * key_heads * dim + row] - prediction) * beta[control];
-                float sum = 0;
-                for (size_t j = 0; j < dim / lanes; ++j) {
-                    const size_t i = lane + j * lanes;
-                    state[j] += delta * key[i];
-                    sum += state[j] * query[i];
-                }
-                sum = sycl::reduce_over_group(item.get_sub_group(), sum, sycl::plus<float>());
-                if (!lane) output[pos * width + row] = sum;
-                if constexpr (verify) {
-                    if (!lane) current_updates.delta[pos * width + row] = delta;
-                }
-            }
-            if constexpr (!verify)
-                for (size_t j = 0; j < dim / lanes; ++j) values[lane + j * lanes] = state[j];
-        });
+                if constexpr (!verify) store();
+            });
+        };
+        if (tintero::intel::supports_bmg_tiles(q.get_device()))
+            submit.template operator()<2>();
+        else
+            submit.template operator()<1>();
 
         q.parallel_for(sycl::nd_range<1>(batch * width, dim), [=](sycl::nd_item<1> item) {
             const size_t i = item.get_global_id(0);
@@ -262,9 +291,10 @@ struct SyclDeltaState {
             const auto* query = x + (h % key_heads) * dim;
             const auto* key = query + key_heads * dim;
             auto* values = active + row * dim;
-            float local[dim / lanes];
+            float rows[1][dim / lanes];
+            auto& local = rows[0];
             for (size_t j = 0; j < dim / lanes; ++j) local[j] = values[lane + j * lanes];
-            if (previous.length) previous.replay(local, row, lane, width / dim, key_heads);
+            if (previous.length) previous.replay(rows, row, lane, width / dim, key_heads);
             float prediction = 0;
             for (size_t j = 0; j < dim / lanes; ++j) {
                 const size_t i = lane + j * lanes;

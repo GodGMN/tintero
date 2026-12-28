@@ -4025,3 +4025,39 @@ added 1.60–2.01 ms per verification block across the tested forms.
 See `igst-d.summary`, `gridsure-d.summary`, `iqgate-ab-*.log`,
 `grid1q-{cpu,gpu}.log`, `audit-auditGQv5.log` and `routes40.summary`
 in `benchmarks/b50-limit-72bf4c78/`.
+
+### Reusing recurrent inputs across two state rows
+
+During prefill and verification on BMG G21, each 32-lane subgroup
+updates two adjacent rows of the same head. Both rows read the same
+query, key and controls. Each keeps its original FP32 accumulation
+order and reduction tree. The state still has the same layout. Replay
+of a committed prefix follows the same row grouping. Single-token
+updates and other devices retain a single row per subgroup.
+
+A standalone state update fell from 28.39 to 19.65 µs for eight
+positions and from 868.12 to 527.06 µs for 256. In a separate
+experiment alternating the one-, two- and four-row paths at matched
+output positions, the two-row variant saved 121.8 µs per verification
+block on average across 680 retained pairs of 696. Four rows gave
+essentially the same saving. We kept two to limit register use.
+
+We isolated this change on `dbb7b9a5` with XMX and MTP enabled and
+four warm 512-output requests per version and prompt. The 4K case
+pads the list prompt. These are medians in tokens per second.
+
+| Measurement | One row | Two rows |
+| --- | ---: | ---: |
+| Decode after 62 inputs | 110.338 | 111.241 |
+| Prefill of 4,096 inputs | 303.455 | 306.610 |
+| Decode after 4,096 inputs | 109.429 | 109.739 |
+
+All 8,192 generated IDs matched. A separate audit of the list, copy
+and edit prompts reproduced all 1,024 IDs and 254,279,680 FP32 target
+scores from `72bf4c78`, including 51 blocks with rejections. CPU
+passed 3/3 and GPU passed 4/4 including XMX. The architecture check
+is now inline so the standalone kernel tests can use it too.
+
+See `rwprompt.log`, `rw-v5.summary`, `r2-ab-m-*.log`, `r2-pp.log`,
+`recur2-{cpu,gpu}.log` and `audit-auditR2v5.log` in
+`benchmarks/b50-limit-72bf4c78/`.

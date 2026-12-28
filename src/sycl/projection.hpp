@@ -2,6 +2,10 @@
 
 #include "qwen4/weights.hpp"
 #include <sycl/sycl.hpp>
+#if __has_include(<sycl/ext/intel/experimental/grf_size_properties.hpp>)
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/oneapi/experimental/device_architecture.hpp>
+#endif
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -54,7 +58,14 @@ constexpr unsigned iq_tile_rows(uint32_t type) {
 
 void interleave_iq(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, size_t width, uint32_t type);
 
-bool supports_bmg_tiles(sycl::device device);
+inline bool supports_bmg_tiles(sycl::device device) {
+#ifdef SYCL_EXT_INTEL_GRF_SIZE
+    namespace ex = sycl::ext::oneapi::experimental;
+    return device.is_gpu() && device.ext_oneapi_architecture_is(ex::architecture::intel_gpu_bmg_g21);
+#else
+    return false;
+#endif
+}
 
 // A router may use two bytes per FP32 value only if every low word is
 // zero. Pass an empty output to check eligibility before planning VRAM.
