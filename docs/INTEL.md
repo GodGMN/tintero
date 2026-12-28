@@ -4991,6 +4991,25 @@ number 242 at 32,257, counting from one. Each subsequent step then
 conditions on a different history. Keep separate references when
 checking regressions with and without XMX.
 
+A separate instrumented run of 9dfeada8 captured all 248,320
+scores at each of the last four decisions up to and including the
+first difference. Both modes had the same input IDs at every
+comparison. The two highest-scoring IDs swapped order. The table
+gives the winner followed by the runner-up, the difference between
+their logits, and the root mean square difference across the whole
+vocabulary at that step.
+
+| Prompt IDs | Output index | Ordinary SYCL IDs | Gap | XMX IDs | Gap | RMS difference |
+| ---: | ---: | --- | ---: | --- | ---: | ---: |
+| 16,384 | 358 | 3210, 4115 | 0.06939 | 4115, 3210 | 0.12709 | 0.08728 |
+| 32,257 | 242 | 4421, 351 | 0.01060 | 351, 4421 | 0.12317 | 0.04817 |
+
+All scores were finite. The three preceding winners agreed at
+each length with gaps above 12 in both modes. These values compare
+two attention implementations and do not establish which is more
+accurate. See `xrowsrun.py`, `xrows.log` and `compare-matrix-*.raw`
+alongside the timing files.
+
 See `nomatrix.py`, `nx9df-*.log`, `t9df-*.log`, `xmcmp.py` and
 the corresponding `.measure` files in
 `benchmarks/b50-limit-72bf4c78/`.
@@ -5114,3 +5133,32 @@ See `xxgrid-d.summary` (0 and 8), `hint-d.summary` (0 and 6),
 `dsink-d.summary` (0 and 8) and `grr-d.summary` (0 and 2) in
 `benchmarks/b50-limit-72bf4c78/`. Uncertainties are standard errors
 of the paired time differences.
+
+### Can an earlier target residual improve MTP proposals?
+
+We tried 25 modifications of the predictor input on top of
+9dfeada8, keeping the seed and the target unchanged. Each trial
+used only information available before the next proposal. These
+included the preceding prediction error, an exponential moving
+average of errors, a contribution from the previous target state,
+and mixing the four normalized streams.
+
+Across the eight development texts we replayed every one of the
+4,088 possible starting positions, including overlapping starts.
+The full vocabulary reproduced the reference seed at each start.
+At later depths the predictor consumed its own proposed tokens.
+We restored its position and pooling state before each trial.
+
+The unmodified predictor matched 2,904 first IDs, 1,715 two-ID
+prefixes, 1,281 three-ID prefixes and 975 four-ID prefixes. This
+includes the early stop on weak first proposals. Applying the full
+previous error reduced four-ID matches to 482. Even the best
+alternative lost 0.02% in the geometric mean of the estimated
+throughput across texts, before charging for the correction. These
+estimates use fixed costs per verification width, proposal and
+accepted row. They do not measure real-time generation. We kept
+the original predictor.
+
+See `feed-eval.run`, `feed-eval.stats`, `rFeed2.py`,
+`feedrun.py` and `rfeedanalysis.py` under
+`benchmarks/b50-limit-72bf4c78/`.
