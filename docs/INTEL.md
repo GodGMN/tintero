@@ -4604,3 +4604,41 @@ XMX checks passed.
 
 See `dqroute-m.summary`, `drp-ab-m-*.log`, `audit-da-{base,test}.log`
 and `dacmp.py` in `benchmarks/b50-limit-72bf4c78/`.
+
+### Measuring sustained Xe performance on Linux
+
+Add `--xe` to a decode benchmark to sample the engine's Xe DRM
+client and the card's read-only sensors. Use the same input IDs and
+a saved reference for comparisons. For example, with the resident
+preset and a 2,048-token context run
+
+```bash
+python3 -m tools.sycl_decode_bench --sustained --tokens 1536 --runs 3 \
+    --prompt 'Escribe una lista numerada del 1 al 500 con una fruta o verdura en cada línea. Se admiten repeticiones. Empieza por el número 1.' \
+    --window 128 --window 512 --xe --write-reference /tmp/b50-list.json
+```
+
+Repeat with `--mtp --reference /tmp/b50-list.json` in place of
+`--write-reference /tmp/b50-list.json`. The two options for reading
+and writing references are mutually exclusive. Warm-up and prompt
+processing are excluded from the sensor summary.
+
+Each timed request reports a JSON object after `xe`. Samples are
+about 250 ms apart. Only samples between the first and last token
+observed by the client count. `card_w` comes from the difference
+between card energy readings over the reported time span. The card
+counter includes all activity on that card. A counter reset or wrap
+suppresses the power estimate. `median_mhz` and `throttle` use
+tile 0, GT 0. Package and VRAM temperatures are sampled maxima.
+`peak_resident_kib` and `max_nonresident_kib` cover VRAM region 0
+for the engine's DRM clients, counting each client only once. Zero
+sampled nonresident memory cannot rule out a brief eviction between
+samples.
+
+The monitor selects the single Xe PCI address in the engine's
+`fdinfo`. Ambiguous devices, missing counters or too few samples
+produce an `unavailable` report. The timing and token checks still
+run. No card settings are changed. Tests use synthetic DRM entries,
+including duplicate descriptors, and a simulated energy counter
+reset. On the B50 host all 15 benchmark, traffic and sensor tests
+passed.

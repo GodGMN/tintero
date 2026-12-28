@@ -9,6 +9,7 @@ from time import perf_counter_ns
 
 from serve.frontend import effort_kwargs
 from serve.server import StrataEngine, engine_args, gguf_frontend
+from tools.sycl_xe import XeMonitor
 
 QUESTION = "Explica en español cómo se forma un arcoíris en unas 60 palabras."
 
@@ -39,6 +40,8 @@ def main():
     parser.add_argument("--config", type=Path, default=Path("docs/qwen4/sycl-b50-resident.json"))
     parser.add_argument("--exe", help="Override the executable from the preset")
     parser.add_argument("--no-xmx", action="store_true", help="Remove --xmx from the preset for comparison")
+    parser.add_argument("--xe", action="store_true",
+                        help="Sample Linux Xe card power, clocks, temperatures and engine VRAM during decode")
     parser.add_argument("--mtp", action="store_true", help="Use the embedded predictor for greedy decoding")
     parser.add_argument("--mtp-vocab", type=int,
                         help="Use this many vocabulary rows for proposals only (0 uses all). Enables --mtp")
@@ -152,8 +155,12 @@ def main():
         first = 1 if options.sustained else 0
         for i in range(first, options.runs + 1):
             before = read_bytes(engine.proc.pid) if options.document else None
-            arrivals = [] if options.window and i else None
-            output = generate(ids, arrivals=arrivals)
+            arrivals = [] if i and (options.window or options.xe) else None
+            if options.xe and i:
+                with XeMonitor(engine.proc.pid) as monitor:
+                    output = generate(ids, arrivals=arrivals)
+            else:
+                output = generate(ids, arrivals=arrivals)
             timing = engine.last
             if (len(output) < 2 or timing["decode_ms"] <= 0 or timing.get("reused", 0)
                     or timing["prompt_tokens"] != len(ids) or timing["prompt_ms"] <= 0):
@@ -184,6 +191,8 @@ def main():
             else:
                 print(i or "warmup", timing, f"{speed:.3f} tok/s", flush=True)
             if arrivals is not None:
+                if options.xe:
+                    print(i, "xe", monitor.report(arrivals), flush=True)
                 for width in options.window:
                     print(i, "client", arrival_window(arrivals, width), flush=True)
     finally:

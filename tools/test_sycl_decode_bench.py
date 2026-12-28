@@ -41,6 +41,14 @@ class DecodeBench(unittest.TestCase):
             bench.main()
         return stdout.getvalue()
 
+    def test_xe_monitor_skips_warmup(self):
+        with patch.object(bench, "XeMonitor") as monitor:
+            monitor.return_value.__enter__.return_value.report.return_value = '{"samples": 2}'
+            text = self.measure([[4, 5], [1, 2, 3], [1, 2, 3]], "--sustained", "--xe")
+        self.assertEqual(monitor.call_count, 2)
+        self.assertEqual(monitor.return_value.__exit__.call_count, 2)
+        self.assertEqual(text.count('xe {"samples": 2}'), 2)
+
     def test_hot_reference_excludes_short_warmup(self):
         outputs = [[4, 5], [1, 2, 3], [1, 2, 3]]
         result = self.measure(outputs, "--sustained", "--write-reference", self.record)
