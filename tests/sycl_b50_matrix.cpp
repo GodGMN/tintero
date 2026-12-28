@@ -3,6 +3,7 @@
 #include "sycl/intel_device.hpp"
 #include "sycl/projection.hpp"
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <iostream>
@@ -107,14 +108,24 @@ void check_sparse_values(sycl::queue& queue, size_t full, size_t batch) {
         for (size_t j = 0; j < (t + 1) % 4; ++j) selected[t * pitch + full + j] = first + j;
     }
     for (bool xmx8 : {false, true}) {
-        auto run = [&](sycl::half* packed) {
-            device.attend(queue, state, first, batch, pitch, selected.data(), qg.data(), k.data(), v.data(),
-                          work.data(), scores.data(), split.data(), full, packed, true, xmx8);
+        auto run = [&](sycl::half* packed, const int* usm = nullptr) {
+            device.attend(queue, state, first, batch, pitch, usm ? usm : selected.data(),
+                          qg.data(), k.data(), v.data(), work.data(), scores.data(), split.data(),
+                          full, packed, true, xmx8, usm != nullptr);
             std::vector<float> result(work.size());
             queue.copy(work.data(), result.data(), result.size()).wait_and_throw();
             return result;
         };
-        if (run(nullptr) != run(strips.data())) throw std::runtime_error("Mismatched sparse XMX strips");
+        const auto expected = run(nullptr);
+        if (expected != run(strips.data())) throw std::runtime_error("Mismatched sparse XMX strips");
+        if (full == 2048 && queue.get_device().has(sycl::aspect::usm_host_allocations)) {
+            DeviceBuffer<int> pinned(queue, selected.size(), sycl::usm::alloc::host);
+            std::copy(selected.begin(), selected.end(), pinned.data());
+            // Stale indices from the previous call cannot satisfy this check.
+            queue.fill(device.positions->data(), 0, selected.size());
+            if (expected != run(strips.data(), pinned.data()))
+                throw std::runtime_error("Mismatched staged XMX positions");
+        }
     }
     if (full == 2048 && tintero::intel::supports_bmg_tiles(queue.get_device())) {
         // Check the physical strip too. A matching mistake in the

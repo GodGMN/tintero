@@ -5310,3 +5310,39 @@ We retained the portable build. The native executable is useful for
 inspecting register use and spills, but the differences in these
 measurements are small. See `aot-dp-{d,m}-*.log`, `bmgAot1-gpu.log`
 and `bmgAot1-build/build.ninja` in `benchmarks/b50-limit-72bf4c78/`.
+
+### Uploading sparse positions during the KV update
+
+With BMG G21, XMX and host USM, the short sparse path can stage
+each row of 2,048 selected keys plus up to three causal keys in the
+kernel that appends K and V. Each token has 4,608 lanes in this
+kernel. Its first lanes copy the selected positions while the group
+also normalizes and rotates its query or key. The next command on the
+in-order queue consumes the indices. Separate host slices protect
+each run through the wait for the output projection. Other shapes
+keep the explicit copy.
+
+We compared matching positions in alternating order. At 4,096 inputs
+we used four warm 512-ID requests per path. At 16,384 inputs we used
+two warm 16,385-ID generations of the JSON Lines prompt per path,
+ending at the 32,768-position limit. Rates use every measured block,
+including rejections. Mean savings and standard errors use pairs
+after the first nine output positions and the 70–130% time filter.
+
+| Input and path | Explicit copy, tok/s | Fused copy, tok/s | Saved µs/block | Paired samples |
+| --- | ---: | ---: | ---: | ---: |
+| 4,096 direct | 62.822 | 62.980 | 41.2 ± 7.9 | 1,004 / 1,022 |
+| 4,096 MTP | 122.693 | 123.364 | 73.1 ± 18.2 | 298 / 306 |
+| 16,384 direct | 62.279 | 62.395 | 29.7 ± 1.4 | 16,375 / 16,384 |
+| 16,384 MTP | 107.124 | 107.364 | 58.8 ± 8.3 | 5,875 / 5,882 |
+
+All 69,636 output IDs matched the direct references. The 4K run
+used the proposed path on `a461d5f9` with a diagnostic switch. The
+longer run used a prototype with six upload strategies, comparing
+just the original copy and the fused path. CPU 3/3 and GPU 4/4
+passed on the production candidate. All 19,865,600 FP32 logits
+in the short and sparse checks matched byte for byte.
+
+See `pr4k-{d,m}-4096.summary`, `position-pair-{d,m}.summary`,
+`posP1-cpu.log` and `check-posP1.log` in
+`benchmarks/b50-limit-72bf4c78/`.

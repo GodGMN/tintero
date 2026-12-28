@@ -43,6 +43,7 @@ struct Weights::Impl {
     std::optional<DeviceBuffer<float>> mix_factors;
     bool xmx = false, xmx8 = false;
     std::optional<DeviceBuffer<sycl::half>> split_scores, sparse_values;
+    std::optional<DeviceBuffer<int>> host_positions;
     size_t xmx_calls = 0, xmx_launches = 0;
 
     // Cache one matrix per entry, including only the selected slices of routed experts.
@@ -832,11 +833,27 @@ bool Weights::attention_block(const std::string& prefix, PromptInput x,
             max_selected = std::max(max_selected, n);
             visible = std::max(visible, n ? n : size_t(state.positions) + t + 1);
         }
-        // All dense rows in a run address the original KV cache directly.
-        if (max_selected && batch > 1) {
+        // A short sparse batch borrows host USM until project_result
+        // completes. Disjoint slices keep earlier runs valid on the queue.
+        constexpr size_t max_pitch = 2048 + 3;
+        const bool stage = max_selected && impl_->bmg_tiles && impl_->host_usm && impl_->xmx &&
+                           batch <= draft_batch && visible >= 2048 && visible <= max_pitch;
+        int* table = nullptr;
+        if (stage) {
+            if (!impl_->host_positions)
+                impl_->host_positions.emplace(q, draft_batch * max_pitch, sycl::usm::alloc::host);
+            table = impl_->host_positions->data();
+        } else if (max_selected && batch > 1) {
             packed.resize(batch * visible);
-            for (size_t t = 0; t < batch; ++t)
-                std::copy(selections[t].begin(), selections[t].end(), packed.data() + t * visible);
+            table = packed.data();
+        }
+        if (table) {
+            for (size_t t = 0; t < batch; ++t) {
+                const auto& row = selections[t];
+                auto* dst = table + t * visible;
+                std::copy(row.begin(), row.end(), dst);
+                if (stage) std::fill(dst + row.size(), dst + visible, 0);
+            }
         }
         state.device->reserve(q, state, max_selected ? batch * visible : 0, batch);
         size_t full = 0;
@@ -873,13 +890,12 @@ bool Weights::attention_block(const std::string& prefix, PromptInput x,
             size_t end = t + 1;
             while (end < batch && !selections[end].empty() == sparse &&
                    (!full || length(end) / tile * tile == tiled)) ++end;
-            const int* ids = sparse ? (batch == 1 ? selections[t].data() : packed.data() + t * visible)
-                                    : nullptr;
+            const int* ids = sparse ? (table ? table + t * visible : selections[t].data()) : nullptr;
             state.device->attend(q, state, state.positions + t, end - t, visible, ids,
                                  impl_->gate->data() + t * 2 * width, impl_->up->data() + t * kv_width,
                                  impl_->activated->data() + t * kv_width, impl_->input->data() + t * width,
                                  impl_->output->data(), split, tiled, sparse ? gathered : nullptr,
-                                 impl_->subgroup32, impl_->xmx8);
+                                 impl_->subgroup32, impl_->xmx8, stage);
             if (tiled) {
                 impl_->xmx_calls += end - t;
                 ++impl_->xmx_launches;

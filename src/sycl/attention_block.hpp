@@ -43,19 +43,28 @@ struct SyclAttentionState {
 
     // The predictor can build its history without a query or output
     // projection. Reuse exactly the same normalization and rotation.
+    template<bool stage_positions = false>
     void append(sycl::queue& q, const AttentionState& state, size_t first_pos, size_t batch,
-                const float* k, const float* v, const float* qg = nullptr, float* work = nullptr) {
+                const float* k, const float* v, const float* qg = nullptr, float* work = nullptr,
+                const int* selected = nullptr, size_t pitch = 0) {
         const size_t heads = qg ? state.heads : 0, kv_heads = state.kv_heads;
         const size_t width = dim * kv_heads, hidden = heads * dim;
         const size_t pairs = state.rope_freq.size();
         const float eps = state.epsilon;
         const auto* norm = params.data();
         auto* kv = cache->data();
+        auto* ids = stage_positions ? positions->data() : nullptr;
         // Read the original vectors throughout the split-half rotation. The
         // scratch query and new cache row are separate from the projections.
         q.parallel_for(sycl::nd_range<2>({batch, (heads + kv_heads) * dim}, {1, dim}), [=](sycl::nd_item<2> it) {
             const size_t token = it.get_group(0), position = first_pos + token;
             const size_t h = it.get_group(1), i = it.get_local_id(1);
+            if constexpr (stage_positions) {
+                // Compact B50 rows fit within the lanes of this token's
+                // query and key groups. The score kernel runs after append.
+                const size_t j = h * dim + i;
+                if (j < pitch) ids[token * pitch + j] = selected[token * pitch + j];
+            }
             const bool query = h < heads;
             const auto* src = query ? qg + 2 * (token * hidden + h * dim)
                                     : k + token * width + (h - heads) * dim;
@@ -83,7 +92,8 @@ struct SyclAttentionState {
     void attend(sycl::queue& q, const AttentionState& state, size_t first_pos, size_t batch,
                 size_t pitch, const int* selected,
                 const float* qg, const float* k, const float* v, float* work, float* scores,
-                sycl::half* split, size_t full, sycl::half* gathered, bool subgroup32, bool xmx8) {
+                sycl::half* split, size_t full, sycl::half* gathered, bool subgroup32, bool xmx8,
+                bool host_usm = false) {
         const size_t heads = state.heads, kv_heads = state.kv_heads;
         const size_t width = dim * kv_heads;
         const size_t hidden = heads * dim;
@@ -94,14 +104,6 @@ struct SyclAttentionState {
             return sparse ? budget + n % pool : n;
         };
         auto* kv = cache->data();
-        const int* ids = nullptr;
-        if (selected) {
-            q.memcpy(positions->data(), selected, batch * pitch * sizeof(int));
-            ids = positions->data();
-        }
-
-        append(q, state, first_pos, batch, k, v, qg, work);
-
         constexpr size_t lanes = 32;
         const bool tiled = subgroup32 && (heads / kv_heads) % 4 == 0 && pitch >= (batch == 1 ? 16 : 256);
         // A 2,048-key selection has up to three additional causal keys.
@@ -110,6 +112,13 @@ struct SyclAttentionState {
                              pool == 4 && pitch <= 2051 && batch <= Weights::draft_batch &&
                              heads == 16 && kv_heads == 2 && dim == 256 && first_pos + batch <= 32768 &&
                              tintero::intel::supports_bmg_tiles(q.get_device());
+        const int* ids = selected ? positions->data() : nullptr;
+        if (compact && host_usm) {
+            append<true>(q, state, first_pos, batch, k, v, qg, work, selected, pitch);
+        } else {
+            if (selected) q.memcpy(positions->data(), selected, batch * pitch * sizeof(int));
+            append(q, state, first_pos, batch, k, v, qg, work);
+        }
         if (tiled) {
             // Reuse a key across query heads and each query across
             // consecutive selections. Preserve each lane's channel order.
