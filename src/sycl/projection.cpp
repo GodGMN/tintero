@@ -35,23 +35,30 @@ static void pack_quartets(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, si
 #pragma unroll
         for (unsigned r = 0; r < 4; ++r) {
             const auto* p = rows + (r * blocks + block) * bytes;
-            uint16_t code, d;
-            // The spare byte beside an IQ2_S grid index holds its signs.
+            uint16_t d;
             if constexpr (three) {
+                uint16_t code;
                 std::memcpy(&code, p + 2 + 2 * lane, 2);
-                signs |= uint32_t(p[74 + lane]) << (8 * r);
+                codes |= uint64_t(code) << (16 * r);
                 factors |= ((p[106 + lane / 8] >> (4 * (lane / 4 % 2))) & 15) << (4 * r);
             } else {
-                code = p[2 + lane] | (uint16_t(p[34 + lane]) << 8);
+                codes |= uint64_t(p[2 + lane]) << (8 * r);
                 factors |= ((p[74 + lane / 4] >> (4 * (lane / 2 % 2))) & 15) << (4 * r);
             }
+            // One bit plane for each four-channel word of each row.
+            // Expansion in the dot product now needs just a shift and mask.
+            const unsigned mask = p[(three ? 74 : 34) + lane];
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j)
+                signs |= ((mask >> j) & 0x11u) << (8 * j + r);
             std::memcpy(&d, p, 2);
-            codes |= uint64_t(code) << (16 * r);
             scales |= uint64_t(d) << (16 * r);
             high |= ((p[66 + lane / 4] >> (2 * (lane % 4))) & 3) << (2 * r);
         }
         sycl::group_barrier(item.get_group());
         auto* dst = rows + block * (4 * bytes);
+        // IQ2_S has four one-byte codes, leaving the upper word for signs.
+        if constexpr (!three) codes |= uint64_t(signs) << 32;
         std::memcpy(dst + 8 * lane, &codes, 8);
         constexpr unsigned aux = three ? 384 : 256;
         if constexpr (three) std::memcpy(dst + 256 + 4 * lane, &signs, 4);
@@ -419,15 +426,17 @@ uint32_t xxs_aux(const uint8_t* p) {
     return uint32_t(lo) | (uint32_t(hi) << 16);
 }
 
-// Expand four sign bits to the low bit of each byte. The magnitudes
-// are nonzero, so negating a byte this way cannot carry into its neighbour.
+// Negation cannot carry into a neighbouring byte because all
+// magnitudes are nonzero. Odd magnitudes keep their low bit.
 template<bool odd = false>
-uint32_t signed_grid(uint32_t grid, uint32_t signs) {
-    const uint32_t mask = ((signs & 15u) * 0x00204081u) & 0x01010101u;
-    // For odd magnitudes the low bit stays set under negation.
-    // XOR flips the other seven bits without a separate increment.
+uint32_t apply_sign_mask(uint32_t grid, uint32_t mask) {
     if constexpr (odd) return grid ^ (mask * 254u);
     return (grid ^ (mask * 255u)) + mask;
+}
+
+uint32_t signed_grid(uint32_t grid, uint32_t signs) {
+    const uint32_t mask = ((signs & 15u) * 0x00204081u) & 0x01010101u;
+    return apply_sign_mask(grid, mask);
 }
 
 uint32_t even_parity(uint32_t signs) {
@@ -527,13 +536,14 @@ std::array<std::array<float, 8>, 4> iq_s_quartet(const uint8_t* p, unsigned lane
     const unsigned high = p[aux + lane];
     std::memcpy(&codes, p + 8 * lane, 8);
     if constexpr (three) std::memcpy(&signs, p + 256 + 4 * lane, 4);
+    else signs = codes >> 32;
     std::memcpy(&factors, p + aux + 32 + 2 * (three ? lane / 4 : lane / 2), 2);
     std::memcpy(&scales, p + (block_bytes(quant) - 2) * 4, 8);
     std::array<std::array<float, 8>, 4> values;
 #pragma unroll
     for (unsigned r = 0; r < 4; ++r) {
         const unsigned h = high >> (2 * r);
-        const uint16_t code = codes >> (16 * r);
+        const uint16_t code = codes >> ((three ? 16 : 8) * r);
         const unsigned sc = (factors >> (4 * r)) & 15;
         const float scale = half_bits_to_float(uint16_t(scales >> (16 * r)));
         uint32_t lo, hi;
@@ -548,10 +558,10 @@ std::array<std::array<float, 8>, 4> iq_s_quartet(const uint8_t* p, unsigned lane
             hi = uint32_t(grid >> 32);
             d = scale * (0.5f + float(sc)) * 0.25f;
         }
-        const unsigned mask = three ? signs >> (8 * r) : code >> 8;
 #pragma unroll
         for (unsigned k = 0; k < 2; ++k) {
-            const auto word = signed_grid<three>(k ? hi : lo, mask >> (4 * k));
+            const uint32_t mask = (signs >> (r + 4 * k)) & 0x01010101u;
+            const uint32_t word = apply_sign_mask<three>(k ? hi : lo, mask);
             const auto v = sycl::bit_cast<sycl::vec<int8_t, 4>>(word).template convert<float>();
 #pragma unroll
             for (unsigned j = 0; j < 4; ++j) values[r][4 * k + j] = d * v[j];

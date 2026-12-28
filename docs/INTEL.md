@@ -3638,3 +3638,34 @@ passed all four tests. The short and sparse captures matched all
 19,865,600 reference scores bit for bit. See `shq-d-*`, `shq-m-*`,
 `shtr-ab-*`, `shtr1-gpu.log` and `check-shtr1.log` under
 `benchmarks/b50-limit-72bf4c78/` on the B50 host.
+
+### Expanding IQ signs during expert preload
+
+IQ3_S and IQ2_S already store four rows together on the B50. For
+each lane, transpose the four sign bytes once when loading the
+experts. Each group of four magnitudes now gets its signs by
+shifting a word and masking one bit per byte. IQ2_S puts the sign
+word next to four one-byte indices in the same eight-byte load.
+Neither the GGUF representation nor the device allocation changes.
+
+The Intel BMG offline disassembly of the IQ3_S SwiGLU kernel had
+106 `mul` and zero `macl` instructions after this change, down from
+138 and 32. These are static instruction counts. The following
+throughputs use the regular Level Zero JIT and the same 41-token
+warm-up and two 512-token list generations in each ABBA process.
+
+| Control | Path | Original signs (tok/s) | Transposed signs (tok/s) |
+| --- | --- | ---: | ---: |
+| `c2e50e5a` | Direct | 60.171 | 60.287 |
+| `c2e50e5a` | MTP | 94.967 | 95.768 |
+| `7958ba1b` | Direct | 60.678 | 60.987 |
+| `7958ba1b` | MTP | 96.478 | 96.964 |
+
+All 32 lists matched. The short and sparse checks matched all
+19,865,600 reference logits. A separate capture for the list,
+copy and edit prompts matched all 254,279,680 committed scores
+from `72bf4c78` bit for bit, including runs with 54 rejected
+continuations. CPU CTest passed 3/3 and GPU CTest passed 4/4.
+The logs are `sbitab-*`, `sbsh-ab-*`, `check-sbsh1.log`,
+`sbsh1-{cpu,gpu}.log` and `audit-auditSBv3.log` under
+`benchmarks/b50-limit-72bf4c78/` on the test host.
