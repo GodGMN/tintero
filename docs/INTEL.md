@@ -4811,3 +4811,39 @@ GPU 4/4 and standalone XMX checks passed.
 
 See `ccs-{d,m}.summary`, `evt-wait.summary`, `opc-ab-*.log` and
 `audit-opc-audit.log` in `benchmarks/b50-limit-72bf4c78/`.
+
+### Including the runner-up within a draft vocabulary tile
+
+The adaptive MTP scheduler now keeps the two best scores per 1,024
+draft rows. Both can occur in the same lane. The second plane carries
+scores only. An absent runner-up contributes zero mass, and equal
+scores on two distinct IDs both count. Only the winning plane selects
+IDs. The target still checks the full vocabulary with the same tie rule.
+An explicit `--mtp-vocab` keeps the original fixed-prefix scheduling.
+
+For a proposed winner with score s, the confidence is s minus the
+temperature-scaled log-sum-exp of the other retained scores, using
+1.5 for the temperature. A negative margin is valid. The scheduler
+uses the first two margins to limit depth, then drops a late proposal
+with negative margin. This changes the work offered to the target.
+
+| Matched prompts | One score per tile, tokens/s | Two scores, tokens/s | Geometric mean change |
+| --- | ---: | ---: | ---: |
+| 8 development prompts | 92.640 | 93.868 | +1.39% |
+| 9 held-out prompts | 84.447 | 85.331 | +0.90% |
+
+Rates use total decode time over 512 outputs per prompt in the policy
+sweep. All 8,704 IDs per setting matched. The chosen rule improved
+six development and seven held-out prompts. Accumulating the mass
+of every draft score on the GPU gave a similar gain on development
+prompts and a smaller one on held-out prompts.
+
+With the production kernels and shared queue, A/B/B/A process medians
+on the 62-input list rose from 121.253 to 122.063 tokens/s. Acceptance
+changed from 339/401 to 341/402 and all 4,096 IDs matched. All
+333,742,080 committed scores in the list, copy and edit audit matched
+72bf4c78, including 63 blocks with rejected proposals. CPU 3/3,
+GPU 4/4 and standalone XMX checks passed. The tile tests cover
+same-lane ties, separate rows, padding, a singleton and non-finite
+values. See `ztrial-{dev,held}.paired` (0 and 2), `twop-ab-m-*.log`
+and `audit-twop-audit.log` in `benchmarks/b50-limit-72bf4c78/`.

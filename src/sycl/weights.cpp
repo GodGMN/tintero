@@ -1520,12 +1520,13 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
             impl_->draft_pages.emplace(*impl_->queue, tintero::intel::max_draft_pages);
     }
     const size_t extra = pages.size() * page;
-    constexpr size_t lanes = 128, tile = lanes * 8;
+    constexpr size_t tile = tintero::intel::vocabulary_tile;
+    const bool alternatives = tile_gap && draft && draft->adaptive;
     auto& q = *impl_->queue;
     impl_->reserve(impl_->input, x.size());
     const size_t available = std::min(batch, t.rows);
     impl_->reserve(impl_->output, tokens * std::max(available, std::min(batch, rows) + extra));
-    const size_t capacity = tokens * ((rows + extra) / tile + rows / batch + 1);
+    const size_t capacity = (alternatives ? 2 : 1) * tokens * ((rows + extra) / tile + rows / batch + 1);
     if (!impl_->maxima || impl_->maxima->size() < capacity) impl_->maxima.emplace(q, capacity);
     auto* partial = impl_->maxima->data();
     const auto* logits = impl_->output->data();
@@ -1569,27 +1570,9 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
                 }
             }
             const size_t groups = (n + tile - 1) / tile;
-            const sycl::nd_range<2> tasks({tokens, groups * lanes}, {1, lanes});
-            q.parallel_for(tasks, [=](sycl::nd_item<2> it) {
-                const size_t token = it.get_group(0), group = it.get_group(1), lane = it.get_local_id(1);
-                const float inf = std::numeric_limits<float>::infinity();
-                float score = -inf;
-                int id = INT32_MAX;
-                for (size_t j = group * tile + lane; j < n && j < (group + 1) * tile; j += lanes) {
-                    // Propagate any non-finite value to the host, even a losing logit.
-                    const float v = logits[token * pitch + j];
-                    const float value = sycl::isfinite(v) ? v : inf;
-                    if (value > score) {
-                        score = value;
-                        id = int(start + j);
-                    }
-                }
-                const float peak = sycl::reduce_over_group(it.get_group(), score, sycl::maximum<float>());
-                const int winner = sycl::reduce_over_group(it.get_group(), score == peak ? id : INT32_MAX,
-                                                           sycl::minimum<int>());
-                if (!lane) partial[(offset + group) * tokens + token] = {peak, winner};
-            });
-            offset += groups;
+            tintero::intel::vocabulary_peaks(q, logits, pitch, tokens, start, n,
+                                              partial + offset * tokens, alternatives);
+            offset += alternatives ? 2 * groups : groups;
         }
         q.copy(partial, best.data(), offset * tokens).wait_and_throw();
     } catch (...) {
@@ -1602,6 +1585,7 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
         auto winner = best[token];
         for (size_t i = 0; i < offset; ++i) {
             const auto candidate = best[i * tokens + token];
+            if (candidate.id < 0) continue; // Confidence only. A singleton has no runner-up.
             if (!std::isfinite(candidate.score)) throw std::runtime_error("Invalid Qwen4 logits");
             if (candidate.score > winner.score) winner = candidate;
         }
@@ -1611,17 +1595,17 @@ void Weights::project_greedy(const std::string& name, const Vec& x, std::span<in
             ids[token] = draft->pages[row / page] + int(row % page);
         }
         if (tile_gap) {
-            // A cheap confidence signal for scheduling only. Another strong
-            // candidate in the winning tile can make this an overestimate.
+            // Only draft scheduling uses this gap. A singleton tile
+            // adds zero probability mass for its missing runner-up.
             float other = -std::numeric_limits<float>::infinity();
             for (size_t i = 0; i < offset; ++i) {
                 const auto entry = best[i * tokens + token];
                 if (entry.id != winner.id) other = std::max(other, entry.score);
             }
-            if (draft && draft->adaptive && offset > 1) {
+            if (alternatives && std::isfinite(other)) {
                 // With a varying number of tiles, several close runners-up
                 // should lower confidence more than one isolated competitor.
-                constexpr float temperature = 1.25f;
+                constexpr float temperature = 1.5f;
                 float sum = 0;
                 for (size_t i = 0; i < offset; ++i) {
                     const auto e = best[i * tokens + token];

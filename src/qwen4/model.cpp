@@ -711,20 +711,20 @@ Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const
         };
         float gap;
         propose(0, d.previous, y, &gap);
-        // The gap between vocabulary tiles estimates confidence. A
-        // marginal proposal is cheaper to check with two target rows.
-        if (gap < (vocab.adaptive ? 1.0f : 3.5f))
+        // Adaptive gaps compare the best ID with the combined mass
+        // of competitors. A weak proposal can have a negative gap.
+        if (gap < (vocab.adaptive ? -0.5f : 3.5f))
             return {{w.greedy(m.output, m.advance(token, true, true), nullptr, nullptr, &d.tiles)}, 1, 0};
-        if (gap < (vocab.adaptive ? 3.0f : 5.0f)) {
+        if (gap < (vocab.adaptive ? 1.5f : 5.0f)) {
             inputs = inputs.first(2);
             prefetch(1);
         } else {
             // Only the seed has the correct preceding residual.
             Vec pool = d.kv.pool_sum, z;
             propose(1, y, z, &gap);
-            if (gap < (vocab.adaptive ? 2.0f : 3.0f)) {
+            if (gap < (vocab.adaptive ? 0.0f : 3.0f)) {
                 inputs = inputs.first(2);
-            } else if (vocab.adaptive && gap < 5.0f) {
+            } else if (vocab.adaptive && gap < 4.5f) {
                 // Check two proposals when confidence in the second is
                 // moderate. Leave the third for the next target state.
                 inputs = inputs.first(3);
@@ -732,12 +732,15 @@ Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const
             } else {
                 const float second = gap;
                 propose(2, z, y, &gap);
-                // A confident second proposal can lower the threshold
-                // for a fourth, but the third still needs a margin of two.
+                // Do not pay for another target row when a late
+                // proposal already loses to the competing mass.
                 const float joint = gap + 0.5f * std::min(second, 18.0f);
-                if (vocab.adaptive && n == 5 && joint >= 11.0f) {
-                    propose(3, y, z);
-                    prefetch(4);
+                if (vocab.adaptive && gap < 0.0f) {
+                    inputs = inputs.first(3);
+                } else if (vocab.adaptive && n == 5 && joint >= 8.0f) {
+                    propose(3, y, z, &gap);
+                    if (gap < 0.0f) inputs = inputs.first(4);
+                    else prefetch(4);
                 } else {
                     inputs = inputs.first(4);
                     prefetch(3);

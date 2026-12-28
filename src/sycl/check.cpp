@@ -171,6 +171,52 @@ void check_pool_scores() {
     std::cout << "QSA pool scores PASS\n";
 }
 
+void check_vocabulary_peaks(sycl::queue& queue) {
+    using namespace tintero::intel;
+    using Winner = qwen4::Weights::TargetTiles::Winner;
+    constexpr size_t start = 49152, rows = vocabulary_tile + 1, pitch = rows + 3;
+    constexpr size_t tokens = 3, plane = 2 * tokens;
+    std::vector<float> logits(pitch * tokens, -6.0f);
+    logits[128] = logits[256] = 9; // Same lane.
+    logits[pitch + 18] = logits[pitch + 19] = 8; // Different lanes.
+    logits[2 * pitch + 129] = 7;
+    logits[2 * pitch + 1] = 6;
+    for (size_t i = 0; i < tokens; ++i) {
+        logits[i * pitch + rows - 1] = 10;
+        logits[i * pitch + rows] = 100; // Padding must not win.
+    }
+    DeviceBuffer<float> input(queue, logits.size());
+    std::array<Winner, 2 * plane + 1> result;
+    DeviceBuffer<Winner> output(queue, result.size());
+    queue.copy(logits.data(), input.data(), logits.size());
+    for (bool alternatives : {false, true}) {
+        result.fill({77, 123});
+        queue.copy(result.data(), output.data(), result.size());
+        vocabulary_peaks(queue, input.data(), pitch, tokens, start, rows, output.data(), alternatives);
+        queue.copy(output.data(), result.data(), result.size()).wait_and_throw();
+        for (size_t t = 0; t < tokens; ++t) {
+            const int id = t == 0 ? 128 : t == 1 ? 18 : 129;
+            if (result[t].id != int(start) + id || result[t].score != 9 - int(t) ||
+                result[tokens + t].score != 10 || result[tokens + t].id != int(start + rows - 1))
+                throw std::runtime_error("Incorrect SYCL vocabulary peak");
+            if (alternatives && (result[plane + t].id != -1 ||
+                result[plane + t].score != (t == 0 ? 9 : t == 1 ? 8 : 6) ||
+                result[plane + tokens + t].score != -std::numeric_limits<float>::infinity()))
+                throw std::runtime_error("Incorrect SYCL vocabulary alternative");
+        }
+        if (result[alternatives ? 2 * plane : plane].id != 123)
+            throw std::runtime_error("SYCL vocabulary peak overrun");
+    }
+    for (float v : {std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::infinity()}) {
+        logits[5] = v;
+        queue.copy(logits.data(), input.data(), logits.size());
+        vocabulary_peaks(queue, input.data(), pitch, tokens, start, rows, output.data(), true);
+        queue.copy(output.data(), result.data(), result.size()).wait_and_throw();
+        if (std::isfinite(result[0].score)) throw std::runtime_error("Hidden non-finite vocabulary score");
+    }
+    std::cout << "Vocabulary peaks and alternatives PASS\n";
+}
+
 void check_draft_pages(sycl::queue& queue) {
     using namespace tintero::intel;
     constexpr size_t prefix = 24576, chunk = 39945, vocab = 248320;
@@ -1088,6 +1134,7 @@ int main(int argc, char** argv) try {
         check_pool_scores();
         check_recurrence(queue);
         check_q8_mixer(queue);
+        check_vocabulary_peaks(queue);
         check_draft_pages(queue);
         check_q6_block(queue);
         check_bf16_rows(queue);

@@ -170,6 +170,14 @@ sycl::event project_q6_tiles(sycl::queue& queue, unsigned width, const uint8_t* 
                              const float* x, float* y, unsigned rows, unsigned physical,
                              unsigned tokens, const uint8_t* const* pages = nullptr);
 
+// Each tile returns the lowest ID with the highest score. Adaptive
+// proposals also need the best alternative, even in the winning tile.
+// The second plane is for confidence only and has no selectable IDs.
+constexpr size_t vocabulary_tile = 1024;
+void vocabulary_peaks(sycl::queue& queue, const float* logits, size_t pitch, size_t tokens,
+                      size_t first, size_t rows, qwen4::Weights::TargetTiles::Winner* peaks,
+                      bool alternatives);
+
 // Additional 16-row spans of the cached Q6_K vocabulary for draft
 // logits only. The target still projects every row in the original order.
 constexpr size_t draft_page = 16, max_draft_pages = 2048;

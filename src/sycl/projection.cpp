@@ -1334,6 +1334,46 @@ bool dense_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, 
 
 } // namespace
 
+void vocabulary_peaks(sycl::queue& queue, const float* logits, size_t pitch, size_t tokens,
+                      size_t first, size_t rows, qwen4::Weights::TargetTiles::Winner* peaks,
+                      bool alternatives) {
+    constexpr size_t lanes = 128, tile = vocabulary_tile;
+    const size_t groups = (rows + tile - 1) / tile;
+    const sycl::nd_range<2> tasks({tokens, groups * lanes}, {1, lanes});
+    auto reduce = [&]<bool second>() {
+        queue.parallel_for(tasks, [=](sycl::nd_item<2> it) {
+            const size_t token = it.get_group(0), group = it.get_group(1), lane = it.get_local_id(1);
+            const float inf = std::numeric_limits<float>::infinity();
+            float score = -inf, next = -inf;
+            int id = INT32_MAX;
+            for (size_t j = group * tile + lane; j < rows && j < (group + 1) * tile; j += lanes) {
+                // A non-finite value must reach the host even when it would lose.
+                const float v = logits[token * pitch + j];
+                const float value = sycl::isfinite(v) ? v : inf;
+                if (value > score) {
+                    if constexpr (second) next = score;
+                    score = value;
+                    id = int(first + j);
+                } else if constexpr (second) {
+                    next = sycl::max(next, value);
+                }
+            }
+            const float peak = sycl::reduce_over_group(it.get_group(), score, sycl::maximum<float>());
+            const int winner = sycl::reduce_over_group(it.get_group(), score == peak ? id : INT32_MAX,
+                                                       sycl::minimum<int>());
+            if (!lane) peaks[group * tokens + token] = {peak, winner};
+            if constexpr (second) {
+                // Remove only the winning ID. An equal score is still an alternative.
+                const float other = sycl::reduce_over_group(it.get_group(), id == winner ? next : score,
+                                                            sycl::maximum<float>());
+                if (!lane) peaks[(groups + group) * tokens + token] = {other, -1};
+            }
+        });
+    };
+    if (alternatives) reduce.template operator()<true>();
+    else reduce.template operator()<false>();
+}
+
 std::vector<int> select_draft_pages(std::span<const int> recent, size_t prefix,
                                     size_t rows, size_t chunk,
                                     const qwen4::Weights::TargetTiles& previous) {
