@@ -3,9 +3,9 @@
 # text-only so the release image and `docker compose --profile hip` build as they did.
 ARG GPU_ARCHS="gfx1100;gfx1151;gfx1201"
 ARG TINTERO_VISION=no
-ARG LLAMA_CPP_REF=b12600
+ARG LLAMA_CPP_REF=2d4f84836c8c1d1722496b9eb3d5d99dd1ed1ba5
 
-FROM rocm/dev-ubuntu-24.04:7.2-complete AS build
+FROM rocm/dev-ubuntu-24.04:7.2.1-complete AS build
 ARG GPU_ARCHS
 RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build g++ && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
@@ -19,13 +19,17 @@ RUN cmake -S . -B /build -G Ninja -DTINTERO_BUILD_TESTS=OFF \
     cmake --build /build --target tintero --parallel 2
 
 # The image encoder: llama.cpp's mtmd on the CPU (also the fallback when no GPU encoder is wanted) and on HIP with the
-# encoder weights staged from host RAM (b12600). STRATA_PORTABLE keeps the CPU code at an AVX2 baseline: one image
-# runs on the Ryzen of the Radeon PC and on the Strix Halo, not only on the machine that built it.
-FROM rocm/dev-ubuntu-24.04:7.2-complete AS vision-build
+# encoder weights staged from host RAM (2d4f84836, supporting both Qwen4 and Inkling-2-Mini). ROCm 7.2.1 fixes the
+# 7.2.0 AMDGPU backend bug on gfx1100/gfx1151 in fattn-mma-f16 ncols2=1 instances (llama.cpp #34167). STRATA_PORTABLE
+# keeps the CPU code at an AVX2 baseline: one image runs on the Ryzen of the Radeon PC and on the Strix Halo, not only
+# on the machine that built it.
+FROM rocm/dev-ubuntu-24.04:7.2.1-complete AS vision-build
 ARG GPU_ARCHS
 ARG LLAMA_CPP_REF
 RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build g++ git patch && rm -rf /var/lib/apt/lists/*
-RUN git clone --depth 1 -b "$LLAMA_CPP_REF" https://github.com/ggml-org/llama.cpp /llama.cpp
+RUN git init /llama.cpp && \
+    git -C /llama.cpp fetch --depth 1 https://github.com/ggml-org/llama.cpp "$LLAMA_CPP_REF" && \
+    git -C /llama.cpp checkout --detach FETCH_HEAD
 WORKDIR /src
 COPY tools/vision/ tools/vision/
 RUN cmake -S tools/vision -B /build-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=/llama.cpp -DSTRATA_PORTABLE=ON && \
@@ -59,7 +63,7 @@ COPY docs/PRESETS.md docs/DOCTOR.md /docs/
 COPY docker/requirements.txt docker/entrypoint.sh /
 COPY docker/prepare-config.py docker/healthcheck.py /docker/
 
-FROM rocm/dev-ubuntu-24.04:7.2
+FROM rocm/dev-ubuntu-24.04:7.2.1
 RUN apt-get update && apt-get install -y --no-install-recommends python3-venv libgomp1 hipblas && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/tintero
 COPY --from=bundle / ./

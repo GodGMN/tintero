@@ -66,7 +66,7 @@ The [RDNA 4 WMMA layout](https://gpuopen.com/learn/using_matrix_core_amd_rdna4/)
 
 ## Build the HIP engine
 
-You need Linux, ROCm with HIP and hipBLAS (the release image uses ROCm 7.2), CMake 3.24 or newer, Ninja, a C++20 compiler, and Python 3.10 or newer for the tokenizer and tests. Compiling needs the ROCm toolchain but not a GPU. The device tests do need a supported card.
+You need Linux, ROCm with HIP and hipBLAS (the release image uses ROCm 7.2.1), CMake 3.24 or newer, Ninja, a C++20 compiler, and Python 3.10 or newer for the tokenizer and tests. Compiling needs the ROCm toolchain but not a GPU. The device tests do need a supported card.
 
 ```sh
 git clone https://github.com/GodGMN/tintero
@@ -101,7 +101,7 @@ docker build -f docker/Dockerfile.hip -t tintero:hip .
 
 ### Multi-container service
 
-One image runs on an RX 7900 XTX (`gfx1100`), a Strix Halo (`gfx1151`) and an R9700 (`gfx1201`), so a machine can run several Tintero containers from it, each on its own port. Add the image encoder with `--build-arg TINTERO_VISION=yes` (llama.cpp `b12600`; CPU and HIP-with-host-weights builds, CPU code at an AVX2 baseline). `--build-arg GPU_ARCHS="gfx1100"` shortens a build for one card. [`docker/compose.hip-service.yml`](../docker/compose.hip-service.yml) is a two-container example (Qwen4 and Inkling-2-Mini):
+One image runs on an RX 7900 XTX (`gfx1100`), a Strix Halo (`gfx1151`) and an R9700 (`gfx1201`), so a machine can run several Tintero containers from it, each on its own port. Add the image encoder with `--build-arg TINTERO_VISION=yes` (llama.cpp `2d4f84836`, supporting both Qwen4 and Inkling-2-Mini; CPU and HIP-with-host-weights builds, CPU code at an AVX2 baseline). `--build-arg GPU_ARCHS="gfx1100"` shortens a build for one card. [`docker/compose.hip-service.yml`](../docker/compose.hip-service.yml) is a two-container example (Qwen4 and Inkling-2-Mini):
 
 ```sh
 docker compose -f docker/compose.hip-service.yml up -d --build
@@ -120,11 +120,11 @@ The image holds `vision/tintero-vision-cpu` and `vision/tintero-vision-hip`, and
 | `TINTERO_START_UNLOADED`, `TINTERO_IDLE_UNLOAD_S` | `start_unloaded` and `idle_unload_s`: [loading on demand](SETTINGS.md#loading-the-model-on-demand). |
 | `TINTERO_BACKEND` | `hip` in this image: a preset that says `cuda` (the Qwen4 ones) reads the card from sysfs. |
 
-Directories must be absolute and separate from each other (not equal, not nested); they are created private (`0700`) because the engine and the cache refuse anything else. A wrong value stops the container at start with the variable's name.
+Directories must be absolute and separate from each other (not equal, not nested); they are created private (`0700`) because the engine and the cache refuse anything else. They also require the directory to be owned by the container's UID (`root` by default). Docker named volumes, as in `compose.hip-service.yml`, satisfy this because Docker creates them for `root`. If you bind-mount an existing host directory owned by another UID (for example UID 1000) directly onto a state path, `TINTERO_VISION_CACHE_DIR` logs `persistent vision cache unavailable: vision.cache.directory must be owned by this user and private` and falls back to in-memory caching, and the engine refuses `TINTERO_PREFIX_PERSIST_DIR` and `TINTERO_SLOT_DISK_DIR`. To use host storage, either mount a parent directory and let `TINTERO_INSTANCE` create a root-owned subdirectory, set `0:0` and `0700` on the mounted directory, or run the container under the host UID with access to `/dev/kfd` and `/dev/dri`. A wrong value stops the container at start with the variable's name.
 
 The Docker health check passes when the model is ready, and also while a `start_unloaded` container waits unloaded with no load error. It fails when `load_error` is set, when `/health` is not answered with 200, and for an unloaded container that was not started with `start_unloaded` (a model-management or idle unload there still reads as not ready). Pair `TINTERO_IDLE_UNLOAD_S` with `TINTERO_START_UNLOADED` for a warm standby that stays healthy.
 
-On a Strix Halo the GPU memory is the machine's RAM: set `mem_limit` per container, and size `TINTERO_PREFIX_PERSIST_MIB` and the models so the resident ones fit together. The encoder and engine are compiled for `gfx1151`, but this change was not run on one.
+On a Strix Halo the GPU memory is the machine's RAM: set `mem_limit` per container, and size `TINTERO_PREFIX_PERSIST_MIB` and the models so the resident ones fit together. The multi-arch HIP image (`GPU_ARCHS=gfx1151`, `TINTERO_VISION=yes`) was built and verified on a Strix Halo (`gfx1151`, 128 GB unified RAM) with Qwen4-35B-A3B text and image requests on both `tintero-vision-hip` and `tintero-vision-cpu`.
 
 ## Verification
 
@@ -275,12 +275,14 @@ Concurrent decode requires a single GPU with resident experts and planar Q8 atte
 
 ## Image encoder
 
-Images go through `tintero-vision`, a small program built on llama.cpp's `mtmd` library. The encoder can run on the CPU or on the GPU. Upstream llama.cpp added the Inkling 2 image tower in tag `b12590`; use `b12600` when building with `-DSTRATA_VISION_HOST_WEIGHTS=ON`.
+Images go through `tintero-vision`, a small program built on llama.cpp's `mtmd` library. The encoder can run on the CPU or on the GPU. Upstream llama.cpp added the Inkling 2 image tower in tag `b12590` (`b12600` also works with `-DSTRATA_VISION_HOST_WEIGHTS=ON`); use commit `2d4f84836c8c1d1722496b9eb3d5d99dd1ed1ba5` to support both Qwen4-35B-A3B and Inkling-2-Mini with `-DSTRATA_VISION_HOST_WEIGHTS=ON`.
 
 ```sh
-git clone --depth 1 -b b12600 https://github.com/ggml-org/llama.cpp third_party/llama.cpp-b12600
+git init third_party/llama.cpp-vision
+git -C third_party/llama.cpp-vision fetch --depth 1 https://github.com/ggml-org/llama.cpp 2d4f84836c8c1d1722496b9eb3d5d99dd1ed1ba5
+git -C third_party/llama.cpp-vision checkout --detach FETCH_HEAD
 cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DLLAMA_DIR=third_party/llama.cpp-b12600
+  -DLLAMA_DIR=third_party/llama.cpp-vision
 cmake --build build-vision --target tintero-vision -j"$(nproc)"
 ```
 
@@ -288,7 +290,7 @@ The binary is `build-vision/bin/tintero-vision`. For the HIP encoder, add the HI
 
 ```sh
 cmake -S tools/vision -B build-vision-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DLLAMA_DIR=third_party/llama.cpp-b12600 \
+  -DLLAMA_DIR=third_party/llama.cpp-vision \
   -DSTRATA_VISION_HIP=ON -DSTRATA_VISION_HIP_TARGETS=gfx1100 \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DGGML_HIP_NO_VMM=ON
 cmake --build build-vision-hip --target tintero-vision -j"$(nproc)"
@@ -306,7 +308,7 @@ To serve images, add a `vision` block to the preset and point `exe` at the encod
 }
 ```
 
-Download `mmproj-F16.gguf` from `ggml-org/Inkling-2-Mini-GGUF` (or `mmproj-BF16.gguf` if using `unsloth/Inkling-2-Mini-GGUF`). On a 24 GiB card the tested resident-HIP configuration uses 256-token prefill chunks; with 1,024-token chunks every expert no longer stays resident at the full context. Add `-DSTRATA_VISION_HOST_WEIGHTS=ON` with llama.cpp `b12600` to stage encoder weights from host RAM and keep 1,024-token chunks. The CPU encoder also keeps the 1,024-token chunk and leaves the GPU to the language model. Vision measurements and encoder comparisons are in the [image encoder history](#image-encoder-on-the-ryzen-5-3600).
+Download `mmproj-F16.gguf` from `ggml-org/Inkling-2-Mini-GGUF` (or `mmproj-BF16.gguf` if using `unsloth/Inkling-2-Mini-GGUF`). On a 24 GiB card the tested resident-HIP configuration uses 256-token prefill chunks; with 1,024-token chunks every expert no longer stays resident at the full context. Add `-DSTRATA_VISION_HOST_WEIGHTS=ON` with llama.cpp `2d4f84836` (or `b12600` for Inkling-only builds) to stage encoder weights from host RAM and keep 1,024-token chunks. The CPU encoder also keeps the 1,024-token chunk and leaves the GPU to the language model. Vision measurements and encoder comparisons are in the [image encoder history](#image-encoder-on-the-ryzen-5-3600).
 
 ## CUDA and HIP differences
 

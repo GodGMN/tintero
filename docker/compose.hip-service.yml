@@ -35,6 +35,8 @@ x-tintero-hip: &tintero-hip
       read_only: true
       bind:
         create_host_path: false
+    # Named volume: the engine and vision cache require directories owned by the container UID (root) with mode 0700.
+    # Bind-mounting an existing non-root host directory directly onto a cache path fails that ownership check.
     - state:/var/lib/tintero
     - tokenizer-cache:/opt/tintero/.cache/tokenizers
 

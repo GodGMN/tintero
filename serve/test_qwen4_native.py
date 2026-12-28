@@ -236,6 +236,84 @@ for line in sys.stdin:
                     server.main(args)
                 helper.assert_not_called()
 
+    def test_qwen4_projector_validation(self):
+        base = {
+            "general.name": "Qwen4-35B-A3B",
+            "clip.projector_type": "qwen3vl_merger",
+            "clip.vision.projection_dim": 2048,
+            "clip.vision.block_count": 27,
+            "clip.vision.embedding_length": 1152,
+            "clip.vision.feed_forward_length": 4304,
+            "clip.vision.attention.head_count": 16,
+            "clip.vision.patch_size": 16,
+            "clip.vision.spatial_merge_size": 2,
+            "clip.vision.is_deepstack_layers": [False] * 27,
+        }
+        self.assertEqual(server.validate_qwen4_projector(base), (None, None))
+        self.assertEqual(server.validate_qwen4_projector({**base, "general.name": "Qwen4-35B-A3B-Cyber"}), (None, None))
+        self.assertEqual(
+            server.validate_qwen4_projector({**base, "general.name": "Bf16", "general.base_model.0.name": "Qwen4 35B A3B"}),
+            (None, None),
+        )
+
+        # Generic general.name from directory-derived conversion (e.g. Cyber BF16 mmproj) passes with a warning.
+        err, warn = server.validate_qwen4_projector({**base, "general.name": "Bf16"})
+        self.assertIsNone(err)
+        self.assertIn("'Bf16'", warn)
+
+        # Qwen3.5-35B-A3B shares identical vision dimensions and must still be rejected by identity metadata.
+        for bad_identity in (
+            {"general.name": "Qwen3.5-35B-A3B"},
+            {"general.name": "Bf16", "general.base_model.0.name": "Qwen3.5 35B A3B Base"},
+            {"general.name": "Qwen4-27B"},
+            {"general.name": "Qwen4-122B-A10B"},
+            {"general.name": "Qwen3-VL-30B-A3B"},
+        ):
+            with self.subTest(bad_identity=bad_identity):
+                err, warn = server.validate_qwen4_projector({**base, **bad_identity})
+                self.assertIsNotNone(err)
+                self.assertIn("not Qwen4-35B-A3B", err)
+                self.assertIsNone(warn)
+
+        # Wrong vision geometry (e.g. Qwen3.5-2B converted from a bf16/ folder) is rejected even with generic name.
+        for bad_dims in (
+            {"general.name": "Bf16", "clip.vision.block_count": 24, "clip.vision.embedding_length": 1024,
+             "clip.vision.feed_forward_length": 4096, "clip.vision.is_deepstack_layers": [False] * 24},
+            {"clip.projector_type": "inkling2v"},
+            {"clip.vision.projection_dim": 4096},
+            {"clip.vision.embedding_length": 1024},
+            {"clip.vision.is_deepstack_layers": [True] + [False] * 26},
+        ):
+            with self.subTest(bad_dims=bad_dims):
+                err, warn = server.validate_qwen4_projector({**base, **bad_dims})
+                self.assertIsNotNone(err)
+                self.assertIsNone(warn)
+
+    def test_vision_preset_accepts_generic_projector_name_with_warning(self):
+        class EngineLaunched(Exception):
+            pass
+
+        preset = ROOT / "docs/qwen4/native-q4-k-m-vision.json"
+        with TemporaryDirectory() as tmp:
+            model = Path(tmp) / "my model.gguf"
+            model_header(model)
+            args = ["--engine", "tintero", "--config", str(preset), "--model", str(model), "--port", "0"]
+            projector = {"general.name": "Bf16", "clip.projector_type": "qwen3vl_merger",
+                         "clip.vision.projection_dim": 2048, "clip.vision.is_deepstack_layers": [False] * 27}
+            from gguf_reader import GGUFFile
+
+            def read(path):
+                return GGUFFile(path) if path == model else MagicMock(metadata=projector)
+
+            out = io.StringIO()
+            with patch("gguf_reader.GGUFFile", side_effect=read), patch.object(server, "Vision") as helper, \
+                    patch.object(server, "StrataEngine") as engine, redirect_stdout(out), redirect_stderr(io.StringIO()):
+                helper.return_value.ready_line = "READY 2048"
+                engine.side_effect = EngineLaunched
+                with self.assertRaises(EngineLaunched):
+                    server.main(args)
+            self.assertIn("general.name is 'Bf16'", out.getvalue())
+
     def test_system_prefix_never_includes_user_content(self):
         svc = server.Service.__new__(server.Service)
         svc.tok = server.ByteTokenizer()

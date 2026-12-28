@@ -6755,6 +6755,56 @@ def wrap_up(svc, engine):
             pass
 
 
+QWEN4_PROJECTOR_DIMS = (
+    ("clip.vision.block_count", 27),
+    ("clip.vision.embedding_length", 1152),
+    ("clip.vision.feed_forward_length", 4304),
+    ("clip.vision.attention.head_count", 16),
+    ("clip.vision.patch_size", 16),
+    ("clip.vision.spatial_merge_size", 2),
+)
+QWEN4_35B_NAME = re.compile(r"qwen\s*4[\s._-]*35b[\s._-]*a3b", re.IGNORECASE)
+OTHER_PROJECTOR_MODEL = re.compile(
+    r"qwen\s*(?:2(?:\.5)?|3(?:\.5)?|3[\s._-]*vl)|inkling|glm|gemma|llama[\s._-]*[234]|minimax|mistral|internvl|pixtral",
+    re.IGNORECASE,
+)
+QWEN4_FAMILY = re.compile(r"qwen\s*4", re.IGNORECASE)
+PARAM_SIZE = re.compile(r"(?<![a-z0-9])(\d+(?:\.\d+)?)b(?![a-z0-9])", re.IGNORECASE)
+
+
+def validate_qwen4_projector(md: dict) -> tuple[str | None, str | None]:
+    """Validate Qwen4-35B-A3B mmproj metadata. Returns (error, warning)."""
+    if md.get("clip.projector_type") != "qwen3vl_merger":
+        return (f"Qwen4 vision requires clip.projector_type='qwen3vl_merger' "
+                f"(got {md.get('clip.projector_type')!r})"), None
+    if md.get("clip.vision.projection_dim") != 2048:
+        return (f"Qwen4 vision requires clip.vision.projection_dim=2048 "
+                f"(got {md.get('clip.vision.projection_dim')!r})"), None
+    deepstack = md.get("clip.vision.is_deepstack_layers") or []
+    if any(deepstack):
+        return "Qwen4 vision requires the Qwen4-35B-A3B projector without DeepStack", None
+    if deepstack and len(deepstack) != 27:
+        return f"Qwen4 vision requires 27 vision blocks (got {len(deepstack)} is_deepstack_layers entries)", None
+    for key, expected in QWEN4_PROJECTOR_DIMS:
+        value = md.get(key)
+        if value is not None and value != expected:
+            return f"Qwen4 vision requires {key}={expected} (got {value!r})", None
+    names = [v.strip() for k in ("general.name", "general.basename", "general.base_model.0.name")
+             if isinstance((v := md.get(k)), str) and v.strip()]
+    for name in names:
+        if OTHER_PROJECTOR_MODEL.search(name):
+            return f"Qwen4 vision projector metadata identifies {name!r}, not Qwen4-35B-A3B", None
+        if QWEN4_FAMILY.search(name):
+            sizes = {m.lower() for m in PARAM_SIZE.findall(name)}
+            if sizes and "35" not in sizes:
+                return f"Qwen4 vision projector metadata identifies {name!r}, not Qwen4-35B-A3B", None
+    if any(QWEN4_35B_NAME.search(name) for name in names):
+        return None, None
+    label = md.get("general.name")
+    return None, (f"Qwen4 vision projector general.name is {label!r} (expected Qwen4-35B-A3B); "
+                  "vision dimensions match, verify it came from Qwen4-35B-A3B")
+
+
 def vision_ready_check(vision, template) -> str | None:
     """Why a started encoder cannot serve this model, or None."""
     if getattr(template, "qwen4", False) and vision.ready_line.split() != ["READY", "2048"]:
@@ -6961,9 +7011,11 @@ def main(argv=None) -> int:
                 md = GGUFFile(Path(vcfg["mmproj"])).metadata
             except (OSError, ValueError, KeyError, struct.error) as exc:
                 ap.error(f"Qwen4 vision projector: {exc}")
-            if (md.get("general.name") != "Qwen4-35B-A3B" or md.get("clip.projector_type") != "qwen3vl_merger"
-                    or md.get("clip.vision.projection_dim") != 2048 or any(md.get("clip.vision.is_deepstack_layers", []))):
-                ap.error("Qwen4 vision requires the Qwen4-35B-A3B projector without DeepStack")
+            err, warn = validate_qwen4_projector(md)
+            if err:
+                ap.error(err)
+            if warn:
+                print(f"[tintero] warning: {warn}", flush=True)
             vcfg = {**vcfg, "model": str(model_path.resolve())}
         if vcfg:
             print("loading the vision encoder ...", flush=True)

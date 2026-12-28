@@ -174,6 +174,15 @@ class ServiceConfigTests(unittest.TestCase):
         self.assertIn("could not prepare startup: TINTERO_START_UNLOADED", run.stderr)
         self.assertNotIn("Traceback", run.stderr)
 
+    def test_dockerfile_hip_vision_ref_matches_windows_package(self):
+        dockerfile = (ROOT / "docker/Dockerfile.hip").read_text(encoding="utf-8")
+        workflow = (ROOT / ".github/workflows/windows-package.yml").read_text(encoding="utf-8")
+        self.assertIn("ARG LLAMA_CPP_REF=2d4f84836c8c1d1722496b9eb3d5d99dd1ed1ba5", dockerfile)
+        self.assertIn("ref: 2d4f84836c8c1d1722496b9eb3d5d99dd1ed1ba5", workflow)
+        self.assertNotIn("git clone --depth 1 -b \"$LLAMA_CPP_REF\"", dockerfile)
+        self.assertIn("fetch --depth 1 https://github.com/ggml-org/llama.cpp \"$LLAMA_CPP_REF\"", dockerfile)
+        self.assertIn("FROM rocm/dev-ubuntu-24.04:7.2.1-complete AS vision-build", dockerfile)
+
 
 class HealthPayloadTests(unittest.TestCase):
     READY = {"status": "ok", "ready": True, "unloaded": False, "start_unloaded": False, "load_error": None}
