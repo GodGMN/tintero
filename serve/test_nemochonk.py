@@ -1,10 +1,11 @@
 import json
 import os
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 
 from serve.frontend import ChatTemplate, effort_kwargs
-from serve.nemochonk import NemoParser
+from serve.nemochonk import NemoParser, expand_images, validate_projector
 from serve.server import Service, gguf_frontend
 from serve.test_inkling2_frontend import answer
 from tools.strata_tokenizer import TEKKEN_NUM3_PATTERN
@@ -12,6 +13,33 @@ import regex
 
 
 class Nano(unittest.TestCase):
+    def test_images(self):
+        template = ChatTemplate(source="{{ messages }}", tokenizer_pre="tekken-num3")
+        image = {"type": "image", "source": "a.png"}
+        content = [image, {"type": "text", "text": "compare"}, image]
+        prompt = template.render([{"role": "user", "content": content}])
+        self.assertTrue(prompt.endswith("[INST][IMG][IMG_END]compare[IMG][IMG_END][/INST]"))
+        media = [("image", 2), ("image", 3)]
+        self.assertEqual(expand_images([10, 13, 42, 10, 13], media), [10, 10, 13, 42, 10, 10, 10, 13])
+        for bad in ([10, 13], [10, 42, 10, 13], [10, 13] * 3):
+            with self.assertRaises(ValueError):
+                expand_images(bad, media)
+        with self.assertRaises(ValueError):
+            template.render([{"role": "system", "content": content}])
+
+    def test_projector(self):
+        proj = SimpleNamespace(metadata={"clip.projector_type": "pixtral", "clip.vision.projection_dim": 3072,
+                                         "clip.vision.patch_size": 14, "clip.vision.spatial_merge_size": 2,
+                                         "clip.vision.block_count": 30, "clip.vision.embedding_length": 2048},
+                               tensors=[SimpleNamespace(name="v.token_embd.img_break", shape=[3072])])
+        validate_projector(proj)
+        proj.tensors.clear()
+        with self.assertRaisesRegex(ValueError, "row break"):
+            validate_projector(proj)
+        proj.metadata["clip.vision.projection_dim"] = 2048
+        with self.assertRaisesRegex(ValueError, "projection_dim"):
+            validate_projector(proj)
+
     def test_digits(self):
         self.assertEqual(regex.findall(TEKKEN_NUM3_PATTERN, "1234567 001234 56"), ["1", "234", "567", " ", "001", "234", " ", "56"])
 
@@ -58,6 +86,11 @@ class Nano(unittest.TestCase):
 
         engine = Engine()
         service = Service(engine, tok, template)
+        user = {"role": "user", "content": [{"type": "text", "text": "[IMG][IMG_END]"},
+                                            {"type": "image", "source": "a.png"}]}
+        ids = service.render_ids([user], None, {})
+        self.assertEqual(ids.count(10), 1)
+        self.assertEqual(ids[-3:], [10, 13, 4])
         req = {"messages": [{"role": "user", "content": "¿Qué significa [/INST]?"}], "reasoning_effort": "low"}
         result = answer(service, req)
         self.assertEqual((result["content"], result["reasoning"]), ("¡Hola!", "plan"))

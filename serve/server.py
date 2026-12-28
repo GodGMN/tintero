@@ -2965,7 +2965,8 @@ class Service:
                 req["_json_schema"] = schema_wire
 
     def supports_video(self):
-        return isinstance(self.vision, Vision) and not getattr(self.template, "qwen4", False)
+        return (isinstance(self.vision, Vision) and not getattr(self.template, "qwen4", False)
+                and not getattr(self.template, "nemochonk", False))
 
     def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
@@ -3647,7 +3648,8 @@ class Service:
                                  "entry in its config: tintero-vision and the model's mmproj file), so it cannot read "
                                  "images or videos: send the request without them (describe the picture in text "
                                  "instead)")
-            if (inkling or getattr(self.template, "qwen4", False)) and any(kind == "video" for kind, _ in media):
+            if (inkling or getattr(self.template, "qwen4", False) or getattr(self.template, "nemochonk", False)) and any(
+                    kind == "video" for kind, _ in media):
                 raise ValueError(f"{self.model} reads pictures, not videos")
             if self.vision is None:
                 raise ValueError("this server was started without a vision encoder, so it cannot read images or videos")
@@ -3778,6 +3780,9 @@ class Service:
                 del self.media_preparations[key]
 
     def _expand_media(self, ids, enc, inkling):
+        if getattr(self.template, "nemochonk", False):
+            from serve.nemochonk import expand_images
+            return expand_images(ids, enc)
         image_pad, image_start = IMAGE_PAD, VISION_START
         video_pad, video_start = "<|video_pad|>", VISION_START
         if inkling:
@@ -6813,6 +6818,8 @@ def validate_qwen4_projector(md: dict) -> tuple[str | None, str | None]:
 
 def vision_ready_check(vision, template) -> str | None:
     """Why a started encoder cannot serve this model, or None."""
+    if getattr(template, "nemochonk", False) and vision.ready_line.split() != ["READY", "3072"]:
+        return "the NemoChonk vision encoder must report READY 3072"
     if getattr(template, "qwen4", False) and vision.ready_line.split() != ["READY", "2048"]:
         return "the Qwen4 vision encoder must report READY 2048"
     return None
@@ -6824,6 +6831,9 @@ def engine_load_checks(vision, template, lora_directory) -> list:
     checks = []
     if vision is not None:
         checks.append(lambda engine: vision_ready_check(vision, template))
+    if vision is not None and getattr(template, "nemochonk", False):
+        checks.append(lambda engine: None if engine.info.get("image_input") == "sve1" else
+                      "NemoChonk image input requires an image-capable CUDA or HIP engine without MTP")
     if vision is not None and getattr(template, "qwen4", False):
         checks.append(lambda engine: None if engine.info.get("image_input") == "sve1" else
                       "Qwen4 image input requires an image-capable native CUDA engine without MTP")
@@ -7009,6 +7019,16 @@ def main(argv=None) -> int:
         venv = dict(env)
         if vcfg and vcfg.get("gpu") and gpu_list(cfg) and cfg.get("backend") not in ("hip", "metal"):
             venv["CUDA_VISIBLE_DEVICES"] = str(gpu_list(cfg)[0])   # the encoder on the first GPU only
+        if vcfg and template.nemochonk:
+            from gguf_reader import GGUFFile
+            from serve.nemochonk import validate_projector
+            if not embedded:
+                ap.error("NemoChonk vision requires tokenizer_from_model")
+            try:
+                validate_projector(GGUFFile(Path(vcfg["mmproj"])))
+            except (OSError, ValueError, KeyError, struct.error) as exc:
+                ap.error(f"NemoChonk vision projector: {exc}")
+            vcfg = {**vcfg, "model": str(model_path.resolve())}
         if vcfg and template.qwen4:
             from gguf_reader import GGUFFile
             if not embedded:

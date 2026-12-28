@@ -2,7 +2,7 @@
 
 [L4 checks and benchmark results](RESULTS.md)
 
-Experimental text support for Mistral 5 Nano 95B-A7B. Build from this checkout. The presets load the tokenizer from the GGUF and use the same Mistral v15 conversation format, including tool calls on IQ2_XXS. They select low reasoning effort, greedy decoding and 512-token prefill chunks. The standard context is 4,096 tokens.
+Experimental text and still-image support for Mistral 5 Nano 95B-A7B. Build from this checkout. The presets load the tokenizer from the GGUF and use the same Mistral v15 conversation format, including tool calls on IQ2_XXS. They select low reasoning effort, greedy decoding and 512-token prefill chunks. The standard context is 4,096 tokens.
 
 | Preset | GGUF | Bytes | SHA-256 |
 | --- | --- | ---: | --- |
@@ -10,6 +10,25 @@ Experimental text support for Mistral 5 Nano 95B-A7B. Build from this checkout. 
 | [IQ2_XXS](iq2-xxs.json) | [AtomicChat, IQ2_XXS](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/resolve/main/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf) | 28,946,523,744 | `732e39afe86a93aadc70bb652716581f37943d619f45cb8ce36b851aeb47bd2d` |
 
 Start with DMix. IQ2_XXS saves about 1.63 GiB on disk and reduces the size of the routed experts when other applications need RAM. Put one GGUF in `models/` or supply its path with `--model`.
+
+### Still images
+
+Build the CUDA engine as below. The [DMix vision preset](dmix-vision.json) runs Pixtral on the CPU to leave GPU memory for Nano. Tintero uses the same native decoder for text and images. The separate `tintero-vision` executable loads the vocabulary and the projector. Use a llama.cpp revision that recognizes the NemoChonk GGUF.
+
+```sh
+git clone --filter=blob:none https://github.com/ggml-org/llama.cpp /tmp/nano-llama
+git -C /tmp/nano-llama checkout e87e6459b5c1c7cb0e4262b47b70b84c98eb032c
+cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=/tmp/nano-llama
+cmake --build build-vision --target tintero-vision
+hf download Me-Daniel/NemoChonk-Nano-95B-A7B-Preview-GGUF mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --local-dir models
+python3 -m serve.server --engine tintero --config docs/nemochonk/dmix-vision.json --model "$GGUF"
+```
+
+The Q8_0 projector SHA-256 is `8684b6ce25ab0206fb4fdcf61d491ad9ae9d685c5f0282b580aee67778061345`. For experimental HIP, build the HIP engine below and use [the HIP vision preset](dmix-hip-vision.json) with MTP off. HIP image inference awaits hardware validation.
+
+Send one or more OpenAI `image_url` parts in user messages. Each projected patch and row break consumes one context position, followed by one `[IMG_END]`. The server can reuse image projections. Image requests reread the conversation because identical image token counts can represent different pictures. Text requests retain the existing prefix cache. Videos are unsupported.
+
+Run `python3 tools/nemochonk/smoke_vision.py` with Pillow and DejaVu Sans installed. It generates two code cards and a mock orders screen, checks a follow-up question and image order, then asks a text-only question. Run `python3 tools/nemochonk/smoke.py` for tool calls and streaming.
 
 ### Radeon AI PRO R9700 (HIP)
 
@@ -109,7 +128,7 @@ With the server running, use `python3 tools/nemochonk/smoke.py` to check chat, t
 - The model file is mapped read-only. Input embeddings still come from the mapping in both modes. The OS caches file pages in RAM and reads evicted pages from storage. Use a local SSD. On Linux the disk figure in `DONE` is the change in the process's physical read counter during the request, including embeddings. Other platforms currently report zero.
 - Set `--vram-gb`, `--cache-gb` or `--ram-gb` in the preset's `args`. These respectively cap engine allocations on the GPU, persistent GPU expert slots, and the model's target working set of mapped expert pairs. The RAM setting excludes the file header, embeddings, staging buffers, page boundaries and unrelated OS cache. Without a RAM limit the OS manages eviction. Reserve memory for the driver, desktop and other applications.
 - `--chunk` sets the prefill batch (up to 512). Increasing it uses more workspace. Context length also consumes memory. The GGUF's training context is not a guarantee of available memory or tested accuracy.
-- One active conversation, streaming, STOP, [prompt reuse](#prompt-cache) across turns and conversations, seeded sampling, penalties, logit bias, thinking budgets and tool calls. The model accepts low, high or max effort. A client asking to disable reasoning selects low effort. The server separates any generated reasoning. No vision, target sharding, simultaneous slots or adapters.
+- One active conversation, streaming, STOP, [prompt reuse](#prompt-cache) across turns and conversations, seeded sampling, penalties, logit bias, thinking budgets and tool calls. The model accepts low, high or max effort. A client asking to disable reasoning selects low effort. The server separates any generated reasoning. No target sharding, simultaneous slots or adapters.
 - On CUDA, suffix speculation is off by default. Set `TINTERO_NEMOCHONK_SPEC=1` to draft tokens that repeat text already in the conversation. It can change answers, including greedy ones, because a verification window and a single-token step can compute the same expert on different hardware (GPU or CPU). On an L4 with the default settings, 11 of 15 greedy answers differed from the run without speculation, while decoding rose from 30.5 to 36.9 tokens/s. With all experts computed on the GPU, all 32 test requests gave the same tokens with speculation on and off. Leave it off when answers must repeat. [Speculation settings](../SETTINGS.md#speculation-pacing-and-nemochonk-suffix-drafts).
 
 ## Prompt cache
