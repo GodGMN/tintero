@@ -4576,3 +4576,31 @@ standalone XMX checks passed.
 
 See `strip-d.summary`, `ctrl-ab-*.log`, `check-ctrlprod.log`
 and `audit-ctrl-audit.log` in `benchmarks/b50-limit-72bf4c78/`.
+
+### Two Q4_K rows per subgroup for the predictor
+
+The prediction layer has eight active Q4_K experts. Gate and up
+project a common 2,048-channel vector onto 512 rows per expert.
+Down projects a distinct 512-channel vector for each active slot
+onto 2,048 rows. On the B50 each subgroup now reads two adjacent
+rows per slot and reuses the activation. It shares the dense
+projection's inner loop and the constant-index expert selection.
+Other shapes keep the general kernel. The unit test covers
+nonconsecutive expert IDs, both input layouts and an output guard.
+
+The in-process comparison measured a reduction of 191 ± 24 µs
+per verification block across 338 of 344 paired positions. In
+A/B/B/A order, four 512-token runs on the 62-token list gave a
+median of 119.896 tokens/s with 65c132ba and 120.567 with the new
+kernel (range 120.158 to 121.355). Both builds matched the reference
+IDs. The acceptance rate and speed depend on the prompt.
+
+The list, copy and edit audit checked the predictor as well as the
+target. All 55,143 selected page IDs and 10,810,992 FP32 proposal
+scores from 606 projections matched the previous kernel, including
+proposals later rejected. Both builds matched 333,742,080 committed
+target scores against 72bf4c78. CPU 3/3, GPU 4/4 and the standalone
+XMX checks passed.
+
+See `dqroute-m.summary`, `drp-ab-m-*.log`, `audit-da-{base,test}.log`
+and `dacmp.py` in `benchmarks/b50-limit-72bf4c78/`.

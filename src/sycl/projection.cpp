@@ -1098,34 +1098,40 @@ sycl::event wide_prompt(sycl::queue& queue, const uint8_t* data, const float* in
 
 // Adjacent dense rows share the input channels. Each lane keeps
 // the same channel order and subgroup reduction as the single-row path.
+template<qwen4::Quant quant, bool packed, unsigned height>
+void dense_tile(sycl::sub_group group, unsigned lane, unsigned row, const uint8_t* data,
+                const float* x, float* y, size_t width, size_t stride) {
+    constexpr size_t bytes = quant == qwen4::QUANT_Q4_K ? 144 : quant == qwen4::QUANT_Q5_K ? 176 : 136;
+    float sums[height] = {};
+    constexpr unsigned blocks_per_step = quant == qwen4::QUANT_IQ4_XS && packed ? 4 : 1;
+#pragma unroll blocks_per_step
+    for (unsigned b = 0; b < width / 256; ++b) {
+        float xs[8];
+#pragma unroll
+        for (size_t j = 0; j < 8; ++j) xs[j] = x[b * 256 + j * 32 + lane];
+#pragma unroll
+        for (size_t r = 0; r < height; ++r) {
+            const auto offset = static_cast<uint32_t>((row + r) * stride + b * bytes);
+            const auto w = k_values<quant, packed>(data + offset, lane);
+#pragma unroll
+            for (size_t j = 0; j < 8; ++j) sums[r] += w[j] * xs[j];
+        }
+    }
+#pragma unroll
+    for (size_t r = 0; r < height; ++r) {
+        const float v = sycl::reduce_over_group(group, sums[r], sycl::plus<float>());
+        if (!lane) y[row + r] = v;
+    }
+}
+
 template<qwen4::Quant quant, bool packed = false>
 sycl::event dense_rows(sycl::queue& queue, const uint8_t* data, const float* x, float* y,
                        size_t width, size_t rows, size_t stride) {
     constexpr size_t height = quant == qwen4::QUANT_IQ4_XS && !packed ? 4 : 2;
-    constexpr size_t bytes = quant == qwen4::QUANT_Q4_K ? 144 : quant == qwen4::QUANT_Q5_K ? 176 : 136;
     return queue.parallel_for(sycl::nd_range<1>(rows / height * 32, 32),
                               [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
         const unsigned lane = it.get_local_id(0), row = it.get_group(0) * height;
-        float sums[height] = {};
-        constexpr unsigned blocks_per_step = quant == qwen4::QUANT_IQ4_XS && packed ? 4 : 1;
-#pragma unroll blocks_per_step
-        for (unsigned b = 0; b < width / 256; ++b) {
-            float xs[8];
-#pragma unroll
-            for (size_t j = 0; j < 8; ++j) xs[j] = x[b * 256 + j * 32 + lane];
-#pragma unroll
-            for (size_t r = 0; r < height; ++r) {
-                const auto offset = static_cast<uint32_t>((row + r) * stride + b * bytes);
-                const auto w = k_values<quant, packed>(data + offset, lane);
-#pragma unroll
-                for (size_t j = 0; j < 8; ++j) sums[r] += w[j] * xs[j];
-            }
-        }
-#pragma unroll
-        for (size_t r = 0; r < height; ++r) {
-            const float v = sycl::reduce_over_group(it.get_sub_group(), sums[r], sycl::plus<float>());
-            if (!lane) y[row + r] = v;
-        }
+        dense_tile<quant, packed, height>(it.get_sub_group(), lane, row, data, x, y, width, stride);
     });
 }
 
@@ -2242,6 +2248,29 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
         std::array<int, Routes::max_active> ids;
         std::copy_n(routes.ids.begin(), ids.size(), ids.begin());
         const bool separate = routes.separate_inputs;
+        // The embedded predictor routes a single token through eight
+        // Q4_K experts. Gate and up share an input, down reads one per slot.
+        if constexpr (quant == qwen4::QUANT_Q4_K) {
+            const bool gate = !separate && width == 2048 && rows == 512;
+            const bool down = separate && width == 512 && rows == 2048;
+            if ((gate || down) && routes.subgroup32 && routes.count == Routes::max_active &&
+                routes.tokens == 1 && matrices <= 256 && supports_bmg_tiles(queue.get_device())) {
+                auto submit = [&]<unsigned columns>() {
+                    constexpr unsigned nr = columns == 2048 ? 512 : 2048;
+                    constexpr unsigned step = columns / 256 * 144;
+                    const sycl::nd_range<2> tasks({Routes::max_active, nr / 2 * lanes}, {1, lanes});
+                    return queue.parallel_for(tasks, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+                        const unsigned slot = it.get_group(0), row = 2 * it.get_group(1);
+                        const auto* w = data + expert_id(ids, slot) * nr * step;
+                        const auto* x = inputs + (columns == 512 ? slot * columns : 0);
+                        dense_tile<quant, false, 2>(it.get_sub_group(), it.get_local_id(1), row,
+                                                   w, x, y + slot * nr, columns, step);
+                    });
+                };
+                done = gate ? submit.template operator()<2048>() : submit.template operator()<512>();
+                return;
+            }
+        }
         if constexpr (quant == qwen4::QUANT_IQ3_XXS || qwen4::iq_lowbit::is_type(quant)) {
             // A decode subgroup loads each activation once for two adjacent
             // rows. Consecutive groups traverse the same expert's weights.

@@ -359,6 +359,45 @@ void check_bf16_rows(sycl::queue& queue) {
     std::cout << "BF16 attention rows PASS\n";
 }
 
+void check_q4_experts(sycl::queue& queue) {
+    using namespace tintero::intel;
+    if (!supports_bmg_tiles(queue.get_device())) return;
+    std::mt19937 rng(3099);
+    constexpr size_t active = Routes::max_active;
+    constexpr float guard = -0x1p120f;
+    for (size_t width : {512, 2048}) {
+        const size_t rows = width == 512 ? 2048 : 512, bytes = rows * width / 256 * 144;
+        Routes plan{.ids = {2, 0, 1, 2, 0, 2, 1, 0}, .count = active,
+                    .separate_inputs = width == 512, .subgroup32 = true};
+        std::vector<uint8_t> data(3 * bytes);
+        for (size_t j = 0; j < data.size(); j += 144) {
+            for (size_t k = 0; k < 144; ++k) data[j + k] = uint8_t(rng());
+            data[j + 1] = 0x18;
+            data[j + 3] = 0x21;
+        }
+        std::uniform_real_distribution<float> random(-1, 1);
+        std::vector<float> x(width * (plan.separate_inputs ? active : 1)), expected(rows * active);
+        std::vector<float> actual(expected.size() + 1);
+        for (auto& v : x) v = random(rng);
+        DeviceBuffer<uint8_t> w(queue, data.size());
+        DeviceBuffer<float> in(queue, x.size()), single(queue, width), out(queue, actual.size());
+        queue.copy(data.data(), w.data(), data.size());
+        queue.copy(x.data(), in.data(), x.size());
+        for (size_t i = 0; i < active; ++i) {
+            queue.copy(x.data() + (plan.separate_inputs ? width * i : 0), single.data(), width);
+            project(queue, qwen4::QUANT_Q4_K, width, {w.data() + bytes * plan.ids[i], bytes},
+                    single, {out.data(), rows}, rows, {.subgroup32 = true});
+            queue.copy(out.data(), expected.data() + i * rows, rows);
+        }
+        queue.fill(out.data(), guard, out.size());
+        project(queue, qwen4::QUANT_Q4_K, width, {w.data(), w.size()}, in, out, rows, plan);
+        queue.copy(out.data(), actual.data(), actual.size()).wait_and_throw();
+        if (actual.back() != guard || std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)))
+            throw std::runtime_error("Mismatched routed Q4_K projection");
+    }
+    std::cout << "Q4_K expert pairs PASS\n";
+}
+
 void check_iq_swiglu(sycl::queue& queue) {
     using namespace tintero::intel;
     if (!supports_subgroup32(queue.get_device()) ||
@@ -1043,6 +1082,7 @@ int main(int argc, char** argv) try {
         check_draft_pages(queue);
         check_q6_block(queue);
         check_bf16_rows(queue);
+        check_q4_experts(queue);
         check_iq_swiglu(queue);
         check_half_scales(queue);
         check_routes(queue);
