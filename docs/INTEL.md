@@ -4737,3 +4737,49 @@ copy and edit audit matched 333,742,080 committed logits with
 
 See `qwide8.log`, `qp8-copy-*.log`, `qp8-4k-d.log` and
 `audit-qp8-audit.log` under `benchmarks/b50-limit-72bf4c78/`.
+
+### Continuous decode from 16,384 to 32,768 positions
+
+This run generated 16,385 greedy IDs from 16,384 input tokens. The
+first output comes from prefill. The remaining 16,384 steps fill the
+context exactly. Measurements below are one uninterrupted request per
+path after a separate 41-input warm-up with 48 outputs. The windows are
+32 disjoint intervals of 512 client arrivals after the first token.
+
+| Version and path | Decode, tokens/s | Slowest window | Median window | Fastest window | Xe peak, KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 72bf4c78 direct | 45.611 | 42.674 | 46.264 | 46.560 | 14,923,864 |
+| 534efa08 direct | 60.276 | 58.979 | 60.329 | 61.262 | 14,884,936 |
+| 534efa08 MTP | 105.086 | 94.857 | 105.814 | 116.598 | 15,446,100 |
+
+All three sequences were identical. The output contains 349 complete,
+distinct JSON objects and the start of object 350. MTP accepted 10,396
+of 12,814 proposals on this repetitive format. Expect other acceptance
+rates on prose and code. Xe reported 69.99 to 70.00 W on average and
+zero missing device KiB at the sampled instants. PL2 was active in
+1,429/1,432, 1,084/1,084 and 622/622 samples respectively.
+
+Use the current benchmark client with the reference binary first.
+Repeat with the candidate by replacing `--write-reference` with
+`--reference` and changing the executable. Add `--mtp` for verification.
+
+```bash
+python3 -m tools.sycl_decode_bench --config docs/qwen4/sycl-b50-32k.json \
+  --exe "$REFERENCE" --pad-to 16384 --tokens 16385 --sustained --runs 1 \
+  --window 512 --xe --write-reference /tmp/b50-islands.json \
+  --prompt 'Write a JSON Lines catalogue of 1000 fictional islands. Output one compact JSON object per line, in numerical order from 1 through 1000, without markdown or extra text. Each object has the keys "id", "name", "climate", "population", "industry" and "landmark". Use varied values for the last five fields and give each landmark a short description. Start with id 1 and continue until the catalogue is complete.'
+```
+
+The SHA-256 of the UTF-8 bytes of Python's default `json.dumps(ids)`
+was `291030b8e2c1c52310b7df790121b69e3debbf1aa9591bfa05b53e41254fb14d`
+for the input and
+`2988b9454d73804b9c667a7f5aff8ffbb53fab356ddadf3d5a107560266051cd`
+for the output. See `islands-base-d.log`, `islands-mid-{d,m}.log` and
+`islandcheck.log` in `benchmarks/b50-limit-72bf4c78/`.
+
+On the separate 62-input list with 512 outputs, ahead-of-time
+compilation for `bmg` on 534efa08 gave medians of 64.168 direct and
+119.077 with MTP versus 64.005 and 118.978 with the standard build.
+All 8,192 IDs matched in A/B/B/A order. These differences were small
+relative to run variability, so the default build stays portable.
+See `aot-dp-*.log` in the same directory.
