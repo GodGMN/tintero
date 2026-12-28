@@ -344,6 +344,30 @@ void check_q8_mixer(sycl::queue& queue) {
                     queue.copy(values, tiled.data(), n * rows).wait_and_throw();
                     if (std::memcmp(original.data(), tiled.data(), n * rows * sizeof(float)))
                         throw std::runtime_error("Mismatched batched Q8 mixer factors");
+                } else if (cols == rank && n >= 2 && n <= qwen4::Weights::draft_batch) {
+                    // Compare against a separately materialized wide gate.
+                    DeviceBuffer<float> streams(queue, n * rows), result(queue, n * width);
+                    std::vector<float> state(n * rows);
+                    for (auto& v : state) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+                    queue.copy(state.data(), streams.data(), state.size());
+                    const auto* raw_dots = dots.data();
+                    const auto* residual = streams.data();
+                    auto* values = result.data();
+                    queue.parallel_for(sycl::range<1>(n * width), [=](sycl::id<1> id) {
+                        const size_t base = id[0] / width * rows + id[0] % width;
+                        float sum = 0;
+                        for (size_t j = 0; j < rows; j += width) {
+                            const float gate = 1.0f / (1.0f + sycl::exp(-raw_dots[base + j]));
+                            sum = sycl::fma(residual[base + j], gate, sum);
+                        }
+                        values[id[0]] = sum * 0.25f;
+                    });
+                    queue.copy(values, original.data(), result.size());
+                    queue.fill(values, 0.0f, result.size());
+                    mix_q8_up(queue, packed.data(), in.data(), residual, values, n);
+                    queue.copy(values, tiled.data(), result.size()).wait_and_throw();
+                    if (std::memcmp(original.data(), tiled.data(), result.size() * sizeof(float)))
+                        throw std::runtime_error("Mismatched batched Q8 mixer output");
                 }
             }
         };

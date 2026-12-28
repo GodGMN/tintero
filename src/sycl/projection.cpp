@@ -950,6 +950,49 @@ void mixer_down(sycl::queue& queue, const uint8_t* down, const float* x,
     });
 }
 
+// All streams at one channel share a subgroup. The first N lanes
+// each fold one token, in the same order as the general mixer loop.
+template<unsigned N>
+void mixer_up(sycl::queue& queue, const uint8_t* up, const float* active,
+              const float* input, float* hidden) {
+    constexpr unsigned width = 2048, rank = 256, stride = rank / 32 * 34;
+    queue.parallel_for(sycl::nd_range<1>(width * 32, 32),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const unsigned col = it.get_group(0), lane = it.get_local_id(0);
+        const auto* weights = up + col * (4 * stride);
+        Dots<N> sums[4];
+        constexpr unsigned steps = N <= 3 ? 4 : 1;
+#pragma unroll steps
+        for (unsigned j = lane; j < rank; j += 32) {
+            const auto v = mixer_values<rank>(weights, j);
+#pragma unroll
+            for (unsigned t = 0; t < N; ++t) {
+                const float x = active[t * rank + j];
+#pragma unroll
+                for (unsigned r = 0; r < 4; ++r) sums[r].sums[t] += v[r] * x;
+            }
+        }
+        float gates[4]{};
+#pragma unroll
+        for (unsigned r = 0; r < 4; ++r) {
+#pragma unroll
+            for (unsigned t = 0; t < N; ++t) {
+                const float dot = sycl::reduce_over_group(it.get_sub_group(), sums[r].sums[t], sycl::plus<float>());
+                if (lane == t) gates[r] = dot;
+            }
+        }
+        if (lane < N) {
+            float sum = 0;
+#pragma unroll
+            for (unsigned r = 0; r < 4; ++r) {
+                const float gate = 1.0f / (1.0f + sycl::exp(-gates[r]));
+                sum = sycl::fma(input[(lane * 4 + r) * width + col], gate, sum);
+            }
+            hidden[lane * width + col] = sum * 0.25f;
+        }
+    });
+}
+
 // Wide mixers, expert routers and recurrent controls split each dot
 // across 256 lanes. Reuse each activation across four rows without
 // changing channel order or the BMG G21 single-token reduction tree.
@@ -1291,6 +1334,15 @@ void mix_q8_down(sycl::queue& queue, const uint8_t* down, const float* input, fl
     else if (batch == 4) mixer_down<4>(queue, down, input, active, factors);
     else if (batch == 5) mixer_down<5>(queue, down, input, active, factors);
     else throw std::invalid_argument("Invalid SYCL Q8 down batch");
+}
+
+void mix_q8_up(sycl::queue& queue, const uint8_t* up, const float* active,
+               const float* input, float* hidden, size_t batch) {
+    if (batch == 2) mixer_up<2>(queue, up, active, input, hidden);
+    else if (batch == 3) mixer_up<3>(queue, up, active, input, hidden);
+    else if (batch == 4) mixer_up<4>(queue, up, active, input, hidden);
+    else if (batch == 5) mixer_up<5>(queue, up, active, input, hidden);
+    else throw std::invalid_argument("Invalid SYCL Q8 mixer batch");
 }
 
 void mix_q8(sycl::queue& queue, const uint8_t* down, const uint8_t* up, const float* x,

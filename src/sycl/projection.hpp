@@ -80,6 +80,10 @@ void mix_q8(sycl::queue& queue, const uint8_t* down, const uint8_t* up, const fl
 void mix_q8_down(sycl::queue& queue, const uint8_t* down, const float* input, float* active,
                  float* factors, size_t batch);
 
+// Fold four interleaved gates directly into one output per channel.
+void mix_q8_up(sycl::queue& queue, const uint8_t* up, const float* active,
+               const float* input, float* hidden, size_t batch);
+
 // Four successive Q8_0 blocks interleaved by lane, followed by the
 // original half scales. One contiguous row per shared-expert channel.
 void pack_q8_shared(sycl::queue& queue, const DeviceBuffer<uint8_t>& input,

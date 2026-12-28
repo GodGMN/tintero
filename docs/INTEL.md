@@ -3829,3 +3829,26 @@ their proposal acceptance rates. The `72bf4c78` direct controls ran at
 44.505 and 44.588 tok/s on these same inputs. See `ref.tech`,
 `q5cold-d.tech`, `q5cold-m.tech` and `technical.py` in
 `benchmarks/b50-limit-72bf4c78/` on the B50 host.
+
+### Fusing the Q8_0 output of the four-stream mixer
+
+For two to five inputs on BMG G21, one subgroup computes all four
+packed Q8_0 gates for the same channel. The first lanes take one
+input each and fold the gates into the residual in stream order with
+FP32 FMA. This removes one kernel and the intermediate 8,192 floats
+per input per mixer. It keeps the original reduction order and leaves
+the single-input path alone.
+
+We compared against `225c50a9` in ABBA order. Each process warmed up
+with 48 outputs and generated two 512-token lists. The median MTP
+rate rose from 110.694 to 111.683 tok/s (+0.89%). All eight lists
+matched the reference. The projection checker now compares the fused
+output bit for bit with a separate gate projection and fold at all
+four batch sizes. CPU CTest passed 3/3 and GPU CTest passed 4/4
+including XMX. Short and sparse captures matched, and a separate
+instrumented build matched all 254,279,680 direct FP32 logits
+across the 512-output list, 256-output copy and 256-output edit
+cases. They included 51 blocks with rejections.
+
+See `mup-ab-*.log`, `foldM1-{cpu,gpu}.log`, `check-foldM1.log` and
+`audit-auditFupv5.log` under `benchmarks/b50-limit-72bf4c78/`.

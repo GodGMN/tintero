@@ -1004,21 +1004,21 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
             const auto* wa = impl_->cached_weights(a).data();
             const auto* wb = impl_->cached_weights(b).data();
             tintero::intel::mix_q8(q, wa, wb, src, active, factors, dst, impl_->packed_mixer(a));
+        } else if (batch >= 2 && batch <= draft_batch && width == 2048 && streams == 4 &&
+                   rank == 256 && impl_->packed_mixer(a) && impl_->packed_mixer(b)) {
+            const auto* wa = impl_->cached_weights(a).data();
+            tintero::intel::mix_q8_down(q, wa, src, active, factors, batch);
+            const auto* wb = impl_->cached_weights(b).data();
+            tintero::intel::mix_q8_up(q, wb, active, src, dst, batch);
         } else {
-            if ((batch >= 2 && batch <= draft_batch) && width == 2048 && streams == 4 &&
-                rank == 256 && impl_->packed_mixer(a)) {
-                const auto* wa = impl_->cached_weights(a).data();
-                tintero::intel::mix_q8_down(q, wa, src, active, factors, batch);
-            } else {
-                impl_->project_cached(a, *input, *low, batch);
-                q.parallel_for(sycl::range<1>(batch * a.rows), [=](sycl::id<1> id) {
-                    const size_t t = id[0] / (rank + streams), i = id[0] % (rank + streams);
-                    const float v = l[id[0]] * mean;
-                    const float s = 1.0f / (1.0f + sycl::exp(-v));
-                    if (i < rank) active[t * rank + i] = v * s;
-                    else factors[t * streams + i - rank] = 2.0f * s;
-                });
-            }
+            impl_->project_cached(a, *input, *low, batch);
+            q.parallel_for(sycl::range<1>(batch * a.rows), [=](sycl::id<1> id) {
+                const size_t t = id[0] / (rank + streams), i = id[0] % (rank + streams);
+                const float v = l[id[0]] * mean;
+                const float s = 1.0f / (1.0f + sycl::exp(-v));
+                if (i < rank) active[t * rank + i] = v * s;
+                else factors[t * streams + i - rank] = 2.0f * s;
+            });
             impl_->project_cached(b, *impl_->activated, *gates, batch);
             q.parallel_for(sycl::range<1>(batch * width), [=](sycl::id<1> id) {
                 const size_t t = id[0] / width, col = id[0] % width;
