@@ -122,13 +122,17 @@ struct Mixer {
 
 #ifdef TINTERO_SYCL
     bool read_batch(Weights& weights, const std::vector<Vec>& residuals, Mix& result, bool keep_hidden,
-                    Weights::PendingMix* pending = nullptr) const {
+                    Weights::PendingMix* pending = nullptr, std::span<float> input = {}) const {
         const size_t n = residuals.size(), channels = size_t(width) * streams;
         if (merged) {
-            auto input = weights.mixer_input(channels * n);
-            tintero::intel::for_prompt_tokens(n, [&](size_t t) {
-                normalize(residuals[t], input.data() + t * channels);
-            });
+            if (input.empty()) {
+                input = weights.mixer_input(channels * n);
+                tintero::intel::for_prompt_tokens(n, [&](size_t t) {
+                    normalize(residuals[t], input.data() + t * channels);
+                });
+            } else if (input.size() != channels * n) {
+                throw std::logic_error("Invalid prepared SYCL mixer input");
+            }
             auto& output = keep_hidden ? result.inject : result.hidden;
             if (weights.mix_streams(down, up, input, width, n, output, keep_hidden, pending)) {
                 if (keep_hidden) {
@@ -600,6 +604,8 @@ size_t Model::advance_batch(std::span<const int> tokens, std::vector<Vec>* verif
     const auto next_size = std::bit_floor(std::min(tokens.size() - n, Weights::prompt_batch));
     std::future<PleInputs> next_inputs;
     PleState* pending = nullptr;
+    std::span<float> prepared;
+    const size_t channels = size_t(m.width) * m.streams;
     // Cross-token dependencies are local to one layer. Keep each layer's
     // causal operations in token order, sharing its dense weights across n.
     for (int i = 0; i < static_cast<int>(m.layers.size()); ++i) {
@@ -619,10 +625,11 @@ size_t Model::advance_batch(std::span<const int> tokens, std::vector<Vec>* verif
                 return prepare_ple(m.weights, *pending, next, true);
             });
         }
-        auto apply = [&](const Mixer& mixer, bool keep_hidden, auto project, auto single) {
+        auto apply = [&](const Mixer& mixer, const Mixer* next, auto project, auto single) {
             Weights::PendingMix pending_mix;
-            const bool resident = mixer.read_batch(m.weights, residuals, batch, keep_hidden,
-                                                   verified ? &pending_mix : nullptr);
+            const bool resident = mixer.read_batch(m.weights, residuals, batch, true,
+                                                   verified ? &pending_mix : nullptr, prepared);
+            prepared = {};
             Vec outputs = project(Weights::PromptInput(batch.hidden, resident ? n * m.width : 0));
             if (outputs.empty() && resident) m.weights.download_mixer(batch.hidden, n * m.width);
             const auto factors = pending_mix.after_projection(batch.inject);
@@ -635,12 +642,17 @@ size_t Model::advance_batch(std::span<const int> tokens, std::vector<Vec>* verif
                 }
                 return;
             }
+            // On short verification batches the same worker can normalize
+            // the updated row for the next mixer in this parallel pass.
+            if (verified && n <= Weights::draft_batch && next && next->merged)
+                prepared = m.weights.mixer_input(n * channels);
             tintero::intel::for_prompt_tokens(n, [&](size_t t) {
                 combine(residuals[t], std::span(outputs).subspan(t * m.width, m.width),
                         factors.subspan(t * m.streams, m.streams));
+                if (!prepared.empty()) next->normalize(residuals[t], prepared.data() + t * channels);
             });
         };
-        apply(layer.attention_mixer, true, [&](Weights::PromptInput x) {
+        apply(layer.attention_mixer, &layer.ffn_mixer, [&](Weights::PromptInput x) {
             if (layer.is_recurrent)
                 return recurrent_batch(m.weights, i, x, layer.recurrence, n, verified != nullptr);
             const auto pools = verified ? std::span<Vec>(m.draft->target_pools[i]).first(n - 1) : std::span<Vec>();
@@ -650,7 +662,11 @@ size_t Model::advance_batch(std::span<const int> tokens, std::vector<Vec>* verif
             return layer.is_recurrent ? recurrent(m.weights, i, x, layer.recurrence)
                                       : attention(m.weights, i, x, m.position + t, layer.kv);
         });
-        apply(layer.ffn_mixer, true,
+        // A PLE update changes the residual before the following mixer.
+        const auto following = size_t(i) + 1;
+        const Mixer* next = following < m.layers.size() && !m.layers[following].has_ple
+            ? &m.layers[following].attention_mixer : nullptr;
+        apply(layer.ffn_mixer, next,
               [&](Weights::PromptInput x) { return m.weights.moe_batch(i, x, n); },
               [&](const Vec& x, size_t) { return moe(m.weights, i, x); });
     }

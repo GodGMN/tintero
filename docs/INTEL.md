@@ -5379,3 +5379,31 @@ binaries measured 140.346 to 169.500 tok/s on development prompts
 and 139.733 to 182.759 tok/s on the held-out set. See
 `lk-final-re-*.paired`, `lk-chain-ab-*.paired` and
 `lkChainB-{cpu,gpu}.log` in `benchmarks/b50-limit-72bf4c78/`.
+
+### Normalizing the next mixer during short verification
+
+For two to five verified inputs the worker updating a residual row
+can also normalize it into the next mixer's upload buffer. This
+removes one parallel loop per eligible mixer. We keep the original
+multiply and addition order within each row. A layer with a PLE
+update prepares its own input after the update. A scalar fallback,
+a non-merged mixer and the end of the network leave no prepared input.
+
+We alternated the implementations at matching positions in 16 warm
+512-ID list requests. Across 1,336 paired blocks out of 1,360, elapsed
+time fell by 99.8 ± 6.6 µs per block (mean difference and standard
+error). Raw rates rose from 120.208 to 120.686 tok/s. The four batch
+sizes saved 80, 107, 123 and 149 µs respectively. Separate processes
+gave a smaller gain of 0.19 ± 0.11% across six pairs, with medians of
+119.412 and 119.739 tok/s over twelve runs per build.
+
+The candidate passed all three CPU and four GPU tests including XMX.
+All 333,742,080 committed FP32 scores and 1,344 IDs matched the direct
+reference on list, repeat and edit, including 62 blocks with at least
+one rejected proposal. A separate audit of the preceding two-edit
+lookup change also matched those requests and the 960-ID double
+rename (another 238,387,200 scores).
+
+See `rms-fine.summary`, `rms-{ab,re}-m-*.log`, `rmsP1-{cpu,gpu}.log`,
+`audit-rms-audit.log` and `audit-lk-chain-audit.log` under
+`benchmarks/b50-limit-72bf4c78/`.
