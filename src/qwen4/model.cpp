@@ -653,10 +653,11 @@ void Model::stop_draft() {
 }
 
 Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const int> continuation,
-                                  std::span<const int> recent) {
+                                  std::span<const int> recent, size_t remaining) {
     auto& m = *impl_;
-    const size_t n = continuation.empty() ? 4 : continuation.size() + 1;
+    const size_t n = continuation.empty() ? std::min(Weights::draft_batch, remaining) : continuation.size() + 1;
     if (!m.draft || !m.draft->active || m.draft->kv.positions != m.position ||
+        n > remaining || (continuation.empty() && n < 4) ||
         !m.position || n > Weights::verification_limit || !Weights::is_prompt_batch(n) ||
         m.context_length - m.position < int(n))
         throw std::logic_error("Invalid SYCL MTP position");
@@ -695,8 +696,17 @@ Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const
                 inputs = inputs.first(3);
                 prefetch(2);
             } else {
-                propose(2, z, y);
-                prefetch(3);
+                const float second = gap;
+                propose(2, z, y, &gap);
+                // A fourth proposal pays for the extra target row only
+                // when both preceding guesses have a clear margin.
+                if (vocab.adaptive && n == 5 && std::min(second, gap) >= 13.0f) {
+                    propose(3, y, z);
+                    prefetch(4);
+                } else {
+                    inputs = inputs.first(4);
+                    prefetch(3);
+                }
             }
             d.kv.positions = m.position + 1;
             d.kv.pool_sum.swap(pool);

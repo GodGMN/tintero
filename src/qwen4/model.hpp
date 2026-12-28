@@ -32,7 +32,7 @@ public:
         size_t count = 0, offered = 0;
     };
     Block verified_step(int token, size_t draft_vocab, std::span<const int> continuation,
-                        std::span<const int> recent = {});
+                        std::span<const int> recent, size_t remaining);
 #endif
     void reset();
 

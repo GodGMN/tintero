@@ -2,7 +2,8 @@
 
 For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json),
 [direct decode](#b50-dense-projections-and-recurrent-decode),
-[verified MTP decode](#b50-verified-mtp-decode)
+[verified MTP decode](#b50-verified-mtp-decode),
+[sustained decode comparisons](#repeating-sustained-greedy-decode-across-builds)
 and [prefill measurements](#b50-grouped-iq-loads-and-device-resident-mixer-outputs).
 The [default resident preset](qwen4/sycl-b50-resident.json) keeps a
 2,048-position context.
@@ -80,9 +81,11 @@ path. Cancellation and progress reporting occur between chunks. The
 scalar reference, CPU device and nonresident modes continue to advance
 one token at a time.
 
-The engine supports serial text generation. Image inputs, LoRA, speculative
-decoding, concurrent slots, Intel GPU telemetry and Inkling inference are outside
-this first implementation.
+The engine serves one text request at a time. Direct decode is the default.
+With resident experts, `--mtp` can verify proposals from an embedded predictor
+or a prompt continuation against the full greedy target. Sampling and penalties
+still use direct decode. Image inputs, LoRA, concurrent slots, engine-integrated
+Intel GPU telemetry and Inkling inference remain outside this implementation.
 
 ## Linux build
 
@@ -3707,3 +3710,63 @@ captures and all 254,279,680 committed logits from the separate
 list, copy and edit check bit for bit. See `ord-ab-*`, `fma-ab-*`,
 `ordered1-{cpu,gpu}.log`, `check-ordered1.log`, `audit-auditORDv3.log`
 and `audit-auditFMAv3.log` in `benchmarks/b50-limit-72bf4c78/`.
+
+### Verifying four high-confidence MTP proposals
+
+The adaptive B50 path can verify the seed and four proposals together.
+It requests the fourth proposal only if the second and third margins
+both reach 13 and at least five output positions remain. Explicit
+`--mtp-vocab` and direct decode keep their earlier behavior. Prompt
+lookup still has its own limit of 32. The target checks every proposed
+token with the complete vocabulary, commits the accepted prefix and
+returns one more target token.
+
+Five-input verification shares the Q8_0 mixers, dense projections,
+sparse XMX value strips and routed projections. A group can still hold
+at most four slots. A fifth occurrence of the same expert starts a
+new group. The recurrence test covers all five possible prefix lengths.
+
+The numbered list ran at 96.971 tok/s for up to three proposals and
+107.607 tok/s for up to four, with 300/353 and 337/389 proposals accepted.
+These are medians of two 512-output requests per setting in a warmed
+process. A separate sweep tried seven policies for a sixth input.
+Their medians ranged from 103.084 to 105.857 tok/s against 106.011
+for five. The sixth input stays disabled.
+
+The following tests alternated the order of the settings by prompt.
+Rates divide the total number of decode steps by total decode time.
+The percentage uses the geometric mean of the per-prompt speed ratios.
+
+| 512 outputs per prompt | Up to three (tok/s) | Up to four (tok/s) | Geometric change |
+| --- | ---: | ---: | ---: |
+| Eight development prompts | 82.599 | 83.965 | +1.98% |
+| Nine held-out prompts | 76.129 | 77.343 | +1.65% |
+
+All 17,408 outputs in these two settings matched the direct controls.
+The held-out set also tested a margin of 10. Its aggregate rate was
+76.738 tok/s. The list alone overstates the gain on free-form prose.
+
+A clean build with the stock power limit, XMX, the resident cache and
+a separate 48-output warm-up gave the following list results. The
+long inputs use padding. Each run checked all 512 output IDs against
+`72bf4c78`. In the last row, 32,257 input tokens and 511 decode steps
+fill the 32,768 positions.
+
+| Input | Runs | MTP tok/s | Accepted / offered per run | Peak Xe resident KiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 62 | 3 | 107.595 | 337 / 389 | 14,652,328 |
+| 16,384 | 1 | 102.091 | 342 / 398 | 15,531,668 |
+| 32,257 | 1 | 99.268 | 335 / 391 | 15,531,672 |
+
+The card reported PL2 in all 40 interior decode samples of the two
+long runs. Xe reported equal totals for allocated and resident VRAM
+at each of those samples. CTest passed 3/3 on CPU and 4/4 on GPU.
+The standalone XMX checks passed for sparse batches of one to five.
+Short and sparse logit captures matched bit for bit.
+The 512-output list and two 256-output copy and edit requests matched
+all 254,279,680 emitted FP32 scores from `72bf4c78` byte for byte,
+including 51 blocks with rejections.
+
+See `ifth1.log`, `isix1.log`, `five-{check,held}.paired`,
+`q5-sensor-m-*.measure`, `quint1-{gpu,matrix}.log`, `quint2-cpu.log`
+and `audit-auditQ5v5.log` in `benchmarks/b50-limit-72bf4c78/`.

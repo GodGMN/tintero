@@ -146,7 +146,7 @@ struct Session {
                         recent = prompt + generated;
                     }
                     block = model.verified_step(out.back(), draft_vocab.value_or(32768), suffix,
-                                                std::span(history).first(recent));
+                                                std::span(history).first(recent), req.limit - i);
                     if (suffix.empty()) {
                         draft_checks += block.offered;
                         draft_hits += block.count - 1;

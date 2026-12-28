@@ -32,7 +32,7 @@ void check_router_words() {
 
 void check_mixture(sycl::queue& queue) {
     using namespace tintero::intel;
-    constexpr size_t width = 2048, active = 8, tokens = 4;
+    constexpr size_t width = 2048, active = 8, tokens = 5;
     std::mt19937 rng(481);
     // All products and partial sums fit exactly in a double. Round
     // once per route, independent of host FMA support and contraction.
@@ -313,7 +313,8 @@ void check_q8_mixer(sycl::queue& queue) {
             std::vector<float> inputs(in.size()), original(dots.size()), tiled(dots.size());
             for (float& v : inputs) v = std::uniform_real_distribution<float>(-1, 1)(rng);
             queue.copy(inputs.data(), in.data(), in.size());
-            for (size_t n = 1; n <= limit; n = n < 4 ? n + 1 : n * 2) {
+            for (size_t n = 1; n <= limit; ++n) {
+                if (n != 1 && !qwen4::Weights::is_prompt_batch(n)) continue;
                 Routes routes{.count = n, .separate_inputs = n > 1, .subgroup32 = true,
                               .tokens = n, .prompt = n > 1};
                 project(queue, qwen4::QUANT_Q8_0, cols, {raw.data(), raw.size()}, in, dots, rows, routes);
@@ -326,7 +327,7 @@ void check_q8_mixer(sycl::queue& queue) {
                 if (std::memcmp(original.data(), tiled.data(), n * rows * sizeof(float)))
                     throw std::runtime_error("Packed Q8 projection mismatch for " +
                                              std::to_string(cols) + " inputs and batch " + std::to_string(n));
-                if (cols == channels && n >= 2 && n <= 4) {
+                if (cols == channels && n >= 2 && n <= 5) {
                     // Activation and factors occupy separate contiguous regions.
                     auto* raw_dots = dots.data();
                     auto* values = fused.data();
@@ -359,12 +360,17 @@ void check_q8_mixer(sycl::queue& queue) {
         verify(gate, wg, width, hidden, true);
         verify(other, wo, hidden, width, true);
         pack_q8_shared(queue, other, wo, width);
-        DeviceBuffer<float> first(queue, hidden * 4), second(queue, first.size());
-        for (size_t n : {1, 2, 3, 4}) {
+        DeviceBuffer<float> inputs(queue, width * 5), first(queue, hidden * 5), second(queue, first.size());
+        std::vector<float> batch(inputs.size());
+        for (auto& v : batch) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+        queue.copy(batch.data(), inputs.data(), batch.size());
+        expected.resize(first.size());
+        actual.resize(first.size());
+        for (size_t n : {1, 2, 3, 4, 5}) {
             Routes raw{.count = n, .separate_inputs = n > 1, .subgroup32 = true,
                        .tokens = n, .prompt = n > 1};
-            project(queue, qwen4::QUANT_Q8_0, width, {gate.data(), size}, x, first, hidden, raw);
-            project(queue, qwen4::QUANT_Q8_0, width, {other.data(), size}, x, second, hidden, raw);
+            project(queue, qwen4::QUANT_Q8_0, width, {gate.data(), size}, inputs, first, hidden, raw);
+            project(queue, qwen4::QUANT_Q8_0, width, {other.data(), size}, inputs, second, hidden, raw);
             auto* g = first.data();
             auto* u = second.data();
             queue.parallel_for(sycl::range<1>(n * hidden), [=](sycl::id<1> id) {
@@ -372,7 +378,7 @@ void check_q8_mixer(sycl::queue& queue) {
                 g[id] = (v / (1.0f + sycl::exp(-v))) * u[id];
             });
             queue.copy(g, expected.data(), n * hidden);
-            shared_swiglu_q8(queue, wg.data(), wo.data(), x.data(), u, n);
+            shared_swiglu_q8(queue, wg.data(), wo.data(), inputs.data(), u, n);
             queue.copy(u, actual.data(), n * hidden).wait_and_throw();
             if (std::memcmp(expected.data(), actual.data(), n * hidden * sizeof(float)))
                 throw std::runtime_error("Mismatched packed shared SwiGLU batch " + std::to_string(n));
@@ -413,7 +419,7 @@ void check_recurrence(sycl::queue& queue) {
             pos = 1;
             constexpr size_t cases[][2] = {
                 {2, 1}, {2, 2}, {3, 1}, {3, 2}, {3, 3}, {4, 1}, {4, 3}, {4, 2}, {4, 4},
-                {8, 1}, {8, 8},
+                {5, 1}, {5, 2}, {5, 3}, {5, 4}, {5, 5}, {8, 1}, {8, 8},
                 {16, 2}, {16, 4}, {16, 16}, {32, 2}, {32, 17}, {32, 32}
             };
             for (auto [batch, keep] : cases) {
@@ -428,8 +434,8 @@ void check_recurrence(sycl::queue& queue) {
                        b.data() + pos * 2 * heads, y.data() + pos * width);
             ++pos;
         }
-        // Verification consumes the first 103 inputs, including two scalar steps.
-        const auto chunks = verify ? std::array{0, 0, 1, 16, 4, 1, 1} : std::array{1, 64, 32, 16, 8, 4, 1};
+        // Verification consumes the first 118 inputs, including two scalar steps.
+        const auto chunks = verify ? std::array{0, 0, 4, 1, 1, 1, 1} : std::array{1, 64, 32, 16, 8, 4, 1};
         for (size_t chunk : chunks) {
             if (batched && chunk > 1) {
                 state.prefill(queue, keys, heads, 1e-6f, chunk, x.data() + pos * stride,
@@ -562,7 +568,8 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
             if (std::memcmp(single.data(), outputs.data() + (n - 1) * rows, rows * sizeof(float)))
                 throw std::runtime_error("Packed dense decode differs from GGUF projection");
         }
-        for (size_t batch = 2; batch <= n; batch = batch < 4 ? batch + 1 : batch * 2) {
+        for (size_t batch = 2; batch <= n; ++batch) {
+            if (!qwen4::Weights::is_prompt_batch(batch)) continue;
             tintero::intel::project(queue, type, width, {weights.data(), weights.size()},
                                     batch_input, batch_result, rows,
                                     {.count = batch, .separate_inputs = true, .subgroup32 = true,

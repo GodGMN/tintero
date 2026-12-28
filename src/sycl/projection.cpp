@@ -323,6 +323,7 @@ sycl::event shared_q8(sycl::queue& q, const uint8_t* data, const float* x, float
     if (batch == 2) return submit.template operator()<2>();
     if (batch == 3) return submit.template operator()<3>();
     if (batch == 4) return submit.template operator()<4>();
+    if (batch == 5) return submit.template operator()<5>();
     if constexpr (!fused) {
         if (batch && batch % 8 == 0) return submit.template operator()<8>();
     }
@@ -793,7 +794,7 @@ Dots<N> block_dot(const uint8_t* data, const float* x, size_t width, size_t lane
 
 #ifdef SYCL_EXT_INTEL_GRF_SIZE
 // Four adjacent rows share each activation. A short tail or verification
-// uses 16 FP32 accumulators per lane, a full tile uses 32.
+// uses up to 20 FP32 accumulators per lane, a full tile uses 32.
 template<qwen4::Quant quant, bool packed = false, size_t columns = 8>
 sycl::event k_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, float* y,
                      size_t width, size_t rows, size_t stride, size_t tokens) {
@@ -1249,6 +1250,7 @@ void mix_q8_down(sycl::queue& queue, const uint8_t* down, const float* input, fl
     if (batch == 2) mixer_down<2>(queue, down, input, active, factors);
     else if (batch == 3) mixer_down<3>(queue, down, input, active, factors);
     else if (batch == 4) mixer_down<4>(queue, down, input, active, factors);
+    else if (batch == 5) mixer_down<5>(queue, down, input, active, factors);
     else throw std::invalid_argument("Invalid SYCL Q8 down batch");
 }
 
@@ -1347,7 +1349,8 @@ void mix_experts(sycl::queue& queue, const float* routed, std::span<const float>
             if (n == 1 || token == 0) value = dot(0);
             else if (n == 2 || token == 1) value = dot(1);
             else if (n == 3 || token == 2) value = dot(2);
-            else value = dot(3);
+            else if (n == 4 || token == 3) value = dot(3);
+            else value = dot(4);
             if (logit) value += shared[id[0]] * (1.0f / (1.0f + sycl::exp(-logit[token])));
             output[id[0]] = value;
         });
@@ -1357,6 +1360,7 @@ void mix_experts(sycl::queue& queue, const float* routed, std::span<const float>
         case 2 * active: return submit.template operator()<2>();
         case 3 * active: return submit.template operator()<3>();
         case 4 * active: return submit.template operator()<4>();
+        case 5 * active: return submit.template operator()<5>();
         default: throw std::invalid_argument("Invalid SYCL mixture size");
     }
 }
@@ -1418,6 +1422,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
         if (n == 2) return submit.template operator()<2>();
         if (n == 3) return submit.template operator()<3>();
         if (n == 4) return submit.template operator()<4>();
+        if (n == 5) return submit.template operator()<5>();
         if (up && n >= 16) return submit.template operator()<16>();
         return submit.template operator()<8>();
     }
@@ -1436,11 +1441,13 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                 if (n == 2) return k_prompt<quant, true, 2>(queue, data, inputs, y, width, rows, stride, n);
                 if (n == 3) return k_prompt<quant, true, 3>(queue, data, inputs, y, width, rows, stride, n);
                 if (n == 4) return k_prompt<quant, true, 4>(queue, data, inputs, y, width, rows, stride, n);
+                if (n == 5) return k_prompt<quant, true, 5>(queue, data, inputs, y, width, rows, stride, n);
                 return k_prompt<quant, true>(queue, data, inputs, y, width, rows, stride, n);
             }
 #endif
             if (n == 2) dense_prompt<quant, 2, false, true>(queue, data, inputs, y, width, rows, stride, 1, done);
             else if (n == 3) dense_prompt<quant, 3, false, true>(queue, data, inputs, y, width, rows, stride, 1, done);
+            else if (n == 5) dense_prompt<quant, 5, false, true>(queue, data, inputs, y, width, rows, stride, 1, done);
             else dense_prompt<quant, 4, false, true>(queue, data, inputs, y, width, rows, stride, n / 4, done);
             return done;
         };
@@ -1509,7 +1516,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                 // A 64 MiB Q6_K vocabulary chunk has 39,945 rows at this
                 // width. One subgroup per row also covers the partial chunk.
                 constexpr unsigned channels = 2048, bytes = channels / 256 * 210;
-                if (n <= 4 && width == channels && weights.size() <= UINT32_MAX) {
+                if (n <= qwen4::Weights::draft_batch && width == channels && weights.size() <= UINT32_MAX) {
                     auto submit = [&]<unsigned columns>() {
                         return queue.parallel_for(sycl::nd_range<1>(rows * 32, 32),
                                                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
@@ -1525,7 +1532,8 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                     };
                     if (n == 2) done = submit.template operator()<2>();
                     else if (n == 3) done = submit.template operator()<3>();
-                    else done = submit.template operator()<4>();
+                    else if (n == 4) done = submit.template operator()<4>();
+                    else done = submit.template operator()<5>();
                     return;
                 }
             }
@@ -1538,6 +1546,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                     if (n == 2) done = k_prompt<quant, false, 2>(queue, data, inputs, y, width, rows, stride, n);
                     else if (n == 3) done = k_prompt<quant, false, 3>(queue, data, inputs, y, width, rows, stride, n);
                     else if (n == 4) done = k_prompt<quant, false, 4>(queue, data, inputs, y, width, rows, stride, n);
+                    else if (n == 5) done = k_prompt<quant, false, 5>(queue, data, inputs, y, width, rows, stride, n);
                     else done = k_prompt<quant>(queue, data, inputs, y, width, rows, stride, n);
                     return;
                 }
@@ -1565,6 +1574,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             if (n == 2 ? submit.template operator()<2>() :
                 n == 3 ? submit.template operator()<3>() :
                 n == 4 ? submit.template operator()<4>() :
+                n == 5 ? submit.template operator()<5>() :
                 (n == 8 || small_tile) ? submit.template operator()<8>() : submit.template operator()<16>()) return;
         }
         // Routers, recurrent controls and wide Q8 mixers have too few
@@ -1708,7 +1718,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                             else evaluate.template operator()<1>();
                         });
                     };
-                    // Four inputs need at most four columns per group.
+                    // The host splits short batches into groups of four.
                     // Avoid reserving registers for five to eight columns.
                     if (routes.four_slot_groups) {
                         if constexpr (iq_tile_rows(quant)) {

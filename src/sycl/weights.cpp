@@ -520,7 +520,7 @@ struct Weights::Impl {
     // Only borrow cached weights. Private outputs remain valid even
     // if the routed expert scratch must grow before the queue drains.
     void start_shared(Router& router, size_t batch) {
-        if (batch > 4 || !subgroup32 || resident.empty()) return;
+        if (batch > draft_batch || !subgroup32 || resident.empty()) return;
         const auto& sg = get(router.prefix + "gate_shexp.weight");
         const auto& su = get(router.prefix + "up_shexp.weight");
         const auto& sd = get(router.prefix + "down_shexp.weight");
@@ -533,15 +533,16 @@ struct Weights::Impl {
             sg.info->type != QUANT_Q8_0 || su.info->type != QUANT_Q8_0 ||
             !ready(sg, 2048, 512) || !ready(su, 2048, 512) || !ready(sd, 512, 2048) ||
             !ready(ss, 2048, 1)) return;
-        reserve(shared_hidden, 4 * 512);
-        reserve(shared_output, 4 * 2048);
+        reserve(shared_hidden, draft_batch * 512);
+        reserve(shared_output, draft_batch * 2048);
         if (batch == 1) shared_swiglu<1>(sg, su, shared_hidden->data());
         else if (batch == 2) shared_swiglu<2>(sg, su, shared_hidden->data());
         else if (batch == 3) shared_swiglu<3>(sg, su, shared_hidden->data());
-        else shared_swiglu<4>(sg, su, shared_hidden->data());
+        else if (batch == 4) shared_swiglu<4>(sg, su, shared_hidden->data());
+        else shared_swiglu<5>(sg, su, shared_hidden->data());
         project_cached(sd, *shared_hidden, *shared_output, batch);
         if (!router.shared_logit) {
-            reserve(shared_logit, 4);
+            reserve(shared_logit, draft_batch);
             project_cached(ss, *input, *shared_logit, batch);
             router.shared_logit = shared_logit->data();
         }
@@ -666,7 +667,7 @@ bool Weights::attention_block(const std::string& prefix, PromptInput x,
     Vec index, single_keys, single_queries;
     float* host = nullptr;
     if (paired) {
-        if (batch <= 4) host = impl_->decode_target(1, count);
+        if (batch <= draft_batch) host = impl_->decode_target(1, count);
         if (!host) {
             index.resize(count);
             impl_->reserve(impl_->output, count);
@@ -749,7 +750,7 @@ bool Weights::attention_block(const std::string& prefix, PromptInput x,
             split = impl_->split_scores->data();
             // One 2 MiB strip buffer per sparse query at the B50 preset.
             // Longer prompt runs still load the selected rows by index.
-            if (max_selected && (batch == 1 || (batch <= 4 && impl_->subgroup32 && visible >= 256))) {
+            if (max_selected && (batch == 1 || (batch <= draft_batch && impl_->subgroup32 && visible >= 256))) {
                 const size_t elements = batch * full * kv_width;
                 if (!impl_->sparse_values || impl_->sparse_values->size() < elements)
                     impl_->sparse_values.emplace(q, elements);
@@ -926,10 +927,10 @@ std::span<const float> Weights::PendingMix::after_projection(const Vec& fallback
 bool Weights::mix_streams(const std::string& down, const std::string& up,
                           std::span<const float> x, size_t width, size_t batch, Vec& result, bool keep_hidden,
                           PendingMix* pending) {
-    if (pending && keep_hidden && batch <= 4 && width == 2048 && x.size() == 4 * width * batch &&
+    if (pending && keep_hidden && batch <= draft_batch && width == 2048 && x.size() == 4 * width * batch &&
         impl_->bmg_tiles && impl_->host_usm) {
         auto& buffer = impl_->mix_factors;
-        if (!buffer) buffer.emplace(*impl_->queue, 16, sycl::usm::alloc::host);
+        if (!buffer) buffer.emplace(*impl_->queue, 4 * draft_batch, sycl::usm::alloc::host);
         if (!mix(down, up, x, width, batch, result, true, nullptr, buffer->data())) return false;
         pending->owner = this;
         return true;
@@ -1004,7 +1005,7 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
             const auto* wb = impl_->cached_weights(b).data();
             tintero::intel::mix_q8(q, wa, wb, src, active, factors, dst, impl_->packed_mixer(a));
         } else {
-            if ((batch >= 2 && batch <= 4) && width == 2048 && streams == 4 &&
+            if ((batch >= 2 && batch <= draft_batch) && width == 2048 && streams == 4 &&
                 rank == 256 && impl_->packed_mixer(a)) {
                 const auto* wa = impl_->cached_weights(a).data();
                 tintero::intel::mix_q8_down(q, wa, src, active, factors, batch);
@@ -1118,7 +1119,7 @@ bool Weights::mul_batch(const std::string& name, PromptInput x, Vec& result, Rou
     impl_->reserve(impl_->output, result.size());
     try {
         if (!x.resident) q.copy(x.host.data(), impl_->input->data(), x.size());
-        auto* host = router ? impl_->decode_target(batch, result.size(), 4) : nullptr;
+        auto* host = router ? impl_->decode_target(batch, result.size(), draft_batch) : nullptr;
         auto ready = [&] {
             if (host) return impl_->project_to(matrix, weights, *impl_->input, {host, result.size()}, batch);
             impl_->project(matrix, weights, *impl_->input, *impl_->output, batch);
@@ -1207,9 +1208,9 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
     try {
         if (batch == 1 && !x.resident) q.memcpy(impl_->input->data(), x.host.data(), x.size() * sizeof(float));
         // Large prompt route tables and mixture weights exceed the B50's
-        // kernel parameter limit. Up to four tokens of scales still fit
+        // kernel parameter limit. Short batches of scales still fit
         // in the kernel arguments, even at full fanout.
-        if (batch > 4) {
+        if (batch > draft_batch) {
             if (!impl_->expert_scales) impl_->expert_scales.emplace(q, Routes::capacity);
             q.copy(scales.data(), impl_->expert_scales->data(), scales.size());
         }
@@ -1247,13 +1248,14 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
             shared_values = router->shared_output;
             logit = router->shared_logit;
         } else if (shared) {
-            if (batch <= 4 && impl_->subgroup32 && width == 2048 && shared_width == 512 &&
+            if (batch <= draft_batch && impl_->subgroup32 && width == 2048 && shared_width == 512 &&
                 impl_->packed_shared(sg) == impl_->packed_shared(su) &&
                 sg.info->type == QUANT_Q8_0 && su.info->type == QUANT_Q8_0) {
                 if (batch == 1) impl_->shared_swiglu<1>(sg, su, a);
                 else if (batch == 2) impl_->shared_swiglu<2>(sg, su, a);
                 else if (batch == 3) impl_->shared_swiglu<3>(sg, su, a);
-                else impl_->shared_swiglu<4>(sg, su, a);
+                else if (batch == 4) impl_->shared_swiglu<4>(sg, su, a);
+                else impl_->shared_swiglu<5>(sg, su, a);
             } else {
                 impl_->project_cached(sg, *impl_->input, *impl_->gate, batch);
                 impl_->project_cached(su, *impl_->input, *impl_->up, batch);
@@ -1269,7 +1271,7 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
         }
         // Short batches write to host USM. Larger ones reuse the now-dead input.
         const auto* routed = impl_->output->data();
-        auto* host = impl_->decode_target(batch, x.size(), 4);
+        auto* host = impl_->decode_target(batch, x.size(), draft_batch);
         auto* sum = host ? host : impl_->input->data();
         const size_t active = routes.count / batch;
         auto accumulate = [&](auto factors) {
@@ -1288,10 +1290,10 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
                 sum[id[0]] = value;
             });
         };
-        if (impl_->bmg_tiles && active == 8 && width == 2048 && batch <= 4) {
+        if (impl_->bmg_tiles && active == 8 && width == 2048 && batch <= draft_batch) {
             tintero::intel::mix_experts(q, routed, scales, shared_values, logit, sum);
         } else if (batch == 1) accumulate(std::array<float, Routes::max_active>{});
-        else if (batch <= 4) accumulate(std::array<float, 4 * Routes::max_active>{});
+        else if (batch <= draft_batch) accumulate(std::array<float, draft_batch * Routes::max_active>{});
         else accumulate(impl_->expert_scales->data());
         impl_->read_result(output, sum, host != nullptr);
     } catch (...) {
