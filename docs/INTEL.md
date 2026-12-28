@@ -4421,3 +4421,40 @@ each time. CPU, GPU and XMX checks passed, including the cold
 4,096-position comparison. See `vnni-{d,m}.summary`,
 `vprod-ab-{d,m}.log` and `check-vpprod.log` in
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Replay and expert dispatch on the packed attention build
+
+To measure the cost of host submission on 02498bca we repeated
+the graph experiment with 14 captured direct steps and 28 MTP
+blocks, including the predictor. Each replay restored the 30
+recurrent states outside the timer. We checked the partial target
+maxima and the final states against the capture in all four modes.
+The normal runs used a 62-token prompt and matched all 512 output
+IDs. The first output comes from prefill.
+
+| Fixed work | In order, host | In order, device | Graph, host | Graph, device |
+| --- | ---: | ---: | ---: | ---: |
+| Median direct step, ms | 15.496 | 15.245 | 15.185 | 14.959 |
+| Median five-input block, ms | 31.280 | 30.638 | 30.532 | 30.043 |
+| Weighted 172 MTP blocks, ms | 4,288 | 4,212 | 4,186 | 4,116 |
+
+For the last row, take the median time per pair of input count
+and accepted length including the bonus or correction, weighted
+by the actual frequencies in the 511-token decode. The most
+optimistic replay saved 3.5% of direct step time and 4.0% of
+weighted block time. Even with precomputed routes and device
+buffers, the direct step still took almost 15 ms. The host cannot
+know the next routing and acceptance decisions ahead of time.
+
+We also tried moving the expert ID and up to four activation
+indices per job into a packed 32-bit kernel argument. In two
+in-process passes over the same positions, all ten modes produced
+the correct IDs. The best packed variant decreased MTP throughput
+from 117.914 to 110.904 tokens/s. Alternating high- and low-reuse
+jobs with the existing buffer measured 118.023 tokens/s. The paired
+difference of −21 ± 18 µs per block across 338 of 344 positions did
+not justify changing the order.
+
+See `playVP.py`, `playvp.summary`, `playweighted.py`,
+`routew2-m.engine` and `rcheck-routew2-m` under
+`benchmarks/b50-limit-72bf4c78/`.
