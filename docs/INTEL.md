@@ -4145,3 +4145,25 @@ known difference from a second warm request remains.
 See `satsa-{d,m}.summary`, `sat32-d.log`, `audit-auditSATv5.log`,
 `satprodA-cpu.log`, `satprodB-gpu.log` and `check-satprodB.log` in
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Checking both MTP scheduling changes together
+
+The same process alternated the old and new vocabulary pages and
+fourth-proposal rule, with identical target kernels. Each prompt
+produced 512 IDs. All 8,704 IDs per setting matched direct greedy
+decode. Fourteen of 17 prompts ran faster. The largest gain was
+5.00% for science. The Russian prompt slowed down by 6.28%, and
+the two Chinese prompts lost 1.34% and 2.41%.
+
+| Prompts | Before, tok/s | Combined, tok/s | Geometric mean change | Accepted / offered, combined |
+| --- | ---: | ---: | ---: | ---: |
+| 8 development | 86.680 | 88.059 | +1.70% | 2,116 / 2,839 |
+| 9 held out | 78.223 | 79.336 | +1.73% | 2,053 / 2,937 |
+
+The rates use total elapsed decode time, excluding the first token
+of each request. The geometric mean gives equal weight to each
+prompt. A single paired pass measures workload sensitivity. Use
+repeated runs of the same workload to resolve small kernel gains.
+
+See `pol-both-{dev,held}.paired` in
+`benchmarks/b50-limit-72bf4c78/`.
