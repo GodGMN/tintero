@@ -81,7 +81,7 @@ struct IqWmmaTile {
 
     template <bool Split, bool Compact = false, int Stride>
     __device__ __forceinline__ void add(const int8_t (*weights)[Stride], const float (*scales)[4],
-                                        const int8_t (*x)[Stride], const __half* ds) {
+                                        const int8_t (*x)[Stride], const __half* ds, int valid_tokens = 32) {
         using Bytes = int __attribute__((ext_vector_type(2)));
         using Sums = int __attribute__((ext_vector_type(8)));
         const int lane = threadIdx.x & 15;
@@ -94,6 +94,9 @@ struct IqWmmaTile {
             const int k = sub * 32 + half_k;
             #pragma unroll
             for (int t = 0; t < TokenTiles; ++t) {
+                // Each wave takes the same branch. The output store already
+                // excludes the missing columns in the last expert tile.
+                if (t && valid_tokens <= 16) break;
                 Bytes a0, a1;
                 __builtin_memcpy(&a0, &x[16 * t + lane][k], sizeof(a0));
                 __builtin_memcpy(&a1, &x[16 * t + lane][k + 16], sizeof(a1));

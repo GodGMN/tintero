@@ -767,7 +767,7 @@ static __global__ void __launch_bounds__(128) bitplane_stage1_tc_kernel(
     const int tile = static_cast<int>(blockIdx.x) * WARPS + warp;
     const bool tile_valid = (tile < n_tiles);
 
-    __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
+    alignas(16) __shared__ int8_t s_xq[MAX_T * 256];
     __shared__ float s_dx[MAX_T * 8];
     __shared__ float s_xsum[IS_Q6K ? 1 : (MAX_T * 8)];
     __shared__ float s_xnorm_sb[MAX_T][kRhoGroups];

@@ -197,7 +197,11 @@ Settings worth knowing (the model-specific ones are in [SETTINGS.md](SETTINGS.md
 - `reasoning_effort`: `none` (also `off` and `minimal`) turns thinking off, `low`, `medium`,
   `high`, `xhigh` and `max` pick a level, and `auto` uses the model's default. Any other word is a
   400 that lists the accepted ones. Without the field the preset's default applies.
-- `thinking_budget`: a per-request cap on thinking tokens (0 removes the cap).
+- `thinking_budget`: a per-request cap on thinking tokens. The Qwen4 presets inherit the server
+  default of 32,768 tokens. With a positive budget, Qwen4 also reserves a quarter of the
+  available output, up to 1,024 tokens, for the answer or a tool call. It can end reasoning
+  at a sentence or line boundary shortly before the cap. Set `thinking_budget` to 0 to
+  disable both the cap and the reserve, which lets reasoning consume the entire output.
 - `loop_guard`: boolean override for the repetition guard on this request.
 - `ablate`: per-request boolean toggle when the engine loaded a refusal direction. Native and Docker
   launches automatically load the bundled direction for Qwen4-35B-A3B and single-GPU Inkling-2-Mini
@@ -301,7 +305,8 @@ The cache counts only the layers it serves, so a fully resident model has no loo
 `expert_disk_mib` for that request. When several requests run at once on Qwen4
 (`--parallel`), each request's figures cover every step taken while it ran. `totals` sums
 `expert_hits`, `expert_lookups`, `expert_upload_mib` and `expert_disk_mib`, and gives
-`expert_hit_rate`.
+`expert_hit_rate`. On Qwen4, `doorbell_stalls` in a row and in `totals` counts the decode
+rounds the doorbell stall guard released and repeated (see `TINTERO_QWEN4_DOORBELL_GUARD`).
 
 `engine.speculation` lists the drafters in use. Inkling reports `DFlash2` or `MTP`, and
 `Lookup` for suffix drafts. On Inkling, a request's `drafts_offered` and `drafts_accepted` count
@@ -311,8 +316,8 @@ drafter's windows only.
 The engine line protocol carries these figures. INFO adds `experts_total`, `experts_vram`,
 `experts_ram`, `experts_disk`, `expert_cache_mib` and `host_pool_mib`, and on Inkling `dflash`,
 `mtp` and `lookup`. Fields 9 to 12 of DONE hold the request's decode hits and lookups and
-the MiB it uploaded and read from disk. The server still accepts DONE lines with 5, 8 or 10
-fields.
+the MiB it uploaded and read from disk, and field 13 the doorbell rounds repeated after a
+stall. The server still accepts DONE lines with 5, 8, 10 or 12 fields.
 
 ### Metrics
 
@@ -322,7 +327,7 @@ llama.cpp's counters (`llamacpp:prompt_tokens_total`, `llamacpp:tokens_predicted
 (`tintero:requests_total`, `tintero:engine_alive`, `tintero:loop_guard_*`,
 `tintero:responses_cache_*`, `tintero:responses_jobs_*`, `tintero:expert_cache_decode_hits_total`,
 `tintero:expert_cache_decode_lookups_total`, `tintero:expert_upload_mib_total`,
-`tintero:expert_disk_read_mib_total`). Each `tintero:` series is also sent
+`tintero:expert_disk_read_mib_total`, `tintero:doorbell_stalls_total`). Each `tintero:` series is also sent
 under its older `maya:` name for one release; move dashboards to the new prefix. None contain
 prompts or key material. A scrape job with a key:
 

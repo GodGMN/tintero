@@ -123,11 +123,87 @@ class QuotedCalls(unittest.TestCase):
                 self.assertTrue(content(ev).endswith("That's all."), (fence, pieces))
 
     def test_in_inline_code(self):
-        text = "Write `<tool_call>bash<arg_key>command</arg_key><arg_value>rm -rf build</arg_value></tool_call>` to run it."
-        for pieces in (None, 1, 3):
+        rm = "<tool_call>bash<arg_key>command</arg_key><arg_value>rm -rf build</arg_value></tool_call>"
+        for text in (
+            f"Write `{rm}` to run it.",
+            f"Write ` {rm} ` to run it.",
+            f"Write `prefix {rm}` to run it.",
+            f"In Qwen: `</think>{rm}`",
+            f"Example: `s = '{rm}'`",
+            f"Write `\n{rm}\n` here.",
+            f"Write ``{rm}`` to run it.",
+            f"Write `` `{rm}` `` to quote it.",
+            f"Write ```{rm}``` here.",
+        ):
+            for pieces in (None, 1, 3):
+                ev = run(text, pieces)
+                self.assertEqual(calls(ev), [], (text[:25], pieces))
+                self.assertEqual(content(ev), text, (text[:25], pieces))
+
+    def test_in_a_four_backtick_fence_with_inner_fence(self):
+        text = f"````markdown\n```\n{GLM}\n```\n````\nDone."
+        for pieces in (None, 1, 4):
             ev = run(text, pieces)
             self.assertEqual(calls(ev), [], pieces)
             self.assertEqual(content(ev), text, pieces)
+
+    def test_quoted_bare_tag_before_real_call(self):
+        for text in (
+            f"Use `<tool_call>` to start.\n{GLM}",
+            f"Use ``<tool_call>`` to start.\n{GLM}",
+            f"Match `<tool_call>` with `</tool_call>`.\n{GLM}",
+        ):
+            for pieces in (None, 1, 3):
+                ev = run(text, pieces)
+                self.assertEqual([c.name for c in calls(ev)], ["get_weather"], (text[:25], pieces))
+
+    def test_after_an_odd_backtick_in_prose(self):
+        # Prose about Markdown (unmatched backticks, closed multi-backtick spans, or an odd backtick followed
+        # by closed inline code) must not turn a real call into text.
+        for text in (
+            "A one-backtick fence (`) is not valid, so I'll require 3: " + GLM,
+            "A lone ` on the line before opens nothing.\n" + GLM,
+            "A single (`) fails. Editing `a.ts` " + GLM,
+            "A single (`) fails. Editing `a.ts`" + GLM,
+            "Avoid a lone ` " + GLM,
+            "A lone `` ` `` " + GLM,
+            "Use ```` ``` ```` " + GLM,
+            "A literal \\` backtick " + GLM,
+            "A lone ` on line 1.\n" + GLM + "\nChecking `foo.py`.",
+            "A lone ` on line 1.\n" + GLM + "\n`a.ts` is fine.",
+        ):
+            for pieces in (None, 1, 3):
+                got = calls(run(text, pieces))
+                self.assertEqual([c.name for c in got], ["get_weather"], (text[:30], pieces))
+
+    def test_call_with_backticks_in_args_after_odd_backtick(self):
+        for text in (
+            "A lone ` here.\n<tool_call>bash<arg_key>command</arg_key><arg_value>echo `hi`</arg_value></tool_call>",
+            "A lone ` here.\n<tool_call>\n<function=bash>\n<parameter=command>\necho `hi`\n</parameter>\n</function>\n</tool_call>",
+        ):
+            for pieces in (None, 1, 3):
+                got = calls(run(text, pieces))
+                self.assertEqual([(c.name, c.arguments) for c in got], [("bash", {"command": "echo `hi`"})], pieces)
+
+    def test_two_calls_after_line_ending_in_backtick(self):
+        for text in (
+            f"A lone `\n{GLM}\n{GLM}",
+            f"A lone `\n\n{GLM}\n{GLM}",
+            f"A lone ` here.\nEditing `a.ts`\n{GLM}\n{GLM}",
+            f"A lone `` ` ``\n{GLM}\n{GLM}",
+            f"A lone ` here: {GLM}{GLM}",
+        ):
+            for pieces in (None, 1, 3):
+                got = calls(run(text, pieces))
+                self.assertEqual([c.name for c in got], ["get_weather", "get_weather"], (text[:30], pieces))
+
+    def test_in_code_after_matches_commonmark_spans(self):
+        p = OutputParser(thinking=False)
+        p.feed("Use `` ` `` and ```` ``` ```` and \\` in prose. ")
+        self.assertFalse(p.in_code_after("done."))
+        p = OutputParser(thinking=False)
+        p.feed("Write ``")
+        self.assertTrue(p.in_code_after(""))
 
     def test_after_a_closed_fence_and_mid_sentence(self):
         text = "Example:\n```\n<tool_call>x</tool_call>\n```\nNow for real. " + GLM
@@ -309,6 +385,61 @@ class JsonMode(unittest.TestCase):
             body = {"messages": self.MESSAGES, **({"response_format": rf} if rf else {})}
             prompt, _, _ = self.prompt_for(body)
             self.assertNotIn("Return only", prompt)
+
+    def test_chat_response_format_rejects_unsupported_keywords_with_400(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, '{"city":"Paris"}', max_context=8192)
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        bad_formats = [
+            {"type": "bogus"},
+            {"type": "json_schema", "json_schema": {"name": "bad", "schema": {**self.SCHEMA, "patternProperties": {}}}},
+            {"type": "json_schema", "json_schema": {"name": "bad", "schema": {**self.SCHEMA, "not": {"type": "null"}}}},
+            {"type": "json_schema", "json_schema": {"name": "bad", "schema": {"type": "object", "properties": {"a": {"$ref": "https://example.test/x"}}}}},
+            {"type": "json_schema", "json_schema": {"name": "bad", "schema": {"type": "object", "properties": {"a": {"$ref": "#/$defs/loop"}}, "$defs": {"loop": {"items": {"$ref": "#/$defs/loop"}}}}}},
+            {"type": "json_schema", "json_schema": {"name": "bad", "strict": True, "schema": {"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": False}}},
+            {"type": "json_object", "schema": {"type": "object", "if": {"type": "object"}}},
+        ]
+        for rf in bad_formats:
+            with self.subTest(rf=rf):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    HttpToolCalls.post(self, "/v1/chat/completions", {
+                        "model": "m", "messages": self.MESSAGES, "response_format": rf})
+                self.assertEqual(ctx.exception.code, 400)
+                ctx.exception.close()
+        self.assertEqual(engine.last_prompt, [])
+
+    def test_chat_response_format_wires_native_grammar_and_tools_guard(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, '</think>\n\n{"city":"Paris"}', max_context=8192)
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        rf = {"type": "json_schema", "json_schema": {"name": "city", "strict": True, "schema": self.SCHEMA}}
+        code, out = HttpToolCalls.post(self, "/v1/chat/completions", {
+            "model": "m", "messages": self.MESSAGES, "response_format": rf})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(json.loads(engine.last_sampling["_json_schema"]), self.SCHEMA)
+
+        # Active tools suspend native JSON grammar so tool calls are not blocked.
+        tools = [{"type": "function", "function": {"name": "lookup", "description": "d",
+                  "parameters": {"type": "object", "properties": {}}}}]
+        code, out = HttpToolCalls.post(self, "/v1/chat/completions", {
+            "model": "m", "messages": self.MESSAGES, "response_format": rf, "tools": tools})
+        self.assertEqual(code, 200, out)
+        self.assertNotIn("_json_schema", engine.last_sampling)
+
+        # With tool_choice="none", tools are not offered and native JSON grammar stays active.
+        code, out = HttpToolCalls.post(self, "/v1/chat/completions", {
+            "model": "m", "messages": self.MESSAGES, "response_format": rf, "tools": tools, "tool_choice": "none"})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(json.loads(engine.last_sampling["_json_schema"]), self.SCHEMA)
 
 
 class ConditionalThinkingTools(unittest.TestCase):

@@ -212,6 +212,10 @@ struct ElasticBuf {
 
     void release() {
         if (!ptr) return;
+#if defined(__HIP_PLATFORM_AMD__)
+        // Unmapping or freeing under a kernel still in flight on a non-blocking stream faults on HIP.
+        cudaDeviceSynchronize();
+#endif
         if (vmm) {
             const CUdeviceptr base = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(ptr));
             while (mapped > 0 && !handles.empty()) {

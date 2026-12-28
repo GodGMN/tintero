@@ -7,6 +7,8 @@
 
 Chat in your browser or connect your coding assistant. Tintero runs [Qwen4-35B-A3B](docs/qwen4/README.md) and [Inkling-2-Mini](docs/INKLING-SETUP.md) locally, one model at a time.
 
+CUDA and HIP builds from source also include experimental [Mistral 5 Nano support](docs/nemochonk/README.md) for DMix and IQ2_XXS GGUFs.
+
 | Your hardware | What to run |
 | --- | --- |
 | NVIDIA RTX 30/40/50 series · 12–16 GB VRAM | **Qwen4** or Inkling with 32 GB of system RAM |
@@ -33,13 +35,15 @@ Open [Chat](http://127.0.0.1:8085/#chat) to try a prompt or [Monitor](http://127
 
 For an OpenAI-compatible client, set the **base URL** to `http://127.0.0.1:8085/v1` and the **model** to `qwen4` or `inkling-2-mini`. The [API guide](docs/API.md) includes examples for Chat Completions, Responses and Anthropic Messages.
 
+To send pictures, start Qwen4 or Inkling with a vision preset and the model's projector file. The Windows release archive includes the image encoder, so you only download the projector. See [Qwen4 images on Windows](docs/qwen4/README.md#images-on-windows) or [Inkling images on Windows](docs/INKLING2-MINI.md#native-windows-startup).
+
 ## Performance
 
 On an **RTX 4070 with 12 GB of VRAM**, Qwen4 generated **190.6 tokens/s** across four code completions and two chats with the [coding preset](docs/qwen4/README.md#ista-gsq-rco-iq3_xxs-on-cuda). This includes reasoning tokens. Prompts and settings vary across systems.
 
 [![Generation speed in tokens per second for Qwen4 and Inkling on tested GPUs. Open the results table for values and test conditions.](assets/performance.png)](docs/RESULTS.md)
 
-[Results and test conditions](docs/RESULTS.md) · [Benchmark your GPU](docs/DOCTOR.md) · [Update the chart](scripts/readme/README.md)
+[Results and test conditions](docs/RESULTS.md) · [Community benchmarks](docs/RESULTS.md#community-benchmarks) · [All speed reports](https://github.com/GodGMN/tintero/issues?q=is%3Aissue%20label%3Aspeed-report) · [Benchmark your GPU](docs/DOCTOR.md) · [Update the chart](scripts/readme/README.md)
 
 ## Guides
 

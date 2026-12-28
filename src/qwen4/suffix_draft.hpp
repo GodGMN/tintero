@@ -164,6 +164,33 @@ class SuffixDraft {
         return room;
     }
 
+    // Extend after [..., extra[0..n_extra-1]] (e.g., chained after a DFlash2 draft block) without mutating history.
+    int extend_after(const int* extra, int n_extra, int* dest, int room, int min_match) const {
+        const int n = static_cast<int>(tokens_.size());
+        if (!extra || n_extra <= 0 || n + n_extra < 4 || room <= 0 || min_match < 4) return 0;
+        auto tok_at = [&](int idx) -> int {
+            return idx < n ? tokens_[idx] : extra[idx - n];
+        };
+        const int end = n + n_extra - 1;
+        auto it = head_.find(key4(tok_at(end - 3), tok_at(end - 2), tok_at(end - 1), tok_at(end)));
+        if (it == head_.end()) return 0;
+        int best = 0, pos = -1, probes = 0;
+        for (int j = it->second; j >= 3 && probes < 64; j = previous_[j], ++probes) {
+            if (j + room >= n || tokens_[j] != tok_at(end)) continue;
+            int k = 1;
+            while (k < 24 && j >= k && end >= k && tokens_[j - k] == tok_at(end - k)) ++k;
+            if (k >= min_match && k > best) {
+                best = k;
+                pos = j;
+            }
+            if (best >= 24) break;
+        }
+        if (pos < 0) return 0;
+        if (count_ > 0 && pos + room < source_end_) return copy_edit(pos + 1, dest, room);
+        std::copy_n(tokens_.begin() + pos + 1, room, dest);
+        return room;
+    }
+
     // Direct match ending at current emitted token t_{n-1} with length >= min_match.
     int propose_direct(int* dest, int room, int min_match) const {
         const int n = static_cast<int>(tokens_.size());

@@ -2,8 +2,10 @@
 
 #include "weights.hpp"
 #include "vision.hpp"
+#include "verify_policy.hpp"
 
 #include <memory>
+#include <string_view>
 #include <vector>
 
 namespace qwen4 {
@@ -12,6 +14,13 @@ struct DraftVocab;
 class DraftFifo;
 
 using CandidateRows = std::vector<std::vector<std::pair<float, int>>>;
+
+// The conditional WHILE graph can crash at the start of decode on WDDM (#245).
+// Require an explicit opt-in there. The per-step MTP graphs remain independent.
+constexpr bool mtp_cond_graph_enabled(bool windows_wddm, const char* setting) {
+    const std::string_view value = setting ? setting : "";
+    return windows_wddm ? value == "1" : value != "0";
+}
 
 struct DraftStep {
     static constexpr int kMaxCandidates = 16;
@@ -43,7 +52,8 @@ struct DraftBatch {
 
 class GpuModel {
 public:
-    explicit GpuModel(Weights& weights, int max_context = 0, bool enable_mtp = true);
+    explicit GpuModel(Weights& weights, int max_context = 0, bool enable_mtp = true, int gpus = 1,
+                      int requested_slots = 1);
     ~GpuModel();
     GpuModel(const GpuModel&) = delete;
     GpuModel& operator=(const GpuModel&) = delete;
@@ -56,6 +66,13 @@ public:
         uint64_t lora_generation = 0;
         bool greedy = false;
     };
+    struct DraftRow {
+        int slot, token, count;
+        const std::vector<int>* output;
+        std::vector<int>* proposals;
+    };
+    bool can_group_drafts() const;
+    void draft_batch(const std::vector<DraftRow>& rows);
     struct VerifyRow {
         int slot;
         const int* tokens;
@@ -67,8 +84,11 @@ public:
     };
     // Maximum concurrent active sequences admitted on one GPU, independent of the
     // per-sequence speculative verification window (16 tokens).
-    static constexpr int kMaxActiveSlots = 32;
+    static constexpr int kMaxActiveSlots = 64;
     int configure_slots(int requested);
+    bool adaptive_rdna4() const;
+    // Called before resuming any request in a scheduler turn.
+    void set_batch_load(int jobs);
     void select_slot(int slot);
     void decode_batch(const std::vector<DecodeRow>& rows);
     void verify_batch(const std::vector<VerifyRow>& rows);
@@ -87,6 +107,11 @@ public:
     enum class PrefixPoint { PromptEnd, ChunkBoundary };
     size_t save_prefix(PrefixPoint point);
     int restore_prefix(PrefixPoint point);
+    // Flush any deferred combine/MTP backlog at turn end so the live GPU state
+    // can be resumed directly by the next turn without a full checkpoint copy.
+    int prepare_live_turn();
+    int resume_live_turn(int position);
+    void advance_mtp(int token);
     // Host checkpoints contain only the recurrent state. KV stays in the active sequence.
     std::vector<uint8_t> save_window_state(int position);
     std::vector<uint8_t> download_prompt_state(int position, PrefixPoint point = PrefixPoint::PromptEnd);
@@ -100,6 +125,10 @@ public:
     size_t checkpoint_bytes(int position);
     PrefixSnapshot snapshot_prefix(int boundary);
     void import_prefix(const PrefixSnapshot& snapshot);
+    // Bytes of each KV piece of a snapshot that holds rows [0, position), in snapshot order.
+    std::vector<size_t> kv_pieces(int position);
+    // Rows [from, to) of every KV piece, back to back: what a snapshot at `to` adds to one at `from`.
+    std::vector<uint8_t> download_rows(int from, int to);
     void load_lora(uint64_t generation, const std::string& spec);
     void select_lora(uint64_t generation);
     void unload_lora(uint64_t generation);
@@ -116,6 +145,8 @@ public:
     // Each generated token goes through draft() / draft_multi() / draft_block() and then
     // verify() with the proposals appended. keep() says how many of the verified tokens stand.
     bool has_draft() const;
+    bool strict_draft_verify() const;
+    int mtp_verify_snapshots() const;
     bool has_dflash() const;
     int draft_max_tokens() const;
     int draft_steps() const;
@@ -131,6 +162,10 @@ public:
     DraftBatch draft_block(int token, int max_draft, double temperature = 0.0, const double* uniforms = nullptr);
     Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr, bool greedy = false);
     void keep(int kept);
+    // Cold-path lazy D2H sync for a single row of logits from the most recent
+    // step()/verify()/prefill_chunk() call. Re-projects from d_hidden if a fast
+    // head path (bitplane or head proxy) bypassed full d_logits.
+    Vec download_last_logits_row(int row = 0);
 
     // Where the routed experts are, counted once per (layer, expert): VRAM (a resident layer or a
     // cache row), else pinned host RAM, else only in the model file. host_pool_bytes is 0 without
@@ -142,15 +177,18 @@ public:
     ExpertResidency expert_residency() const;
     // Running expert-cache totals since load. Callers take differences around a request.
     // Lookups count only the layers that go through the cache, so resident layers add nothing.
+    // doorbell_stalls counts the rounds the doorbell stall guard released and repeated.
     struct ExpertCounters {
         long decode_hits = 0, decode_lookups = 0;
         size_t upload_bytes = 0, disk_bytes = 0;
+        long doorbell_stalls = 0;
     };
     ExpertCounters expert_counters() const;
 
     int max_context() const;
     int position() const;
     int prefill_chunk_size() const;
+    bool split_prompt_gemm() const;
     int prefill_window_size() const;
 
 private:

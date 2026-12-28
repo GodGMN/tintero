@@ -184,6 +184,24 @@ class Dashboard(unittest.TestCase):
         self.engine.info.update(mtp=1)
         self.assertEqual(json.loads(self.req("GET", "/metrics")[2])["engine"]["speculation"], ["MTP"])
 
+    def test_metrics_name_the_model_file(self):
+        # the Monitor's Model card: the GGUF's name without its shard number, its quantization and every shard's size
+        from serve.server import model_weights
+        d = Path(self.tmp.name)
+        for i, size in ((1, 300), (2, 200)):
+            (d / f"Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0000{i}-of-00002.gguf").write_bytes(b"x" * size)
+        self.assertEqual(model_weights(d / "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"),
+                         {"name": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS", "quant": "IQ3_XXS", "bytes": 500})
+        cases = [("Inkling-2-Mini-IQ4_NL.gguf", "IQ4_NL"), ("Qwen4-35B-A3B-Q4_K_M.gguf", "Q4_K_M"),
+                 ("model-bf16.gguf", "BF16"), ("m-Q8_0.gguf", "Q8_0"), ("pack.gguf", None)]
+        for name, quant in cases:
+            with self.subTest(name=name):
+                w = model_weights(d / "missing" / name)
+                self.assertEqual((w["quant"], w["bytes"]), (quant, None))
+        self.assertNotIn("weights", json.loads(self.req("GET", "/metrics")[2])["engine"])   # (no model file: no key)
+        self.svc.weights = model_weights(d / "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf")
+        self.assertEqual(json.loads(self.req("GET", "/metrics")[2])["engine"]["weights"]["quant"], "IQ3_XXS")
+
     def test_requests_carry_the_drafts_offered_and_kept(self):
         # the page's last-answer acceptance: the engine's DONE counts reach the request row, None when it reported none
         self.engine.last = None

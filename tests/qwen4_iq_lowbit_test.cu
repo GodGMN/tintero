@@ -283,6 +283,72 @@ bool check(const char* name, Ref ref_row, std::mt19937& rng) {
     return ok;
 }
 
+#if defined(STRATA_USE_HIP) && !defined(QWEN4_NO_RDNA4_WMMA)
+__global__ void check_iq_signs_kernel(unsigned* errors) {
+#if QWEN4_DEVICE_RDNA4_WMMA
+    // Cover every nonzero magnitude in every byte, including unequal
+    // neighbors, and all sign bytes (the upper nibble must be ignored).
+    uint32_t grid = 0;
+    for (unsigned j = 0; j < 4; ++j)
+        grid |= (1u + (blockIdx.x + 31u * j) % 127u) << (8 * j);
+    if (sign_u8x4_i8<true>(grid, threadIdx.x) != sign_u8x4_i8(grid, threadIdx.x))
+        atomicAdd(errors, 1u);
+#endif
+}
+
+__global__ void check_iq3_groups_kernel(const uint8_t* blocks, unsigned* errors) {
+#if QWEN4_DEVICE_RDNA4_WMMA
+    const uint8_t* blk = blocks + blockIdx.x * block_bytes(QUANT_IQ3_S);
+    const int group = threadIdx.x;
+    const auto g = decode32_iq3_s(blk, group);
+    for (int i = 0; i < 4; ++i) {
+        float db, delta;
+        int32_t a, b;
+        decode8_i8<QUANT_IQ3_S>(blk, group * 4 + i, db, a, b, delta);
+        if (__float_as_uint(g.scale) != __float_as_uint(db) || g.w[2 * i] != a || g.w[2 * i + 1] != b)
+            atomicAdd(errors, 1u);
+    }
+#endif
+}
+
+bool check_iq3_groups() {
+    hipDeviceProp_t prop{};
+    CHECK(hipGetDeviceProperties(&prop, 0));
+    if (std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0) return true;
+    constexpr int nb = 128, bb = block_bytes(QUANT_IQ3_S);
+    std::vector<uint8_t> data(nb * bb);
+    for (int i = 0; i < nb; ++i) {
+        auto* blk = data.data() + i * bb;
+        blk[0] = uint8_t(i);
+        blk[1] = (i & 1) ? 0xbc : 0x3c;
+        for (int j = 0; j < 4; ++j) blk[106 + j] = uint8_t(17 * i + 31 * j);
+        for (int j = 0; j < 64; ++j) {
+            // Odd multiplier permutes all 512 indices x 16 sign nibbles.
+            const int v = ((i * 64 + j) * 1237) & 8191;
+            blk[2 + j] = uint8_t(v);
+            blk[66 + j / 8] |= ((v >> 8) & 1) << (j % 8);
+            blk[74 + j / 2] |= (v >> 9) << (4 * (j % 2));
+        }
+    }
+    uint8_t* blocks;
+    unsigned* errors;
+    CHECK(cudaMalloc(&blocks, data.size()));
+    CHECK(cudaMemcpy(blocks, data.data(), data.size(), cudaMemcpyHostToDevice));
+    CHECK(cudaMalloc(&errors, sizeof(unsigned)));
+    CHECK(cudaMemset(errors, 0, sizeof(unsigned)));
+    check_iq_signs_kernel<<<127, 256>>>(errors);
+    CHECK(cudaGetLastError());
+    check_iq3_groups_kernel<<<nb, 8>>>(blocks, errors);
+    CHECK(cudaGetLastError());
+    unsigned bad;
+    CHECK(cudaMemcpy(&bad, errors, sizeof(bad), cudaMemcpyDeviceToHost));
+    CHECK(cudaFree(errors));
+    CHECK(cudaFree(blocks));
+    std::printf("[%s] IQ signs and IQ3_S decode32 vs decode8, %u mismatches\n", bad ? "FAIL" : "PASS", bad);
+    return bad == 0;
+}
+#endif
+
 // Every combination of four IQ4_NL indices, with unrelated data in the high nibbles.
 __global__ void check_iq4_pack_kernel(unsigned* errors) {
     const unsigned indices = blockIdx.x * blockDim.x + threadIdx.x;
@@ -311,6 +377,9 @@ bool check_iq4_pack() {
 int main() {
     std::mt19937 rng(1234);
     bool ok = check_iq4_pack();
+#if defined(STRATA_USE_HIP) && !defined(QWEN4_NO_RDNA4_WMMA)
+    ok &= check_iq3_groups();
+#endif
     ok &= check<QUANT_IQ2_XXS>("IQ2_XXS", [](const uint8_t* b, float* y, int k) {
         ref::dequantize_row_iq2_xxs(reinterpret_cast<const ref::block_iq2_xxs*>(b), y, k);
     }, rng);

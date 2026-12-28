@@ -16,9 +16,11 @@ stdin/stdout; `MockEngine` is a scripted stand-in that makes every API path test
 from __future__ import annotations
 
 import argparse
+import array
 import collections
 import contextlib
 import dataclasses
+import glob
 import base64
 import bisect
 import hashlib
@@ -68,7 +70,7 @@ from serve.live_lora import Adapter, LiveLora  # noqa: E402
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
-from serve.response_schema import with_system_note  # noqa: E402
+from serve.response_schema import extract_chat_json_schema, with_system_note  # noqa: E402
 from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env  # noqa: E402
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
@@ -190,12 +192,14 @@ class MockEngine:
                                                                                  else script)]
         self.script, self.turns, self._runs = self.scripts[0], 0, 0
         self.last_prompt: list[int] = []
+        self.last_sampling: dict = {}
         # it samples nothing, so every request's bias is as good as applied; and a scripted token is certain: logprob 0,
         # the only token its row has (logprobs)
-        self.info = {"logit_bias": 1, "logprobs": TOP_LOGPROBS_MAX}
+        self.info = {"logit_bias": 1, "logprobs": TOP_LOGPROBS_MAX, "json_grammar": 1}
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         self.last_prompt = list(ids)
+        self.last_sampling = dict(sampling or {})
         self.last_embeddings = embeddings
         if len(self.scripts) > 1:
             self.script = self.scripts[min(self.turns, len(self.scripts) - 1)]
@@ -731,6 +735,11 @@ def has_request_ablation(engine) -> bool:
     return info.get("ablate") == 1 and info.get("ablate_per_request") == 1
 
 
+def has_json_grammar(engine) -> bool:
+    info = getattr(engine, "info", None) or {}
+    return info.get("json_grammar") == 1
+
+
 def check_request_sampling(req: dict) -> None:
     """A request's sampling fields, read the way the run config's are, or a 400 (ValueError) that names the field.
     Some clients send numbers as strings ("temperature": "0.7"): read and used.  A value that cannot be read as its
@@ -1218,10 +1227,17 @@ class StrataEngine:
                      "decode_ms": float(f[4]), "finish": f[5]}
         if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
             self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
+        # Glimmer appends named fields after reused. Other engines append positional expert counters.
+        if len(f) > 9 and f[-1].startswith("tier="):
+            self.last["cache_tier"] = f.pop()[5:]
+        if len(f) == 10 and f[9].startswith("shared="):
+            self.last["shared_rounds"] = int(f[9][7:])
         if len(f) >= 11:                                  # the expert cache's decode hits and lookups
             self.last.update(hits=int(f[9]), lookups=int(f[10]))
         if len(f) >= 13:                                  # the experts' MiB uploaded to VRAM and read from disk
             self.last.update(upload_mib=float(f[11]), disk_mib=float(f[12]))
+        if len(f) >= 14:                                  # the rounds the doorbell stall guard repeated
+            self.last.update(doorbell_stalls=int(f[13]))
 
     def _asked_end(self) -> int:
         """How many times the server told the engine to cut whatever runs (STOP for all, QUIT, WRAP): a request
@@ -1351,6 +1367,22 @@ class StrataEngine:
                 self._lora_command(f"LORA_LOAD {adapter.generation} {spec.encode('utf-8').hex()}")
                 self._loaded_loras.add(adapter.generation)
 
+    @staticmethod
+    def grammar_keys(sampling: dict) -> str:
+        schema_json = sampling.get("_json_schema")
+        if not isinstance(schema_json, str) or not schema_json:
+            return ""
+        keys = " json_schema=" + schema_json.encode("utf-8").hex()
+        if sampling.get("_grammar_in_think"):
+            keys += " grammar_in_think=1"
+        ts = sampling.get("_grammar_think_start")
+        if isinstance(ts, int) and ts >= 0:
+            keys += f" grammar_think_start={ts}"
+        te = sampling.get("_grammar_think_end")
+        if isinstance(te, int) and te >= 0:
+            keys += f" grammar_think_end={te}"
+        return keys
+
     def release_lora(self, generation):
         with self._lora_lock:
             if generation in self._loaded_loras and self.alive():
@@ -1376,6 +1408,8 @@ class StrataEngine:
         ablate = (sampling or {}).get("ablate")
         if isinstance(ablate, bool) and has_request_ablation(self):
             keys += f" ablate={int(ablate)}"
+        if has_json_grammar(self):
+            keys += self.grammar_keys(sampling or {})
         system = (sampling or {}).get("_qwen4_system")
         if not embeddings and isinstance(system, Qwen4SystemPrefix) and self.info.get("system_prefix"):
             keys += f" system_prefix={system.tokens}:{system.template_id}"
@@ -1550,6 +1584,8 @@ class StrataEngine:
         ablate = (sampling or {}).get("ablate")
         if isinstance(ablate, bool) and has_request_ablation(self):
             keys += f" ablate={int(ablate)}"
+        if has_json_grammar(self):
+            keys += self.grammar_keys(sampling or {})
         keys += f" rid={rid}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
@@ -1721,7 +1757,8 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, engine_model: Path | None = None,
                  start: bool = True):
         """start=False (start_unloaded): the encoder process starts with the model (load), or with the first image."""
-        args = [cfg["exe"], "--mmproj", cfg["mmproj"], "--model", cfg["model"]]
+        args = [self.local_path(cfg["exe"], program=True), "--mmproj", self.local_path(cfg["mmproj"]),
+                "--model", self.local_path(cfg["model"])]
         if cfg.get("gpu"):
             args.append("--gpu")
         if cfg.get("threads"):
@@ -1744,6 +1781,7 @@ class Vision:
         self.shutdown = threading.Event()
         self.cache: dict[str, tuple[Path, int | list[int]]] = {}
         self.ready_line = ""
+        self.projection_id, self.projection_width = None, 0
         if not start:
             return
         try:
@@ -1751,6 +1789,17 @@ class Vision:
         except BaseException:
             self._workdir.cleanup()
             raise
+
+    @staticmethod
+    def local_path(value: str, program: bool = False) -> str:
+        """The encoder runs in its work directory, so the config's relative paths are made absolute here (a bare
+        program name stays a PATH lookup). On Windows a preset's `build-vision/bin/tintero-vision` is the .exe."""
+        if not value or program and not os.path.dirname(value):
+            return value
+        path = Path(value)
+        if program and os.name == "nt" and not path.suffix and path.with_suffix(".exe").is_file():
+            path = path.with_suffix(".exe")
+        return str(path.absolute())
 
     @property
     def loaded(self) -> bool:
@@ -1793,7 +1842,7 @@ class Vision:
         self._check_cancel(cancel)
         self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.log or subprocess.DEVNULL, text=True, encoding="utf-8",
-                                     bufsize=1, env=env, start_new_session=os.name != "nt")
+                                     bufsize=1, env=env, cwd=self.dir, start_new_session=os.name != "nt")
         # A pipe can hold half a line indefinitely. Each process owns its reader and replies.
         stdout, replies = self.proc.stdout, queue.Queue()
 
@@ -1869,7 +1918,9 @@ class Vision:
     def _encode(self, command, source, out, kind, cancel):
         self._ensure_encoder(cancel)
         try:
-            self.proc.stdin.write(f"{command} {source} {out}\n")
+            # Bare names in the encoder's work directory: a Windows %TEMP% can hold spaces or non-ASCII letters,
+            # which the line's last-space split and the encoder's fopen do not survive.
+            self.proc.stdin.write(f"{command} {source.name} {out.name}\n")
             self.proc.stdin.flush()
             line = self._reply(cancel)
         except OSError:
@@ -1965,7 +2016,8 @@ class Vision:
             check_cancel()
             if self.projections is not None:
                 self._ensure_encoder(cancel)
-            persistent = self.projection_id is not None and self._projection_assets_match()
+            persistent = (self.projections is not None and self.projection_id is not None
+                          and self._projection_assets_match())
             key = image_key(self.projection_id, original, data) if persistent else hashlib.sha256(data).hexdigest()
             if key in self.cache:
                 return self.cache[key]
@@ -2184,6 +2236,24 @@ def trained_context(model_path: Path) -> int | None:
         return None
     context = metadata.get(f"{metadata.get('general.architecture', '')}.context_length")
     return context if isinstance(context, int) and context > 0 else None
+
+
+GGUF_QUANT = re.compile(r"(?:^|[-_.])((?:I?Q|TQ)\d(?:_[A-Z0-9]+)*|MXFP4|NVFP4|BF16|F16|F32)$", re.I)
+
+
+def model_weights(model_path: Path) -> dict:
+    """/metrics' engine `weights`, for the Monitor's Model card: the GGUF's name without its shard number, the
+    quantization that name ends with (None when it names none) and the size of every shard (None when not found)."""
+    name = re.sub(r"-\d{5}-of-\d{5}$", "", model_path.stem)
+    quant = GGUF_QUANT.search(name)
+    shards = [model_path] if name == model_path.stem else sorted(model_path.parent.glob(f"{glob.escape(name)}-*-of-*.gguf"))
+    size = 0
+    for shard in shards:
+        try:
+            size += shard.stat().st_size
+        except OSError:
+            pass
+    return {"name": name, "quant": quant.group(1).upper() if quant else None, "bytes": size or None}
 
 
 def gpu_list(cfg: dict) -> list[int]:
@@ -2695,6 +2765,10 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False, tool_sampling_defaults: dict | None = None):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        # Recent assistant thinking keyed by answer text + tool calls so clients that strip
+        # reasoning_content from history still hit the KV prefix cache on follow-up turns.
+        self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
+        self._reasoning_lock = threading.Lock()
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.tool_sampling_defaults = dict(tool_sampling_defaults or {})  # overrides applied when tools are present
@@ -2720,6 +2794,7 @@ class Service:
                        "prompt_ms": 0.0, "decode_ms": 0.0,
                        # the expert cache over the requests whose engine reported it (DONE fields 9-12)
                        "expert_hits": 0, "expert_lookups": 0, "expert_upload_mib": 0.0, "expert_disk_mib": 0.0,
+                       "doorbell_stalls": 0,           # (DONE field 13: the Qwen4 doorbell rounds repeated after a stall)
                        "peak_decode": None}   # the fastest answer's decode: {tok_s, tokens, time} (PEAK_MIN_TOKENS+)
         # the loop guard (serve/loop_guard.py; MAYA_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
         # the server started: loops seen, and how each was broken (the Monitor's totals, /metrics, Prometheus)
@@ -2735,6 +2810,7 @@ class Service:
         self.runtime_config: dict | None = None          # allowlisted safe config summary for GET /metrics
         self._config_lock = threading.Lock()             # serialize context and thinking budget writes
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
+        self.weights = None                              # the model file: name, quantization, size (model_weights)
         self.reload = None                               # a context change: {state, from, to, started, error}
         # "idle_unload_s" / --idle-unload: after this long without a request the engine ends, giving back its GPU
         # memory and its pinned RAM, and the next request starts it again (0: never).
@@ -2765,7 +2841,11 @@ class Service:
         # the thinking budget (run config `thinking_budget`, tokens; 0 = none): a reasoning block that reaches it is
         # closed with the template's </think> and the answer follows
         self.think_budget = 0
-        end = _special_ids("</think>")
+        if getattr(template, "nemochonk", False):
+            self.stop_ids.update(_special_ids("</s>"))
+        start = _special_ids("[THINK]" if getattr(template, "nemochonk", False) else "<think>")
+        self.think_start_id = start[0] if start and not getattr(template, "inkling", False) else None
+        end = _special_ids("[/THINK]" if getattr(template, "nemochonk", False) else "</think>")
         self.think_end_id = end[0] if end and not getattr(template, "inkling", False) else None
         self.inkling_marks = {}
         self.native_inkling_guard = False
@@ -2793,15 +2873,43 @@ class Service:
         if has_request_ablation(self.engine):
             default = self.sampling_defaults.get("ablate") is True
         return {"available": loaded, "default": default,
-                "why": "" if loaded else
+                "why": "" if loaded else "the model is not loaded yet" if not self.engine_facts_known() else
                 (getattr(self, "ablate_why", "") or "no refusal direction loaded for this model")}
+
+    def engine_facts_known(self) -> bool:
+        """Whether engine.info is the running engine's.  Before start_unloaded's first load it is empty or an earlier
+        run's (unloaded_engine_facts), and during any load it is being read."""
+        return not (self.loading or (self.start_unloaded and not self._loaded_once))
+
+    def check_after_load(self, req: dict) -> None:
+        """The engine's half of check_request, for a request it let through with the engine's facts unknown: the model
+        is loaded first, so an engine without the capability is still a 400 before any answer starts."""
+        if req.get("_engine_check") != "pending":
+            return
+        with self.status_lock:
+            self.status["queued"] += 1                  # (/v1/status shows it waiting for the load)
+        try:
+            with self._turn([False, False]):
+                if self.stopping:
+                    raise ValueError("the server is stopping: send the request again once the model is back")
+                with self._engine_start:                # (a load under way: its engine is alive before it is ready)
+                    pass
+                self.ensure_engine()
+                self.last_request_at = time.time()      # (the idle unload counts from here, not from the start)
+                req["_engine_check"] = "loaded"
+                self.check_request(req)
+        finally:
+            with self.status_lock:
+                self.status["queued"] -= 1
 
     def check_request(self, req: dict) -> None:
         """A request's sampling fields and logit_bias, checked (a ValueError is the 400) and kept in the form the engine
         line takes, before anything is sent.  A logit_bias needs an engine that applies it (INFO logit_bias=1): an
-        older one would answer as if it had none."""
+        older one would answer as if it had none.  With the engine's facts unknown (engine_facts_known) what depends on
+        them is left to check_after_load."""
+        known = req.pop("_engine_check", None) == "loaded" or self.engine_facts_known()
         check_request_sampling(req)
-        ik2 = is_ik2(self.engine)
+        ik2 = known and is_ik2(self.engine)
         for key, value in req.items():
             if key in LEGACY_SAMPLING_KEYS or key.startswith(("think_", "_think_")) or (ik2 and key == "logit_bias"):
                 if value not in (None, False, "", {}, []):
@@ -2810,15 +2918,15 @@ class Service:
         if budget is not None and (type(budget) is not int or budget < 0):
             raise ValueError("thinking_budget must be a non-negative integer")
         bias = logit_bias_of(req.get("logit_bias"), len(getattr(self.tok, "tokens", None) or ()) or None)
-        if bias and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
+        if known and bias and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
             raise ValueError("logit_bias: this engine does not apply token biases - update Tintero (git pull, then rebuild the engine)")
         ablate = req.get("ablate")
         if ablate is not None and not isinstance(ablate, bool):
             raise ValueError("ablate: true or false")
         ablate_available = self.ablate_state()["available"]
-        if ablate is False and ablate_available and not has_request_ablation(self.engine):
+        if known and ablate is False and ablate_available and not has_request_ablation(self.engine):
             raise ValueError("ablate: ablation is set at engine start. Restart with IK2_ABLATE_MODE=off to disable it.")
-        if ablate is True and not ablate_available:
+        if known and ablate is True and not ablate_available:
             raise ValueError("ablate: no refusal direction loaded for this model")
         # ignore_eos (vLLM's and llama.cpp's): the tokens that end an answer are banned, so it runs to max_tokens - as
         # llama.cpp does it, through the logit bias, so the text past the model's natural end stays text it would write
@@ -2834,10 +2942,10 @@ class Service:
                 limit = 0
             if limit <= 0:
                 raise ValueError("ignore_eos: needs max_tokens (the answer would run until the context is full)")
-            if (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
+            if known and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
                 raise ValueError("ignore_eos: this engine does not apply token biases - update Tintero (git pull, then rebuild the engine)")
             bias = {**bias, **{t: -100.0 for t in sorted(self.stop_ids | self.eos_ids)}}
-        if "logit_bias" in req or ignore:
+        if known and ("logit_bias" in req or ignore):
             req["logit_bias"] = bias
         # logprobs need an engine that writes them (INFO logprobs=<n>); another would answer
         # without them, which a client that asked could not tell from a bug
@@ -2847,8 +2955,14 @@ class Service:
         top = (getattr(self.engine, "info", None) or {}).get("logprobs")
         if n is not None and ik2:
             raise ValueError("logprobs: this parameter is not supported by Tintero")
-        if n is not None and not (isinstance(top, int) and top >= n):
+        if known and n is not None and not (isinstance(top, int) and top >= n):
             raise ValueError("logprobs: this model's engine does not report token log-probabilities")
+        if not known and (bias or ignore or ablate is not None or n is not None):
+            req["_engine_check"] = "pending"
+        if not req.get("_responses") and req.get("response_format") is not None:
+            schema_wire = extract_chat_json_schema(req)
+            if schema_wire is not None:
+                req["_json_schema"] = schema_wire
 
     def supports_video(self):
         return isinstance(self.vision, Vision) and not getattr(self.template, "qwen4", False)
@@ -3328,7 +3442,8 @@ class Service:
                   "images": self.vision is not None,
                   **dict(getattr(self.engine, "info", {}) or {}),
                   "tintero_version": MAYA_VERSION, "maya_version": MAYA_VERSION,   # (maya_version: the older name)
-                  "trained_context": self.trained_context}
+                  "trained_context": self.trained_context,
+                  **({"weights": self.weights} if self.weights else {})}
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
         engine["speculation"] = speculation_modes(engine)
         totals["expert_hit_rate"] = round(totals["expert_hits"] / totals["expert_lookups"], 4) \
@@ -3373,6 +3488,8 @@ class Service:
              t["expert_lookups"]),
             ("tintero:expert_upload_mib_total", "counter", "Expert MiB uploaded to VRAM", t["expert_upload_mib"]),
             ("tintero:expert_disk_read_mib_total", "counter", "Expert MiB read from disk", t["expert_disk_mib"]),
+            ("tintero:doorbell_stalls_total", "counter", "Qwen4 doorbell rounds repeated after a stall",
+             t["doorbell_stalls"]),
             ("tintero:decode_peak_tokens_seconds", "gauge",
              f"The fastest answer's generation throughput in tokens/s ({PEAK_MIN_TOKENS} tokens or more)",
              (t.get("peak_decode") or {}).get("tok_s") or 0),
@@ -3496,7 +3613,9 @@ class Service:
             )
         prefill = ""
         if force is not None and tools and not required_any:
-            if inkling:
+            if getattr(self.template, "nemochonk", False):
+                prefill = "[TOOL_CALLS]" + (force + "[ARGS]" if force else "")
+            elif inkling:
                 # Inkling 2: a call is a model message of its own, <|message_model|>NAME<|content_invoke_tool_json|>
                 # {"name": .., "args": ..}: the prompt opens it; the parser reads it through InklingRewriter
                 prefill = "<|message_model|>" + force + "<|content_invoke_tool_json|>"
@@ -3532,6 +3651,7 @@ class Service:
                 raise ValueError(f"{self.model} reads pictures, not videos")
             if self.vision is None:
                 raise ValueError("this server was started without a vision encoder, so it cannot read images or videos")
+        messages = self._restore_reasoning(messages)
         ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
         if not media:
             hint = self._qwen4_system_prefix(messages, tools, kwargs, ids)
@@ -3713,7 +3833,7 @@ class Service:
     def chat_prompt(self, req: dict):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
         level included), for measuring its prompt without running it."""
-        messages, tools, kw = openai_to_messages(req)
+        messages, tools, kw = openai_to_messages(req, tool_links=getattr(self.template, "tool_links", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if mcp_requested(req) and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -3915,13 +4035,17 @@ class Service:
 
     def _note_written(self, ids, produced, emb) -> None:
         """A finished answer's tokens as the engine read and wrote them (prompt + answer up to its end-of-turn token),
-        for _as_written: Qwen3.x templates, text prompts, answers that ended at a stop token.  The last 4 kept."""
+        for _as_written: Qwen3.x templates, text prompts, answers that ended at a stop token.  One per conversation (a
+        remembered answer this one goes on from is at its start, so it goes), the last 12 kept - as many as the engine
+        parks: with 4 answers, a few turns of another conversation (Pi and Hermes taking turns) left a parked one
+        tokenized again, the engine's parked copy no longer matched and the whole conversation was read again."""
         if not getattr(self.template, "qwen", False) or emb or not produced or produced[-1] not in self.stop_ids or \
                 not hasattr(self.tok, "token_bytes"):
             return
-        seq = list(ids) + list(produced)
-        kept = [w for w in (getattr(self, "_written", None) or []) if w != seq]
-        self._written = [seq] + kept[:3]
+        seq = array.array("i", ids)
+        seq.extend(produced)
+        kept = [w for w in (getattr(self, "_written", None) or []) if len(w) > len(seq) or seq[:len(w)] != w]
+        self._written = [seq] + kept[:11]
 
     def _as_written(self, new: list[int]) -> list[int]:
         """THE HISTORY IN THE MODEL'S OWN TOKENS.  A model does not always write the ids its tokenizer would give its
@@ -3937,9 +4061,14 @@ class Service:
             return new
 
     def _as_written_ids(self, new: list[int]) -> list[int]:
+        flat = array.array("i", new)
+        part = None                                   # (seq, end in seq, end in new, k): a copy the client changed
         for seq in getattr(self, "_written", None) or []:
             m = min(len(new), len(seq))
             k = 0
+            while k < m and seq[k:k + 4096] == flat[k:k + 4096]:   # (whole blocks compared in C, then id by id)
+                k += 4096
+            k = min(k, m)
             while k < m and new[k] == seq[k]:
                 k += 1
             if k == len(seq):
@@ -3947,18 +4076,69 @@ class Service:
             # (k can be in an OLDER answer, one no longer kept on its own: seq still has the ids it was written in,
             #  new has them tokenized again; so the text is compared from there, not only from the last answer on)
             tb = self.tok.token_bytes
+            # (another conversation's answer: its text leaves this one's at once - skip it before joining all of it)
+            head_s, head_n = b"".join(tb(t) for t in seq[k:k + 32]), b"".join(tb(t) for t in new[k:k + 32])
+            if head_s[:len(head_n)] != head_n[:len(head_s)]:
+                continue
             want = b"".join(tb(t) for t in seq[k:])
             got, j = 0, k
             while j < len(new) and got < len(want):
                 got += len(tb(new[j]))
                 j += 1
-            if got != len(want) or b"".join(tb(t) for t in new[k:j]) != want:
-                continue
+            have = b"".join(tb(t) for t in new[k:j])
             sp = self._special_ids()
-            if [t for t in seq[k:] if t in sp] != [t for t in new[k:j] if t in sp]:
-                continue
-            return seq + new[j:]
+            if got == len(want) and have == want and \
+                    [t for t in seq[k:] if t in sp] == [t for t in new[k:j] if t in sp]:
+                return seq.tolist() + new[j:]
+            # The client's copy leaves the remembered text further on (a loop guard's cut, an answer it edited): the
+            # model's ids still go in up to there - all or nothing left the history at the first OLD answer the model
+            # wrote in other ids, and the engine read every answer since again (29K and 167K of a 186K and a 209K).
+            cut = self._written_cut(seq, new, k, want, have, sp)
+            if cut and (part is None or cut[1] > part[2]):
+                part = (seq, cut[0], cut[1], k)
+        if part is not None:
+            seq, s_end, n_end, k = part
+            print(f"[tintero] the history's own ids up to token {n_end}: there the client's copy leaves the answer "
+                  f"remembered ({len(seq)} tokens; the ids part at {k})", flush=True)
+            return seq[:s_end].tolist() + new[n_end:]
         return new
+
+    def _written_cut(self, seq, new, k, want: bytes, have: bytes, sp) -> tuple[int, int] | None:
+        """(end in seq, end in new) of the longest stretch from k where both hold the same bytes, ending where a token
+        ends in both and with the same special tokens at the same places; None when it is empty."""
+        a, b = memoryview(want), memoryview(have)
+        n = min(len(a), len(b))
+        lo, hi = 0, n
+        if a[:n] != b[:n]:
+            while hi - lo > 1:                        # (a[:lo] == b[:lo] and a[:hi] != b[:hi])
+                mid = (lo + hi) // 2
+                if a[:mid] == b[:mid]:
+                    lo = mid
+                else:
+                    hi = mid
+            n = lo
+        tb = self.tok.token_bytes
+
+        def ends(ids):                                # {byte offset where a token ends: index after it}, specials
+            out, special, off = {}, {}, 0
+            for i in range(k, len(ids)):
+                if ids[i] in sp:
+                    special[off] = ids[i]
+                off += len(tb(ids[i]))
+                if off > n:
+                    break
+                out[off] = i + 1
+            return out, special
+
+        s_ends, s_sp = ends(seq)
+        n_ends, n_sp = ends(new)
+        apart = [o for o in set(s_sp) ^ set(n_sp) | {o for o in set(s_sp) & set(n_sp) if s_sp[o] != n_sp[o]}]
+        limit = min(apart, default=n)                 # (a cut at a special token keeps it out of both)
+        common = [o for o in s_ends if o in n_ends and o <= limit]
+        if not common:
+            return None
+        o = max(common)
+        return s_ends[o], n_ends[o]
 
     def _loop_guard_on(self, sampling) -> bool:
         """The loop guard for this request: its own "loop_guard" when it sends one, else the server's."""
@@ -4083,7 +4263,7 @@ class Service:
                loop_guard.STOP: "stopped"}[act.kind]] += 1
 
     def _sliced(self, ids, max_new, sampling, cancel, emb, hold, stat, calls, guard=None,
-                ink_budget: InklingThinkingBudget | None = None) -> Iterator[int | None]:
+                ink_budget: InklingThinkingBudget | None = None, qwen_budget: int = 0) -> Iterator[int | None]:
         """engine.generate(), in fair slices (MAYA_FAIR_SLICE_S): once this answer has been decoding that long and
         another request waits for the engine, the engine stops here, the FIFO goes to the next request and this one
         queues behind it.  Back in turn, it goes on with prompt + what it already wrote as the new prompt: the
@@ -4105,6 +4285,14 @@ class Service:
         # reasoning, the first token that ends one is followed by the end of the thinking - this call stops there and
         # the next goes on with it (the engine's own close, its think_budget, comes later, for reasoning with none)
         soft, think_end = (sampling or {}).get("_think_soft"), (sampling or {}).get("_think_end")
+        hard, reserve = None, 1
+        if qwen_budget > 0 and max_new >= 3:
+            # Native Qwen4 ignores think_budget. Close on the server, reserving the same answer
+            # space as Inkling and one token for </think>. Prefer a boundary near the limit.
+            reserve = max(1, min(1024, max_new // 4))
+            hard = min(qwen_budget, max_new - reserve - 1)
+            soft = hard - min(THINK_GRACE, hard // 4)
+            think_end = self.think_end_id
         soft_text = self._guard_piece() if isinstance(soft, int) and isinstance(think_end, int) else None
         tail_text = ""
         while True:
@@ -4132,7 +4320,8 @@ class Service:
                             soft_text = None            # (closed: by the model, or the engine's budget)
                         else:
                             tail_text = (tail_text + (soft_text(t) or ""))[-16:]
-                            if len(produced) >= soft and think_boundary(tail_text) and len(produced) < max_new - 1:
+                            if soft <= len(produced) < max_new - 1 and (
+                                    (hard is not None and len(produced) >= hard) or think_boundary(tail_text)):
                                 closed = True
                     if guard is not None:
                         got += 1
@@ -4179,10 +4368,10 @@ class Service:
                         break
                     cur = list(ids) + produced
                     continue
-            if closed and ink_budget is None:           # the budget, at a sentence's or line's end: the thinking ends
-                later = len(produced) - soft
+            if closed and ink_budget is None:
+                written = len(produced)
                 canon = self._closed_as_rendered(ids, produced, think_end)
-                if canon is not None:                   # (the engine goes on from a checkpoint inside the answer)
+                if canon is not None and written < len(canon) <= max_new - reserve:
                     produced[:] = canon
                 else:
                     produced.append(think_end)
@@ -4191,8 +4380,7 @@ class Service:
                 yield think_end
                 if guard is not None:
                     guard.thinking_closed(produced)
-                print(f"[tintero] thinking reached its budget ({soft} tokens): closed at the end of a sentence or line, "
-                      f"{later} tokens later; answering", flush=True)
+                print(f"[tintero] thinking closed after {written} tokens; answering", flush=True)
                 if cancel.is_set() or self.stopping:
                     break
                 cur, left = list(ids) + produced, max_new - len(produced)
@@ -4204,6 +4392,7 @@ class Service:
                     produced.extend(guard.close_tokens[:max_new - len(produced)])
                     if ink_budget is not None:
                         ink_budget.active = False
+                    soft_text = None
                 guard.resume(produced, act)
                 self._loop_noted(act, len(produced))
                 if act.kind == loop_guard.STOP or len(produced) >= max_new or cancel.is_set() or self.stopping:
@@ -4263,8 +4452,97 @@ class Service:
             if guard.events and guard.events[-1].kind == loop_guard.STOP:
                 yield LOOP_STOP                         # (run(): the answer ends here, finish "stop")
 
+    @staticmethod
+    def _answer_key(content, calls=()) -> str:
+        """An assistant turn's answer text and normalized tool calls (name and arguments)."""
+        if isinstance(content, list):
+            content = "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+        text = content.strip() if isinstance(content, str) else ""
+        norm = []
+        for c in calls or ():
+            if hasattr(c, "name") and hasattr(c, "arguments"):
+                name, args = c.name, c.arguments
+            elif isinstance(c, dict):
+                f = c.get("function") if isinstance(c.get("function"), dict) else c
+                name, args = f.get("name"), f.get("arguments")
+            else:
+                continue
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    pass
+            norm.append([name, args])
+        return text + ("\n\0" + json.dumps(norm, sort_keys=True, ensure_ascii=False) if norm else "")
+
+    def _remember_reasoning(self, ids, content, calls, reasoning):
+        """Remember a finished reply's thinking by its answer and prompt tail for _restore_reasoning."""
+        key = self._answer_key(content, calls)
+        if not key or not reasoning:
+            return
+        tail = self.tok.decode(ids[-512:])
+        with self._reasoning_lock:
+            written = self.recent_reasoning.setdefault(key, [])
+            written.append((tail, reasoning))
+            del written[:-32]
+            self.recent_reasoning.move_to_end(key)
+            while len(self.recent_reasoning) > 4096:
+                self.recent_reasoning.popitem(last=False)
+
+    @staticmethod
+    def _reasoning_for(written, before):
+        """Match the reply whose prompt ended with the message this assistant turn follows."""
+        if not written or before is None:
+            return None
+        text = before.get("content")
+        if isinstance(text, list):
+            text = "".join(p.get("text", "") for p in text if isinstance(p, dict) and p.get("type") == "text")
+        tail = text.strip()[-48:] if isinstance(text, str) else ""
+        if not tail:
+            return None
+        best_gap, best = 2049, None
+        for ctx, r in reversed(written):
+            at = ctx.rfind(tail)
+            if at < 0:
+                continue
+            gap = len(ctx) - at - len(tail)
+            if gap <= 80:
+                return r
+            if gap < best_gap:
+                best_gap, best = gap, r
+        return best
+
+    def _restore_reasoning(self, messages):
+        """Restore server-generated reasoning_content dropped by clients so follow-up prompts keep KV prefix hits."""
+        with self._reasoning_lock:
+            if not self.recent_reasoning:
+                return messages
+            restored = None
+            for i, m in enumerate(messages):
+                if m.get("role") != "assistant" or (m.get("reasoning_content") or "").strip():
+                    continue
+                key = self._answer_key(m.get("content"), m.get("tool_calls"))
+                r = self._reasoning_for(self.recent_reasoning.get(key), messages[i - 1] if i else None)
+                if r:
+                    if restored is None:
+                        restored = list(messages)
+                    restored[i] = {**m, "reasoning_content": r}
+                    self.recent_reasoning.move_to_end(key)
+            return restored if restored is not None else messages
+
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..})."""
+        reasoning_parts, content_parts, tool_calls = [], [], []
+        for item in self._run_events(ids, thinking, tools, max_new, sampling, cancel):
+            if item[0] == "event" and item[1].kind in ("reasoning", "content"):
+                (reasoning_parts if item[1].kind == "reasoning" else content_parts).append(item[1].text or "")
+            elif item[0] == "event" and item[1].kind == "tool_call" and item[1].call is not None:
+                tool_calls.append(item[1].call)
+            elif item[0] == "done" and (item[1] or {}).get("finish") != "cancel":
+                self._remember_reasoning(ids, "".join(content_parts), tool_calls, "".join(reasoning_parts).strip())
+            yield item
+
+    def _run_events(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         defaults = self.sampling_defaults                     # the run config's
         tool_defaults = getattr(self, "tool_sampling_defaults", None) if tools else None
         if defaults or tool_defaults:  # the request's own fields win (explicit 0 stays greedy / disables penalty)
@@ -4273,8 +4551,13 @@ class Service:
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         def new_parser(in_thinking=None):
+            if hasattr(self.template, "output_parser"):
+                return self.template.output_parser(tools=tools)
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's)
+            if getattr(self.template, "nemochonk", False):
+                from serve.nemochonk import NemoParser
+                return NemoParser(tools=tools, stream_tools=True, strict_tools=responses, single_tool=single_tool)
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
                                 stream_tools=True,
                                 inkling=getattr(self.template, "inkling", False),
@@ -4384,8 +4667,9 @@ class Service:
                     # Disabling reasoning takes precedence over any token allowance.
                     ink_budget = InklingThinkingBudget(self.inkling_marks, think_budget if thinking else 0,
                                                        max_new, allow_tools=bool(tools))
-                budgeted = in_think and think_budget > 0   # (0 = no budget: the end token is still tracked)
-                # The thinking budget is the config's ("thinking_budget"); a request's max_tokens (or the context
+                qwen_budget = think_budget if in_think and getattr(self.template, "qwen4", False) else 0
+                budgeted = in_think and think_budget > 0 and not qwen_budget
+                # For engines with native budget support, a request's max_tokens (or the context
                 # left) lowers it only when that output limit is tiny, THINK_TINY_LIMIT (1024) tokens or fewer - a
                 # side request such as a title, which must still get an answer: a reserve is kept for it (a quarter,
                 # with a preferred floor of TINTERO_THINK_RESERVE, 1024, capped at half the limit). A larger
@@ -4408,6 +4692,14 @@ class Service:
                     sampling = {**(sampling or {}), "_think_budget": think_budget, "_think_end": self.think_end_id}
                     if soft is not None:
                         sampling["_think_soft"] = soft
+                if (sampling or {}).get("_json_schema"):
+                    sampling = {**(sampling or {}), "_grammar_in_think": bool(in_think)}
+                    g_start = self.inkling_marks.get(INK_THINK) if self.native_inkling_guard else self.think_start_id
+                    g_end = self.inkling_marks.get(INK_TEXT) if self.native_inkling_guard else self.think_end_id
+                    if isinstance(g_start, int) and g_start >= 0:
+                        sampling["_grammar_think_start"] = g_start
+                    if isinstance(g_end, int) and g_end >= 0:
+                        sampling["_grammar_think_end"] = g_end
 
                 def generate_segment(prompt, left):
                     guard = None
@@ -4418,7 +4710,9 @@ class Service:
                             guard = loop_guard.ToolSafeGuard(self.think_end_id, parser.state == "reasoning",
                                                              piece=self._guard_piece())
                     guards[:] = [guard] if guard is not None else []
-                    yield from self._sliced(prompt, left, sampling, cancel, emb, hold, stat, calls, guard, ink_budget)
+                    remaining = max(1, qwen_budget - n) if qwen_budget and parser.state == "reasoning" else 0
+                    yield from self._sliced(prompt, left, sampling, cancel, emb, hold, stat, calls, guard, ink_budget,
+                                            qwen_budget=remaining)
                 def segments():
                     """After a blocked call (seg["next"]) the engine again on that prompt.  That prompt
                     also holds the server's own tokens (the call's result or KEEP_NOTE, a steer), which max_new - n
@@ -4481,12 +4775,13 @@ class Service:
                         end_think = bool(in_think and t == self.think_end_id)
                         if end_think:
                             in_think = False
-                            if think_budget > 0 and n == think_budget + 1:
+                            if budgeted and n == think_budget + 1:
                                 print(f"[tintero] thinking reached its budget ({think_budget} tokens"
                                       f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
                                       ": closed, answering", flush=True)
                         text, stopped = detok.push(t), False
-                        if t in self.stop_ids and parser.state == "reasoning" and not answered and not called \
+                        native_stop = t in self.stop_ids and getattr(parser, "consume_stop_token", False)
+                        if t in self.stop_ids and not native_stop and parser.state == "reasoning" and not answered and not called \
                                 and not pending:
                             # a marker inside the thinking is the model's own text - it quotes the server's own markers
                             # while it works on them - not the turn's end: skip its token and go on.  At the engine's own
@@ -4511,7 +4806,7 @@ class Service:
                         # not the turn's end (the stream's own parser has the same rule for calls)
                         quoted = t in self.stop_ids and t not in self.eos_ids and (
                             parser.call_opened or CALL_START in held + text or parser.in_code_after(held + text))
-                        if t in self.stop_ids and not quoted:
+                        if t in self.stop_ids and not quoted and not native_stop:
                             finish = "stop"
                             key = blocked_call() if blocked else None
                             if key is None and keep is not None and not called and kept < loop_guard.KEEP_MAX and \
@@ -4561,7 +4856,9 @@ class Service:
                             if e is not None:
                                 lp_wait.append(e)
                         stops = (self.stop_texts + client_stops) if parser.state != "reasoning" else []
-                        if quoted:
+                        if native_stop:
+                            text, held, stopped = held + text, "", True
+                        elif quoted:
                             held = ""           # (its own token is a marker's whole text: not a marker's start)
                         elif stops:
                             held += text
@@ -4611,7 +4908,7 @@ class Service:
                             else:
                                 answered = answered or ev.kind != "reasoning"
                                 yield "event", ev
-                            if single_tool and ev.kind == "tool_call" and ev.complete:
+                            if (single_tool or parser.finished) and ev.kind == "tool_call" and ev.complete:
                                 stopped = True
                                 break
                         if stopped:
@@ -4679,6 +4976,7 @@ class Service:
                         # the experts' MiB this request moved into VRAM and read from disk (None: not reported)
                         "expert_upload_mib": round(upload_mib, 1) if upload_mib is not None else None,
                         "expert_disk_mib": round(disk_mib, 1) if disk_mib is not None else None,
+                        "doorbell_stalls": last.get("doorbell_stalls"),
                         # the drafts offered and kept (the engine's DONE line; None: it reported none)
                         "drafts_offered": last.get("drafts_offered"), "drafts_accepted": last.get("drafts_accepted"),
                         "loop_guard": guards[0].summary() if guards and guards[0].events else None}
@@ -4696,6 +4994,7 @@ class Service:
                         t["expert_lookups"] += last["lookups"]
                     t["expert_upload_mib"] += upload_mib or 0.0
                     t["expert_disk_mib"] += disk_mib or 0.0
+                    t["doorbell_stalls"] += last.get("doorbell_stalls") or 0
                     if calls:
                         timings = request_timings(len(ids), n, last)
                         self.last_timings = dict(timings, at=int(time.time())) if timings else None
@@ -4727,7 +5026,8 @@ class Service:
                        "timings": timings, "stop_sequence": matched if finish == "stop" else None}
 
 
-CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups", "upload_mib", "disk_mib")
+CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups", "upload_mib", "disk_mib",
+             "doorbell_stalls", "shared_rounds")
 
 
 def merge_calls(calls: list[dict]) -> dict:
@@ -4740,7 +5040,7 @@ def merge_calls(calls: list[dict]) -> dict:
     if not calls:
         return {}
     first, merged = calls[0], dict(calls[-1])
-    for k in ("prompt_tokens", "reused", "prompt_ms"):
+    for k in ("prompt_tokens", "reused", "prompt_ms", "cache_tier"):
         if k in first:
             merged[k] = first[k]
         else:
@@ -4777,6 +5077,8 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1),
             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded else None,
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms > 0 else None,
+            **({"cache_tier": last["cache_tier"]} if "cache_tier" in last else {}),
+            **({"shared_rounds": last["shared_rounds"]} if "shared_rounds" in last else {}),
             # the speculative drafts, as llama.cpp names them (from @mikicvi): only when the engine reported them
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
                if last.get("drafts_offered") is not None else {})}
@@ -5902,6 +6204,7 @@ def make_handler(svc: Service):
             sampling["_api"] = "openai"
             sampling["_responses"] = True
             svc.check_request(sampling)
+            svc.check_after_load(sampling)
             if req.get("background"):
                 initial = new_response(svc.response_model(sampling), req, status="queued")
                 work = lambda cancel, rid: self._response_work(req, sampling, history, validation, owner, cancel, rid, False)
@@ -5950,6 +6253,8 @@ def make_handler(svc: Service):
                                                      guard=svc._loop_guard_on(sampling))
                 if kw.get("_prefill"):
                     sampling["_prefill"] = kw["_prefill"]
+                if validation.grammar_schema() is not None and (not tools or sampling.get("tool_choice") == "none"):
+                    sampling["_json_schema"] = validation.grammar_schema()
                 sampling["_blocked"] = kw.get("_blocked")
                 sampling["_think_resume"] = kw.get("_think_resume")
                 sampling["_qwen4_system"] = kw.get("_qwen4_system")
@@ -5970,7 +6275,7 @@ def make_handler(svc: Service):
                 req["_live_lora"] = self._resolve_lora(req)
             req["_api"] = "openai"
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
-            messages, tools, kw = openai_to_messages(req)
+            messages, tools, kw = openai_to_messages(req, tool_links=getattr(svc.template, "tool_links", False))
             max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = mcp_requested(req) and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -6024,6 +6329,7 @@ def make_handler(svc: Service):
         def _chat(self, req, messages, tools, kw, max_req, mcp_names=None):
             anthropic = req["_api"] == "anthropic"
             stream = req.get("stream")
+            svc.check_after_load(req)
             cancel = threading.Event()
             watch_client(self, cancel)
             svc.embeddings.path = None
@@ -6039,6 +6345,8 @@ def make_handler(svc: Service):
                     req = {**req, "_prefill": kw["_prefill"]}
                 req = {**req, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume"),
                        "_qwen4_system": kw.get("_qwen4_system")}
+                if tools and req.get("tool_choice") != "none":
+                    req.pop("_json_schema", None)
                 _debug_req(req["_api"], req, messages, tools, max_new, thinking, len(ids))
                 if anthropic:
                     items = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel)
@@ -6777,6 +7085,7 @@ def main(argv=None) -> int:
     args = cfg.get("args") or []
     if a.engine == "tintero" and "--model" in args[:-1]:
         gguf = Path(cfg.get("cwd") or ".") / args[args.index("--model") + 1]
+        svc.weights = model_weights(gguf)
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(gguf)), daemon=True).start()
     if hub is not None:
         import atexit

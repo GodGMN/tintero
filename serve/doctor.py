@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import csv
 import hashlib
 import json
 import math
@@ -27,7 +28,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,12 +47,16 @@ except OSError:
     MAYA_VERSION = None
 
 SAFE_RUNTIME_ENV_KEYS = frozenset({
-    "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_ELASTIC", "TINTERO_QWEN4_ELASTIC_KV",
+    "TINTERO_QWEN4_KV", "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_KV_Q4", "TINTERO_QWEN4_KV_K8V4",
+    "TINTERO_QWEN4_ELASTIC", "TINTERO_QWEN4_ELASTIC_KV",
     "TINTERO_QWEN4_VRAM_RESERVE_MIB",
     "TINTERO_QWEN4_BUFFERED_EXPERTS",
     "TINTERO_QWEN4_PREFIX", "TINTERO_QWEN4_PREFIX_TRIM", "TINTERO_QWEN4_PREFIX_FORK",
+    "TINTERO_QWEN4_PREFIX_TURN",
     "TINTERO_QWEN4_APPEND_END",
-    "TINTERO_QWEN4_PREFIX_WINDOWS", "TINTERO_QWEN4_PREFIX_SPREAD", "TINTERO_QWEN4_SYSTEM_PREFIX_MIB",
+    "TINTERO_QWEN4_PREFIX_WINDOWS", "TINTERO_QWEN4_PREFIX_SPREAD", "TINTERO_QWEN4_PREFIX_BRANCH",
+    "TINTERO_QWEN4_SYSTEM_PREFIX_MIB",
+    "TINTERO_QWEN4_GPU1_TILE", "TINTERO_QWEN4_GPU1_HOST", "TINTERO_QWEN4_GPU1_MIB", "TINTERO_QWEN4_GPU1_PROFILE",
     "TINTERO_QWEN4_PREFILL_CHUNK", "TINTERO_QWEN4_PREFILL_WINDOW",
     "TINTERO_QWEN4_WIN_MOE_BM", "TINTERO_QWEN4_WIN_MOE_SLICE",
     "TINTERO_QWEN4_LAZY_AFTER_PREFILL", "TINTERO_QWEN4_PLE_READ_AHEAD", "TINTERO_QWEN4_PLE_NEXT_WINDOW",
@@ -59,16 +64,39 @@ SAFE_RUNTIME_ENV_KEYS = frozenset({
     "TINTERO_QWEN4_SUFFIX_DRAFT", "TINTERO_QWEN4_SUFFIX_FIRST", "TINTERO_QWEN4_SUFFIX_STATE_ONLY",
     "TINTERO_QWEN4_SUFFIX_MAX_EXTRA", "TINTERO_QWEN4_SUFFIX_EDIT",
     "TINTERO_QWEN4_SAMPLE_VICTIMS", "TINTERO_QWEN4_RECENT_VICTIMS", "TINTERO_QWEN4_COMPACT_MTP",
+    "TINTERO_QWEN4_NO_GRAPH", "TINTERO_QWEN4_CACHE_GRAPH", "TINTERO_QWEN4_CACHE_GRAPH_AFTER",
+    "TINTERO_QWEN4_MTP_GRAPH", "TINTERO_QWEN4_VERIFY_GRAPH", "TINTERO_QWEN4_MTP_COND_GRAPH",
+    "TINTERO_QWEN4_DOORBELL", "TINTERO_QWEN4_ZERO_COPY",
+    "TINTERO_QWEN4_HEAD_PROXY", "TINTERO_QWEN4_HEAD_PROXY_BITS", "TINTERO_QWEN4_HEAD_PROXY_K",
+    "TINTERO_QWEN4_EXPERT_CACHE_MIB", "TINTERO_QWEN4_HOST_CACHE_MIB",
+    "TINTERO_QWEN4_DOORBELL_SPIN", "TINTERO_QWEN4_DOORBELL_DOWN_Q8",
+    "TINTERO_QWEN4_DOORBELL_CPU", "TINTERO_QWEN4_DOORBELL_PCIE_FRAC", "TINTERO_QWEN4_DOORBELL_CPU_ADMIT",
     "TINTERO_QWEN4_RETAIN_SHORT", "TINTERO_QWEN4_REQUEST_VICTIMS", "TINTERO_QWEN4_FAST_CACHE_DECAY",
     "TINTERO_QWEN4_CACHE_DECAY_INTERVAL",
     "TINTERO_QWEN4_DRAFT_VOCAB", "TINTERO_QWEN4_DRAFT_FIFO", "TINTERO_QWEN4_DRAFT_N",
+    "TINTERO_QWEN4_DRAFT_N_SAMPLED",
     "TINTERO_QWEN4_DFLASH_COUPLED", "TINTERO_QWEN4_DFLASH_MIN_P", "TINTERO_QWEN4_DFLASH_PREFILL_WINDOW",
     "TINTERO_QWEN4_BATCH", "TINTERO_QWEN4_CACHE_SLOTS", "TINTERO_QWEN4_SLOT_PARK_MIB",
     "TINTERO_QWEN4_VERIFY_DECODE_MATH", "TINTERO_QWEN4_SERIAL_VERIFY", "TINTERO_QWEN4_EXPERT_PROFILE",
     "TINTERO_QWEN4_CPU_REF", "TINTERO_QWEN4_LIVE_LORA", "TINTERO_QWEN4_LORA_CACHE_MIB",
-    "TINTERO_SPEC_METRICS",
+    "TINTERO_SPEC_METRICS", "TINTERO_SPEC_PAUSE_TOKENS", "TINTERO_SPEC_PAUSE_MARGIN",
+    "TINTERO_SPEC_PROBE_PASSES", "TINTERO_SPEC_EWMA_ALPHA", "TINTERO_SPEC_TRUST_MIN_PROB",
+    "TINTERO_NEMOCHONK_SPEC", "TINTERO_NEMOCHONK_SUFFIX_MIN_MATCH",
+    "TINTERO_NEMOCHONK_SUFFIX_MAX_DRAFT", "TINTERO_NEMOCHONK_SUFFIX_EDIT",
     "IK2_KV", "IK2_GPU_SERVED", "IK2_BATCH", "IK2_SPARSE_DECODE", "IK2_ABLATE_MODE",
     "IK2_LIVE_LORA", "IK2_LORA_CACHE_MIB",
+    "IK2_BLACKWELL_NVFP4", "IK2_GROUP_MMA", "IK2_ATTN_MMA", "IK2_BATCH_GROUP_MOE",
+    "IK2_DRAFT_WIDTH", "IK2_DRAFT_ADAPT", "IK2_BLOCK",
+    "IK2_DFLASH2_QUANT", "IK2_DFLASH2_SAMPLE", "IK2_FAST_LOAD",
+    # Every other scalar knob a shipped preset sets (guard test pins this).
+    "IK2_ATTN_STAGED", "IK2_BATCH_PREFILL", "IK2_DECODE_PROJ", "IK2_DECODE_SUBWAVE",
+    "IK2_DENSE_WMMA", "IK2_DRAFT_CTX", "IK2_DRAFT_DETERMINISTIC", "IK2_DRAFT_PROBE",
+    "IK2_EXPERT_LIMB", "IK2_EXPERT_TILE_LDS", "IK2_F16_MV", "IK2_FLASH",
+    "IK2_FLASH_WAVES", "IK2_GATE_BF16", "IK2_GATE_TILE", "IK2_GRAPH_PAIR",
+    "IK2_HOST", "IK2_IQ4_MV", "IK2_PAGED_KV", "IK2_PREFILL_DENSE",
+    "IK2_PREFILL_SWIGLU", "IK2_PREFILL_TILE", "IK2_PREFILL_WMMA", "IK2_Q8_MV",
+    "IK2_Q8_TILE", "IK2_Q8_UNROLL", "IK2_RESIDENT_ONLY", "IK2_SHARED_COMBINE",
+    "IK2_TRANSCODE_CODA", "ROCBLAS_USE_HIPBLASLT",
 })
 
 
@@ -79,6 +107,8 @@ def safe_runtime_env(env: dict[str, Any] | None) -> dict[str, str]:
         return out
     for k in sorted(SAFE_RUNTIME_ENV_KEYS):
         v = env.get(k)
+        if k.startswith("TINTERO_QWEN4_GPU1_") and not re.fullmatch(r"[0-9]+", str(v)):
+            continue
         if v is not None and str(v) != "":
             out[k] = str(v)
     vocab_file = env.get("TINTERO_QWEN4_DRAFT_VOCAB_FILE")
@@ -125,8 +155,13 @@ ALLOWED_CPU_KEYS = frozenset({
 ALLOWED_MEMORY_KEYS = frozenset({
     "ram_total_gib", "ram_used_gib", "ram_available_gib",
     "pagefile_or_swap_total_gib", "pagefile_or_swap_used_gib",
-    "psutil_available",
+    "psutil_available", "cgroup_v2",
 })
+
+CGROUP_BYTE_KEYS = frozenset({
+    "host_available_bytes", "max_headroom_bytes", "high_headroom_bytes", "available_bytes",
+})
+CGROUP_STATUSES = ("limited", "no_visible_limit", "partial", "unavailable", "unsupported")
 
 ALLOWED_DRIVER_KEYS = frozenset({
     "nvidia_driver_version", "cuda_driver_version", "amdgpu_driver_version",
@@ -134,7 +169,7 @@ ALLOWED_DRIVER_KEYS = frozenset({
 })
 
 ALLOWED_GPU_KEYS = frozenset({
-    "index", "name", "vendor",
+    "index", "name", "vendor", "arch",
     "vram_total_mib", "vram_used_mib", "vram_free_mib",
     "util_pct", "temp_c", "power_w", "power_limit_w",
     "pcie_gen_current", "pcie_gen_max", "pcie_own_gen",
@@ -150,7 +185,13 @@ ALLOWED_BUILD_KEYS = frozenset({
     "tintero_version", "package_type", "git_commit", "git_dirty",
     "engine_binary_present", "engine_binary_name", "engine_binary_size_bytes",
     "engine_binary_sha256_prefix", "build_json_version", "bundled_cuda_dlls",
-    "server_engine_version", "server_build_info",
+    "server_engine_version", "server_build_info", "wmma_probe",
+})
+
+ALLOWED_WMMA_PROBE_KEYS = frozenset({
+    "status", "backend", "arch", "reason",
+    "f16_passed", "f16_total", "iu8_passed", "iu8_total",
+    "elapsed_ms", "source",
 })
 
 ALLOWED_GGUF_KEYS = frozenset({
@@ -176,12 +217,22 @@ ALLOWED_ENGINE_CONFIG_KEYS = frozenset({
     "prior_server_requests", "effective_env_knobs",
 })
 
+ALLOWED_PER_GPU_TELEMETRY_WINDOW_KEYS = frozenset({
+    "index",
+    "gpu_util_pct_mean", "gpu_util_pct_max",
+    "vram_used_mib_max", "pcie_rx_mb_s_mean", "pcie_rx_mb_s_max",
+    "pcie_tx_mb_s_mean", "pcie_tx_mb_s_max",
+    "pcie_gen_max_observed", "pcie_width_max_observed",
+    "power_w_max", "temp_c_max",
+})
+
 ALLOWED_TELEMETRY_WINDOW_KEYS = frozenset({
     "sample_count", "gpu_util_pct_mean", "gpu_util_pct_max",
     "vram_used_mib_max", "pcie_rx_mb_s_mean", "pcie_rx_mb_s_max",
     "pcie_tx_mb_s_mean", "pcie_tx_mb_s_max",
     "pcie_gen_max_observed", "pcie_width_max_observed",
     "power_w_max", "temp_c_max", "ram_used_gib_max",
+    "per_gpu",
 })
 
 ALLOWED_REQUEST_RESULT_KEYS = frozenset({
@@ -203,6 +254,15 @@ ALLOWED_DEPTH_SUMMARY_KEYS = frozenset({
     "summary",
 })
 
+ALLOWED_PER_GPU_DEPTH_AGG_KEYS = frozenset({
+    "index",
+    "prefill_gpu_util_pct_mean", "decode_gpu_util_pct_mean",
+    "prefill_pcie_rx_mb_s_mean", "decode_pcie_rx_mb_s_mean",
+    "prefill_pcie_tx_mb_s_mean", "decode_pcie_tx_mb_s_mean",
+    "peak_vram_used_mib",
+    "pcie_gen_under_load", "pcie_width_under_load",
+})
+
 ALLOWED_DEPTH_AGG_KEYS = frozenset({
     "cold_prompt_tokens_median", "cold_reused_tokens_median",
     "cold_prompt_ms_median", "cold_prefill_tok_s_median", "cold_prefill_spread_pct",
@@ -217,6 +277,7 @@ ALLOWED_DEPTH_AGG_KEYS = frozenset({
     "prefill_pcie_tx_mb_s_mean", "decode_pcie_tx_mb_s_mean",
     "peak_vram_used_mib", "peak_ram_used_gib",
     "pcie_gen_under_load", "pcie_width_under_load",
+    "per_gpu",
 })
 
 ALLOWED_BENCHMARK_KEYS = frozenset({
@@ -232,14 +293,18 @@ ALLOWED_DIAGNOSTICS_KEYS = frozenset({
     "source", "available", "unavailable_reason",
     "gpu_weights_gib", "gpu_resident_moe_layers", "total_moe_layers",
     "embd_device", "ple_device",
-    "kv_cache_mode", "kv_mapped_gib", "kv_mapped_ctx", "kv_max_ctx", "kv_elastic_mode",
+    "kv_cache_mode", "kv_mapped_gib", "kv_mapped_ctx", "kv_max_ctx", "kv_elastic_mode", "kv_estimated_ctx",
     "expert_cache_gpu_experts", "expert_cache_total_experts", "expert_cache_gib", "expert_cache_overlap",
     "host_pool_experts", "host_pool_total_experts", "host_pool_gib", "host_pool_tier",
     "host_pool_fallback_reason", "host_pool_requested_gib", "host_pool_backed_off_gib",
     "mtp_draft_vocab_fixed", "mtp_draft_vocab_fifo", "mtp_draft_vocab_total",
     "expert_cache_summary", "expert_traffic", "host_store_summary", "ple_stats",
-    "cache_trace_summary", "spec_metrics",
+    "cache_trace_summary", "spec_metrics", "wmma_probe", "gpu1",
 })
+
+GPU1_FIELDS = frozenset({"tile", "copy_path", "layers", "prompt_rows", "decode_rows", "bytes", "prefill", "decode"})
+GPU1_LAYER_FIELDS = frozenset({"index", "experts", "bytes"})
+GPU1_PHASE_FIELDS = frozenset({"rows", "tiles", "bytes", "input_ms", "output_ms", "compute_ms", "wait_ms"})
 
 ALLOWED_AVAILABILITY_KEYS = frozenset({
     "gpu_telemetry", "pcie_link", "pcie_transfers", "driver_info",
@@ -634,7 +699,102 @@ def _windows_memory_fallback() -> tuple[float | None, float | None, float | None
     return None, None, None, None, None
 
 
-def probe_memory() -> dict[str, Any]:
+def _cgroup_mount(membership: str, mounts: str) -> tuple[PurePosixPath, PurePosixPath, bool]:
+    """Map the v2 membership to the mount exposing the most ancestors."""
+    def absolute(name: str) -> PurePosixPath:
+        path = PurePosixPath(name)
+        if path.anchor != "/" or ".." in path.parts or str(path) != name:
+            raise ValueError("unresolved cgroup path")
+        return path
+
+    def unescape(name: str) -> str:
+        return re.sub(r"\\(040|011|012|134)", lambda m: chr(int(m[1], 8)), name)
+
+    (name,) = [line[3:] for line in membership.split("\n") if line.startswith("0::")]
+    group = absolute(name)
+    candidates = []
+    for line in mounts.split("\n"):
+        before, _, after = line.partition(" - ")
+        if not after.startswith("cgroup2 "):
+            continue
+        _, _, _, root, target, *_ = before.split()
+        root = absolute(unescape(root))
+        if group.is_relative_to(root):
+            candidates.append((len(root.parts), root, absolute(unescape(target))))
+    _, root, mount = min(candidates)
+    return mount / group.relative_to(root), mount, root != PurePosixPath("/")
+
+
+def _read_cgroup_file(name: str) -> str:
+    return Path(name).read_text(encoding="utf-8")
+
+
+def _cgroup_limits(host: int | None, *, read=_read_cgroup_file) -> dict[str, Any]:
+    """Read only visible v2 limits for this process. Never report names or error strings."""
+    result = dict(status="unsupported", host_available_bytes=host, max_headroom_bytes=None,
+                  high_headroom_bytes=None, available_bytes=None)
+    if sys.platform != "linux":
+        return result
+    result["status"] = "unavailable"
+    try:
+        group, mount, partial = _cgroup_mount(read("/proc/self/cgroup"), read("/proc/self/mountinfo"))
+    except (OSError, ValueError):
+        return result
+
+    def counter(path, *, limit=False):
+        value = read(str(path)).strip()
+        if limit and value == "max":
+            return None
+        if not re.fullmatch(r"[0-9]{1,20}", value) or int(value) >= (1 << 64):
+            raise ValueError("invalid memory counter")
+        return int(value)
+
+    hard, high = [], []
+    seen = False
+    while True:
+        try:
+            # A subtree or namespace mount can expose a non-root cgroup at its top.
+            try:
+                maximum = counter(group / "memory.max", limit=True)
+            except FileNotFoundError:
+                # The hierarchy root has no memory.max file.
+                if group == mount and not partial:
+                    if "memory" in read(str(group / "cgroup.controllers")).split():
+                        seen = True
+                        break
+                raise
+            if group == mount:
+                partial = True
+            # A parent's current includes siblings. Never subtract the leaf's
+            # usage from a parent's limit, or treat memory.high as a hard cap.
+            current = counter(group / "memory.current")
+            if maximum is not None:
+                hard.append(max(0, maximum - current))
+            seen = True
+            threshold = counter(group / "memory.high", limit=True)
+            if threshold is not None:
+                high.append(max(0, threshold - current))
+        except (OSError, ValueError):
+            partial = True
+        if group == mount:
+            break
+        group = group.parent
+
+    if seen:
+        result["status"] = "partial" if partial else ("limited" if hard else "no_visible_limit")
+        result["max_headroom_bytes"] = min(hard, default=None)
+        result["high_headroom_bytes"] = min(high, default=None)
+        if host is not None and (hard or not partial):
+            result["available_bytes"] = min([host, *hard])
+    return result
+
+
+def probe_memory(*, memory_limits: bool = False) -> dict[str, Any]:
+    def report(values, available):
+        if memory_limits:
+            values["cgroup_v2"] = _cgroup_limits(available)
+        return _allow_dict(values, ALLOWED_MEMORY_KEYS)
+
     gib = float(1 << 30)
     try:
         import psutil
@@ -645,24 +805,24 @@ def probe_memory() -> dict[str, Any]:
             swap_used = round(sm.used / gib, 2)
         except (OSError, RuntimeError):
             swap_total = swap_used = None
-        return _allow_dict({
+        return report({
             "ram_total_gib": round(vm.total / gib, 2),
             "ram_used_gib": round((vm.total - vm.available) / gib, 2),
             "ram_available_gib": round(vm.available / gib, 2),
             "pagefile_or_swap_total_gib": swap_total,
             "pagefile_or_swap_used_gib": swap_used,
             "psutil_available": True,
-        }, ALLOWED_MEMORY_KEYS)
+        }, vm.available)
     except ImportError:
         pass
 
     if os.name == "nt":
         rt, ru, ra, pt, pu = _windows_memory_fallback()
-        return _allow_dict({
+        return report({
             "ram_total_gib": rt, "ram_used_gib": ru, "ram_available_gib": ra,
             "pagefile_or_swap_total_gib": pt, "pagefile_or_swap_used_gib": pu,
             "psutil_available": False,
-        }, ALLOWED_MEMORY_KEYS)
+        }, None)
 
     used, total = T._CpuRamFallback.ram()
     swap_total = swap_used = None
@@ -676,29 +836,45 @@ def probe_memory() -> dict[str, Any]:
             swap_used = round((st - sf) / gib, 2)
     except (OSError, ValueError, KeyError):
         pass
-    return _allow_dict({
+    available = total - used if total is not None and used is not None else None
+    return report({
         "ram_total_gib": round(total / gib, 2) if total is not None else None,
         "ram_used_gib": round(used / gib, 2) if used is not None else None,
-        "ram_available_gib": round((total - used) / gib, 2) if total is not None and used is not None else None,
+        "ram_available_gib": round(available / gib, 2) if available is not None else None,
         "pagefile_or_swap_total_gib": swap_total,
         "pagefile_or_swap_used_gib": swap_used,
         "psutil_available": False,
-    }, ALLOWED_MEMORY_KEYS)
+    }, available)
+
+
+def _clean_arch(val: Any) -> str | None:
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    return s if re.fullmatch(r"\d+\.\d+", s) else None
 
 
 def _nvidia_smi_probe() -> tuple[str | None, list[dict[str, Any]]]:
-    """Fallback GPU/driver probe via nvidia-smi when NVML is unavailable or omits driver version."""
+    """Probe NVIDIA GPU, driver and optional compute capability using nvidia-smi."""
     fields = (
         "index,name,driver_version,memory.total,memory.used,memory.free,"
         "utilization.gpu,temperature.gpu,power.draw,power.limit,"
         "pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max"
     )
-    try:
-        kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
-        res = subprocess.run(
-            ["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"],
+    kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+
+    def query(columns: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["nvidia-smi", f"--query-gpu={columns}", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=6, **kw,
         )
+
+    try:
+        res = query(f"{fields},compute_cap")
+        if res.returncode != 0:
+            # Older nvidia-smi versions can reject the entire query for an
+            # unknown field. Preserve the previously available GPU fields.
+            res = query(fields)
     except (OSError, subprocess.SubprocessError):
         return None, []
     if res.returncode != 0 or not res.stdout.strip():
@@ -715,17 +891,19 @@ def _nvidia_smi_probe() -> tuple[str | None, list[dict[str, Any]]]:
 
     driver = None
     gpus: list[dict[str, Any]] = []
-    for line in res.stdout.splitlines():
-        cols = [c.strip() for c in line.split(",")]
+    for row in csv.reader(res.stdout.splitlines(), skipinitialspace=True):
+        cols = [c.strip() for c in row]
         if len(cols) < 14:
             continue
         if driver is None and cols[2] and cols[2].lower() not in ("n/a", "[n/a]"):
             driver = cols[2]
         idx = clean_int(num(cols[0]))
+        cap = cols[14] if len(cols) > 14 else ""
         gpus.append(_allow_dict({
             "index": idx if idx is not None else len(gpus),
             "name": cols[1] or None,
             "vendor": "nvidia",
+            "arch": _clean_arch(cap),
             "vram_total_mib": clean_float(num(cols[3]), 1),
             "vram_used_mib": clean_float(num(cols[4]), 1),
             "vram_free_mib": clean_float(num(cols[5]), 1),
@@ -780,7 +958,7 @@ def _pcie_warnings(gpus: list[dict[str, Any]]) -> list[str]:
 
 def probe_hardware(nvml_reader: T._Reader | None = None,
                    server_metrics: dict[str, Any] | None = None,
-                   allow_nvidia_smi: bool = True) -> dict[str, Any]:
+                   allow_nvidia_smi: bool = True, *, memory_limits: bool = False) -> dict[str, Any]:
     """Probe CPU, RAM/swap, drivers, and GPUs safely via serve/telemetry.py."""
     try:
         import psutil
@@ -793,7 +971,7 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
         "physical_cores": phys_cores,
         "logical_threads": os.cpu_count(),
     }, ALLOWED_CPU_KEYS)
-    memory = probe_memory()
+    memory = probe_memory(memory_limits=memory_limits)
 
     gpus: list[dict[str, Any]] = []
     nvidia_driver = None
@@ -828,6 +1006,7 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
                 "index": clean_int(g.get("index")),
                 "name": g.get("name"),
                 "vendor": "nvidia",
+                "arch": _clean_arch(g.get("arch")),
                 "vram_total_mib": clean_float(total_b / mib, 1) if total_b is not None else None,
                 "vram_used_mib": clean_float(used_b / mib, 1) if used_b is not None else None,
                 "vram_free_mib": clean_float(free_b / mib, 1) if free_b is not None else None,
@@ -844,10 +1023,16 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
                 "pcie_rx_mb_s": clean_float(v.get("pcie_rx_mb"), 2),
                 "pcie_tx_mb_s": clean_float(v.get("pcie_tx_mb"), 2),
             }, ALLOWED_GPU_KEYS))
-        if allow_nvidia_smi and nvidia_driver is None:
-            smi_drv, _ = _nvidia_smi_probe()
-            if smi_drv:
+        if allow_nvidia_smi and (nvidia_driver is None or any(g.get("arch") is None for g in gpus)):
+            # Fall back to nvidia-smi if driver version or compute capability was
+            # unavailable via NVML (e.g. older driver/NVML call skipped).
+            smi_drv, smi_gpus = _nvidia_smi_probe()
+            if nvidia_driver is None and smi_drv:
                 nvidia_driver = smi_drv
+            arch_by_index = {g.get("index"): g.get("arch") for g in smi_gpus}
+            for g in gpus:
+                if g.get("arch") is None:
+                    g["arch"] = arch_by_index.get(g.get("index"))
     else:
         smi_drv, smi_gpus = _nvidia_smi_probe() if allow_nvidia_smi else (None, [])
         if smi_gpus:
@@ -869,6 +1054,7 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
                     "index": idx,
                     "name": card.name(),
                     "vendor": "amd",
+                    "arch": None,
                     "vram_total_mib": clean_float(total_b / mib, 1) if total_b is not None else None,
                     "vram_used_mib": clean_float(used_b / mib, 1) if used_b is not None else None,
                     "vram_free_mib": clean_float(free_b / mib, 1) if free_b is not None else None,
@@ -905,6 +1091,7 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
                 "index": 0,
                 "name": name,
                 "vendor": vendor,
+                "arch": None,
                 "vram_total_mib": clean_float(total_b / mib, 1) if total_b is not None else None,
                 "vram_used_mib": clean_float(used_b / mib, 1) if used_b is not None else None,
                 "vram_free_mib": clean_float(free_b / mib, 1) if free_b is not None else None,
@@ -960,10 +1147,95 @@ def _sha256_prefix(path: Path, max_bytes: int | None = None) -> str | None:
         return None
 
 
+_RE_SAFE_TOKEN = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
+
+
+def _clean_token(value: str | None) -> str | None:
+    if not value:
+        return None
+    val = str(value).strip()
+    if _RE_SAFE_TOKEN.fullmatch(val):
+        return val
+    return None
+
+
+def parse_wmma_probe_line(line: str, source: str = "binary_probe") -> dict[str, Any] | None:
+    """Parse a structured `WMMA_PROBE key=value ...` line into strictly allowlisted fields."""
+    text = line.strip()
+    if not text.startswith("WMMA_PROBE "):
+        return None
+    kv: dict[str, str] = {}
+    for part in text.split()[1:]:
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        kv[k] = v
+    status = kv.get("status")
+    if status not in ("pass", "fail", "skip"):
+        return None
+    out: dict[str, Any] = {
+        "status": status,
+        "backend": _clean_token(kv.get("backend")),
+        "arch": _clean_token(kv.get("arch")),
+        "reason": _clean_token(kv.get("reason")),
+        "source": source,
+    }
+    for op in ("f16", "iu8"):
+        frac = kv.get(op, "")
+        if "/" in frac:
+            p_str, t_str = frac.split("/", 1)
+            if p_str.isdigit() and t_str.isdigit():
+                out[f"{op}_passed"] = int(p_str)
+                out[f"{op}_total"] = int(t_str)
+    if "elapsed_ms" in kv:
+        try:
+            out["elapsed_ms"] = clean_float(float(kv["elapsed_ms"]), 3)
+        except ValueError:
+            pass
+    return _allow_dict(out, ALLOWED_WMMA_PROBE_KEYS)
+
+
+def probe_wmma(exe_path: Path | None, timeout: float = 5.0) -> dict[str, Any]:
+    """Invoke `tintero --wmma-probe` (no model weights loaded) and return allowlisted fields."""
+    if exe_path is None or not exe_path.is_file():
+        return _allow_dict({
+            "status": "unavailable",
+            "reason": "engine_binary_not_found",
+            "source": "binary_probe",
+        }, ALLOWED_WMMA_PROBE_KEYS)
+    try:
+        res = subprocess.run(
+            [str(exe_path), "--wmma-probe"],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return _allow_dict({
+            "status": "unavailable",
+            "reason": "probe_timeout",
+            "source": "binary_probe",
+        }, ALLOWED_WMMA_PROBE_KEYS)
+    except OSError:
+        return _allow_dict({
+            "status": "unavailable",
+            "reason": "probe_exec_failed",
+            "source": "binary_probe",
+        }, ALLOWED_WMMA_PROBE_KEYS)
+    for line in (res.stdout or "").splitlines():
+        parsed = parse_wmma_probe_line(line, source="binary_probe")
+        if parsed is not None:
+            return parsed
+    return _allow_dict({
+        "status": "unavailable",
+        "reason": "unsupported_by_binary",
+        "source": "binary_probe",
+    }, ALLOWED_WMMA_PROBE_KEYS)
+
+
 def probe_build(root: Path = ROOT, config: dict[str, Any] | None = None,
                 server_metrics: dict[str, Any] | None = None,
                 server_health: dict[str, Any] | None = None,
-                server_props: dict[str, Any] | None = None) -> dict[str, Any]:
+                server_props: dict[str, Any] | None = None,
+                run_wmma_probe: bool = True) -> dict[str, Any]:
     """Identify Tintero version, git revision (if checkout), engine binary hash, and bundled CUDA DLLs."""
     version = None
     try:
@@ -1022,6 +1294,7 @@ def probe_build(root: Path = ROOT, config: dict[str, Any] | None = None,
                 cuda_dlls.append(dll.name)
 
     eng = (server_metrics or {}).get("engine") or {}
+    wmma = probe_wmma(exe_path) if run_wmma_probe else None
     return _allow_dict({
         "tintero_version": str(version) if version else None,
         "package_type": package_type,
@@ -1035,6 +1308,7 @@ def probe_build(root: Path = ROOT, config: dict[str, Any] | None = None,
         "bundled_cuda_dlls": sorted(set(cuda_dlls)),
         "server_engine_version": sanitize_text(eng.get("version"), 80),
         "server_build_info": sanitize_text((server_props or {}).get("build_info"), 120),
+        "wmma_probe": wmma,
     }, ALLOWED_BUILD_KEYS)
 
 
@@ -1144,12 +1418,43 @@ def probe_gguf(model_path: str | Path | None) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------------------------------------ engine log parser
+_RE_GPU1_START = re.compile(
+    r"\d+ MiB free after scratch(?: \(tile (\d+), cc \d+\.x\))?, \d+ MiB reserved, (pinned host|cudaMemcpyPeerAsync) copies"
+)
+_RE_GPU1_LAYER = re.compile(r"layer (\d+), (\d+) resident experts \((\d+) bytes\)")
+_RE_GPU1_TOTAL = re.compile(r"(\d+) prompt and (\d+) decode expert-layer rows, (\d+) bytes transferred")
+_RE_GPU1_PHASE = re.compile(r"(prefill|decode) rows=(\d+) tiles=(\d+) bytes=(\d+)")
+_RE_GPU1_TIMING = re.compile(
+    r"(prefill|decode) input_ms=(\d+\.\d+) output_ms=(\d+\.\d+) compute_ms=(\d+\.\d+) wait_ms=(\d+\.\d+)"
+)
+
+
+def _parse_gpu1_line(gpu: dict[str, Any], line: str) -> None:
+    if m := _RE_GPU1_START.fullmatch(line):
+        # Logs can span multiple engine lifetimes. Counters belong to the latest startup.
+        gpu.clear()
+        gpu["copy_path"] = m[2]
+        if m[1]:
+            gpu["tile"] = int(m[1])
+    elif m := _RE_GPU1_LAYER.fullmatch(line):
+        gpu.setdefault("layers", []).append({"index": int(m[1]), "experts": int(m[2]), "bytes": int(m[3])})
+    elif m := _RE_GPU1_TOTAL.fullmatch(line):
+        gpu.update(prompt_rows=int(m[1]), decode_rows=int(m[2]), bytes=int(m[3]))
+    elif m := _RE_GPU1_PHASE.fullmatch(line):
+        gpu.setdefault(m[1], {}).update(rows=int(m[2]), tiles=int(m[3]), bytes=int(m[4]))
+    elif m := _RE_GPU1_TIMING.fullmatch(line):
+        gpu.setdefault(m[1], {}).update(
+            input_ms=clean_float(float(m[2]), 6), output_ms=clean_float(float(m[3]), 6),
+            compute_ms=clean_float(float(m[4]), 6), wait_ms=clean_float(float(m[5]), 6),
+        )
+
+
 _RE_WEIGHTS = re.compile(
     r"tintero:\s+Qwen4 GPU weights loaded:\s+([0-9.]+)\s+GiB on GPU\s+\((\d+)/(\d+)\s+MoE expert layers GPU-resident,"
     r"\s+embd on\s+([^,]+),\s+PLE on\s+([^),]+)"
 )
 _RE_KV = re.compile(
-    r"tintero:\s+Qwen4 KV cache:\s+([^\s(]+)\s+\(([0-9.]+)\s+GiB mapped for\s+(\d+)/(\d+)\s+ctx,\s+elastic=([^\s)]+)\)"
+    r"tintero:\s+Qwen4 KV cache:\s+([^\s(]+)\s+\(([0-9.]+)\s+GiB mapped for\s+(\d+)/(\d+)\s+ctx,\s+elastic=([^\s),]+)(?:,\s+~(\d+)\s+est\.\s+populated ctx)?\)"
 )
 _RE_ECACHE = re.compile(
     r"tintero:\s+Qwen4 expert cache:\s+(\d+)\s+of\s+(\d+)\s+experts,\s+([0-9.]+)\s+GiB\s+\([^)]*overlap=([^\s)]+)\)"
@@ -1194,6 +1499,15 @@ _RE_PLE = re.compile(
 _RE_CACHE_TRACE = re.compile(
     r"qwen4 cache trace:\s+tokens=(\d+)\s+misses=(\d+)\s+uploaded_mib=([0-9.]+)\s+disk_mib=([0-9.]+)\s+rows=(\d+)"
 )
+_RE_WMMA_PASS = re.compile(
+    r"tintero:\s+RDNA 4 WMMA probe PASS\s+\(([A-Za-z0-9_-]+),\s+f16=(\d+)/(\d+),\s+iu8=(\d+)/(\d+),\s+([0-9.]+)\s+ms\)"
+)
+_RE_WMMA_FAIL = re.compile(
+    r"tintero:\s+RDNA 4 WMMA probe FAIL\s+\(([A-Za-z0-9_-]+)(?:,\s+reason=([A-Za-z0-9_-]+))?\)"
+)
+_RE_WMMA_SKIP = re.compile(
+    r"tintero:\s+RDNA 4 WMMA probe skipped by TINTERO_SKIP_WMMA_PROBE=1\s+\(([A-Za-z0-9_-]+)\)"
+)
 
 
 def parse_engine_log(lines: list[str], source: str = "engine_log") -> dict[str, Any]:
@@ -1209,8 +1523,12 @@ def parse_engine_log(lines: list[str], source: str = "engine_log") -> dict[str, 
     trace_disk: list[float] = []
     trace_rows: list[int] = []
     spec_lines: list[str] = []
+    gpu1: dict[str, Any] = {}
 
     for line in lines:
+        if line.startswith("Qwen4 GPU 1: "):
+            _parse_gpu1_line(gpu1, line.removeprefix("Qwen4 GPU 1: ").strip())
+            continue
         if line.startswith("SPEC_METRICS "):
             spec_lines.append(line)
             continue
@@ -1230,6 +1548,8 @@ def parse_engine_log(lines: list[str], source: str = "engine_log") -> dict[str, 
             out["kv_mapped_ctx"] = int(m.group(3))
             out["kv_max_ctx"] = int(m.group(4))
             out["kv_elastic_mode"] = m.group(5).strip()[:32]
+            if m.group(6) is not None:
+                out["kv_estimated_ctx"] = int(m.group(6))
             out["available"] = True
             continue
         m = _RE_ECACHE.search(line)
@@ -1322,7 +1642,47 @@ def parse_engine_log(lines: list[str], source: str = "engine_log") -> dict[str, 
             trace_rows.append(int(m.group(5)))
             out["available"] = True
             continue
+        m = _RE_WMMA_PASS.search(line)
+        if m:
+            out["wmma_probe"] = _allow_dict({
+                "status": "pass",
+                "backend": "hip",
+                "arch": _clean_token(m.group(1)),
+                "f16_passed": int(m.group(2)),
+                "f16_total": int(m.group(3)),
+                "iu8_passed": int(m.group(4)),
+                "iu8_total": int(m.group(5)),
+                "elapsed_ms": clean_float(float(m.group(6)), 3),
+                "source": "engine_log",
+            }, ALLOWED_WMMA_PROBE_KEYS)
+            out["available"] = True
+            continue
+        m = _RE_WMMA_FAIL.search(line)
+        if m:
+            out["wmma_probe"] = _allow_dict({
+                "status": "fail",
+                "backend": "hip",
+                "arch": _clean_token(m.group(1)),
+                "reason": _clean_token(m.group(2)) or "layout_mismatch",
+                "source": "engine_log",
+            }, ALLOWED_WMMA_PROBE_KEYS)
+            out["available"] = True
+            continue
+        m = _RE_WMMA_SKIP.search(line)
+        if m:
+            out["wmma_probe"] = _allow_dict({
+                "status": "skip",
+                "backend": "hip",
+                "arch": _clean_token(m.group(1)),
+                "reason": "skipped_by_env",
+                "source": "engine_log",
+            }, ALLOWED_WMMA_PROBE_KEYS)
+            out["available"] = True
+            continue
 
+    if gpu1:
+        out["gpu1"] = gpu1
+        out["available"] = True
     if traffic:
         out["expert_traffic"] = traffic
     if ple_stats:
@@ -1474,19 +1834,45 @@ class PhaseTelemetrySampler:
 
     def __init__(self, *, client: TinteroClient | None = None,
                  nvml_reader: T._Reader | None = None, gpu_index: int = 0,
+                 gpu_indices: list[int] | None = None,
                  interval_s: float = 0.5):
         self.client = client
         self.nvml_reader = nvml_reader
         self.gpu_index = gpu_index
+        seen: list[int] = []
+        for idx in (gpu_indices if gpu_indices is not None else [gpu_index]):
+            if isinstance(idx, int) and not isinstance(idx, bool) and idx not in seen:
+                seen.append(idx)
+        if gpu_index not in seen:
+            seen.insert(0, gpu_index)
+        self.gpu_indices = seen
         self.interval_s = interval_s
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.samples: list[dict[str, Any]] = []
         self._amd = None
+        self._amd_cards: dict[int, Any] = {}
         if self.nvml_reader is None:
-            card = T.amd_card(gpu_index)
-            if card.ok():
-                self._amd = card
+            for idx in self.gpu_indices:
+                card = T.amd_card(idx)
+                if card.ok():
+                    self._amd_cards[idx] = card
+            self._amd = self._amd_cards.get(gpu_index)
+
+    @staticmethod
+    def _extract_gpu_sample(g: dict[str, Any], mib: float, *, include_pcie_xfer: bool = True) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "gpu_util": clean_float(g.get("util"), 1),
+            "vram_used_mib": clean_float(g["mem_used"] / mib, 1) if g.get("mem_used") is not None else None,
+            "pcie_gen": clean_int(g.get("pcie_gen")),
+            "pcie_width": clean_int(g.get("pcie_width")),
+            "power_w": clean_float(g.get("power"), 1),
+            "temp_c": clean_float(g.get("temp"), 1),
+        }
+        if include_pcie_xfer:
+            out["pcie_rx_mb_s"] = clean_float(g.get("pcie_rx_mb"), 2)
+            out["pcie_tx_mb_s"] = clean_float(g.get("pcie_tx_mb"), 2)
+        return out
 
     def _read_once(self) -> dict[str, Any]:
         sample: dict[str, Any] = {"t": time.perf_counter()}
@@ -1495,28 +1881,34 @@ class PhaseTelemetrySampler:
 
         got_gpu = False
         if self.nvml_reader is not None and not self.nvml_reader.off:
-            rep = self.nvml_reader.call({"op": "read", "idx": [self.gpu_index]})
-            g = ((rep or {}).get("gpus") or [None])[0] if rep else None
-            if isinstance(g, dict):
+            rep = self.nvml_reader.call({"op": "read", "idx": list(self.gpu_indices)})
+            raw_gpus = (rep or {}).get("gpus") or []
+            per_gpu: dict[int, dict[str, Any]] = {}
+            for idx, g in zip(self.gpu_indices, raw_gpus):
+                if isinstance(g, dict):
+                    per_gpu[idx] = self._extract_gpu_sample(g, mib, include_pcie_xfer=True)
+            primary = per_gpu.get(self.gpu_index)
+            if primary is None and per_gpu:
+                primary = next(iter(per_gpu.values()))
+            if primary is not None:
                 got_gpu = True
-                sample["gpu_util"] = clean_float(g.get("util"), 1)
-                sample["vram_used_mib"] = clean_float(g["mem_used"] / mib, 1) if g.get("mem_used") is not None else None
-                sample["pcie_rx_mb_s"] = clean_float(g.get("pcie_rx_mb"), 2)
-                sample["pcie_tx_mb_s"] = clean_float(g.get("pcie_tx_mb"), 2)
-                sample["pcie_gen"] = clean_int(g.get("pcie_gen"))
-                sample["pcie_width"] = clean_int(g.get("pcie_width"))
-                sample["power_w"] = clean_float(g.get("power"), 1)
-                sample["temp_c"] = clean_float(g.get("temp"), 1)
-        elif self._amd is not None:
-            g = self._amd.read() or {}
-            if g:
+                sample.update(primary)
+            if len(self.gpu_indices) > 1 and per_gpu:
+                sample["gpus"] = per_gpu
+        elif self._amd_cards:
+            per_gpu = {}
+            for idx, card in self._amd_cards.items():
+                g = card.read() or {}
+                if g:
+                    per_gpu[idx] = self._extract_gpu_sample(g, mib, include_pcie_xfer=False)
+            primary = per_gpu.get(self.gpu_index)
+            if primary is None and per_gpu:
+                primary = next(iter(per_gpu.values()))
+            if primary is not None:
                 got_gpu = True
-                sample["gpu_util"] = clean_float(g.get("util"), 1)
-                sample["vram_used_mib"] = clean_float(g["mem_used"] / mib, 1) if g.get("mem_used") is not None else None
-                sample["pcie_gen"] = clean_int(g.get("pcie_gen"))
-                sample["pcie_width"] = clean_int(g.get("pcie_width"))
-                sample["power_w"] = clean_float(g.get("power"), 1)
-                sample["temp_c"] = clean_float(g.get("temp"), 1)
+                sample.update(primary)
+            if len(self.gpu_indices) > 1 and per_gpu:
+                sample["gpus"] = per_gpu
 
         if not got_gpu and self.client is not None:
             m = self.client.get_json("/metrics", timeout=3.0)
@@ -1563,7 +1955,7 @@ class PhaseTelemetrySampler:
             pass
 
     @staticmethod
-    def summarize_window(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    def _summarize_gpu_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
         def vals(key: str) -> list[float]:
             return [float(r[key]) for r in rows if isinstance(r.get(key), (int, float)) and not isinstance(r.get(key), bool)]
 
@@ -1578,9 +1970,7 @@ class PhaseTelemetrySampler:
         pw = ivals("pcie_width")
         pwr = vals("power_w")
         tmp = vals("temp_c")
-        ram = vals("ram_used_gib")
-        return _allow_dict({
-            "sample_count": len(rows),
+        return {
             "gpu_util_pct_mean": round(sum(u) / len(u), 1) if u else None,
             "gpu_util_pct_max": round(max(u), 1) if u else None,
             "vram_used_mib_max": round(max(vram), 1) if vram else None,
@@ -1592,8 +1982,36 @@ class PhaseTelemetrySampler:
             "pcie_width_max_observed": max(pw) if pw else None,
             "power_w_max": round(max(pwr), 1) if pwr else None,
             "temp_c_max": round(max(tmp), 1) if tmp else None,
+        }
+
+    @staticmethod
+    def summarize_window(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        ram = [
+            float(r["ram_used_gib"]) for r in rows
+            if isinstance(r.get("ram_used_gib"), (int, float)) and not isinstance(r.get("ram_used_gib"), bool)
+        ]
+        summary: dict[str, Any] = {
+            "sample_count": len(rows),
+            **PhaseTelemetrySampler._summarize_gpu_rows(rows),
             "ram_used_gib_max": round(max(ram), 2) if ram else None,
-        }, ALLOWED_TELEMETRY_WINDOW_KEYS)
+        }
+        gpu_ids = sorted({
+            idx
+            for r in rows
+            if isinstance(r.get("gpus"), dict)
+            for idx in r["gpus"].keys()
+            if isinstance(idx, int) and not isinstance(idx, bool)
+        })
+        if len(gpu_ids) > 1:
+            per_gpu: list[dict[str, Any]] = []
+            for idx in gpu_ids:
+                gpu_rows = [r["gpus"][idx] for r in rows if isinstance(r.get("gpus"), dict) and isinstance(r["gpus"].get(idx), dict)]
+                per_gpu.append(_allow_dict({
+                    "index": idx,
+                    **PhaseTelemetrySampler._summarize_gpu_rows(gpu_rows),
+                }, ALLOWED_PER_GPU_TELEMETRY_WINDOW_KEYS))
+            summary["per_gpu"] = per_gpu
+        return _allow_dict(summary, ALLOWED_TELEMETRY_WINDOW_KEYS)
 
     def split_summary(self, t_start: float, t_first: float | None, t_end: float) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         overall = [s for s in self.samples if t_start - 0.1 <= s["t"] <= t_end + 0.1]
@@ -1684,6 +2102,9 @@ def collect_engine_config(
     kv_mode = (
         (diagnostics or {}).get("kv_cache_mode")
         or (str(eng["kv"]) if eng.get("kv") else None)
+        or (str(env_knobs["TINTERO_QWEN4_KV"]) if env_knobs.get("TINTERO_QWEN4_KV") else None)
+        or ("k8v4" if _flag_bool(env_knobs.get("TINTERO_QWEN4_KV_K8V4")) is True else None)
+        or ("q4_0" if _flag_bool(env_knobs.get("TINTERO_QWEN4_KV_Q4")) is True else None)
         or ("q8_0" if _flag_bool(env_knobs.get("TINTERO_QWEN4_KV_Q8")) is True else None)
         or (env_knobs.get("IK2_KV") if env_knobs.get("IK2_KV") else None)
     )
@@ -1859,13 +2280,12 @@ def _extract_request_result(
 
     hit_rate = clean_float(mrow.get("hit_rate"), 4)
     finish_reason = mrow.get("finish") or stream_res.get("finish_reason")
-    failed = bool(
-        stream_res.get("stream_error")
-        or finish_reason == "error"
-        or (output_tokens == 0 and prompt_ms is None and decode_ms is None)
-    )
-    status = "error" if failed else "ok"
-    error_code = "engine_error" if failed else None
+    error_code = None
+    if stream_res.get("stream_error") or finish_reason == "error" or stream_res.get("finish_reason") == "error":
+        error_code = "engine_error"
+    elif output_tokens == 0 or (output_tokens is None and not stream_res.get("delta_chunks")):
+        error_code = "empty_output"
+    status = "error" if error_code else "ok"
 
     return _allow_dict({
         "phase": phase,
@@ -1985,8 +2405,32 @@ def _aggregate_depth(cold_runs: list[dict[str, Any]], reuse_runs: list[dict[str,
     pcie_gens = [int(v) for v in tel_nums(all_runs, "telemetry_overall", "pcie_gen_max_observed")]
     pcie_widths = [int(v) for v in tel_nums(all_runs, "telemetry_overall", "pcie_width_max_observed")]
 
-    return _allow_dict({
-        "cold_prompt_tokens_median": _med(nums(cold_runs, "prompt_tokens")),
+    def per_gpu_tel_nums(rows: list[dict[str, Any]], win: str, idx: int, key: str) -> list[float]:
+        out: list[float] = []
+        for r in rows:
+            w = r.get(win)
+            if not isinstance(w, dict):
+                continue
+            for item in w.get("per_gpu") or []:
+                if (
+                    isinstance(item, dict)
+                    and item.get("index") == idx
+                    and isinstance(item.get(key), (int, float))
+                    and not isinstance(item.get(key), bool)
+                ):
+                    out.append(float(item[key]))
+        return out
+
+    gpu_ids = sorted({
+        item["index"]
+        for r in all_runs
+        for win in ("telemetry_prefill", "telemetry_decode", "telemetry_overall")
+        for item in ((r.get(win) or {}).get("per_gpu") or [])
+        if isinstance(item, dict) and isinstance(item.get("index"), int) and not isinstance(item.get("index"), bool)
+    })
+
+    agg: dict[str, Any] = {
+        "cold_prompt_tokens_median": _med(nums(ok_cold or cold_runs, "prompt_tokens")),
         "cold_reused_tokens_median": _med(nums(ok_cold, "reused_tokens")),
         "cold_prompt_ms_median": _med(nums(ok_cold, "prompt_ms")),
         "cold_prefill_tok_s_median": _med(cold_pp),
@@ -2016,7 +2460,33 @@ def _aggregate_depth(cold_runs: list[dict[str, Any]], reuse_runs: list[dict[str,
         "peak_ram_used_gib": round(max(ram_peaks), 2) if ram_peaks else None,
         "pcie_gen_under_load": max(pcie_gens) if pcie_gens else None,
         "pcie_width_under_load": max(pcie_widths) if pcie_widths else None,
-    }, ALLOWED_DEPTH_AGG_KEYS)
+    }
+    if len(gpu_ids) > 1:
+        per_gpu_agg: list[dict[str, Any]] = []
+        for idx in gpu_ids:
+            g_pp_u = per_gpu_tel_nums(cold_runs, "telemetry_prefill", idx, "gpu_util_pct_mean")
+            g_tg_u = per_gpu_tel_nums(all_runs, "telemetry_decode", idx, "gpu_util_pct_mean")
+            g_pp_rx = per_gpu_tel_nums(cold_runs, "telemetry_prefill", idx, "pcie_rx_mb_s_mean")
+            g_tg_rx = per_gpu_tel_nums(all_runs, "telemetry_decode", idx, "pcie_rx_mb_s_mean")
+            g_pp_tx = per_gpu_tel_nums(cold_runs, "telemetry_prefill", idx, "pcie_tx_mb_s_mean")
+            g_tg_tx = per_gpu_tel_nums(all_runs, "telemetry_decode", idx, "pcie_tx_mb_s_mean")
+            g_vram = per_gpu_tel_nums(all_runs, "telemetry_overall", idx, "vram_used_mib_max")
+            g_gen = [int(v) for v in per_gpu_tel_nums(all_runs, "telemetry_overall", idx, "pcie_gen_max_observed")]
+            g_wid = [int(v) for v in per_gpu_tel_nums(all_runs, "telemetry_overall", idx, "pcie_width_max_observed")]
+            per_gpu_agg.append(_allow_dict({
+                "index": idx,
+                "prefill_gpu_util_pct_mean": round(sum(g_pp_u) / len(g_pp_u), 1) if g_pp_u else None,
+                "decode_gpu_util_pct_mean": round(sum(g_tg_u) / len(g_tg_u), 1) if g_tg_u else None,
+                "prefill_pcie_rx_mb_s_mean": round(sum(g_pp_rx) / len(g_pp_rx), 2) if g_pp_rx else None,
+                "decode_pcie_rx_mb_s_mean": round(sum(g_tg_rx) / len(g_tg_rx), 2) if g_tg_rx else None,
+                "prefill_pcie_tx_mb_s_mean": round(sum(g_pp_tx) / len(g_pp_tx), 2) if g_pp_tx else None,
+                "decode_pcie_tx_mb_s_mean": round(sum(g_tg_tx) / len(g_tg_tx), 2) if g_tg_tx else None,
+                "peak_vram_used_mib": round(max(g_vram), 1) if g_vram else None,
+                "pcie_gen_under_load": max(g_gen) if g_gen else None,
+                "pcie_width_under_load": max(g_wid) if g_wid else None,
+            }, ALLOWED_PER_GPU_DEPTH_AGG_KEYS))
+        agg["per_gpu"] = per_gpu_agg
+    return _allow_dict(agg, ALLOWED_DEPTH_AGG_KEYS)
 
 
 _RE_OVERFLOW_PROMPT = re.compile(r"prompt\s*\((\d+)\s*tokens\)", re.IGNORECASE)
@@ -2037,6 +2507,7 @@ def _execute_measured_request(
     nvml_reader: T._Reader | None,
     gpu_index: int,
     sample_interval_s: float,
+    gpu_indices: list[int] | None = None,
 ) -> tuple[dict[str, Any], int | None]:
     """Run one request with live telemetry and reconcile against GET /metrics?requests=all.
 
@@ -2046,7 +2517,8 @@ def _execute_measured_request(
     before_total = clean_int(((before or {}).get("totals") or {}).get("requests"))
 
     sampler = PhaseTelemetrySampler(
-        client=client, nvml_reader=nvml_reader, gpu_index=gpu_index, interval_s=sample_interval_s
+        client=client, nvml_reader=nvml_reader, gpu_index=gpu_index,
+        gpu_indices=gpu_indices, interval_s=sample_interval_s,
     )
     sampler.start()
     try:
@@ -2098,6 +2570,7 @@ def run_benchmark(
     prompt_gen: DoctorPromptGenerator,
     nvml_reader: T._Reader | None,
     gpu_index: int = 0,
+    gpu_indices: list[int] | None = None,
     sample_interval_s: float = 0.5,
     simulated_engine: bool = False,
     log=lambda s: None,
@@ -2144,7 +2617,7 @@ def run_benchmark(
                 client, model_id, w_prompt, warmup_gen,
                 phase="warmup", repeat=w_idx + 1, target_prompt_tokens=warmup_target,
                 temperature=temperature, reasoning_effort=reasoning_effort, seed=100 + w_idx,
-                nvml_reader=nvml_reader, gpu_index=gpu_index, sample_interval_s=sample_interval_s,
+                nvml_reader=nvml_reader, gpu_index=gpu_index, gpu_indices=gpu_indices, sample_interval_s=sample_interval_s,
             )
             if w_res["status"] == "ok" and not exact_tok and w_res.get("prompt_tokens"):
                 prompt_gen.update_calibration(w_prompt, w_res["prompt_tokens"])
@@ -2193,7 +2666,7 @@ def run_benchmark(
                 client, model_id, cold_prompt, gen_tokens,
                 phase="prefill_cold", repeat=rep, target_prompt_tokens=cold_target,
                 temperature=temperature, reasoning_effort=reasoning_effort, seed=42 + rep,
-                nvml_reader=nvml_reader, gpu_index=gpu_index, sample_interval_s=sample_interval_s,
+                nvml_reader=nvml_reader, gpu_index=gpu_index, gpu_indices=gpu_indices, sample_interval_s=sample_interval_s,
             )
             # If character-calibrated prompt slightly overshot max_context, recalibrate once and retry.
             if cold_res["status"] == "error" and overflow_n and not exact_tok:
@@ -2208,7 +2681,7 @@ def run_benchmark(
                     client, model_id, cold_prompt, gen_tokens,
                     phase="prefill_cold", repeat=rep, target_prompt_tokens=retry_target,
                     temperature=temperature, reasoning_effort=reasoning_effort, seed=42 + rep,
-                    nvml_reader=nvml_reader, gpu_index=gpu_index, sample_interval_s=sample_interval_s,
+                    nvml_reader=nvml_reader, gpu_index=gpu_index, gpu_indices=gpu_indices, sample_interval_s=sample_interval_s,
                 )
             elif cold_res["status"] == "ok" and not exact_tok and cold_res.get("prompt_tokens"):
                 prompt_gen.update_calibration(cold_prompt, cold_res["prompt_tokens"])
@@ -2232,12 +2705,16 @@ def run_benchmark(
                         phase="prefix_reuse", repeat=rep,
                         target_prompt_tokens=reuse_target or (actual_cold_toks + suffix_budget),
                         temperature=temperature, reasoning_effort=reasoning_effort, seed=142 + rep,
-                        nvml_reader=nvml_reader, gpu_index=gpu_index, sample_interval_s=sample_interval_s,
+                        nvml_reader=nvml_reader, gpu_index=gpu_index, gpu_indices=gpu_indices, sample_interval_s=sample_interval_s,
                     )
                     reuse_runs.append(reuse_res)
 
         agg = _aggregate_depth(cold_runs, reuse_runs)
-        status = "ok" if any(r["status"] == "ok" for r in cold_runs) else "error"
+        status = "ok"
+        if not any(r["status"] == "ok" for r in cold_runs):
+            status = "error"
+        elif any(r["status"] != "ok" for r in cold_runs + reuse_runs):
+            status = "partial"
         depth_entries.append(_allow_dict({
             **plan,
             "status": status,
@@ -2402,6 +2879,12 @@ def build_availability_and_notes(
         notes.append(
             "Some NVML calls were skipped for safety after crashing or timing out: " + ", ".join(drv["nvml_skipped_calls"])
         )
+    wmma_diag = (diagnostics or {}).get("wmma_probe")
+    if isinstance(wmma_diag, dict) and wmma_diag.get("status") == "fail":
+        notes.append(
+            f"RDNA 4 WMMA startup probe failed on {wmma_diag.get('arch') or 'unknown'} "
+            f"(reason: {wmma_diag.get('reason') or 'layout_mismatch'})."
+        )
     notes.extend(hardware.get("pcie_warnings") or [])
     return availability, notes
 
@@ -2429,10 +2912,59 @@ def validate_report_schema(report: dict[str, Any]) -> None:
         extra = set(val.keys()) - allowed
         if extra:
             raise ValueError(f"Disallowed keys in {section}: {sorted(extra)}")
+    memory = report["hardware"].get("memory", {})
+    if not isinstance(memory, dict) or set(memory) - ALLOWED_MEMORY_KEYS:
+        raise ValueError("Invalid hardware.memory")
+    if "cgroup_v2" in memory:
+        limits = memory["cgroup_v2"]
+        if (report.get("mode") != "probe_only" or not isinstance(limits, dict)
+                or set(limits) != CGROUP_BYTE_KEYS | {"status"} or limits["status"] not in CGROUP_STATUSES
+                or any(v is not None and (type(v) is not int or not 0 <= v < 1 << 64)
+                       for v in (limits[k] for k in CGROUP_BYTE_KEYS))):
+            raise ValueError("Invalid hardware.memory.cgroup_v2")
     for gpu in (report.get("hardware") or {}).get("gpus") or []:
         extra = set(gpu.keys()) - ALLOWED_GPU_KEYS
         if extra:
             raise ValueError(f"Disallowed keys in hardware.gpus: {sorted(extra)}")
+    for parent in ("build", "engine_diagnostics"):
+        wp = (report.get(parent) or {}).get("wmma_probe")
+        if wp is not None:
+            if not isinstance(wp, dict):
+                raise ValueError(f"{parent}.wmma_probe must be a dict")
+            extra_w = set(wp.keys()) - ALLOWED_WMMA_PROBE_KEYS
+            if extra_w:
+                raise ValueError(f"Disallowed keys in {parent}.wmma_probe: {sorted(extra_w)}")
+
+    remote = report["engine_diagnostics"].get("gpu1")
+    if remote is not None:
+        if not isinstance(remote, dict) or set(remote) - GPU1_FIELDS:
+            raise ValueError("Invalid GPU 1 diagnostics")
+        for layer in remote.get("layers", []):
+            if not isinstance(layer, dict) or set(layer) - GPU1_LAYER_FIELDS:
+                raise ValueError("Invalid GPU 1 layer")
+        for phase in ("prefill", "decode"):
+            metrics = remote.get(phase, {})
+            if not isinstance(metrics, dict) or set(metrics) - GPU1_PHASE_FIELDS:
+                raise ValueError("Invalid GPU 1 phase")
+
+    def _validate_run_telemetry(run: dict[str, Any]) -> None:
+        for win in ("telemetry_prefill", "telemetry_decode", "telemetry_overall"):
+            w = run.get(win)
+            if not isinstance(w, dict):
+                continue
+            extra_w = set(w.keys()) - ALLOWED_TELEMETRY_WINDOW_KEYS
+            if extra_w:
+                raise ValueError(f"Disallowed keys in {win}: {sorted(extra_w)}")
+            for item in w.get("per_gpu") or []:
+                extra_pg = set(item.keys()) - ALLOWED_PER_GPU_TELEMETRY_WINDOW_KEYS
+                if extra_pg:
+                    raise ValueError(f"Disallowed keys in {win}.per_gpu: {sorted(extra_pg)}")
+
+    for run in (report.get("benchmark") or {}).get("warmup") or []:
+        extra_w = set(run.keys()) - ALLOWED_REQUEST_RESULT_KEYS
+        if extra_w:
+            raise ValueError(f"Disallowed keys in warmup result: {sorted(extra_w)}")
+        _validate_run_telemetry(run)
     for depth in (report.get("benchmark") or {}).get("depths") or []:
         extra = set(depth.keys()) - ALLOWED_DEPTH_SUMMARY_KEYS
         if extra:
@@ -2441,10 +2973,15 @@ def validate_report_schema(report: dict[str, Any]) -> None:
             extra_r = set(run.keys()) - ALLOWED_REQUEST_RESULT_KEYS
             if extra_r:
                 raise ValueError(f"Disallowed keys in request result: {sorted(extra_r)}")
+            _validate_run_telemetry(run)
         if isinstance(depth.get("summary"), dict):
             extra_s = set(depth["summary"].keys()) - ALLOWED_DEPTH_AGG_KEYS
             if extra_s:
                 raise ValueError(f"Disallowed keys in depth summary: {sorted(extra_s)}")
+            for item in depth["summary"].get("per_gpu") or []:
+                extra_pg = set(item.keys()) - ALLOWED_PER_GPU_DEPTH_AGG_KEYS
+                if extra_pg:
+                    raise ValueError(f"Disallowed keys in depth summary.per_gpu: {sorted(extra_pg)}")
 
 
 # ------------------------------------------------------------------------------------------------ markdown renderer
@@ -2456,6 +2993,57 @@ def _fmt(val: Any, suffix: str = "", digits: int | None = None) -> str:
     if isinstance(val, float) and digits is not None:
         return f"{val:.{digits}f}{suffix}"
     return f"{val}{suffix}"
+
+
+def _fmt_wmma_probe(wp: dict[str, Any] | None) -> str | None:
+    if not isinstance(wp, dict) or not wp.get("status"):
+        return None
+    st = wp["status"]
+    if st == "pass":
+        return (
+            f"`pass` (`{_fmt(wp.get('arch'))}`, "
+            f"f16 `{_fmt(wp.get('f16_passed'))}/{_fmt(wp.get('f16_total'))}`, "
+            f"iu8 `{_fmt(wp.get('iu8_passed'))}/{_fmt(wp.get('iu8_total'))}`, "
+            f"`{_fmt(wp.get('elapsed_ms'), ' ms', 2)}`)"
+        )
+    if st == "fail":
+        extra = f", reason `{wp['reason']}`" if wp.get("reason") else ""
+        return f"`fail` (`{_fmt(wp.get('arch'))}`{extra})"
+    if st == "skip":
+        reason = wp.get("reason") or "not_applicable"
+        return f"`skip` (`{_fmt(wp.get('backend'))}`, arch `{_fmt(wp.get('arch'))}`, reason `{reason}`)"
+    reason = wp.get("reason") or "unavailable"
+    return f"`N/A` (reason: `{reason}`)"
+
+
+def _render_gpu1(gpu: dict[str, Any]) -> list[str]:
+    lines = [
+        "", "### Qwen4 remote experts on GPU 1", "",
+        f"- Copy path `{_fmt(gpu.get('copy_path'))}`, tile size `{_fmt(gpu.get('tile'))}` tokens",
+    ]
+    layers = gpu.get("layers", [])
+    if layers:
+        experts = sum(layer["experts"] for layer in layers)
+        weight_mib = sum(layer["bytes"] for layer in layers) / 2**20
+        ids = ", ".join(str(layer["index"]) for layer in layers)
+        lines.append(f"- {experts} resident experts ({weight_mib:.1f} MiB) across {len(layers)} layers (`{ids}`)")
+    if "bytes" in gpu:
+        lines.append(f"- {gpu['prompt_rows']} prefill and {gpu['decode_rows']} decode expert-layer rows, "
+                     f"{gpu['bytes']} payload bytes in total")
+    if "prefill" in gpu or "decode" in gpu:
+        lines += [
+            "", "| Phase | Rows | Tiles | Payload (bytes) | Input (ms) | Output (ms) | GPU 1 compute (ms) | GPU 0 wait (ms) |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for phase in ("prefill", "decode"):
+            if phase in gpu:
+                cells = [_fmt(gpu[phase].get(k)) for k in
+                         ("rows", "tiles", "bytes", "input_ms", "output_ms", "compute_ms", "wait_ms")]
+                lines.append(f"| {phase} | " + " | ".join(cells) + " |")
+        lines += ["", "Engine totals include warmup. CUDA intervals overlap. Their sum does not measure wall time.",
+                  "Enable `TINTERO_QWEN4_GPU1_PROFILE=1` for timings. Profiling can affect throughput."]
+    lines.append("")
+    return lines
 
 
 def render_markdown(report: dict[str, Any]) -> str:
@@ -2479,6 +3067,11 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Tintero: `{_fmt(bld.get('tintero_version'))}` (`{bld.get('package_type')}`, commit `{_fmt(bld.get('git_commit'))}`, server `{_fmt(bld.get('server_engine_version'))}`)",
         f"- Binary: `{_fmt(bld.get('engine_binary_name'))}` (sha256 `{_fmt(bld.get('engine_binary_sha256_prefix'))}`)"
         + (f" | Bundled CUDA DLLs: `{', '.join(bld['bundled_cuda_dlls'])}`" if bld.get("bundled_cuda_dlls") else ""),
+        *(
+            [f"- WMMA probe: {_fmt_wmma_probe(bld.get('wmma_probe'))}"]
+            if _fmt_wmma_probe(bld.get("wmma_probe")) is not None
+            else []
+        ),
         "",
         "## Hardware, Drivers & Memory",
         "",
@@ -2488,11 +3081,22 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Drivers: NVIDIA `{_fmt(drv.get('nvidia_driver_version'))}` | CUDA driver `{_fmt(drv.get('cuda_driver_version'))}` | AMDGPU `{_fmt(drv.get('amdgpu_driver_version'))}` (probe: `{drv.get('probe_source')}`)",
     ]
 
+    if "cgroup_v2" in mem:
+        limits = mem["cgroup_v2"]
+        lines.append(
+            f"- Local doctor cgroup v2 (`{limits['status']}`), bytes: "
+            f"available estimate `{_fmt(limits['available_bytes'])}`, "
+            f"host available `{_fmt(limits['host_available_bytes'])}`, "
+            f"headroom to memory.max `{_fmt(limits['max_headroom_bytes'])}`, "
+            f"to memory.high (pressure only) `{_fmt(limits['high_headroom_bytes'])}`. "
+            "Visible limits only. Partial estimates can overstate available memory."
+        )
+
     if hw["gpus"]:
         lines += [
             "",
-            "| GPU | Vendor | VRAM used / total (MiB) | Util % | PCIe link (cur / max) | PCIe RX / TX (MB/s) | Temp / Power |",
-            "|---|---|---:|---:|---|---:|---|",
+            "| GPU | Vendor | Arch | VRAM used / total (MiB) | Util % | PCIe link (cur / max) | PCIe RX / TX (MB/s) | Temp / Power |",
+            "|---|---|---|---:|---:|---|---:|---|",
         ]
         for g in hw["gpus"]:
             vram = f"{_fmt(g.get('vram_used_mib'), '', 0)} / {_fmt(g.get('vram_total_mib'), '', 0)}"
@@ -2501,7 +3105,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             xfer = f"{_fmt(g.get('pcie_rx_mb_s'), '', 1)} / {_fmt(g.get('pcie_tx_mb_s'), '', 1)}"
             tp = f"{_fmt(g.get('temp_c'), ' C', 0)} / {_fmt(g.get('power_w'), ' W', 0)}"
             lines.append(
-                f"| #{g.get('index')} {_fmt(g.get('name'))} | {_fmt(g.get('vendor'))} | {vram} | "
+                f"| #{g.get('index')} {_fmt(g.get('name'))} | {_fmt(g.get('vendor'))} | {_fmt(g.get('arch'))} | {vram} | "
                 f"{_fmt(g.get('util_pct'), '%', 1)} | {cur_l} / {max_l} | {xfer} | {tp} |"
             )
     else:
@@ -2530,6 +3134,10 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     if diag.get("available"):
         lines += ["", "## Engine Diagnostics (Structured Log Counters)", ""]
+        if diag.get("gpu1"):
+            lines.extend(_render_gpu1(diag["gpu1"]))
+        if _fmt_wmma_probe(diag.get("wmma_probe")) is not None:
+            lines.append(f"- RDNA 4 WMMA startup probe: {_fmt_wmma_probe(diag.get('wmma_probe'))}")
         if diag.get("expert_cache_gpu_experts") is not None:
             if diag.get("host_pool_fallback_reason") is not None and diag.get("host_pool_experts") is None:
                 host_pool_desc = (
@@ -2556,8 +3164,9 @@ def render_markdown(report: dict[str, Any]) -> str:
                 f"allocated `{_fmt(diag.get('host_pool_backed_off_gib'), ' GiB', 2)}` (pinned allocation limit)"
             )
         if diag.get("kv_cache_mode") is not None:
+            est = f", est. populated ~`{diag['kv_estimated_ctx']}` ctx" if diag.get("kv_estimated_ctx") is not None else ""
             lines.append(
-                f"- KV cache: `{diag['kv_cache_mode']}`, mapped `{_fmt(diag.get('kv_mapped_gib'), ' GiB', 2)}` for `{_fmt(diag.get('kv_mapped_ctx'))}/{_fmt(diag.get('kv_max_ctx'))}` ctx, elastic=`{_fmt(diag.get('kv_elastic_mode'))}`"
+                f"- KV cache: `{diag['kv_cache_mode']}`, mapped `{_fmt(diag.get('kv_mapped_gib'), ' GiB', 2)}` for `{_fmt(diag.get('kv_mapped_ctx'))}/{_fmt(diag.get('kv_max_ctx'))}` ctx, elastic=`{_fmt(diag.get('kv_elastic_mode'))}`{est}"
             )
         ecs = diag.get("expert_cache_summary")
         if isinstance(ecs, dict):
@@ -2624,6 +3233,15 @@ def render_markdown(report: dict[str, Any]) -> str:
             s = d.get("summary") or {}
             clamp_mark = "*" if d.get("clamped_for_output_reserve") else ""
             actual_str = _fmt(s.get("cold_prompt_tokens_median"), "", 0)
+            if d["status"] == "partial":
+                counts = []
+                for phase, key in (("cold", "cold_runs"), ("reuse", "reuse_runs")):
+                    runs = d[key]
+                    if runs:
+                        passed = sum(r["status"] == "ok" for r in runs)
+                        counts.append(f"{phase} {passed}/{len(runs)}")
+                errors = sorted({r["error_code"] for r in d["cold_runs"] + d["reuse_runs"] if r.get("error_code")})
+                lbl += f" **PARTIAL** ({', '.join(counts)} passed, {', '.join(errors)})"
             if d["status"] == "error":
                 err_codes = sorted({r.get("error_code") or "error" for r in (d.get("cold_runs") or []) if r.get("status") == "error"})
                 err_lbl = f"ERROR ({', '.join(err_codes) or 'error'})"
@@ -2661,6 +3279,31 @@ def render_markdown(report: dict[str, Any]) -> str:
         if any(d.get("clamped_for_output_reserve") for d in bench.get("depths") or []):
             lines.append("")
             lines.append(f"`*` Target prompt length was clamped below nominal depth to reserve `{bench['gen_tokens']}` output tokens and safety margin inside `max_context={bench['max_context']}`.")
+        per_gpu_depths = [
+            d for d in (bench.get("depths") or [])
+            if d.get("status") != "skipped" and len((d.get("summary") or {}).get("per_gpu") or []) > 1
+        ]
+        if per_gpu_depths:
+            lines += [
+                "",
+                "### Per-GPU Telemetry by Depth",
+                "",
+                "| Depth | GPU | GPU util PP/TG | PCIe RX PP/TG (MB/s) | PCIe TX PP/TG (MB/s) | Peak VRAM (MiB) | Link under load |",
+                "|---|---|---:|---:|---:|---:|---|",
+            ]
+            for d in per_gpu_depths:
+                lbl = format_depth_label(d["nominal_depth"])
+                for g in (d.get("summary") or {}).get("per_gpu") or []:
+                    u_col = f"{_fmt(g.get('prefill_gpu_util_pct_mean'), '%', 0)} / {_fmt(g.get('decode_gpu_util_pct_mean'), '%', 0)}"
+                    rx_col = f"{_fmt(g.get('prefill_pcie_rx_mb_s_mean'), '', 0)} / {_fmt(g.get('decode_pcie_rx_mb_s_mean'), '', 0)}"
+                    tx_col = f"{_fmt(g.get('prefill_pcie_tx_mb_s_mean'), '', 0)} / {_fmt(g.get('decode_pcie_tx_mb_s_mean'), '', 0)}"
+                    v_col = _fmt(g.get("peak_vram_used_mib"), "", 0)
+                    link_col = (
+                        f"Gen{g['pcie_gen_under_load']} x{g['pcie_width_under_load']}"
+                        if g.get("pcie_gen_under_load") is not None and g.get("pcie_width_under_load") is not None
+                        else "N/A"
+                    )
+                    lines.append(f"| {lbl} | #{g.get('index')} | {u_col} | {rx_col} | {tx_col} | {v_col} | {link_col} |")
         if skipped_rows:
             lines += ["", "### Skipped Depths", ""] + skipped_rows
 
@@ -2769,6 +3412,7 @@ def run_doctor(
     warmup_runs: int = 1,
     run_prefix_reuse: bool = True,
     no_bench: bool = False,
+    memory_limits: bool = False,
     temperature: float = 0.0,
     reasoning_effort: str = "server-default",
     gpu_index: int = 0,
@@ -2782,6 +3426,8 @@ def run_doctor(
     log=lambda s: None,
 ) -> dict[str, Any]:
     """Run hardware/config/GGUF probes and (optionally) the reproducible benchmark."""
+    if memory_limits and (not no_bench or url):
+        raise ValueError("--memory-limits requires local --no-bench without --url")
     cfg_p = Path(config_path) if config_path else None
     config_data: dict[str, Any] | None = None
     if cfg_p is not None:
@@ -2884,7 +3530,7 @@ def run_doctor(
                 resolved_model = cand
 
         hardware = probe_hardware(nvml_reader=reader, server_metrics=server_metrics,
-                                  allow_nvidia_smi=allow_nvidia_smi)
+                                  allow_nvidia_smi=allow_nvidia_smi, memory_limits=memory_limits)
         build = probe_build(
             root=root, config=config_data, server_metrics=server_metrics,
             server_health=server_health, server_props=server_props,
@@ -2959,6 +3605,11 @@ def run_doctor(
         else:
             model_id = engine_config.get("model_id") or "qwen4"
             prompt_gen = DoctorPromptGenerator(seed=CORPUS_SEED, tokenizer=tok, template=tmpl)
+            probed_gpu_indices = [
+                g["index"] for g in (hardware.get("gpus") or [])
+                if isinstance(g.get("index"), int) and not isinstance(g.get("index"), bool)
+            ]
+            bench_gpu_indices = probed_gpu_indices if len(probed_gpu_indices) > 1 else None
             benchmark = run_benchmark(
                 client,
                 model_id,
@@ -2973,6 +3624,7 @@ def run_doctor(
                 prompt_gen=prompt_gen,
                 nvml_reader=reader if hardware["drivers"].get("probe_source") == "nvml" else None,
                 gpu_index=gpu_index,
+                gpu_indices=bench_gpu_indices,
                 sample_interval_s=sample_interval_s,
                 simulated_engine=simulated_engine,
                 log=log,
@@ -3080,6 +3732,8 @@ def build_parser(prog: str = "tintero.py doctor") -> argparse.ArgumentParser:
                     help="skip the prefix-reuse follow-up phase")
     ap.add_argument("--no-bench", action="store_true",
                     help="collect hardware, driver, PCIe, build, GGUF, and config info without running inference")
+    ap.add_argument("--memory-limits", action="store_true",
+                    help="include local Linux cgroup v2 RAM headroom with --no-bench (without --url)")
     ap.add_argument("--temperature", type=float, default=0.0,
                     help="sampling temperature for benchmark requests (default: 0 for deterministic greedy decode)")
     ap.add_argument("--reasoning-effort", default="server-default",
@@ -3154,6 +3808,7 @@ def main(argv: list[str] | None = None, *, prog: str = "tintero.py doctor") -> i
             warmup_runs=args.warmup,
             run_prefix_reuse=not args.no_prefix_reuse,
             no_bench=args.no_bench,
+            memory_limits=args.memory_limits,
             temperature=args.temperature,
             reasoning_effort=args.reasoning_effort,
             gpu_index=args.gpu,

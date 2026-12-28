@@ -1,6 +1,6 @@
 # Speculative decoding metrics
 
-Set `TINTERO_SPEC_METRICS=1` on the native Inkling or Qwen4 engine. Each completed or cancelled request writes one `SPEC_METRICS` JSON record to stderr. The flag also records requests that use no speculative window, with an empty `modes` object. The engine protocol keeps its existing fields. The records contain counts, elapsed times and fixed route names.
+Set `TINTERO_SPEC_METRICS=1` on the native Inkling, Qwen4 or NemoChonk engine. Each completed or cancelled request writes one `SPEC_METRICS` JSON record to stderr. The flag also records requests that use no speculative window, with an empty `modes` object. The engine protocol keeps its existing fields. The records contain counts, elapsed times and fixed route names.
 
 ## What the counters mean
 

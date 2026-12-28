@@ -2,7 +2,7 @@
 
 `tintero` runs Inkling-2-Mini on AMD RDNA 3 and RDNA 3.5 GPUs through HIP. RDNA 2 (`gfx1030`–`gfx1036`) and RDNA 4 (`gfx1200`–`gfx1201`) support is experimental. The 24 GiB profile keeps the quantized text weights and every routed expert resident, then scales the KV cache from FP8 down to FP4 to fit long conversations.
 
-For benchmark results and the commands used to collect them, see the [measurement history](#measurement-history).
+For benchmark results and the commands used to collect them, see the [measurement history](#measurement-history). For native Qwen4 on AMD HIP (RDNA 2, 3, 3.5 and 4), see [docs/qwen4/HIP.md](qwen4/HIP.md).
 
 ## Which GPUs and models can run it?
 

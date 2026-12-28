@@ -89,16 +89,17 @@ static int test_selector_from_scores(const char* label,
         d_scores, d_pos, 0, pool_size, top_pools,
         d_sel_ref, d_vis_ref, d_use_ref, score_stride, selected_stride);
 
-    // Multi-token histogram selector
+    // Single-query decode uses the same kernels with zero row strides.
+    const int row = M > 1 ? 1 : 0;
     qsa_topk_find_pivot_multi_kernel<<<M, 256>>>(
         d_hist, d_pivot, d_pos, pool_size, top_pools, d_vis_got, d_use_got);
     const int fgrid = std::clamp((max_pools + 255) / 256, 1, 48);
     qsa_topk_filter_multi_kernel<<<dim3(fgrid, M), 256>>>(
         d_scores, d_pivot, d_gt_idx, d_eq_idx, d_eq_key,
-        d_pos, pool_size, top_pools, score_stride, gt_stride, eq_stride);
+        d_pos, pool_size, top_pools, row * score_stride, row * gt_stride, row * eq_stride);
     qsa_topk_finalize_multi_kernel<<<M, 256>>>(
         d_pivot, d_gt_idx, d_eq_idx, d_eq_key,
-        d_pos, pool_size, top_pools, gt_stride, eq_stride, selected_stride,
+        d_pos, pool_size, top_pools, row * gt_stride, row * eq_stride, row * selected_stride,
         d_sel_got, d_vis_got, d_use_got);
     check(cudaDeviceSynchronize());
 
@@ -152,10 +153,11 @@ static int test_selector_from_scores(const char* label,
 
 // End-to-end GPU test of scorer + multi-token histogram Top-K vs qsa_score_pools_chunk_kernel + qsa_topk_select_kernel.
 // Runs a sequence of positions on the SAME persistent d_hist buffer to verify zero stale state across crossings.
+template <bool Direct = false>
 static int test_end_to_end_sequence(const char* label,
                                     int M, const std::vector<int>& positions,
                                     int pool_size, int top_pools,
-                                    int index_heads, int dim, uint32_t seed) {
+                                    int index_heads, int dim, uint32_t seed, bool zeros = false) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> dist(0.0f, 0.35f);
 
@@ -168,7 +170,7 @@ static int test_end_to_end_sequence(const char* label,
     const int eq_stride = std::max(1, max_pools + 2);
 
     std::vector<float> h_iq(size_t(M) * index_heads * dim);
-    for (float& v : h_iq) v = dist(rng);
+    for (float& v : h_iq) v = zeros ? 0.0f : dist(rng);
     std::vector<__half> h_pk(size_t(max_pools) * dim);
     for (__half& v : h_pk) v = __float2half(dist(rng));
 
@@ -223,8 +225,18 @@ static int test_end_to_end_sequence(const char* label,
 
         // Candidate
         if (M == 2) {
-            qsa_score_pools_multi2_hist_kernel<<<std::clamp(pools_hi / 32, 1, 96), dim3(32, 8)>>>(
+            qsa_score_pools_multi2_hist_kernel<<<std::clamp(pools_hi / 32, 1, 256), dim3(32, 8)>>>(
                 d_iq, d_pk, d_sc_got, d_pos, pool_size, top_pools, index_heads, dim, score_stride, d_hist);
+        } else if (M == 3 && dim == 128 && index_heads == 4) {
+            qsa_score_pools_multi_reg_hist_kernel<3, Direct>
+                <<<Direct ? std::clamp(pools_hi / 16, 2048, 4096) : std::clamp(pools_hi / 32, 1, 256),
+                   dim3(32, Direct ? 4 : 8)>>>(
+                d_iq, d_pk, d_sc_got, d_pos, pool_size, top_pools, score_stride, d_hist);
+        } else if (M == 4 && dim == 128 && index_heads == 4) {
+            qsa_score_pools_multi_reg_hist_kernel<4, Direct>
+                <<<Direct ? std::clamp(pools_hi / 16, 2048, 4096) : std::clamp(pools_hi / 32, 1, 256),
+                   dim3(32, Direct ? 4 : 8)>>>(
+                d_iq, d_pk, d_sc_got, d_pos, pool_size, top_pools, score_stride, d_hist);
         } else {
             qsa_score_pools_chunk_hist_kernel<<<dim3(std::clamp(pools_hi / 64, 1, 48), M), dim3(32, 4)>>>(
                 d_iq, d_pk, d_sc_got, d_pos, pool_size, top_pools, index_heads, dim, score_stride, d_hist);
@@ -415,6 +427,22 @@ int main() {
         return rc;
     }
 
+    // Score zero occupies the first stored bin of the packed ReLU histogram.
+    // Reuse it across a pool boundary with all rows tied.
+    for (int rows : {2, 3, 4}) {
+        if (int rc = test_end_to_end_sequence("zero_scores_256k", rows, {262142, 262144},
+                                               16, 512, 4, 128, 42, true)) return rc;
+    }
+    if (int rc = test_end_to_end_sequence("m3_256k", 3, {262142, 262144},
+                                           16, 512, 4, 128, 42)) return rc;
+
+    for (int rows : {3, 4}) {
+        for (bool zeros : {false, true}) {
+            if (int rc = test_end_to_end_sequence<true>("direct_hist", rows, {514, 65534, 262142, 262144, 512},
+                                                         4, 128, 4, 128, 42, zeros)) return rc;
+        }
+    }
+
     // 3. Pathological threshold tie-breaking tests (exact indices must match qsa_topk_select_kernel):
     // 3a. All scores equal 0.0f (smallest pool indices 0..top_pools-1 must win).
     {
@@ -486,7 +514,7 @@ int main() {
         }
     }
 
-    // 3e. Large top_pools = 300 (exercises n_pow2 = 512 > 256 bitonic fallback branch).
+    // 3e. Large non-power-of-two selection.
     {
         const int M = 2, pool_size = 16, top_pools = 300, pos = 16384;
         const int stride = (pos + M) / pool_size;
@@ -499,6 +527,25 @@ int main() {
         }
     }
 
+    // Cross the gfx1201 bitmap limit in a single launch. Include the
+    // last bit of the last word as well as many ties near the cutoff.
+    for (int top_pools : {37, 512, 2048}) {
+        constexpr int M = 3, pos = 16382, stride = pos + M;
+        std::vector<float> scores(size_t(M) * stride);
+        for (int m = 0; m < M; ++m)
+            for (int p = 0; p < stride; ++p)
+                scores[size_t(m) * stride + p] = p == 16383 ? 100.f : float((p * 73) % 97);
+        if (int rc = test_selector_from_scores("single_query", 1, 16383, 1, top_pools, scores, stride))
+            return rc;
+        if (int rc = test_selector_from_scores("bitmap_boundary", M, pos, 1, top_pools, scores, stride))
+            return rc;
+    }
+
+    // Check absolute QSA indices beyond the bitmap fast path. Include a
+    // partial pool, a crossing and ties between distant and recent pools.
+    if (int rc = test_end_to_end_sequence("500k", 4, {262142, 511998, 512000},
+                                           16, 128, 4, 128, 777))
+        return rc;
     std::puts("qsa_topk multi-token crossing, tie-breaking, mantissa-collision and 100K parity tests passed");
     return 0;
 }

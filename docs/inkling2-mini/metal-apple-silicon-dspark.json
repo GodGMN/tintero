@@ -1,0 +1,24 @@
+{
+  "backend": "metal",
+  "exe": "build-metal/tintero",
+  "args": [
+    "--model",
+    "models/Inkling-2-Mini-UD-Q3_K_XL.gguf",
+    "--max-context",
+    "8192",
+    "--chunk",
+    "128",
+    "--dspark",
+    "models/dspark-Inkling-2-Mini-Q8_0.gguf",
+    "--draft-max",
+    "3"
+  ],
+  "log": "build-metal/tintero.log",
+  "tokenizer": "ik2/tokenizer",
+  "reasoning_effort": "none",
+  "sampling": {
+    "temperature": 0.0,
+    "top_p": 1.0
+  },
+  "model_name": "inkling-2-mini"
+}

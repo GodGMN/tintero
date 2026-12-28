@@ -37,7 +37,7 @@ async function pollHealth() {
     if (++healthFails >= 2) S.conn = "down";
   }
   emit();
-  const busy = S.health && S.health.status !== "ok";
+  const busy = S.health && (S.health.status !== "ok" || (!S.health.ready && !S.health.unloaded));
   setTimeout(pollHealth, busy || S.conn === "down" ? 1500 : 5000);
 }
 

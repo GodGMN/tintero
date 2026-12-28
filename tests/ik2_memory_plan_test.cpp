@@ -461,6 +461,103 @@ int test_memory_plan_scenarios() {
         }
     }
 
+    // 3a. Default dense Q8 policy in partial-cache / 16 GB / 3-tier fallback.
+    {
+        // Fallback (!fits && !gpu_served) with planar Q8 weights and no IK2_DENSE override -> Q8 stays on.
+        if (!should_use_dense_q8(false, false, false, false, true)) {
+            std::fprintf(stderr, "3a expected fallback with planar Q8 weights to enable dense Q8 by default\n");
+            return 30;
+        }
+        // Explicit IK2_DENSE=f16 override disables dense Q8 even when planar Q8 is supported.
+        if (should_use_dense_q8(false, true, false, false, true)) {
+            std::fprintf(stderr, "3a expected explicit IK2_DENSE=f16 override to disable dense Q8\n");
+            return 31;
+        }
+        // Fallback without planar Q8 support stays FP16 unless IK2_DENSE=q8 was requested.
+        if (should_use_dense_q8(false, false, false, false, false)) {
+            std::fprintf(stderr, "3a expected non-planar fallback without IK2_DENSE to stay FP16\n");
+            return 32;
+        }
+        if (!should_use_dense_q8(true, true, false, false, false)) {
+            std::fprintf(stderr, "3a expected explicit IK2_DENSE=q8 to enable dense Q8\n");
+            return 33;
+        }
+        // Resident (fits) or GPU-served keeps dense blocks enabled by default when IK2_DENSE is unset.
+        if (!should_use_dense_q8(false, false, true, false, false) ||
+            !should_use_dense_q8(false, false, false, true, false)) {
+            std::fprintf(stderr, "3a expected fits/gpu_served without IK2_DENSE to keep dense Q8 enabled\n");
+            return 34;
+        }
+    }
+
+    // 3b. KV FP16 unpack scratch (W.kv_k16 / W.kv_v16) is skipped whenever flash_only is active,
+    // even when fast_want == false (16 GB fallback and 3-tier cache), saving 128 MiB at ctx >= 32768.
+    {
+        if (needs_kv_f16_unpack_scratch(true, true)) {
+            std::fprintf(stderr, "3b expected flash_only to skip kv_k16/kv_v16 unpack scratch\n");
+            return 35;
+        }
+        if (!needs_kv_f16_unpack_scratch(true, false)) {
+            std::fprintf(stderr, "3b expected non-flash byte KV to allocate kv_k16/kv_v16 unpack scratch\n");
+            return 36;
+        }
+        if (needs_kv_f16_unpack_scratch(false, false) || needs_kv_f16_unpack_scratch(false, true)) {
+            std::fprintf(stderr, "3b expected FP16 KV to never allocate kv_k16/kv_v16 unpack scratch\n");
+            return 37;
+        }
+
+        auto flash_fallback = make_inkling2_mini_inputs();
+        flash_fallback.is_windows = false;
+        flash_fallback.fits_all_experts = false;
+        flash_fallback.gpu_served = false;
+        flash_fallback.fast_want = false;
+        flash_fallback.use_host_store = true;
+        flash_fallback.host_ram_budget = size_t(8) << 30;
+        flash_fallback.dense_q8 = true;
+        flash_fallback.dense_vram_bytes = size_t(1370) << 20;  // ~1.29 GiB planar Q8 + ~47 MiB g_w16 + norms
+        flash_fallback.byte_cache_global = true;
+        flash_fallback.flash_only = true;
+
+        auto non_flash_fallback = flash_fallback;
+        non_flash_fallback.flash_only = false;  // e.g. IK2_FLASH=0 or HIP default without WMMA flash
+
+        DeviceMemoryInfo dev16{size_t(15600) << 20, size_t(16) << 30, false, false};
+        ik2::tier::HostRamInfo ram16{size_t(16) << 30, size_t(12) << 30};
+        const auto est_flash = check_memory_plan(flash_fallback, dev16, ram16);
+        const auto est_non_flash = check_memory_plan(non_flash_fallback, dev16, ram16);
+        constexpr size_t kExpectedKvScratchBytes = size_t(2) * 32768 * (8 * 128) * sizeof(uint16_t);  // 128 MiB
+        if (!est_flash.ok || !est_non_flash.ok) {
+            std::fprintf(stderr, "3b expected 16 GB 3-tier fallback plans to pass\n");
+            return 38;
+        }
+        if (est_non_flash.estimate.vram_work - est_flash.estimate.vram_work != kExpectedKvScratchBytes) {
+            std::fprintf(stderr, "3b expected exact 128 MiB work savings with flash_only, got %zu bytes\n",
+                         est_non_flash.estimate.vram_work - est_flash.estimate.vram_work);
+            return 39;
+        }
+        if (est_flash.estimate.vram_expert_cache_avail - est_non_flash.estimate.vram_expert_cache_avail !=
+            kExpectedKvScratchBytes) {
+            std::fprintf(stderr, "3b expected 128 MiB extra expert cache headroom with flash_only\n");
+            return 40;
+        }
+
+        // Compare combined dense Q8 + flash_only fallback against FP16 dense + non-flash KV scratch.
+        auto fp16_fallback = non_flash_fallback;
+        fp16_fallback.dense_q8 = false;
+        fp16_fallback.dense_vram_bytes = size_t(2300) << 20;  // ~2.25 GiB decoded FP16 dense weights
+        const auto est_fp16 = check_memory_plan(fp16_fallback, dev16, ram16);
+        const size_t expected_total_saving =
+            (fp16_fallback.dense_vram_bytes - flash_fallback.dense_vram_bytes) + kExpectedKvScratchBytes;
+        if (!est_fp16.ok ||
+            est_fp16.estimate.vram_required - est_flash.estimate.vram_required != expected_total_saving ||
+            est_flash.estimate.vram_expert_cache_avail - est_fp16.estimate.vram_expert_cache_avail !=
+                expected_total_saving) {
+            std::fprintf(stderr, "3b expected combined dense Q8 + kv scratch savings of %zu bytes\n",
+                         expected_total_saving);
+            return 41;
+        }
+    }
+
     return 0;
 }
 

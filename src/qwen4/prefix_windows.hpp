@@ -2,9 +2,41 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <map>
+#include <new>
 #include <vector>
 
 namespace qwen4 {
+
+using PrefixWindows = std::map<size_t, std::vector<uint8_t>>;
+
+// A window reuses live KV rows and has no logits for a prompt ending at that position.
+inline void trim_prefix_windows(PrefixWindows& windows, size_t shared, size_t total) {
+    windows.erase(shared < total ? windows.upper_bound(shared) : windows.lower_bound(total), windows.end());
+}
+
+// The final chunk can land inside a temporary reminder. Keep the previous device
+// checkpoint before trim invalidates it, but only if this prefill will replace it.
+template<class Download>
+void backup_prefix_boundary(PrefixWindows& windows, size_t previous, size_t reused, size_t boundary,
+                            Download download) {
+    if (!previous || previous > reused || previous >= boundary || reused > boundary ||
+        windows.contains(previous)) return;
+    windows.clear();
+    try {
+        windows.emplace(previous, download(previous));
+    } catch (const std::bad_alloc&) {
+        // This optional copy can be skipped under host memory pressure.
+    }
+}
+
+// When multi-turn live resume crosses a chunk boundary during decode, prefill starts
+// past `boundary` and would otherwise leave the device checkpoint stuck at an older
+// chunk. Refresh it at `reused` (the end of the previous reply) when that happens.
+constexpr size_t live_turn_checkpoint(size_t saved_boundary, size_t reused, size_t boundary) {
+    return (boundary && saved_boundary < boundary && reused > boundary) ? reused : 0;
+}
 
 // A partial tile cannot be extended without changing the math kernel.
 // Once the chunk fills, cold prefill uses the original full chunk again.
@@ -12,6 +44,25 @@ constexpr bool can_resume_prompt_end(size_t shared, size_t previous, size_t tota
                                      size_t chunk, size_t tile) {
     if (!chunk || !tile || !shared || shared != previous || total <= shared) return false;
     return shared % chunk == 0 || (shared / chunk == total / chunk && shared % chunk % tile == 0);
+}
+
+// When resuming from an unaligned position (e.g. end of a previous turn), stop the first
+// prefill step at the next chunk boundary if the prompt extends past it, so subsequent
+// chunks and windows stay aligned to `chunk` and intermediate checkpoints align cleanly.
+constexpr size_t next_aligned_span(size_t off, size_t total, size_t chunk, size_t step_w) {
+    if (off >= total || !step_w) return 0;
+    if (chunk && off % chunk != 0) {
+        const size_t next_chunk = (off / chunk + 1) * chunk;
+        if (next_chunk < total) return std::min(next_chunk - off, step_w);
+    }
+    return std::min(total - off, step_w);
+}
+
+// Never cross the checkpoint inside a single GPU launch. A restored half
+// block first runs to the next compute boundary, then full blocks resume.
+constexpr size_t next_prefix_span(size_t off, size_t total, size_t checkpoint, size_t compute_chunk) {
+    const size_t stop = off < checkpoint ? checkpoint : total;
+    return next_aligned_span(off, stop, compute_chunk, compute_chunk);
 }
 
 // Input positions are strictly increasing. They include surviving checkpoints

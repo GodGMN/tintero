@@ -6,11 +6,13 @@ body:
     attributes:
       value: |
         Run [`tintero doctor`](https://github.com/GodGMN/tintero/blob/main/docs/DOCTOR.md) for a reproducible Qwen4 or Inkling diagnostic report (anonymized JSON + Markdown summary), or follow the [benchmark guide](https://github.com/GodGMN/tintero/blob/main/docs/BENCHMARK.md) for raw engine token sweeps.
+
+        We credit contributors in [Community benchmarks](https://github.com/GodGMN/tintero/blob/main/docs/RESULTS.md#community-benchmarks) and close reports once documented. Please [report bugs separately](https://github.com/GodGMN/tintero/issues/new?template=bug_report.yml).
   - type: textarea
     id: results
     attributes:
       label: Benchmark table
-      description: Paste the contents of speed-report.md.
+      description: Paste the Markdown summary from tintero doctor or the table from speed-report.md. Include the Tintero version or commit, model, quant, prompt length and cold or warm results.
     validations:
       required: true
   - type: textarea
@@ -25,6 +27,7 @@ body:
     id: system
     attributes:
       label: System and driver
-      placeholder: Ubuntu 24.04, NVIDIA driver 580, CUDA 13, Ryzen 5 5600, 64 GB RAM
+      description: Include the GPU model, VRAM and how many GPUs the engine used.
+      placeholder: RTX 3090 24 GB (one GPU), Ubuntu 24.04, NVIDIA driver 580, CUDA 13, Ryzen 5 5600, 64 GB RAM
     validations:
       required: true

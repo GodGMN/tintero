@@ -7,6 +7,7 @@
 
 #include "ik2_head_proxy.cuh"
 #include "ik2_kernels.cuh"
+#include "ik2_served_policy.hpp"
 #include "ik2_served_kernels.cuh"
 
 #include <cuda_fp16.h>
@@ -75,17 +76,22 @@ static bool test_served_arena_and_cold_prune(cudaStream_t stream) {
     uint8_t* d_scratch = d_pool;
     uint8_t* d_arena = d_pool + size_t(K) * kSlotBytes;
 
-    // --- Part A: Pass 0 (can_reuse=1) with 2 hits (0,1) and 3 misses (2,3,4) -> 2 in arena, 1 overflows to scratch ---
+    auto split = [&](int can_reuse, int cold_min) {
+        split_served_picks_arena<<<1, 1, 0, stream>>>(
+            K, E, d_picks, d_tab, d_cold, nullptr, kSlotBytes, d_scratch, d_arena, kSlotBytes, kArenaCap,
+            can_reuse, d_arena_next, d_records, d_aslots, d_dst, d_hit, d_miss, d_all, d_rw, d_wt, cold_min, 0, 0.0f,
+            nullptr, nullptr, nullptr, 0.0f, 0.0f, 0.0f);
+    };
+
+    // Pass 0 fills the arena and spills the remaining two misses to scratch.
     int h_picks0[K] = {0, 1, 2, 3, 4, 0, 1, 5};  // 4 misses: 2->arena0, 3->arena1, 4->scratch[4], 5->scratch[7]
     float h_rw0[K] = {0.20f, 0.18f, 0.15f, 0.13f, 0.11f, 0.09f, 0.08f, 0.06f};
     CHECK(cudaMemcpy(d_picks, h_picks0, sizeof(h_picks0), cudaMemcpyHostToDevice));
     CHECK(cudaMemcpy(d_rw, h_rw0, sizeof(h_rw0), cudaMemcpyHostToDevice));
     CHECK(cudaMemcpy(d_wt, h_rw0, sizeof(h_rw0), cudaMemcpyHostToDevice));
 
-    reset_served_arena<<<1, 1, 0, stream>>>(d_arena_next);
-    split_served_picks_arena<<<1, 1, 0, stream>>>(
-        K, d_picks, d_tab, d_cold, kSlotBytes, d_scratch, d_arena, kSlotBytes, kArenaCap,
-        1, d_arena_next, d_records, d_aslots, d_dst, d_hit, d_miss, d_all, d_rw, d_wt, 0, 0, 0.0f);
+    reset_served_arena<<<1, 1, 0, stream>>>(d_arena_next, nullptr, 0);
+    split(1, 0);
     copy_served_records_arena<<<dim3(4, K), 64, 0, stream>>>(d_records, d_cold, d_dst, kSlotBytes);
     CHECK(cudaStreamSynchronize(stream));
 
@@ -121,9 +127,7 @@ static bool test_served_arena_and_cold_prune(cudaStream_t stream) {
     // --- Part B: Pass 1 re-picks experts 2 and 3 -> must be VRAM HITS pointing into d_arena! ---
     int h_picks1[K] = {2, 3, 4, 0, 1, 6, 7, 8};
     CHECK(cudaMemcpy(d_picks, h_picks1, sizeof(h_picks1), cudaMemcpyHostToDevice));
-    split_served_picks_arena<<<1, 1, 0, stream>>>(
-        K, d_picks, d_tab, d_cold, kSlotBytes, d_scratch, d_arena, kSlotBytes, kArenaCap,
-        0, d_arena_next, d_records, d_aslots, d_dst, d_hit, d_miss, d_all, d_rw, d_wt, 0, 0, 0.0f);
+    split(0, 0);
     CHECK(cudaStreamSynchronize(stream));
     CHECK(cudaMemcpy(h_rec, d_records, sizeof(h_rec), cudaMemcpyDeviceToHost));
     CHECK(cudaMemcpy(h_hit, d_hit, sizeof(h_hit), cudaMemcpyDeviceToHost));
@@ -144,10 +148,8 @@ static bool test_served_arena_and_cold_prune(cudaStream_t stream) {
     CHECK(cudaMemcpy(d_rw, h_rw2, sizeof(h_rw2), cudaMemcpyHostToDevice));
     CHECK(cudaMemcpy(d_wt, h_wt2, sizeof(h_wt2), cudaMemcpyHostToDevice));
 
-    reset_served_arena<<<1, 1, 0, stream>>>(d_arena_next);
-    split_served_picks_arena<<<1, 1, 0, stream>>>(
-        K, d_picks, d_tab, d_cold, kSlotBytes, d_scratch, d_arena, kSlotBytes, kArenaCap,
-        0, d_arena_next, d_records, d_aslots, d_dst, d_hit, d_miss, d_all, d_rw, d_wt, 4, 0, 0.0f);
+    reset_served_arena<<<1, 1, 0, stream>>>(d_arena_next, nullptr, 0);
+    split(0, 4);
     CHECK(cudaStreamSynchronize(stream));
 
     float h_wt_out[K];

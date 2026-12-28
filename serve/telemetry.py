@@ -385,6 +385,17 @@ class _Nvml:
             pass
         return None
 
+    def compute_cap(self):
+        major, minor = ctypes.c_int(), ctypes.c_int()
+        try:
+            if self.lib.nvmlDeviceGetCudaComputeCapability(
+                self.dev, ctypes.byref(major), ctypes.byref(minor)
+            ) == 0 and major.value >= 0 and minor.value >= 0:
+                return f"{major.value}.{minor.value}"
+        except (AttributeError, OSError):
+            pass
+        return None
+
     def _util(self):
         u = self.Util()
         try:
@@ -449,6 +460,7 @@ _SIGS = {
     "nvmlDeviceGetPciInfo_v3": [_D, ctypes.POINTER(_Nvml.Pci)], "nvmlDeviceGetPciInfo_v2": [_D, ctypes.POINTER(_Nvml.Pci)],
     "nvmlDeviceGetPciInfo": [_D, ctypes.POINTER(_Nvml.Pci)],
     "nvmlDeviceGetName": [_D, ctypes.c_char_p, _U],
+    "nvmlDeviceGetCudaComputeCapability": [_D, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)],
 }
 
 
@@ -564,7 +576,13 @@ def _child_main(args, lib=None):
 
     def info(i):
         d = dev(i)
-        return {"index": i, "ok": d.ok(), "pci": d.safe("pci", d.pci) if d.ok() else None, "name": name(i)}
+        return {
+            "index": i,
+            "ok": d.ok(),
+            "pci": d.safe("pci", d.pci) if d.ok() else None,
+            "name": name(i),
+            "arch": d.safe("arch", d.compute_cap) if d.ok() else None,
+        }
 
     def count():
         n = ctypes.c_uint()

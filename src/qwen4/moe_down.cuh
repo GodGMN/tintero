@@ -37,5 +37,33 @@ static __global__ void moe_sum8_kernel(const float* __restrict__ slots, const in
     reinterpret_cast<float2*>(out)[dest] = make_float2(fmaf(sv.x, sw, sum.x), fmaf(sv.y, sw, sum.y));
 }
 
+// During graph verification the next mixer can consume the eight routed
+// slots directly. Each residual stream repeats the sum in routing order.
+// Shapes are fixed: width 2048 (512 float4) and k = 8, as checked by
+// verify2048 in run_moe, the only caller that defers the sum.
+struct HcSlots {
+    const float* slots;
+    const int* positions;
+    const float* weights;
+    const float* shared;
+    const float* logit;
+
+    __device__ __forceinline__ float4 load(int m, int col) const {
+        float4 v = make_float4(0, 0, 0, 0);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int pair = m * 8 + i;
+            const float4 x = reinterpret_cast<const float4*>(slots)[positions[pair] * 512 + col];
+            const float w = weights[pair];
+            v.x = fmaf(x.x, w, v.x); v.y = fmaf(x.y, w, v.y);
+            v.z = fmaf(x.z, w, v.z); v.w = fmaf(x.w, w, v.w);
+        }
+        const float4 x = reinterpret_cast<const float4*>(shared)[m * 512 + col];
+        const float w = 1.0f / (1.0f + expf(-logit[m]));
+        return make_float4(fmaf(x.x, w, v.x), fmaf(x.y, w, v.y),
+                           fmaf(x.z, w, v.z), fmaf(x.w, w, v.w));
+    }
+};
+
 } // namespace qwen4
 #endif

@@ -203,6 +203,21 @@ inline size_t align_up(size_t n, size_t align) {
     return ((n + align - 1) / align) * align;
 }
 
+// Keep dense weights in their GGUF blocks (planar Q8 when supported) unless IK2_DENSE
+// explicitly overrides the layout (e.g. IK2_DENSE=f16), including partial-cache / 16 GB /
+// 3-tier fallbacks where experts do not all fit and GPU-served decode is off.
+inline bool should_use_dense_q8(bool dense_q8_requested, bool dense_env_set, bool fits, bool gpu_served,
+                                bool dense_planar_q8) {
+    return dense_q8_requested || (!dense_env_set && (fits || gpu_served || dense_planar_q8));
+}
+
+// W.kv_k16 / W.kv_v16 are only read by the non-flash tiled attention path in run_layer_attn.
+// When flash_only is active (g_flash && relb), flash attention reads the quantized KV cache
+// directly regardless of g_fast_want.
+inline bool needs_kv_f16_unpack_scratch(bool byte_cache_global, bool flash_only) {
+    return byte_cache_global && !flash_only;
+}
+
 inline size_t expert_slot_bytes_for_type(int ggml_type, int C, int F) {
     const size_t elems = static_cast<size_t>(std::max(0, C)) * static_cast<size_t>(std::max(0, F));
     if (ggml_type == 40) return 3 * (elems / 64) * 36;  // NVFP4: 36 B / 64 vals
@@ -382,7 +397,7 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
         const size_t rows = in.fast_want ? std::min<size_t>(Tm, kRelbRows) : size_t(kRelbRows);
         work_v += rows * static_cast<size_t>(in.H) * relb_ext * sizeof(float);  // relb
     }
-    if (in.byte_cache_global && !(in.flash_only && in.fast_want)) {
+    if (needs_kv_f16_unpack_scratch(in.byte_cache_global, in.flash_only)) {
         const size_t kv_tmp_cap = static_cast<size_t>(std::min(in.ctx, 32768));
         work_v += 2 * kv_tmp_cap * KD * sizeof(uint16_t);                       // kv_k16, kv_v16
     }

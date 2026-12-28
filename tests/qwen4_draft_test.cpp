@@ -1,7 +1,23 @@
+#include "../src/qwen4/deep_spec.hpp"
 #include "../src/qwen4/gpu_engine.hpp"
 #include "../src/qwen4/suffix_draft.hpp"
 
 #include <stdexcept>
+
+using qwen4::mtp_cond_graph_enabled;
+
+// WDDM must take the same path as TINTERO_QWEN4_MTP_COND_GRAPH=0 by default.
+static_assert(!mtp_cond_graph_enabled(true, nullptr));
+static_assert(!mtp_cond_graph_enabled(true, ""));
+static_assert(!mtp_cond_graph_enabled(true, "0"));
+static_assert(!mtp_cond_graph_enabled(true, "auto"));
+static_assert(mtp_cond_graph_enabled(true, "1"));
+
+// Linux and Windows TCC retain the default-on behavior.
+static_assert(mtp_cond_graph_enabled(false, nullptr));
+static_assert(mtp_cond_graph_enabled(false, ""));
+static_assert(!mtp_cond_graph_enabled(false, "0"));
+static_assert(mtp_cond_graph_enabled(false, "1"));
 
 static void check_edit(int removed, int added, int room, bool enabled) {
     qwen4::SuffixDraft draft;
@@ -163,4 +179,27 @@ int main() {
     check(0.55, 1);
     batch.probabilistic = false;
     check(0.55, 4);
+
+    // Chained SuffixDraft::extend_after (DF2+LOOK): extends after a multi-token draft block without mutating history.
+    {
+        qwen4::SuffixDraft sd;
+        for (int id : {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 99, 98, 10, 11}) sd.append(id);
+        const int df_block[] = {12, 13, 14};
+        int ext[4] = {};
+        if (sd.extend_after(df_block, 3, ext, 4, 5) != 4 ||
+            ext[0] != 15 || ext[1] != 16 || ext[2] != 17 || ext[3] != 18)
+            throw std::runtime_error("extend_after failed to chain after DFlash2 block");
+    }
+
+    // DeepSpec renewal-reward controller trims low-probability tails and expands high-probability runs.
+    {
+        qwen4::DeepSpec ds;
+        ds.reset_costs(4.0);
+        const double high_p[8] = {0.98, 0.98, 0.98, 0.98, 0.98, 0.98, 0.98, 0.98};
+        const double low_p[8] = {0.90, 0.15, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10};
+        if (ds.choose_k(high_p, 8, 5, 16, 0.4) < 7)
+            throw std::runtime_error("DeepSpec should keep wide verify on high-survival chain");
+        if (ds.choose_k(low_p, 8, 5, 16, 0.4) > 2)
+            throw std::runtime_error("DeepSpec should trim low-survival tail");
+    }
 }

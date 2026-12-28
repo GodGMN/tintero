@@ -317,7 +317,8 @@ def write_gguf(path: Path, kvs: list, tensors: list):
 def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 256, transform_tensors=None, with_ple=True,
                      low_bit: bool = False, attn_heads: int = 4, idx_top_k: int = 16, vocab: int = 128,
                      n_experts: int = 16, attn_head_dim: int = 256, ff_dim: int = 256, k_used: int = 4,
-                     ssm_val_heads: int = 4, rank: int = 64, ctx_len: int = 512, merged_recurrent: bool = False):
+                     ssm_val_heads: int = 4, rank: int = 64, ctx_len: int = 512, sh_ff_dim: int = 256,
+                     merged_recurrent: bool = False):
     rng = np.random.default_rng(42)
 
     streams = 4
@@ -350,9 +351,6 @@ def build_mini_qwen4(tmpdir: Path, extra_quants: bool = False, *, width: int = 2
     ple_multipliers = [1000003, 2000003, 3000017]
     ple_offsets = [h * ple_vocab_per_head for h in range(ple_n_heads)]
     ple_vocab_sizes = [ple_vocab_per_head] * ple_n_heads
-
-    # MoE
-    sh_ff_dim = 256
 
     kvs = [
         ("general.architecture", GGUF_TYPE_STRING, "qwen4exp"),
@@ -786,7 +784,7 @@ def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dum
                  "TINTERO_QWEN4_SUFFIX_STATE_ONLY", "TINTERO_QWEN4_HEAD_PROXY",
                  "TINTERO_QWEN4_HEAD_PROXY_BITS", "TINTERO_QWEN4_HEAD_PROXY_K", "TINTERO_QWEN4_DRAFT_PROXY",
                  "TINTERO_QWEN4_CACHE_GRAPH", "TINTERO_QWEN4_CACHE_GRAPH_AFTER", "TINTERO_QWEN4_NO_BYPASS",
-                 "TINTERO_QWEN4_DRAFT_N"):
+                 "TINTERO_QWEN4_DRAFT_N", "TINTERO_QWEN4_VERIFY_DECODE_MATH"):
         env.pop(name, None)
     env.update({k: v for k, v in (settings or {}).items() if k not in (DRAFT, DFLASH, DFLASH16)})
     env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump_path)
@@ -812,6 +810,71 @@ def run_engine(engine: Path, model: Path, prompt: list, gen: int, mode: str, dum
     ids = [int(x) for x in gen_line.split(":")[1].split()]
     logits = np.fromfile(dump_path, dtype=np.float32)
     return ids, logits, res.stdout, res.stderr
+
+
+def test_two_gpu(engine: Path, tmp: Path):
+    """The four layers include fused gate/up and separate projections. Cross pipelined tile and MMA boundaries."""
+    model, _, _ = build_mini_qwen4(tmp)
+    lines = ["GEN 12 temperature=0 " + ",".join(str((i * 7 + 3) % 120) for i in range(n))
+             for n in (6, 137, 6)]
+    base_settings = dict(TINTERO_QWEN4_NO_GRAPH="1", TINTERO_QWEN4_MTP="0",
+                         TINTERO_QWEN4_EXPERT_PROFILE="0", TINTERO_QWEN4_PREFIX="0",
+                         TINTERO_QWEN4_PREFILL_CHUNK="256", TINTERO_QWEN4_PREFILL_WINDOW="0",
+                         TINTERO_QWEN4_ELASTIC="0", TINTERO_QWEN4_DOORBELL="0",
+                         TINTERO_QWEN4_KEEP_BF16_KV_PROJ="1", TINTERO_QWEN4_KV="f16")
+    # 3 MiB holds the one Q5_K gate/up layer. 4 MiB on the primary forces cache misses.
+    # Tile 64 forces the 137-token prompt across three pipelined double-buffered tiles.
+    cases = (
+        ("partial", 3, 0, 1, "1", "64"),
+        ("all", 16, 0, 4, "1", "64"),
+        ("host", 16, 1, 4, "1", "64"),
+        ("mma-host", 16, 1, 4, "0", "64"),
+    )
+    references = {}
+    for fp32 in ("1", "0"):
+        ref_settings = dict(base_settings, TINTERO_QWEN4_FP32=fp32)
+        control, ref_rows = serve_requests(engine, model, lines, tmp, ref_settings)
+        if " gpus=1 " not in control:
+            raise RuntimeError(f"expected a one-GPU control (FP32={fp32}), got {control}")
+        references[fp32] = ref_rows
+    for label, budget, host, layers, fp32, tile in cases:
+        reference = references[fp32]
+        profile = label in ("all", "mma-host")
+        env = dict(base_settings, TINTERO_QWEN4_FP32=fp32, TINTERO_QWEN4_GPU1_MIB=str(budget),
+                   TINTERO_QWEN4_GPU1_HOST=str(host), TINTERO_QWEN4_GPU1_TILE=tile,
+                   TINTERO_QWEN4_GPU1_PROFILE=str(int(profile)),
+                   TINTERO_QWEN4_EXPERT_CACHE_MIB="4")
+        info, rows = serve_requests(engine, model, lines, tmp, env, gpus=2)
+        log = (tmp / "serve.err").read_text()
+        ok = " gpus=2 " in info and log.count("Qwen4 GPU 1: layer ") == layers
+        ok &= bool(re.search(r"GPU 1: [1-9]\d* prompt and [1-9]\d* decode expert-layer rows", log))
+        ok &= not host or "pinned host copies" in log
+        for phase in ("prefill", "decode"):
+            counts = re.search(rf"GPU 1: {phase} rows=(\d+) tiles=(\d+) bytes=(\d+)", log)
+            # Each row transfers the hidden state twice plus four route IDs and weights.
+            ok &= bool(counts and int(counts[2]) > 0 and int(counts[3]) == int(counts[1]) * 2 * (256 + 4) * 4)
+            timing = re.search(rf"GPU 1: {phase} input_ms=([\d.]+) output_ms=([\d.]+) "
+                               r"compute_ms=([\d.]+) wait_ms=([\d.]+)", log)
+            ok &= bool(timing) == profile
+            if timing:
+                ok &= float(timing[3]) > 0 and all(np.isfinite(float(x)) for x in timing.groups())
+        for i, (expected, actual) in enumerate(zip(reference, rows, strict=True), 1):
+            a, b = (np.frombuffer(row["logits"], dtype=np.float32) for row in (expected, actual))
+            valid = (a.size == b.size == 128 and np.isfinite(a).all() and np.isfinite(b).all())
+            norm = np.linalg.norm(a) * np.linalg.norm(b) if valid else 0
+            cos = float(np.dot(a, b) / norm) if norm > 0 else float("nan")
+            same = (not actual["error"] and not expected["error"] and bool(actual["ids"]) and
+                    actual["ids"] == expected["ids"])
+            if not (same and cos > 0.999):
+                ok = False
+                print(f"  request {i}, cosine={cos:.7f}, logits={a.size}/{b.size}, "
+                      f"errors={expected['error']!r}/{actual['error']!r}")
+                print(f"  one GPU {expected['ids']}, two GPUs {actual['ids']}")
+        print(f"[{'PASS' if ok else 'FAIL'}] two GPUs, {label}, {layers} remote expert layers")
+        if not ok:
+            print(info, log)
+            return False
+    return True
 
 
 def test_cpu_miss(engine: Path, tmp: Path):
@@ -938,7 +1001,7 @@ def test_serve_reset(engine: Path, model: Path, prompt1: list, prompt2: list, ex
     return ok
 
 
-def serve_requests(engine, model, lines, tmp, settings=None, draft=None):
+def serve_requests(engine, model, lines, tmp, settings=None, draft=None, *, gpus=1):
     """Send request lines to one --serve process. Returns its INFO line and, for each request,
     the generated tokens, the dumped prompt logits, the reused prompt tokens and any error."""
     dump, log = tmp / "serve.bin", tmp / "serve.err"
@@ -946,9 +1009,15 @@ def serve_requests(engine, model, lines, tmp, settings=None, draft=None):
     for name in ("TINTERO_QWEN4_FP32", "TINTERO_QWEN4_DENSE_Q8", "TINTERO_QWEN4_EXPERT_CACHE_MIB",
                  "TINTERO_QWEN4_CPU_REF", "TINTERO_QWEN4_NO_GRAPH", "QWEN4_ABLATE_VEC"):
         env.pop(name, None)
+    # A turn resumed from live state reuses more tokens than the saved checkpoints and rounds
+    # differently from a cold prefill. The callers count reused tokens and compare logits
+    # exactly, so they check the checkpoints alone unless they ask for live turns.
+    env.setdefault("TINTERO_QWEN4_PREFIX_TURN", "0")
     env.update(settings or {})
     env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump)
     cmd = [str(engine), "--model", str(model), "--max-context", "512", "--serve"]
+    if gpus != 1:
+        cmd += ["--gpus", str(gpus)]
     if draft:
         cmd += ["--draft", str(draft)]
     rows = []
@@ -1122,6 +1191,35 @@ def test_prefix_branch(engine, model, tmp, draft):
     _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"), draft)
     _, warm = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="1"), draft)
     return compare_prefix("edit and append", [(name, reuse, False) for name, _, reuse in steps], cold, warm)
+
+
+def test_prefix_tail_edit(engine, model, tmp, draft):
+    """Move the last checkpoint into a temporary suffix, then replace that suffix."""
+    tokens = [(7 * i + 3) % 120 for i in range(228)]
+    edited = tokens.copy()
+    edited[197] ^= 1
+    earlier = edited.copy()
+    earlier[159] ^= 1
+    steps = [
+        ("cold", tokens[:190], 0, 0),
+        ("cross into suffix", tokens[:203], 160, 160),
+        ("replace suffix", edited, 160, 0),
+        ("repeat", edited, len(edited), len(edited)),
+        ("edit before backup", earlier, 0, 0),
+    ]
+    lines = [request_line(prompt) for _, prompt, _, _ in steps]
+    env = dict(TINTERO_QWEN4_PREFILL_CHUNK="40", TINTERO_QWEN4_PREFILL_WINDOW="160",
+               TINTERO_QWEN4_PREFIX_FORK="0", TINTERO_QWEN4_PREFIX_TURN="0",
+               TINTERO_QWEN4_PREFIX_TRIM="1", TINTERO_QWEN4_ELASTIC="1")
+    _, cold = serve_requests(engine, model, lines, tmp, dict(env, TINTERO_QWEN4_PREFIX="0"), draft)
+    ok = True
+    for windows in ("", "0"):
+        settings = dict(env, TINTERO_QWEN4_PREFIX="1", TINTERO_QWEN4_PREFIX_WINDOWS=windows)
+        _, warm = serve_requests(engine, model, lines, tmp, settings, draft)
+        expected = [(name, disabled if windows == "0" else auto, False)
+                    for name, _, auto, disabled in steps]
+        ok &= compare_prefix(f"tail edit, windows={windows or 'auto'}", expected, cold, warm)
+    return ok
 
 
 def test_prefix_windows(engine, model, tmp, draft):
@@ -1453,7 +1551,8 @@ def test_mtp_window(engine, model, tmp, chunk, draft, settings=None, check_lazy=
 def test_vision_prefix(engine, model, tmp, drafts=()):
     """On the real model: a request with images continues from a checkpoint while its token IDs,
     rotary coordinates and image rows agree with the saved prompt, and reads on from a cold
-    model where they stop agreeing."""
+    model where they stop agreeing. A turn that adds or drops the only picture keeps the text
+    before it, with or without an embedded MTP head."""
     start, end, pad, width = 248053, 248054, 248056, 2048
     rng = np.random.default_rng(7)
 
@@ -1488,6 +1587,11 @@ def test_vision_prefix(engine, model, tmp, drafts=()):
         ("new ending after the picture", short[:28] + text[30:34], 16, first),
         ("same rows as a 6x2 grid", short, 16, wide),
         ("another picture in the same place", short, 0, second),
+        # A turn may add the first picture or drop the last one. With an MTP head too, the text
+        # before the picture continues from the end of the prompt or from its saved chunk.
+        ("text before a picture", text[:32], 0, None),
+        ("a picture after the text", text[:32] + [start] + [pad] * 12 + [end], 32, first),
+        ("text after the picture", text[:40], 32, None),
     ]
     lines = [request_line(prompt, image) for _, prompt, _, image in steps]
     env = {"TINTERO_QWEN4_PREFILL_CHUNK": "16"}
@@ -1598,6 +1702,7 @@ def test_projection(engine, tmp, vision_model):
 # test_dense_q8 separately covers the default Q8_1 paths with bounded logit error and cosine
 # similarity against the FP32 reference. Only the FP32 kernels have a tight logit bound: the
 # tensor-core kernels round activations to FP16, which can flip a near-tie in expert routing.
+FAST_VERIFY = {"TINTERO_QWEN4_VERIFY_DECODE_MATH": "0"}
 DRAFT = "--draft"       # as a setting: pass the MTP GGUF built for the test
 DFLASH = "--dflash"     # as a setting: pass the DFlash2 (block_size=8) GGUF built for the test
 DFLASH16 = "--dflash16" # as a setting: pass the DFlash2 (block_size=16) GGUF built for the test
@@ -1658,6 +1763,9 @@ CONFIGS = [
     # routing near-ties on the 8-token synthetic prompt do not mask real regressions.
     ("DFlash2@16 drafts, FP32 kernels", {DFLASH16: "1", "TINTERO_QWEN4_FP32": "1"}, None),
 ]
+# MTP verifies with exact arithmetic by default. Cover the fast opt-in with the same drafts.
+CONFIGS += [(f"{label}, fast verify", {**settings, **FAST_VERIFY}, tolerance)
+            for label, settings, tolerance in CONFIGS if DRAFT in settings]
 
 
 def test_shared_expert_input(engine, model, tmp):
@@ -1779,10 +1887,10 @@ def test_dense_q8(engine: Path, tmp: Path, single: Path, draft: Path, dflash: Pa
         ("short dense", single, ref_map["short dense"], "Q8_1 default, no graph", {}, "gpu_nograph", None, False, False),
         ("short dense", single, ref_map["short dense"], "Q8_1 expert cache",
          {"TINTERO_QWEN4_DENSE_Q8": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, "gpu", None, False, False),
-        ("short dense", single, ref_map["short dense"], "Q8_1 MTP drafts",
-         {"TINTERO_QWEN4_DENSE_Q8": "1"}, "gpu", draft, False, False),
-        ("short dense", single, ref_map["short dense"], "Q8_1 MTP drafts x3, expert cache",
-         {"TINTERO_QWEN4_DENSE_Q8": "1", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"},
+        ("short dense", single, ref_map["short dense"], "Q8_1 MTP drafts, fast verify",
+         {"TINTERO_QWEN4_DENSE_Q8": "1", **FAST_VERIFY}, "gpu", draft, False, False),
+        ("short dense", single, ref_map["short dense"], "Q8_1 MTP drafts x3, expert cache, fast verify",
+         {"TINTERO_QWEN4_DENSE_Q8": "1", **FAST_VERIFY, "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "4"},
          "gpu", draft, False, False),
         ("short dense", single, ref_map["short dense"], "Q8_1 DFlash2 drafts",
          {"TINTERO_QWEN4_DENSE_Q8": "1"}, "gpu", dflash, False, False),
@@ -1806,8 +1914,8 @@ def test_dense_q8(engine: Path, tmp: Path, single: Path, draft: Path, dflash: Pa
         ("low-bit IQ dense", lowbit_model, extra_refs["low-bit IQ dense"],
          "Q8_1 low-bit dense", {"TINTERO_QWEN4_DENSE_Q8": "1"}, "gpu", None, False, False),
         ("low-bit IQ dense", lowbit_model, extra_refs["low-bit IQ dense"],
-         "Q8_1 low-bit MTP expert cache",
-         {"TINTERO_QWEN4_DENSE_Q8": "1", "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, "gpu", lowbit_draft, False, False),
+         "Q8_1 low-bit MTP expert cache, fast verify",
+         {"TINTERO_QWEN4_DENSE_Q8": "1", **FAST_VERIFY, "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}, "gpu", lowbit_draft, False, False),
         ("low-bit IQ sparse", lowbit_model, extra_refs["low-bit IQ sparse"],
          "Q8_1 low-bit MMA default", {}, "gpu", None, True, True),
         ("low-bit IQ long prompt", lowbit_model, extra_refs["low-bit IQ long prompt"],
@@ -1852,6 +1960,23 @@ def test_dense_q8(engine: Path, tmp: Path, single: Path, draft: Path, dflash: Pa
                 print("  stderr:", err.strip())
             ok = False
     return ok
+
+def concurrent_width(log: str, info: dict, settings: dict):
+    """Check the verification mode the engine reports and return the widest round that mode traced.
+
+    Exact MTP verifies each slot separately, so it reports how many it scheduled together.
+    """
+    if not info.get("mtp"):
+        return max(map(int, re.findall(r"gpu_batch_width=(\d+)", log)), default=0)
+    fast = settings.get("TINTERO_QWEN4_VERIFY_DECODE_MATH") == "0" and info["active_slots"] <= 2
+    mode = "fast" if fast else "exact"
+    if info.get("mtp_verify") != mode:
+        print(f"  expected {mode} MTP verification, got {info.get('mtp_verify')}")
+        return 0
+    pattern = r"qwen4 verify: gpu_batch_width=(\d+)" if fast else \
+        r"qwen4 verify: scheduled_width=(\d+) mode=exact-per-slot"
+    return max(map(int, re.findall(pattern, log)), default=0)
+
 
 def test_batch_spec(engine: Path, model: Path, draft: Path, tmp: Path, label: str, settings: dict,
                     prompts: list[list[int]], gen: int = 20):
@@ -1901,7 +2026,7 @@ def test_batch_spec(engine: Path, model: Path, draft: Path, tmp: Path, label: st
     greedy = {"temperature": 0, "seed": 7}
     serial, _, _ = run_set(1, greedy)
     batched, info, log_text = run_set(len(prompts), greedy)
-    widths = [int(x) for x in re.findall(r"gpu_batch_width=(\d+)", log_text)]
+    peak = concurrent_width(log_text, info, settings)
     ok = True
     for i, ((s_toks, _), (b_toks, b_last)) in enumerate(zip(serial, batched)):
         if s_toks != b_toks:
@@ -1910,11 +2035,11 @@ def test_batch_spec(engine: Path, model: Path, draft: Path, tmp: Path, label: st
         if b_last.get("drafts_offered", 0) <= 0:
             print(f"[FAIL] batched {label} slot {i}: no drafts offered ({b_last})")
             ok = False
-    if max(widths, default=0) < 2:
-        print(f"[FAIL] batched {label}: never reached gpu_batch_width >= 2 (widths={widths})")
+    if peak < 2:
+        print(f"[FAIL] batched {label}: never verified two slots in one round (peak_width={peak})")
         ok = False
     if ok:
-        print(f"[PASS] batched {label} (B={len(prompts)}, peak_width={max(widths)}, "
+        print(f"[PASS] batched {label} (B={len(prompts)}, peak_width={peak}, "
               f"mtp={info.get('mtp')}, dflash={info.get('dflash')})")
     return ok
 
@@ -1984,18 +2109,24 @@ def test_batch_wide(engine: Path, model: Path, draft: Path, dflash: Path, tmp: P
     serial_dflash, _, _, _ = run_engine_batch(1, prompts[:12], {"TINTERO_QWEN4_FP32": "0"},
                                               drafter=dflash, tag="serial-dflash")
 
+    fast_mtp = {"TINTERO_QWEN4_FP32": "1", "TINTERO_QWEN4_MTP_STEPS": "3", **FAST_VERIFY}
+    serial_fast, _, _, _ = run_engine_batch(1, prompts[:12], fast_mtp, drafter=draft, tag="serial-mtp-fast")
+
     for label, width, ref, settings, drafter, need_draft in (
         ("no-drafter rows_path B12", 12, serial_nodraft[:12], {"TINTERO_QWEN4_MTP": "0", "TINTERO_QWEN4_BATCH_ROWS": "1"}, None, False),
         ("no-drafter fallback B12", 12, serial_nodraft[:12], {"TINTERO_QWEN4_MTP": "0", "TINTERO_QWEN4_BATCH_ROWS": "0"}, None, False),
         ("no-drafter rows_path B16", 16, serial_nodraft, {"TINTERO_QWEN4_MTP": "0", "TINTERO_QWEN4_BATCH_ROWS": "1"}, None, False),
         ("MTP B12", 12, serial_mtp, {"TINTERO_QWEN4_FP32": "1", "TINTERO_QWEN4_MTP_STEPS": "3"}, draft, True),
+        # The engine keeps exact verification above two slots, even when asked for fast.
+        ("MTP B12, fast requested", 12, serial_mtp, fast_mtp, draft, True),
+        # Twelve requests take turns on the two slots that fast verification allows.
+        ("MTP B2, fast verify", 2, serial_fast, fast_mtp, draft, True),
         ("DFlash2 B12", 12, serial_dflash, {"TINTERO_QWEN4_FP32": "0"}, dflash, True),
     ):
-        res, info, log_text, multi = run_engine_batch(width, prompts[:width], settings, drafter=drafter,
+        res, info, log_text, multi = run_engine_batch(width, prompts[:len(ref)], settings, drafter=drafter,
                                                       stagger=False, tag=label.replace(" ", "_"))
-        widths = [int(x) for x in re.findall(r"gpu_batch_width=(\d+)", log_text)]
-        peak = max(widths, default=0)
-        case_ok = (multi == width and info.get("active_slots") == width and peak >= 9)
+        peak = concurrent_width(log_text, info, settings)
+        case_ok = (multi == width and info.get("active_slots") == width and peak >= min(width, 9))
         if not case_ok:
             print(f"[FAIL] wide {label}: multi={multi} active_slots={info.get('active_slots')} peak_width={peak}")
         for i, ((s_toks, _), (b_toks, b_last)) in enumerate(zip(ref, res)):
@@ -2206,6 +2337,41 @@ def test_k_gemv_verify(engine: Path, tmp: Path):
     return compare_verify_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_K_GEMV", "Q5_K/Q6_K")
 
 
+def test_splitkv_decode(engine: Path, tmp: Path):
+    """Cover empty splits, tile tails and indexed attention with more than 8 keys per split."""
+    model, _, draft = build_mini_qwen4(tmp, attn_heads=16, idx_top_k=400)
+    switch = "TINTERO_QWEN4_RDNA4_SPLITKV_DECODE"
+    env = {"TINTERO_QWEN4_KV": "f16", "TINTERO_QWEN4_PREFIX": "0",
+           "TINTERO_QWEN4_MTP_MIN_P": "0", "TINTERO_QWEN4_MTP_STEPS": "3",
+           "TINTERO_QWEN4_SUFFIX_DRAFT": "0", "TINTERO_QWEN4_DRAFT_TRACE": "1"}
+    lengths = (6, 193, 453)
+    lines = ["GEN 12 temperature=0 " + ",".join(str((i * 7 + 3) % 120) for i in range(n))
+             for n in lengths]
+    ok = True
+    # Four-token chunks exercise Split-KV in the prompt itself. For longer chunks
+    # keep the fixture's FP32 projections on rocBLAS to avoid process-dependent
+    # hipBLASLt tile choices. Never change the backend of the real model.
+    for chunk in ("4", "512"):
+        settings = {**env, "TINTERO_QWEN4_PREFILL_CHUNK": chunk}
+        if chunk == "512":
+            settings["ROCBLAS_USE_HIPBLASLT"] = "0"
+        for mtp, exact in (("0", "0"), ("1", "0"), ("1", "1")):
+            settings.update(TINTERO_QWEN4_MTP=mtp, TINTERO_QWEN4_VERIFY_DECODE_MATH=exact)
+            head = draft if mtp == "1" else None
+            _, ref = serve_requests(engine, model, lines, tmp, {**settings, switch: "0"}, head)
+            _, got = serve_requests(engine, model, lines, tmp, {**settings, switch: "1"}, head)
+            for n, a, b in zip(lengths, ref, got):
+                if a != b:
+                    print(f"  prompt={n}, differing fields: {[k for k in a if a[k] != b[k]]}")
+            passed = ref == got and len(got) == len(lines) and all(
+                not r["error"] and len(r["logits"]) == 128 * 4 and
+                (len(r["ids"]) == 12 or r["ids"][-1:] == [127]) and
+                (mtp == "0" or r["drafts"]) for r in got)
+            print(f"[{'PASS' if passed else 'FAIL'}] Split-KV decode, chunk={chunk}, MTP={mtp}, decode math={exact}")
+            ok &= passed
+    return ok
+
+
 def test_decode_projections(engine: Path, tmp: Path):
     """Exercise Q5_K/Q6_K and separate IQ3_S gate/up with and without MTP."""
     def projections(tensors):
@@ -2215,6 +2381,36 @@ def test_decode_projections(engine: Path, tmp: Path):
                                       ff_dim=512, n_experts=12, k_used=8, transform_tensors=projections)
     return compare_decode_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_DECODE_PROJECTIONS",
                                       "decode projections")
+
+
+def test_swiglu_q8(engine: Path, tmp: Path):
+    """Exercise the shared expert's 512-column Q8_0 down projection and exact fallback."""
+    def shared_projections(tensors):
+        rng = np.random.default_rng(413)
+        result = []
+        for name, shape, typ, data in tensors:
+            # Keep mixed gate/up types in odd layers to exercise the two-GEMV fallback.
+            if name.endswith("ffn_down_shexp.weight") or (
+                    name.startswith(("blk.0.", "blk.2.")) and
+                    name.endswith(("ffn_gate_shexp.weight", "ffn_up_shexp.weight"))):
+                typ = GGML_Q8_0
+                data = make_quant_bytes(rng, shape, typ, 0.04)
+            result.append((name, shape, typ, data))
+        return result
+
+    model, _, draft = build_mini_qwen4(tmp, width=2048, sh_ff_dim=512, n_experts=8,
+                                       transform_tensors=shared_projections)
+    ok = compare_verify_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_SWIGLU_Q8",
+                                    "shared SwiGLU Q8")
+    return compare_verify_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_SHARED_GATE_UP",
+                                      "shared gate/up") and ok
+
+
+def test_router_aux(engine: Path, tmp: Path):
+    """Exercise the padded 256-row FP32 router and the shared expert's scalar gate."""
+    model, _, draft = build_mini_qwen4(tmp, width=2048, n_experts=256, k_used=8)
+    return compare_decode_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_ROUTER_AUX",
+                                      "router and shared gate")
 
 
 def test_decode_reductions(engine: Path, tmp: Path):
@@ -2231,8 +2427,11 @@ def test_decode_reductions(engine: Path, tmp: Path):
 
     model, _, draft = build_mini_qwen4(tmp, width=2048, rank=256, ff_dim=512, n_experts=12, k_used=8,
                                       transform_tensors=reductions)
-    return compare_decode_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_DECODE_REDUCTIONS",
-                                      "decode reductions")
+    ok = compare_decode_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_DECODE_REDUCTIONS",
+                                    "decode reductions")
+    # The four layers exercise both a PLE boundary and direct mixer reads.
+    return compare_verify_projections(engine, tmp, model, draft, "TINTERO_QWEN4_RDNA4_HC_SUM",
+                                      "HC expert sum") and ok
 
 
 def compare_decode_projections(engine, tmp, model, draft, switch, label):
@@ -2291,17 +2490,20 @@ def test_resident_top20(engine: Path, tmp: Path):
            "TINTERO_QWEN4_MTP_MIN_P": "0", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_SUFFIX_DRAFT": "0",
            "TINTERO_QWEN4_DRAFT_TRACE": "1"}
     ok = True
-    for mtp in ("0", "1"):
-        env["TINTERO_QWEN4_MTP"] = mtp
+    for mtp, exact in (("0", "0"), ("1", "0"), ("1", "1")):
+        env.update(TINTERO_QWEN4_MTP=mtp, TINTERO_QWEN4_VERIFY_DECODE_MATH=exact)
         head = draft if mtp == "1" else None
-        env.update(TINTERO_QWEN4_RDNA4_PINNED_TOP20="0", TINTERO_QWEN4_VERIFY_LATENCY_MS="0")
+        env.update(TINTERO_QWEN4_RDNA4_PINNED_TOP20="0", TINTERO_QWEN4_VERIFY_LATENCY_MS="0",
+                   TINTERO_QWEN4_RDNA4_TOP20="0")
         _, ref = serve_requests(engine, model, lines, tmp, env, head)
+        env["TINTERO_QWEN4_RDNA4_TOP20"] = "1"
+        _, wave = serve_requests(engine, model, lines, tmp, env, head)
         quiet = "Qwen4 verify pos=" not in (tmp / "serve.err").read_text()
         env.update(TINTERO_QWEN4_RDNA4_PINNED_TOP20="1", TINTERO_QWEN4_VERIFY_LATENCY_MS="0.001")
         _, got = serve_requests(engine, model, lines, tmp, env, head)
         log = (tmp / "serve.err").read_text()
         traces = re.findall(r"Qwen4 verify pos=\d+ rows=(\d+) compact=(\d) .*?gpu_ms=([\d.]+)", log)
-        passed = quiet and ref == got and len(got) == len(lines) and all(
+        passed = quiet and ref == wave == got and len(got) == len(lines) and all(
             not r["error"] and len(r["logits"]) == 128 * 4 and
             (len(r["ids"]) == int(line.split()[1]) or r["ids"][-1:] == [127])
             for line, r in zip(lines, got))
@@ -2310,7 +2512,7 @@ def test_resident_top20(engine: Path, tmp: Path):
             passed &= any(compact == "0" for _, compact, _ in traces)
         else:
             passed &= not traces
-        print(f"[{'PASS' if passed else 'FAIL'}] resident top-20, MTP={mtp}, timed graphs={len(traces)}")
+        print(f"[{'PASS' if passed else 'FAIL'}] resident top-20, MTP={mtp}, decode math={exact}, timed graphs={len(traces)}")
         ok &= passed
     return ok
 
@@ -2404,6 +2606,11 @@ def iq_tile_models(tmp: Path):
             model, split, _ = build_mini_qwen4(tmp, transform_tensors=lambda ts: routed(ts, q4_down=True))
             yield "iq-q4-down", model, split, (161,), 3
 
+    # The gfx1201 tile plan requires eight routes across 256 experts.
+    # Check its lower bound and tails with both resident and remapped slots.
+    model, split, _ = build_mini_qwen4(tmp, transform_tensors=iq_experts, n_experts=256, k_used=8)
+    yield "iq-planned", model, split, (160, 161, 257), 24
+
     # Top-4 routing with four experts sends every token to the IQ1_M gate/up
     # tiles. Cross both the 16-token fast path and the 64-token tile boundary.
     # A 1 MiB cache holds only 12 of the 16 experts in this smaller fixture.
@@ -2485,12 +2692,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("engine", type=Path, help="path/to/tintero")
     references = parser.add_mutually_exclusive_group()
+    references.add_argument("--two-gpu", action="store_true",
+                            help="compare two CUDA GPUs with one on a generated four-layer MoE")
     references.add_argument("--iq-reference", type=Path,
                             help="run only the IQ tile comparisons against this reference GPU executable")
     references.add_argument("--grouped-verify", action="store_true",
                             help="compare grouped IQ projections at two to four verification tokens on gfx1201")
     references.add_argument("--k-gemv-verify", action="store_true",
                             help="compare Q5_K and Q6_K projections at two to four verification tokens on gfx1201")
+    references.add_argument("--splitkv-decode", action="store_true",
+                            help="compare FP16 Split-KV attention with and without MTP on gfx1201")
     references.add_argument("--resident-top20", action="store_true",
                             help="compare pinned and pageable results and check verify timing on gfx1201")
     references.add_argument("--recurrent-decode", action="store_true",
@@ -2499,6 +2710,10 @@ def main():
                             help="compare Q5_K, Q6_K and IQ expert projections with and without MTP on gfx1201")
     references.add_argument("--decode-reductions", action="store_true",
                             help="compare HC mixing and IQ expert reduction with and without MTP on gfx1201")
+    references.add_argument("--router-aux", action="store_true",
+                            help="compare FP32 router and shared gate with and without MTP on gfx1201")
+    references.add_argument("--swiglu-q8", action="store_true",
+                            help="compare shared-expert gate/up fusion and SwiGLU Q8 packing on gfx1201")
     references.add_argument("--resident-graph-reuse", action="store_true",
                             help="check graph reuse across increasing QSA prompt lengths on gfx1201")
     references.add_argument("--flash-reference", type=Path,
@@ -2530,10 +2745,14 @@ def main():
     engine = args.engine.resolve()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
+        if args.two_gpu:
+            sys.exit(0 if test_two_gpu(engine, tmp) else 1)
         if args.grouped_verify:
             sys.exit(0 if test_grouped_verify(engine, tmp) else 1)
         if args.k_gemv_verify:
             sys.exit(0 if test_k_gemv_verify(engine, tmp) else 1)
+        if args.splitkv_decode:
+            sys.exit(0 if test_splitkv_decode(engine, tmp) else 1)
         if args.resident_top20:
             sys.exit(0 if test_resident_top20(engine, tmp) else 1)
         if args.recurrent_decode:
@@ -2542,6 +2761,10 @@ def main():
             sys.exit(0 if test_decode_projections(engine, tmp) else 1)
         if args.decode_reductions:
             sys.exit(0 if test_decode_reductions(engine, tmp) else 1)
+        if args.router_aux:
+            sys.exit(0 if test_router_aux(engine, tmp) else 1)
+        if args.swiglu_q8:
+            sys.exit(0 if test_swiglu_q8(engine, tmp) else 1)
         if args.resident_graph_reuse:
             sys.exit(0 if test_resident_graph_reuse(engine, tmp) else 1)
         if args.flash_reference:
@@ -2635,6 +2858,8 @@ def main():
                     ("MTP3 expert cache",
                      {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_MTP_STEPS": "3", **NO_DENSE_Q8}, None, qdraft),
                 ])
+                qconfigs.extend([(f"{label}, fast verify", {**settings, **FAST_VERIFY}, tolerance, head)
+                                 for label, settings, tolerance, head in qconfigs if head])
             for qlabel, qset, qtol, qhead in qconfigs:
                 ids, logits, _, err = run_engine(engine, qmodel, qprompt, qgen, "gpu", extra_dir / "gpu.bin", qset, qhead)
                 worst = float(np.abs(cpu_logits - logits).max())
@@ -2668,7 +2893,9 @@ def main():
         # The first logits precede verification, so compare the entire continuation.
         for label, drafter, settings in (
                 ("DFlash2", dflash, {}),
-                ("MTP expert cache", draft, {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_MTP_STEPS": "3"})):
+                ("MTP expert cache", draft, {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_MTP_STEPS": "3"}),
+                ("MTP expert cache, fast verify", draft,
+                 {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3", "TINTERO_QWEN4_MTP_STEPS": "3", **FAST_VERIFY})):
             ids, _, _, _ = run_engine(engine, single, batch_prompts[1], 20, "gpu",
                                       tmp / "verify_graph.bin", settings, drafter)
             eager, _, _, _ = run_engine(engine, single, batch_prompts[1], 20, "gpu_nograph",
@@ -2682,6 +2909,12 @@ def main():
         if not test_batch_spec(engine, single, draft, tmp, "MTP FP32",
                                {"TINTERO_QWEN4_FP32": "1", "TINTERO_QWEN4_MTP_STEPS": "3"}, batch_prompts):
             all_ok = False
+        # Two slots are the limit for fast verification.
+        for label, settings in (("MTP FP32, fast verify", {"TINTERO_QWEN4_FP32": "1"}),
+                                ("MTP expert cache, fast verify", {"TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"})):
+            if not test_batch_spec(engine, single, draft, tmp, label,
+                                   {**settings, "TINTERO_QWEN4_MTP_STEPS": "3", **FAST_VERIFY}, batch_prompts[:2]):
+                all_ok = False
         if not test_batch_spec(engine, single, dflash, tmp, "DFlash2",
                                {"TINTERO_QWEN4_FP32": "0"}, batch_prompts):
             all_ok = False
@@ -2772,6 +3005,8 @@ def main():
         if not test_spread_windows(engine, split1, tmp, draft):
             all_ok = False
         if not test_append_end(engine, split1, tmp):
+            all_ok = False
+        if not test_prefix_tail_edit(engine, split1, tmp, draft):
             all_ok = False
         if not test_prefix_windows(engine, split1, tmp, draft):
             all_ok = False
