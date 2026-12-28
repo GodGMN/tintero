@@ -91,6 +91,27 @@ void check_compact_router(sycl::queue& queue) {
     queue.copy(output.data(), actual.data(), rows + 1).wait_and_throw();
     if (std::memcmp(expected.data(), actual.data(), actual.size() * sizeof(float)))
         throw std::runtime_error("Mismatched compact router or shared gate");
+    constexpr size_t limit = qwen4::Weights::draft_batch;
+    constexpr float guard = -0x1p120f;
+    DeviceBuffer<float> batch(queue, width * limit), combined(queue, limit * (rows + 1) + 1);
+    std::vector<float> inputs(batch.size()), result(combined.size()), reference(combined.size());
+    for (auto& v : inputs) v = random(rng);
+    queue.copy(inputs.data(), batch.data(), inputs.size());
+    for (size_t n = 2; n <= limit; ++n) {
+        const size_t total = n * (rows + 1);
+        const Routes plan{.count = n, .separate_inputs = true, .subgroup32 = true, .tokens = n, .prompt = true};
+        project(queue, qwen4::QUANT_BF16, width, {packed.data(), packed.size()}, batch,
+                {combined.data(), n * rows}, rows, plan);
+        project(queue, qwen4::QUANT_F32, width, {shared, width * sizeof(float)}, batch,
+                {combined.data() + n * rows, n}, 1, plan);
+        queue.copy(combined.data(), reference.data(), total);
+        queue.fill(combined.data(), guard, total + 1);
+        project_compact_router(queue, packed.data(), shared, batch.data(), combined.data(),
+                               combined.data() + n * rows, n);
+        queue.copy(combined.data(), result.data(), total + 1).wait_and_throw();
+        if (result[total] != guard || std::memcmp(result.data(), reference.data(), total * sizeof(float)))
+            throw std::runtime_error("Mismatched batched router or shared gate");
+    }
     std::cout << "Compact FP32 router and shared gate PASS\n";
 }
 

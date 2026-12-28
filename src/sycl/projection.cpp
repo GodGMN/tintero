@@ -939,14 +939,14 @@ std::array<float, 4> mixer_values(const uint8_t* p, unsigned j) {
 
 // Each of the eight subgroups publishes one partial per row and input.
 // Keep the FP32 work-group reduction tree (distances 4, 2, 1) with just
-// one barrier for all dots. Only lanes [0, 4 * N) return a result.
-template<size_t N, int dimensions>
-float reduce_wide(sycl::nd_item<dimensions> it, unsigned lane, const Dots<N> (&acc)[4],
+// one barrier for all dots. Only lanes [0, height * N) return a result.
+template<size_t N, int dimensions, size_t height>
+float reduce_wide(sycl::nd_item<dimensions> it, unsigned lane, const Dots<N> (&acc)[height],
                   sycl::local_accessor<float, 1> partials) {
     constexpr unsigned groups = 8;
     const auto sg = it.get_sub_group();
 #pragma unroll
-    for (unsigned r = 0; r < 4; ++r) {
+    for (unsigned r = 0; r < height; ++r) {
 #pragma unroll
         for (unsigned t = 0; t < N; ++t) {
             const float v = sycl::reduce_over_group(sg, acc[r].sums[t], sycl::plus<float>());
@@ -954,7 +954,7 @@ float reduce_wide(sycl::nd_item<dimensions> it, unsigned lane, const Dots<N> (&a
         }
     }
     sycl::group_barrier(it.get_group(), sycl::memory_scope::work_group);
-    if (lane >= 4 * N) return 0.0f;
+    if (lane >= height * N) return 0.0f;
     const unsigned i = lane * groups;
     const float a = partials[i] + partials[i + 4];
     const float b = partials[i + 1] + partials[i + 5];
@@ -1043,13 +1043,14 @@ void mixer_up(sycl::queue& queue, const uint8_t* up, const float* active,
 }
 
 // Wide mixers, expert routers and recurrent controls split each dot
-// across 256 lanes. Reuse each activation across four rows without
+// across 256 lanes. Reuse each activation across adjacent rows without
 // changing channel order or the BMG G21 single-token reduction tree.
 template<qwen4::Quant quant, size_t N, bool packed_q8 = false, bool router = false>
 sycl::event wide_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, float* y,
-                        size_t width, size_t rows, size_t stride, size_t tiles,
+                        size_t columns, size_t count, size_t bytes, size_t tiles,
                         const uint8_t* shared = nullptr, float* shared_score = nullptr) {
-    constexpr size_t height = 4, lanes = 256;
+    constexpr size_t height = router && N > 1 ? 2 : 4, lanes = 256;
+    const size_t width = router ? 2048 : columns, rows = router ? 256 : count, stride = router ? 4096 : bytes;
     const sycl::nd_range<2> range({tiles, (rows / height + router) * lanes}, {1, lanes});
     constexpr size_t groups = lanes / 32;
     return queue.submit([&](sycl::handler& cgh) {
@@ -1058,17 +1059,17 @@ sycl::event wide_prompt(sycl::queue& queue, const uint8_t* data, const float* in
             const size_t row = it.get_group(1) * height, start = it.get_group(0) * N, lane = it.get_local_id(1);
             if constexpr (router) {
                 if (row == rows) {
-                    float sum = 0;
-#pragma unroll
+                    Dots<N> sum[1];
+#pragma unroll 4
                     for (unsigned j = lane; j < 2048; j += lanes)
-                        sum += qwen4::unpack<qwen4::QUANT_F32>(shared, j) * inputs[j];
-                    const float dot = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
-                    if (!lane) *shared_score = dot;
+                        sum[0].add(qwen4::unpack<qwen4::QUANT_F32>(shared, j), inputs, 2048, j);
+                    const float dot = reduce_wide(it, lane, sum, partials);
+                    if (lane < N) shared_score[lane] = dot;
                     return;
                 }
             }
             Dots<N> acc[height];
-            constexpr unsigned steps = router ? 8 : 2;
+            constexpr unsigned steps = router ? (N == 1 ? 8 : 4) : 2;
 #pragma unroll steps
             for (size_t j = lane; j < width; j += lanes) {
                 std::array<float, height> w;
@@ -1384,9 +1385,17 @@ std::vector<int> select_draft_pages(std::span<const int> recent, size_t prefix,
 }
 
 sycl::event project_compact_router(sycl::queue& queue, const uint8_t* weights, const uint8_t* gate,
-                                   const float* input, float* scores, float* gate_score) {
-    return wide_prompt<qwen4::QUANT_BF16, 1, false, true>(
-        queue, weights, input, scores, 2048, 256, 4096, 1, gate, gate_score);
+                                   const float* input, float* scores, float* gate_score, size_t batch) {
+    auto submit = [&]<size_t n>() {
+        return wide_prompt<qwen4::QUANT_BF16, n, false, true>(
+            queue, weights, input, scores, 2048, 256, 4096, 1, gate, gate_score);
+    };
+    if (batch == 1) return submit.template operator()<1>();
+    if (batch == 2) return submit.template operator()<2>();
+    if (batch == 3) return submit.template operator()<3>();
+    if (batch == 4) return submit.template operator()<4>();
+    if (batch == 5) return submit.template operator()<5>();
+    throw std::invalid_argument("Invalid SYCL router batch");
 }
 
 // Four rows occupy 6,720 bytes. Each of the eight 256-channel blocks

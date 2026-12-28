@@ -4365,3 +4365,29 @@ See `kvb-{d,m}.summary`, `bfkv0.log`, `{q6prod,pairq6,bfkv-ab}-*.log`,
 `{outQ6A,outPG6,kvbProdA}-{cpu,gpu}.log` and
 `audit-{q6prod,pairq6,bfkv}-audit.log` in
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Returning the shared gate with the B50 verification router
+
+For two to five inputs the compact 256-row router can issue the
+single shared-expert gate in its final work-group. Each of the
+other groups reads two rows. All FP32 dot products keep the existing
+256-lane reduction tree. The router omits low words only if every
+one was zero in the GGUF. The additional row still uses its full
+FP32 weights.
+
+A two-pass rotation of nine variants on the 512-token list retained
+337 of 344 matching verification blocks. Mode 2 reduced the mean
+time per block by 265 ± 25 µs (standard error), or 408 µs for five
+inputs. Aggregate MTP throughput was 110.869 and 111.982 tok/s.
+This comparison isolates routing from subsequent model changes.
+
+With the BF16 projection change included on both sides, a separate
+four-run A/B/B/A gave 116.623 and 116.775 tok/s with MTP, and 63.682
+and 64.017 tok/s for direct decode. The timing ranges overlapped.
+All 8,192 IDs matched. All three CPU tests and four GPU tests passed,
+including XMX and random comparisons with the two separate projections.
+The 1,344-output audit against `72bf4c78` matched all 333,742,080
+committed scores, including 67 blocks with rejected proposals.
+
+See `rotr-m.summary`, `routerg-ab-*.log`, `rprojA-{cpu,gpu}.log` and
+`audit-rproj-audit.log` in `benchmarks/b50-limit-72bf4c78/`.

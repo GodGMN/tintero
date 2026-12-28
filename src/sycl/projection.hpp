@@ -71,10 +71,10 @@ inline bool supports_bmg_tiles(sycl::device device) {
 // zero. Pass an empty output to check eligibility before planning VRAM.
 bool router_words(std::span<const uint8_t> data, std::span<uint16_t> high = {});
 
-// Four rows per work-group for a 256 x 2,048 high-word router. The
-// additional shared-expert dot still reads all 2,048 FP32 weights.
+// A 256 x 2,048 high-word router with one additional FP32 row for
+// the shared expert. Each output buffer is contiguous by token.
 sycl::event project_compact_router(sycl::queue& queue, const uint8_t* weights, const uint8_t* gate,
-                                   const float* input, float* scores, float* gate_score);
+                                   const float* input, float* scores, float* gate_score, size_t batch = 1);
 
 // Four-stream Q8 mixers keep the exact GGUF byte count. Both decode
 // and prompt kernels consume the same cached permutation.

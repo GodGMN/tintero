@@ -1159,6 +1159,19 @@ bool Weights::mul_batch(const std::string& name, PromptInput x, Vec& result, Rou
         if (!x.resident) q.copy(x.host.data(), impl_->input->data(), x.size());
         auto* host = router ? impl_->decode_target(batch, result.size(), draft_batch) : nullptr;
         auto ready = [&] {
+            // The compact router and the shared logit use the same
+            // inputs. Return the scores to the CPU while the expert runs.
+            if (host && impl_->compact(matrix) && has(router->prefix + "gate_inp_shexp.weight")) {
+                const auto& t = impl_->get(router->prefix + "gate_inp_shexp.weight");
+                if (t.info->type == QUANT_F32 && t.info->shape.size() <= 2 && t.width == 2048 &&
+                    t.rows == 1 && impl_->cached_matrix(t)) {
+                    impl_->reserve(impl_->shared_logit, draft_batch);
+                    auto* shared = impl_->shared_logit->data();
+                    router->shared_logit = shared;
+                    return tintero::intel::project_compact_router(
+                        q, weights.data(), impl_->cached_weights(t).data(), impl_->input->data(), host, shared, batch);
+                }
+            }
             if (host) return impl_->project_to(matrix, weights, *impl_->input, {host, result.size()}, batch);
             impl_->project(matrix, weights, *impl_->input, *impl_->output, batch);
             return q.copy(impl_->output->data(), result.data(), result.size());
