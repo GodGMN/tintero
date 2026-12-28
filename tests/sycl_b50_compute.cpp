@@ -68,7 +68,7 @@ void fill(sycl::queue& queue, DeviceBuffer<T>& dst, std::vector<T>& src, std::mt
 }
 
 template<size_t M, size_t K, size_t chains, class T, class Acc>
-void matrix(sycl::queue& queue, const char* type) {
+void matrix(sycl::queue& queue, const char* type, size_t subgroups) {
     // Give every input pattern the same aligned starts for all tile heights.
     constexpr size_t N = 16, left = 8 * K, right = K * N, tile = M * N;
     std::mt19937 rng(521);
@@ -82,9 +82,9 @@ void matrix(sycl::queue& queue, const char* type) {
     const auto* y = rhs.data();
     auto* out = result.data();
     auto submit = [&] {
-        queue.parallel_for(sycl::nd_range<1>(groups * N, N),
+        queue.parallel_for(sycl::nd_range<1>(groups * N, N * subgroups),
                            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-            const size_t group = it.get_group(0), idx = group % patterns;
+            const size_t group = it.get_global_id(0) / N, idx = group % patterns;
             auto sg = it.get_sub_group();
             using SG = sycl::sub_group;
             mx::joint_matrix<SG, T, mx::use::a, M, K, mx::layout::row_major> am;
@@ -124,7 +124,7 @@ void matrix(sycl::queue& queue, const char* type) {
 }
 
 template<size_t chains>
-void vector_fma(sycl::queue& queue) {
+void vector_fma(sycl::queue& queue, size_t subgroups = 1) {
     constexpr size_t lanes = 32, size = patterns * lanes;
     std::mt19937 rng(227);
     std::vector<float> a(size), b(size * chains), expected(b.size());
@@ -135,7 +135,7 @@ void vector_fma(sycl::queue& queue) {
     const auto* y = rhs.data();
     auto* out = result.data();
     auto submit = [&] {
-        queue.parallel_for(sycl::nd_range<1>(groups * lanes, lanes),
+        queue.parallel_for(sycl::nd_range<1>(groups * lanes, lanes * subgroups),
                            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const size_t id = it.get_global_id(0), idx = id % size;
             const float v = x[idx];
@@ -156,19 +156,42 @@ void vector_fma(sycl::queue& queue) {
             2.0 * groups * lanes * chains * iterations, submit);
     check(queue, result, expected);
 }
+template<size_t M, size_t chains>
+void xmx(sycl::queue& queue, size_t subgroups) {
+    matrix<M, 16, chains, sycl::half, float>(queue, "FP16", subgroups);
+    matrix<M, 32, chains, int8_t, int32_t>(queue, "INT8", subgroups);
+}
 } // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc > 2 || (argc == 2 && std::string(argv[1]) != "--sweep"))
+        throw std::invalid_argument("Usage: b50-compute [--sweep]");
     auto queue = tintero::intel::make_queue(false);
     std::cout << queue.get_device().get_info<sycl::info::device::name>() << std::endl;
+    if (argc == 2) {
+        // Keep 4,096 independent subgroups and their inputs constant.
+        // Only the number of subgroups sharing a work-group changes.
+        const auto limit = queue.get_device().get_info<sycl::info::device::max_work_group_size>();
+        for (size_t n = 1; n <= 32 && 32 * n <= limit; n *= 2) {
+            std::cout << "Subgroups per work-group " << n << std::endl;
+            vector_fma<8>(queue, n);
+            auto run = [&]<size_t M>() {
+                xmx<M, 2>(queue, n);
+                xmx<M, 4>(queue, n);
+            };
+            run.template operator()<1>();
+            run.template operator()<2>();
+            run.template operator()<4>();
+            run.template operator()<8>();
+        }
+        return 0;
+    }
     vector_fma<1>(queue);
     vector_fma<4>(queue);
     vector_fma<8>(queue);
     auto run = [&]<size_t M>() {
-        matrix<M, 16, 1, sycl::half, float>(queue, "FP16");
-        matrix<M, 16, 4, sycl::half, float>(queue, "FP16");
-        matrix<M, 32, 1, int8_t, int32_t>(queue, "INT8");
-        matrix<M, 32, 4, int8_t, int32_t>(queue, "INT8");
+        xmx<M, 1>(queue, 1);
+        xmx<M, 4>(queue, 1);
     };
     run.template operator()<1>();
     run.template operator()<4>();

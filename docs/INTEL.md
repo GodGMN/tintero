@@ -3502,3 +3502,32 @@ generation passed. A separate instrumented build reproduced all
 list, copy and edit requests, including 52 blocks with rejections.
 See `tpc.paired`, `tpd.paired`, `tpv-list.log` and `audit-auditTP.log`
 under `benchmarks/b50-limit-72bf4c78/` on the B50 host.
+
+### Varying B50 work-group sizes
+
+Run `/tmp/b50-compute --sweep` after the arithmetic check above.
+The sweep keeps 4,096 independent subgroups and tests 1, 2, 4, 8, 16
+and 32 subgroups per work-group. Each XMX tile uses either two or four
+independent accumulators. The FP32 vector kernel uses eight. The B50
+passed all 102 numerical checks and the 15 default configurations.
+
+| Tile rows M | XMX FP16, TFLOP/s | XMX INT8, TOP/s |
+| ---: | ---: | ---: |
+| 1 | 21.20 | 39.94 |
+| 2 | 39.85 | 73.37 |
+| 4 | 70.18 | 127.33 |
+| 8 | 74.02 | 137.08 |
+
+Each cell is the highest median in the sweep. Four chains reached
+every reported XMX peak. The FP32 vector medians ranged from 9.70 to
+9.76 TFLOP/s. With four chains and M=8 the range was 73.68–74.02
+TFLOP/s for FP16 and 136.68–137.08 TOP/s for INT8. More subgroups did
+little for this register-resident loop. Increasing M from one to four
+had a much larger effect. The model still uses its original GGUF
+quantizations and full FP32 target scores.
+
+The B50 host returned `ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS` for
+Sysman memory and PCIe bandwidth counters. The byte counts in this
+document remain estimates. No access settings or power limits changed.
+Raw timing samples are summarized in `calsweep-one.log` and
+`calsweep.log` under `benchmarks/b50-limit-72bf4c78/`.
