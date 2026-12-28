@@ -29,7 +29,8 @@ struct Weights::Impl {
     const Tensor* ple_table = nullptr;
     size_t page_size = 0;
 #endif
-    std::optional<sycl::queue> queue;
+    std::optional<sycl::queue> queue, shared_queue;
+    std::optional<sycl::event> shared_done;
     using HostAllocator = sycl::usm_allocator<float, sycl::usm::alloc::host>;
     std::optional<std::vector<float, HostAllocator>> mixer_input;
     Vec mixer_fallback;
@@ -594,9 +595,16 @@ struct Weights::Impl {
         });
     }
 
+    // The router and the shared expert can read the mixed input
+    // independently. Capture the producer before submitting the router.
+    std::optional<sycl::event> shared_input() const {
+        if (!resident_projections || !bmg_tiles) return std::nullopt;
+        return queue->ext_oneapi_get_last_event();
+    }
+
     // Only borrow cached weights. Private outputs remain valid even
     // if the routed expert scratch must grow before the queue drains.
-    void start_shared(Router& router, size_t batch) {
+    void start_shared(Router& router, size_t batch, const std::optional<sycl::event>& producer) {
         if (batch > draft_batch || !subgroup32 || resident.empty()) return;
         const auto& sg = get(router.prefix + "gate_shexp.weight");
         const auto& su = get(router.prefix + "up_shexp.weight");
@@ -612,6 +620,21 @@ struct Weights::Impl {
             !ready(ss, 2048, 1)) return;
         reserve(shared_hidden, draft_batch * 512);
         reserve(shared_output, draft_batch * 2048);
+        if (producer && router.shared_logit && packed_shared(sg) && packed_shared(sd)) {
+            // Use the same context for the device USM pointers. Only the
+            // combined expert output needs the result of this queue.
+            if (!shared_queue)
+                shared_queue.emplace(queue->get_context(), queue->get_device(), tintero::intel::rethrow_async,
+                                     sycl::property::queue::in_order{});
+            router.pending = this;
+            shared_queue->ext_oneapi_submit_barrier({*producer});
+            tintero::intel::shared_swiglu_q8(*shared_queue, cached_weights(sg).data(), cached_weights(su).data(),
+                                             input->data(), shared_hidden->data(), batch);
+            shared_done = tintero::intel::shared_down_q8(*shared_queue, cached_weights(sd).data(),
+                                                         shared_hidden->data(), shared_output->data(), batch);
+            router.shared_output = shared_output->data();
+            return;
+        }
         if (batch == 1) shared_swiglu<1>(sg, su, shared_hidden->data());
         else if (batch == 2) shared_swiglu<2>(sg, su, shared_hidden->data());
         else if (batch == 3) shared_swiglu<3>(sg, su, shared_hidden->data());
@@ -650,7 +673,11 @@ struct Weights::Impl {
 Weights::Router::~Router() {
     // A fallback or an exception can skip the final output read. Finish
     // use of the borrowed input before it can be resized or destroyed.
-    if (pending) pending->queue->wait();
+    if (pending) {
+        if (pending->shared_queue) pending->shared_queue->wait();
+        pending->shared_done.reset();
+        pending->queue->wait();
+    }
 }
 
 Weights::Weights(const std::string& path, SyclOptions options)
@@ -1111,11 +1138,12 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
             if (shared) {
                 const auto* scalar = impl_->cached_weights(*shared).data();
                 auto* shared_score = impl_->shared_logit->data();
+                const auto producer = impl_->shared_input();
                 auto ready = impl_->compact(*gate)
                     ? tintero::intel::project_compact_router(q, w.data(), scalar, dst, logits, shared_score)
                     : impl_->project_router(w.data(), scalar, dst, logits);
                 router->shared_logit = shared_score;
-                impl_->start_shared(*router, 1);
+                impl_->start_shared(*router, 1, producer);
                 ready.wait_and_throw();
                 std::copy_n(logits, router->logits.size(), router->logits.data());
             } else {
@@ -1195,6 +1223,7 @@ bool Weights::mul_batch(const std::string& name, PromptInput x, Vec& result, Rou
     try {
         if (!x.resident) q.copy(x.host.data(), impl_->input->data(), x.size());
         auto* host = router ? impl_->decode_target(batch, result.size(), draft_batch) : nullptr;
+        const auto producer = router && x.resident && batch <= draft_batch ? impl_->shared_input() : std::nullopt;
         auto ready = [&] {
             // The compact router and the shared logit use the same
             // inputs. Return the scores to the CPU while the expert runs.
@@ -1213,7 +1242,7 @@ bool Weights::mul_batch(const std::string& name, PromptInput x, Vec& result, Rou
             impl_->project(matrix, weights, *impl_->input, *impl_->output, batch);
             return q.copy(impl_->output->data(), result.data(), result.size());
         }();
-        if (router && matrix.width == 2048) impl_->start_shared(*router, batch);
+        if (router && matrix.width == 2048) impl_->start_shared(*router, batch, producer);
         ready.wait_and_throw();
         if (host) std::copy_n(host, result.size(), result.data());
     } catch (...) {
@@ -1339,6 +1368,10 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
         const float* logit = nullptr;
         const float* shared_values = g;
         if (router && router->shared_output) {
+            if (impl_->shared_done) {
+                impl_->shared_done->wait_and_throw();
+                impl_->shared_done.reset();
+            }
             shared_values = router->shared_output;
             logit = router->shared_logit;
         } else if (shared) {

@@ -4783,3 +4783,31 @@ compilation for `bmg` on 534efa08 gave medians of 64.168 direct and
 All 8,192 IDs matched in A/B/B/A order. These differences were small
 relative to run variability, so the default build stays portable.
 See `aot-dp-*.log` in the same directory.
+
+### Running the shared expert alongside B50 routing
+
+For resident, packed Q8_0 experts the shared SwiGLU and down projection
+can start as soon as the mixer finishes. A second in-order SYCL queue
+uses the same device, context and allocations. It waits on the mixer
+event. The route projection, CPU selection and routed expert work run
+on their existing path. The CPU waits for the shared down projection
+before submitting the mixture. A router leaving through an error or
+fallback drains outstanding work before the input can be reused.
+
+The device reported one compute queue index. The timing measures
+scheduling and overlap, without assuming independent compute engines.
+Two rotations of five modes at the same decode positions on 534efa08
+favored the shared queue with an early dependency and a host join.
+Savings averaged 79 ± 4 µs per direct step and 226 ± 14 µs per MTP
+block after filtering. Changing only how the router waited saved at
+most 8 ± 4 µs per direct step across eight wait variants.
+
+The separate A/B/B/A process medians on 593c816a changed from
+64.551 to 64.694 tokens/s direct and 119.167 to 119.412 with MTP.
+These smaller differences overlap the individual ranges. All 8,192
+IDs matched. The full-score audit matched 333,742,080 committed
+logits against 72bf4c78, including 67 rejected blocks. CPU 3/3,
+GPU 4/4 and standalone XMX checks passed.
+
+See `ccs-{d,m}.summary`, `evt-wait.summary`, `opc-ab-*.log` and
+`audit-opc-audit.log` in `benchmarks/b50-limit-72bf4c78/`.

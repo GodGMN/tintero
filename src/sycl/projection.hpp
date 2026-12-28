@@ -103,6 +103,9 @@ void pack_q8_shared(sycl::queue& queue, const DeviceBuffer<uint8_t>& input,
 sycl::event shared_swiglu_q8(sycl::queue& queue, const uint8_t* gate, const uint8_t* up,
                              const float* input, float* output, size_t batch);
 
+sycl::event shared_down_q8(sycl::queue& queue, const uint8_t* down, const float* input,
+                           float* output, size_t batch);
+
 // Group each lane's eight IQ4_XS, Q4_K or Q5_K codes in place.
 void pack_dense(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, uint32_t type);
 

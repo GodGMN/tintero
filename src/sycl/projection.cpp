@@ -323,6 +323,11 @@ sycl::event shared_swiglu_q8(sycl::queue& queue, const uint8_t* gate, const uint
     return shared_q8<2048, true>(queue, gate, input, output, batch, up);
 }
 
+sycl::event shared_down_q8(sycl::queue& queue, const uint8_t* down, const float* input,
+                           float* output, size_t batch) {
+    return shared_q8<512>(queue, down, input, output, batch);
+}
+
 // Four adjacent down rows or one channel from each of the four up
 // streams. A lane reads four signed bytes and four half scales.
 void pack_q8_mixer(sycl::queue& queue, const DeviceBuffer<uint8_t>& input,
@@ -1845,7 +1850,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             (n > 1 && (!routes.prompt || !routes.separate_inputs || !qwen4::Weights::is_prompt_batch(n))))
             throw std::invalid_argument("Invalid SYCL Q8 shared projection");
         if (width == 2048) return shared_q8<2048>(queue, data, inputs, y, n);
-        return shared_q8<512>(queue, data, inputs, y, n);
+        return shared_down_q8(queue, data, inputs, y, n);
     }
     if (routes.packed_q8) {
         constexpr auto q8 = qwen4::QUANT_Q8_0;
