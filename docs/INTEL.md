@@ -3990,3 +3990,38 @@ list, copy and edit audit, including 54 blocks with rejected proposals.
 See `cluster-{ser,held}.paired` (modes 0 and 1), `local-ab-*.log`,
 `localA-{cpu,gpu}.log` and `audit-auditLAv5.log` in
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Sharing IQ3_S and IQ2_S tables in direct SwiGLU
+
+On BMG G21, a 512-lane work-group now stages one IQ grid for
+16 subgroups of the fused single-input gate and up projection.
+Each subgroup retains ownership of its four rows. The decode
+layout, signed codes, FP32 accumulator order and cache size stay
+unchanged. Down projections and grouped verification continue to
+use the original tables.
+
+We alternated kernels at matched output positions inside the same
+engine, rotating the order over repeated warm requests. The first
+experiment measured 60.497 to 60.762 tok/s for gate and up alone.
+Staging only the down table instead cost 24.7 µs per step. A second
+test of just the retained change ran twelve 512-output requests.
+The combined rates from all 3,066 paired steps were 60.626 and
+61.218 tok/s. After skipping the first nine positions and excluding
+pairs outside 70–130% of the median time, the 3,012 remaining
+pairs saved a mean of 159.8 µs per step.
+
+The size of the gain depends on the run. Separate A/B/B/A processes
+against `225c50a9` measured 61.493 and 61.411 tok/s direct, and
+109.184 and 109.069 with MTP, within the variation between starts.
+All IDs matched. CPU passed 3/3, GPU passed 4/4 including XMX. All
+254,279,680 target scores and 1,024 IDs matched `72bf4c78` for the
+list, copy and edit requests.
+
+A separate ten-way experiment on short grouped routes showed no
+gain from sorting by expert ID or group size or from compressing
+the route table. Passing 40 packed entries as kernel arguments
+added 1.60–2.01 ms per verification block across the tested forms.
+
+See `igst-d.summary`, `gridsure-d.summary`, `iqgate-ab-*.log`,
+`grid1q-{cpu,gpu}.log`, `audit-auditGQv5.log` and `routes40.summary`
+in `benchmarks/b50-limit-72bf4c78/`.

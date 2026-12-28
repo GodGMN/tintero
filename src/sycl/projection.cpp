@@ -560,8 +560,8 @@ std::array<float, 8> iq_values(const uint8_t* p, unsigned lane) {
 
 // Four aligned loads per lane for IQ2_S, five for IQ3_S. Preserve the
 // order of scale multiplication and expansion used by the GGUF projection.
-template<qwen4::Quant quant>
-std::array<std::array<float, 8>, 4> iq_s_quartet(const uint8_t* p, unsigned lane) {
+template<qwen4::Quant quant, class Table>
+std::array<std::array<float, 8>, 4> iq_s_quartet(const uint8_t* p, unsigned lane, const Table& table) {
     using namespace qwen4::iq_lowbit;
     static_assert([] {
         for (auto v : h_iq3s_grid)
@@ -589,11 +589,11 @@ std::array<std::array<float, 8>, 4> iq_s_quartet(const uint8_t* p, unsigned lane
         uint32_t lo, hi;
         float d;
         if constexpr (three) {
-            lo = h_iq3s_grid[(code & 255) | ((h & 1) << 8)];
-            hi = h_iq3s_grid[(code >> 8) | ((h & 2) << 7)];
+            lo = table[(code & 255) | ((h & 1) << 8)];
+            hi = table[(code >> 8) | ((h & 2) << 7)];
             d = scale * float(1 + 2 * sc);
         } else {
-            const uint64_t grid = h_iq2s_grid[(code & 255) | ((h & 3) << 8)];
+            const uint64_t grid = table[(code & 255) | ((h & 3) << 8)];
             lo = uint32_t(grid);
             hi = uint32_t(grid >> 32);
             d = scale * (0.5f + float(sc)) * 0.25f;
@@ -660,10 +660,18 @@ std::array<std::array<float, 8>, 2> iq_pair(const uint8_t* p, unsigned lane) {
 }
 
 template<qwen4::Quant quant>
-auto iq_tile(const uint8_t* p, unsigned lane) {
+struct IQGrid {
+    auto operator[](unsigned index) const {
+        if constexpr (quant == qwen4::QUANT_IQ3_S) return qwen4::iq_lowbit::h_iq3s_grid[index];
+        else return qwen4::iq_lowbit::h_iq2s_grid[index];
+    }
+};
+
+template<qwen4::Quant quant, class Table = IQGrid<quant>>
+auto iq_tile(const uint8_t* p, unsigned lane, const Table& table = {}) {
     static_assert(iq_tile_rows(quant));
     if constexpr (iq_tile_rows(quant) == 2) return iq_pair<quant>(p, lane);
-    else return iq_s_quartet<quant>(p, lane);
+    else return iq_s_quartet<quant>(p, lane, table);
 }
 
 // Reuse each activation across adjacent rows in tiled IQ projections.
@@ -1410,9 +1418,9 @@ void expert_swiglu(sycl::queue& queue, uint32_t type, const uint8_t* gate, const
             constexpr unsigned rows = 512, width = 2048, height = iq_tile_rows(quant);
             constexpr unsigned bytes = quant == qwen4::QUANT_IQ3_XXS ? 98 : qwen4::iq_lowbit::block_bytes(quant);
             constexpr unsigned stride = width / 256 * bytes;
-            const sycl::nd_range<2> tasks({Routes::max_active, rows / height * 32}, {1, 32});
-            queue.parallel_for(tasks, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
-                const unsigned slot = it.get_group(0), row = it.get_group(1) * height, lane = it.get_local_id(1);
+            auto evaluate = [=](sycl::nd_item<2> it, const auto& grid) {
+                const unsigned slot = it.get_group(0), row = it.get_global_id(1) / 32 * height;
+                const unsigned lane = it.get_local_id(1) % 32;
                 const unsigned base = (expert_id(ids, slot) * rows + row) * stride;
                 float g[height]{}, u[height]{};
                 // Expand one tile at a time. Both dots share the activation
@@ -1420,7 +1428,7 @@ void expert_swiglu(sycl::queue& queue, uint32_t type, const uint8_t* gate, const
 #pragma unroll 1
                 for (unsigned j = 0; j < width; j += 256) {
                     auto apply = [&](const uint8_t* p, float (&sums)[height]) {
-                        const auto weights = iq_tile<quant>(p, lane);
+                        const auto weights = iq_tile<quant>(p, lane, grid);
 #pragma unroll
                         for (unsigned i = 0; i < 8; ++i) {
                             const float v = x[j + lane * 8 + i];
@@ -1438,6 +1446,32 @@ void expert_swiglu(sycl::queue& queue, uint32_t type, const uint8_t* gate, const
                     const float b = sycl::reduce_over_group(it.get_sub_group(), u[r], sycl::plus<float>());
                     if (!lane) y[slot * rows + row + r] = (a / (1.0f + sycl::exp(-a))) * b;
                 }
+            };
+            constexpr unsigned tiles = rows / height;
+            if constexpr (quant == qwen4::QUANT_IQ3_S || quant == qwen4::QUANT_IQ2_S) {
+                // Both projections use the same grid. Stage it once for
+                // 16 subgroups, each responsible for its own four rows.
+                if (supports_bmg_tiles(queue.get_device())) {
+                    constexpr unsigned lanes = 16 * 32;
+                    constexpr unsigned entries = quant == qwen4::QUANT_IQ3_S ? 512 : 1024;
+                    using Value = decltype(IQGrid<quant>{}[0]);
+                    queue.submit([&](sycl::handler& h) {
+                        sycl::local_accessor<Value, 1> grid(entries, h);
+                        const sycl::nd_range<2> tasks({Routes::max_active, tiles * 32}, {1, lanes});
+                        h.parallel_for(tasks, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+#pragma unroll
+                            for (unsigned i = it.get_local_id(1); i < entries; i += lanes)
+                                grid[i] = IQGrid<quant>{}[i];
+                            sycl::group_barrier(it.get_group(), sycl::memory_scope::work_group);
+                            evaluate(it, grid);
+                        });
+                    });
+                    return;
+                }
+            }
+            const sycl::nd_range<2> tasks({Routes::max_active, tiles * 32}, {1, 32});
+            queue.parallel_for(tasks, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+                evaluate(it, IQGrid<quant>{});
             });
         }
     });
