@@ -698,9 +698,10 @@ Model::Block Model::verified_step(int token, size_t draft_vocab, std::span<const
             } else {
                 const float second = gap;
                 propose(2, z, y, &gap);
-                // A fourth proposal pays for the extra target row only
-                // when both preceding guesses have a clear margin.
-                if (vocab.adaptive && n == 5 && std::min(second, gap) >= 13.0f) {
+                // A confident second proposal can lower the threshold
+                // for a fourth, but the third still needs a margin of two.
+                const float joint = gap + 0.5f * std::min(second, 18.0f);
+                if (vocab.adaptive && n == 5 && joint >= 11.0f) {
                     propose(3, y, z);
                     prefetch(4);
                 } else {

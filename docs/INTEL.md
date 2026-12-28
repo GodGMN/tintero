@@ -3897,3 +3897,33 @@ throughput gives a workload rate. Comparing it with the standalone
 read or arithmetic test cannot establish a hardware token-rate limit.
 See `tmq32-{d,m}.summary`, `bq6.summary`, `tbytes2.py` and the
 `timeQ8` and `traffic1` sources in `benchmarks/b50-limit-72bf4c78/`.
+
+### Choosing a fourth MTP proposal from two margins
+
+In adaptive mode only, add half of the second tile margin (capped
+at 18) to the third. A sum of at least 11 makes one more proposal
+worth testing. The third margin must therefore reach at least two.
+The remaining output budget, full-vocabulary target, greedy selection
+and acceptance checks are unchanged.
+
+A paired experiment against the two independent thresholds of 13
+used the kernels from `225c50a9`. Each prompt ran for 512 outputs.
+Rates divide all decode intervals by total decode time. The last
+column is the geometric mean of the per-prompt speed ratios.
+
+| Prompt set | Before, tok/s | After, tok/s | Mean change |
+| --- | ---: | ---: | ---: |
+| Eight development prompts | 85.272 | 85.611 | +0.53% |
+| Nine held-out prompts | 78.050 | 79.031 | +1.49% |
+
+The policy accepted 2,049 of 2,866 held-out proposals, up from
+2,005 of 2,788. All 8,704 output IDs matched direct decode. The
+62-token list alone was nearly flat in a separate A/B/B/A test of
+the clean builds, with four-run medians of 109.679 and 109.734 tok/s.
+CPU passed 3/3 and GPU passed 4/4 including XMX. All 254,279,680
+emitted target scores and 1,024 IDs in the list, copy and edit
+audit matched `72bf4c78` exactly, including 51 blocks with rejections.
+
+See `pfast-{ser,held}.paired` (modes 0 and 2), `joint-ab-*.log`,
+`jointA-{cpu,gpu}.log` and `audit-auditJv5.log` under
+`benchmarks/b50-limit-72bf4c78/`.
