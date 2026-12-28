@@ -3956,3 +3956,37 @@ against `72bf4c78` for the list, copy and edit cases. CPU passed
 See `ibatchhd.engine`, `mcost5.py`, `hfold-ab-*.log`,
 `foldQ1-{cpu,gpu}.log`, `audit-auditHPv5.log` and
 `audit-auditFQv5.log` under `benchmarks/b50-limit-72bf4c78/`.
+
+### Finer B50 draft pages and clustered token IDs
+
+Keep the 16,384-row prefix. Cover recent token IDs and up to 64
+winners from the last committed target row with 16-row pages. When
+at least 30% of a history of four or more tokens falls in the same
+16K interval above the prefix, sample pages throughout that interval
+as well. The earliest interval wins a tie. Deduplicate pages, respect
+matrix chunk boundaries and cap the extra work at 32,768 vocabulary
+rows as before. These rows affect only the proposal. Each target
+still scores all 248,320 tokens.
+
+Paired runs on `225c50a9` isolated this policy from the margin change.
+Each prompt used 512 outputs. Both settings matched the same 8,704
+direct IDs. Aggregate rates use total decode time. The geometric
+means give equal weight to each prompt.
+
+| Prompt set | 256-row pages, tok/s | 16-row pages, tok/s | Mean change |
+| --- | ---: | ---: | ---: |
+| Eight development prompts | 85.434 | 86.646 | +1.41% |
+| Nine held-out prompts | 78.274 | 78.843 | +0.89% |
+
+Individual changes ranged from −2.18% for Russian to +2.86% for SQL.
+A separate A/B/B/A kept the new margin rule on both sides. Four warm
+512-output list runs per version gave medians of 109.917 and 110.592
+tok/s, with 338/397 and 339/401 proposals accepted. CPU passed 3/3,
+GPU passed 4/4 including XMX. Tests cover chunk boundaries, ties in
+target tiles, the exact 30% threshold, repeated IDs and the page cap.
+All 1,024 IDs and 254,279,680 target scores matched `72bf4c78` for the
+list, copy and edit audit, including 54 blocks with rejected proposals.
+
+See `cluster-{ser,held}.paired` (modes 0 and 1), `local-ab-*.log`,
+`localA-{cpu,gpu}.log` and `audit-auditLAv5.log` in
+`benchmarks/b50-limit-72bf4c78/`.

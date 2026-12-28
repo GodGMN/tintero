@@ -141,9 +141,9 @@ struct ExpertGroups {
     }
 };
 
-// Additional 256-row spans of the cached Q6_K vocabulary for draft
+// Additional 16-row spans of the cached Q6_K vocabulary for draft
 // logits only. The target still projects every row in the original order.
-constexpr size_t draft_page = 256, max_draft_pages = 128;
+constexpr size_t draft_page = 16, max_draft_pages = 2048;
 std::vector<int> select_draft_pages(std::span<const int> recent, size_t prefix,
                                     size_t rows, size_t chunk,
                                     const qwen4::Weights::TargetTiles& previous = {});

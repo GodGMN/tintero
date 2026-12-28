@@ -143,10 +143,19 @@ void check_pool_scores() {
 void check_draft_pages(sycl::queue& queue) {
     using namespace tintero::intel;
     constexpr size_t prefix = 24576, chunk = 39945, vocab = 248320;
-    const int recent[] = {-1, 0, 24575, 24576, 24831, 39944, 39945, 40001,
-                          40201, 79889, 79890, 248319, 248320, 24576};
-    if (select_draft_pages(recent, prefix, vocab, chunk) != std::vector<int>{24576, 39945, 40201, 79890})
+    const int recent[40] = {-1, 0, 24575, 24576, 24831, 39944, 39945, 40001,
+                            40201, 79889, 79890, 248319, 248320, 24576};
+    const std::vector<int> expected = {24576, 24816, 39945, 39993, 40201, 79890};
+    if (select_draft_pages(recent, prefix, vocab, chunk) != expected)
         throw std::runtime_error("Mismatched SYCL draft page boundaries");
+    // Three of ten recent tokens, including a repeat, fit one high range.
+    int clustered[10] = {16401, 16401, 32784};
+    const auto window = select_draft_pages(clustered, 16384, vocab, chunk);
+    if (window.size() != 16384 / draft_page + 1 || window.front() != 16400 || window.back() != 32784)
+        throw std::runtime_error("Mismatched SYCL draft vocabulary window");
+    clustered[2] = 32785;
+    if (select_draft_pages(clustered, 16384, vocab, chunk) != std::vector<int>{16400, 32784})
+        throw std::runtime_error("Extended SYCL draft vocabulary for dispersed tokens");
     std::vector<int> many(max_draft_pages + 1);
     for (size_t i = 0; i < many.size(); ++i) many[i] = int((many.size() - i) * draft_page);
     const auto capped = select_draft_pages(many, 0, vocab, chunk);
@@ -158,16 +167,16 @@ void check_draft_pages(sycl::queue& queue) {
     qwen4::Weights::TargetTiles tiles;
     tiles.rows = 4;
     tiles.last = 1;
-    for (int i = 0; i < 21; ++i) {
+    for (int i = 0; i < 69; ++i) {
         const int id = i == 0 ? 1 : int(prefix + i * draft_page);
-        tiles.best.insert(tiles.best.end(), {{100, 39945}, {i == 0 || i == 20 ? 3.0f : 1.0f, id},
+        tiles.best.insert(tiles.best.end(), {{100, 39945}, {i == 0 || i == 68 ? 3.0f : 1.0f, id},
                                              {100, 40201}, {100, 79890}});
     }
-    const int seen[] = {int(prefix + 2 * draft_page), int(prefix + 19 * draft_page)};
+    const int seen[] = {int(prefix + 2 * draft_page), int(prefix + 67 * draft_page)};
     std::vector<int> expected_pages;
-    for (int i = 1; i <= 15; ++i) expected_pages.push_back(int(prefix + i * draft_page));
+    for (int i = 1; i <= 63; ++i) expected_pages.push_back(int(prefix + i * draft_page));
     expected_pages.push_back(seen[1]);
-    expected_pages.push_back(int(prefix + 20 * draft_page));
+    expected_pages.push_back(int(prefix + 68 * draft_page));
     if (select_draft_pages(seen, prefix, vocab, chunk, tiles) != expected_pages)
         throw std::runtime_error("Mismatched accepted SYCL draft pages");
     tiles.last = tiles.rows;

@@ -1274,11 +1274,11 @@ std::vector<int> select_draft_pages(std::span<const int> recent, size_t prefix,
                                     const qwen4::Weights::TargetTiles& previous) {
     std::vector<int> pages;
     if (chunk < draft_page || prefix > chunk || prefix % draft_page) return pages;
-    constexpr size_t candidates = 16;
+    constexpr size_t candidates = 64;
     pages.reserve(recent.size() + candidates);
     auto include = [&](int id) {
         if (id < 0 || size_t(id) < prefix || size_t(id) >= rows) return;
-        // A 64 MiB cache entry ends partway through a 256-row page.
+        // A 64 MiB cache entry ends partway through a draft page.
         // Align to its own start and skip incomplete pages at either end.
         const size_t start = size_t(id) / chunk * chunk;
         const size_t row = start + (id - start) / draft_page * draft_page;
@@ -1301,6 +1301,32 @@ std::vector<int> select_draft_pages(std::span<const int> recent, size_t prefix,
             return a.score == b.score ? a.id < b.id : a.score > b.score;
         });
         for (auto it = peaks.begin(); it != end; ++it) include(it->id);
+    }
+    // A script or topic may concentrate tokens far outside the prefix.
+    // Cover one contiguous 16K range if it accounts for at least 30%
+    // of the recent history. Count repetitions and break ties by ID.
+    if (recent.size() >= 4) {
+        constexpr size_t window = 16384;
+        std::vector<int> high;
+        high.reserve(recent.size());
+        for (int id : recent)
+            if (id >= 0 && size_t(id) >= prefix && size_t(id) < rows) high.push_back(id);
+        const size_t threshold = (3 * recent.size() + 9) / 10;
+        if (high.size() >= threshold) {
+            std::sort(high.begin(), high.end());
+            size_t best = 0, start = 0, right = 0;
+            for (size_t left = 0; left < high.size(); ++left) {
+                while (right < high.size() && size_t(high[right] - high[left]) < window) ++right;
+                if (right - left > best) {
+                    best = right - left;
+                    start = size_t(high[left]);
+                }
+            }
+            if (best >= threshold) {
+                const size_t end = std::min(rows, start + window);
+                for (size_t row = start; row < end; row += draft_page) include(int(row));
+            }
+        }
     }
     std::sort(pages.begin(), pages.end());
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
