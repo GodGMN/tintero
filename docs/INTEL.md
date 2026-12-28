@@ -5407,3 +5407,35 @@ rename (another 238,387,200 scores).
 See `rms-fine.summary`, `rms-{ab,re}-m-*.log`, `rmsP1-{cpu,gpu}.log`,
 `audit-rms-audit.log` and `audit-lk-chain-audit.log` under
 `benchmarks/b50-limit-72bf4c78/`.
+
+### Separating IQ fields within one expert matrix
+
+The B50 resident layout stores four adjacent rows together. We tested
+two ways to rearrange the eight blocks of each 2,048-column gate
+or up tile without changing its size. In layout I, IQ3_S used separate
+code, sign, high bit, factor and scale arrays. IQ2_S grouped
+the codes and signs separately from the other fields. In layout II, both
+formats used the latter split. The down matrices were unchanged.
+
+| Independent builds, warm median tok/s | Control | Trial |
+| --- | ---: | ---: |
+| I, direct | 64.989 | 64.734 |
+| I, MTP | 121.040 | 120.867 |
+| II, direct | 65.263 | 65.072 |
+| II, MTP | 121.085 | 121.033 |
+
+Each line uses four 512-ID requests per build in A/B/B/A process
+order. All 16,384 IDs matched.
+In a separate experiment, one executable rotated seven layouts
+over 28 direct and 28 MTP requests. Layout I cost an extra
+906 ± 23 µs per MTP block. The independent builds showed a smaller effect. We retained neither layout.
+
+A separate test used 256 real gate and up matrices for each of
+IQ3_S and IQ2_S, accessed eight at a time in shuffled order. We
+tested the existing kernel and 33 variants per format. Duplicating
+or compressing the grid in local memory did not beat a single
+uncompressed copy. The fastest IQ3_S run took 49.10 µs and the
+fastest IQ2_S run took 35.99 µs. Every output matched bit for bit.
+
+See `plane-{d,m}.summary`, `flat-ab-*.log`, `flat3-ab-*.log` and
+`bankGrid1.{cpp,log}` under `benchmarks/b50-limit-72bf4c78/`.
