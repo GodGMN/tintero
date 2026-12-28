@@ -221,8 +221,13 @@ struct SyclAttentionState {
             }
             auto values = [&]<size_t M>() {
                 if (gathered && tiled) {
-                    tintero::intel::xmx_attention_values<M, false, true>(q, heads, kv_heads, dim, full,
-                        gathered, tintero::intel::xmx_tile, split, work, batch, nullptr, 0);
+                    auto strips = [&]<bool fixed>() {
+                        tintero::intel::xmx_attention_values<M, false, true, fixed>(q, heads, kv_heads, dim,
+                            full, gathered, tintero::intel::xmx_tile, split, work, batch, nullptr, 0);
+                    };
+                    if (full == 2048 && heads == 16 && kv_heads == 2 && dim == 256 && batch <= 4)
+                        strips.template operator()<true>();
+                    else strips.template operator()<false>();
                 } else if (ids && !gathered) {
                     tintero::intel::xmx_attention_values<M, true>(q, heads, kv_heads, dim, full,
                         kv + width, 2 * width, split, work, batch, ids, pitch);

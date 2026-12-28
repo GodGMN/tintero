@@ -3531,3 +3531,46 @@ Sysman memory and PCIe bandwidth counters. The byte counts in this
 document remain estimates. No access settings or power limits changed.
 Raw timing samples are summarized in `calsweep-one.log` and
 `calsweep.log` under `benchmarks/b50-limit-72bf4c78/`.
+
+### Short sparse XMX strips at 4K and 32K
+
+The B50 path for one to four queries uses 32-bit offsets and a fixed
+loop over 128 strips of 16 keys. It only applies to the gathered
+2,048-key region with 16 query heads, two KV heads and 256 channels
+per head. The four-way unroll keeps the two FP16 components and the
+order of the FP32 matrix accumulations. Partial pools still use the
+same tail loop. Other geometries keep the variable-size path.
+
+Each cell below is the mean of two warm 512-output requests in a
+32,768-position process. The inputs have synthetic padding. At 4K
+we also tried interchanging four- and eight-head tiles in the same
+process. At 32K the order was ABBA for direct and BAAB for MTP.
+
+| Prompt IDs | Path | Variable bounds (tok/s) | Fixed bounds (tok/s) |
+| ---: | --- | ---: | ---: |
+| 4,096 | Direct | 56.665 | 57.461 |
+| 4,096 | MTP | 95.588 | 96.325 |
+| 32,257 | Direct | 56.464 | 57.100 |
+| 32,257 | MTP | 87.806 | 88.694 |
+
+With the tile heights interchanged, the 4K results were 57.345 and
+96.283 tok/s. All twenty requests reproduced their reference IDs.
+MTP accepted 320/361 and 290/339 proposals on the two inputs. The
+32,257-token input uses the entire 32K context after the last decode
+step. See `vf4k-d.log`, `vf4k-m.log`, `vf32-d.log`, `vf32-m.log` and
+the corresponding `*-0.engine` mode logs in
+`benchmarks/b50-limit-72bf4c78/` on the B50 host.
+
+The miniature eight-head test also exposed an unnecessary scalar
+fallback when attention is wider than all residual streams together.
+In `69d14275` the resident path waits for the Q, K and V readers
+before growing the input buffer if needed. CPU CTest passed 3/3 and
+GPU CTest passed 4/4. The standalone matrix check compared indexed
+and gathered values at 256 keys with four queries and at 2,048 keys
+with one, two and four queries.
+
+The short, sparse and cold 4K captures matched all 31,784,960 FP32
+scores from `72bf4c78` byte for byte. The cold 4K output differs from
+the warm service reference, as in the original build. Compare the
+same warm-up state. See `widebase-gpu.log`, `widevf-gpu.log`,
+`widevf-matrix.log` and `widevf-4096.log` in the same directory.

@@ -71,11 +71,11 @@ void check(sycl::queue& queue, const char* type) {
 // Each query selects different pools, including tails of length 1, 2, 3
 // and 0. Check the strip writer and the XMX reader together against
 // direct indexed reads from the same cache.
-void check_sparse_values(sycl::queue& queue) {
+void check_sparse_values(sycl::queue& queue, size_t full, size_t batch) {
     using tintero::intel::DeviceBuffer;
-    constexpr size_t batch = 4, heads = 16, kv_heads = 2, dim = qwen4::SyclAttentionState::dim;
+    constexpr size_t heads = 16, kv_heads = 2, dim = qwen4::SyclAttentionState::dim;
     constexpr size_t width = kv_heads * dim, hidden = heads * dim;
-    constexpr size_t first = 1024, full = 256, pitch = full + 3;
+    const size_t first = full * 4, pitch = full + 3;
     qwen4::AttentionState state;
     state.heads = heads;
     state.kv_heads = kv_heads;
@@ -116,7 +116,7 @@ void check_sparse_values(sycl::queue& queue) {
         };
         if (run(nullptr) != run(strips.data())) throw std::runtime_error("Mismatched sparse XMX strips");
     }
-    std::cout << "Sparse XMX batches PASS\n";
+    std::cout << "Sparse XMX " << batch << " x " << full << " PASS\n";
 }
 } // namespace
 
@@ -127,7 +127,8 @@ int main() try {
     check<8, 16, sycl::half, float>(queue, "FP16");
     check<1, 32, int8_t, int32_t>(queue, "INT8");
     check<8, 32, int8_t, int32_t>(queue, "INT8");
-    check_sparse_values(queue);
+    check_sparse_values(queue, 256, 4);
+    for (size_t batch : {1, 2, 4}) check_sparse_values(queue, 2048, batch);
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;
