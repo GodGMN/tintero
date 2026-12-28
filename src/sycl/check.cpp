@@ -249,7 +249,7 @@ void check_draft_pages(sycl::queue& queue) {
         if (std::memcmp(gathered.data(), selected.data(), gathered.size() * sizeof(float)))
             throw std::runtime_error("Mismatched packed Q6_K draft pages");
 
-        constexpr size_t columns = 8;
+        constexpr size_t columns = 16;
         DeviceBuffer<float> batch(queue, width * columns), values(queue, rows * columns + 1);
         std::vector<float> activation(batch.size()), reference(rows * columns), actual(values.size());
         for (auto& v : activation) v = std::uniform_real_distribution<float>(-1, 1)(rng);
@@ -268,7 +268,7 @@ void check_draft_pages(sycl::queue& queue) {
             DeviceBuffer<uint8_t> tile(queue, physical * stride);
             queue.copy(data.data(), tile.data(), tile.size());
             pack_q6_tiles(queue, tile, width);
-            for (size_t n : {1, 2, 3, 4, 5, 8}) {
+            for (size_t n : {1, 2, 3, 4, 5, 8, 16}) {
                 for (size_t trim = 0; trim < (n == 1 ? 8 : 1); ++trim) {
                     const size_t count = physical - trim;
                     constexpr float guard = -0x1p120f;
@@ -289,7 +289,7 @@ void check_draft_pages(sycl::queue& queue) {
 void check_q6_block(sycl::queue& queue) {
     using namespace tintero::intel;
     if (!supports_bmg_tiles(queue.get_device())) return;
-    constexpr size_t width = 4096, rows = 2048, columns = 8;
+    constexpr size_t width = 4096, rows = 2048, columns = 16;
     constexpr float guard = -0x1p120f;
     std::mt19937 rng(408);
     std::vector<uint8_t> data(rows * width / 256 * 210);
@@ -311,7 +311,7 @@ void check_q6_block(sycl::queue& queue) {
         queue.copy(values.data(), reference.data() + t * rows, rows);
     }
     pack_q6_tiles(queue, weights, width);
-    for (size_t n : {1, 2, 3, 4, 5, 8}) {
+    for (size_t n : {1, 2, 3, 4, 5, 8, 16}) {
         queue.fill(values.data(), guard, n * rows + 1);
         project_q6_tiles(queue, width, weights.data(), input.data(), values.data(), rows, rows, n);
         queue.copy(values.data(), actual.data(), n * rows + 1).wait_and_throw();

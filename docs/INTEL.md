@@ -4706,3 +4706,34 @@ against 72bf4c78. CPU, GPU and standalone XMX checks passed.
 
 See `rdshape-{d,m}.summary`, `rfstep.log`, `rsg-ab-*.log` and
 `audit-rsg-audit.log` in `benchmarks/b50-limit-72bf4c78/`.
+
+### Eight-input Q6_K tiles for prefill and verified copies
+
+For packed Q6_K projections with input counts divisible by eight,
+the B50 now shares each group of four expanded rows across eight
+inputs. The single-token path and ordinary MTP verification with up
+to five inputs are unchanged. The projection checker also exercises
+two consecutive tiles, including partial vocabulary tails.
+
+| Isolated shape | Four inputs per tile, µs | Eight inputs per tile, µs |
+| --- | ---: | ---: |
+| 4,096 to 2,048, 8 inputs | 60.65 | 41.94 |
+| 4,096 to 2,048, 256 inputs | 1,860.96 | 1,287.70 |
+| 2,048 to 39,945, 8 inputs | 725.76 | 394.59 |
+| 2,048 to 39,945, 128 inputs | 11,538.11 | 9,332.06 |
+
+The 16-input variant was slower on both projections. In A/B/B/A
+order against 2d8d352f, the median for a 497-token verbatim copy
+request rose from 230.129 to 243.193 tokens/s across eight runs of
+416 outputs per version. All 403 proposals were accepted on each
+run. The new range was 242.184 to 244.590. This is a prompt lookup
+result on a highly predictable copy task.
+
+Four 4,096-input runs per version with direct decode measured
+314.28 to 316.56 tokens/s for prefill and 62.395 to 62.406 for
+decode. All output IDs matched in both comparisons. The list,
+copy and edit audit matched 333,742,080 committed logits with
+72bf4c78. CPU 3/3, GPU 4/4 and standalone XMX checks passed.
+
+See `qwide8.log`, `qp8-copy-*.log`, `qp8-4k-d.log` and
+`audit-qp8-audit.log` under `benchmarks/b50-limit-72bf4c78/`.

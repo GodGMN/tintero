@@ -1408,9 +1408,9 @@ sycl::event project_compact_router(sycl::queue& queue, const uint8_t* weights, c
     throw std::invalid_argument("Invalid SYCL router batch");
 }
 
-// Four rows occupy 6,720 bytes. Each of the eight 256-channel blocks
-// contributes six planes of 32 words (four bytes per lane), 16 words of
-// signed factors and four FP16 scales. Keep the three regions contiguous.
+// Four rows occupy 6,720 bytes for the vocabulary and 13,440 for a
+// block output. Each 256-channel block contributes six planes of
+// 32 words, 16 words of signed factors and four FP16 scales.
 template<unsigned blocks>
 void pack_q6_blocks(sycl::queue& queue, DeviceBuffer<uint8_t>& weights) {
     constexpr unsigned size = blocks * 210, tile_bytes = size * 4;
@@ -1551,6 +1551,9 @@ sycl::event project_q6_tiles(sycl::queue& queue, unsigned width, const uint8_t* 
     if (tokens == 2) return run.template operator()<2>();
     if (tokens == 3) return run.template operator()<3>();
     if (tokens == 5) return run.template operator()<5>();
+    // Longer prompts and verified continuations can reuse each
+    // unpacked weight across eight inputs in the large-register kernel.
+    if (!(tokens % 8)) return run.template operator()<8>();
     if (!(tokens % 4)) return run.template operator()<4>();
     throw std::invalid_argument("Invalid Q6_K verification size");
 }
