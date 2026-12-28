@@ -276,7 +276,7 @@ void check_q8_mixer(sycl::queue& queue) {
             throw std::runtime_error("Mismatched interleaved Q8 mixer");
         // Exercise both the cold single-token fallback and every prompt
         // width. Compare all raw dots before sigmoid or stream reduction.
-        auto verify = [&](const auto& raw, const auto& packed, size_t cols, size_t rows) {
+        auto verify = [&](const auto& raw, const auto& packed, size_t cols, size_t rows, bool shared = false) {
             constexpr size_t limit = qwen4::Weights::prompt_batch;
             DeviceBuffer<float> in(queue, limit * cols), dots(queue, limit * rows);
             std::vector<float> inputs(in.size()), original(dots.size()), tiled(dots.size());
@@ -288,7 +288,8 @@ void check_q8_mixer(sycl::queue& queue) {
                 project(queue, qwen4::QUANT_Q8_0, cols, {raw.data(), raw.size()}, in, dots, rows, routes);
                 queue.copy(dots.data(), original.data(), n * rows);
                 queue.fill(dots.data(), 0.0f, n * rows);
-                routes.packed_q8 = true;
+                routes.packed_q8 = !shared;
+                routes.shared_q8 = shared;
                 project(queue, qwen4::QUANT_Q8_0, cols, {packed.data(), packed.size()}, in, dots, rows, routes);
                 queue.copy(dots.data(), tiled.data(), n * rows).wait_and_throw();
                 if (std::memcmp(original.data(), tiled.data(), n * rows * sizeof(float)))
@@ -316,6 +317,35 @@ void check_q8_mixer(sycl::queue& queue) {
         };
         verify(down, wd, channels, rank + 4);
         verify(up, wu, rank, channels);
+        // A shared expert interleaves four consecutive blocks of one row.
+        // Compare both directions at every width, including prompt chunks.
+        constexpr size_t hidden = 512, size = width * hidden / 32 * 34;
+        DeviceBuffer<uint8_t> gate(queue, size), other(queue, size), wg(queue, size), wo(queue, size);
+        fill(gate);
+        fill(other);
+        pack_q8_shared(queue, gate, wg, width);
+        pack_q8_shared(queue, other, wo, hidden);
+        verify(gate, wg, width, hidden, true);
+        verify(other, wo, hidden, width, true);
+        pack_q8_shared(queue, other, wo, width);
+        DeviceBuffer<float> first(queue, hidden * 4), second(queue, first.size());
+        for (size_t n : {1, 2, 3, 4}) {
+            Routes raw{.count = n, .separate_inputs = n > 1, .subgroup32 = true,
+                       .tokens = n, .prompt = n > 1};
+            project(queue, qwen4::QUANT_Q8_0, width, {gate.data(), size}, x, first, hidden, raw);
+            project(queue, qwen4::QUANT_Q8_0, width, {other.data(), size}, x, second, hidden, raw);
+            auto* g = first.data();
+            auto* u = second.data();
+            queue.parallel_for(sycl::range<1>(n * hidden), [=](sycl::id<1> id) {
+                const float v = g[id];
+                g[id] = (v / (1.0f + sycl::exp(-v))) * u[id];
+            });
+            queue.copy(g, expected.data(), n * hidden);
+            shared_swiglu_q8(queue, wg.data(), wo.data(), x.data(), u, n);
+            queue.copy(u, actual.data(), n * hidden).wait_and_throw();
+            if (std::memcmp(expected.data(), actual.data(), n * hidden * sizeof(float)))
+                throw std::runtime_error("Mismatched packed shared SwiGLU batch " + std::to_string(n));
+        }
     }
     std::cout << "Q8 mixer PASS\n";
 }

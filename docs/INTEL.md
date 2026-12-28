@@ -3608,3 +3608,33 @@ scores byte for byte against `72bf4c78` with 54 rejected or partially
 accepted blocks across the three requests. See `tri2a.paired`,
 `tri2b.paired`, `triwide-list.log` and `audit-auditTRv3.log` under
 `benchmarks/b50-limit-72bf4c78/` on the B50 host.
+
+### Interleaving Q8_0 blocks in the shared expert
+
+The B50 cache now stores the codes of four consecutive Q8_0 blocks
+in a word per lane within each shared expert row. The original FP16
+scales follow the codes. Each subgroup reads adjacent words, keeps
+the original channel order and reduces the same 32 partials. The
+gate and up projections share their activation loads. The layout
+covers 2,048×512 and 512×2,048, leaves pinned weights alone and costs
+the same number of bytes as GGUF.
+
+We tested the change on two builds of the engine. Each comparison
+ran four processes in ABBA or BAAB order. Every process warmed up on
+the 41-token question and then generated the 512-token list twice.
+All 32 lists matched the direct IDs. The table gives the median of
+four timed decodes per configuration.
+
+| Build | Path | Original Q8_0 (tok/s) | Interleaved (tok/s) |
+| --- | --- | ---: | ---: |
+| `453125ac` with the scratch fix from `69d14275` | Direct | 59.645 | 60.032 |
+| Same control | MTP | 94.534 | 94.879 |
+| `e8a06b49` | Direct | 60.182 | 60.537 |
+| `e8a06b49` | MTP | 96.090 | 96.523 |
+
+The projection checker compares both directions for every supported
+batch and the fused activation for one to four inputs. GPU CTest
+passed all four tests. The short and sparse captures matched all
+19,865,600 reference scores bit for bit. See `shq-d-*`, `shq-m-*`,
+`shtr-ab-*`, `shtr1-gpu.log` and `check-shtr1.log` under
+`benchmarks/b50-limit-72bf4c78/` on the B50 host.

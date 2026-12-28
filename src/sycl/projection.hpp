@@ -80,6 +80,14 @@ void mix_q8(sycl::queue& queue, const uint8_t* down, const uint8_t* up, const fl
 void mix_q8_down(sycl::queue& queue, const uint8_t* down, const float* input, float* active,
                  float* factors, size_t batch);
 
+// Four successive Q8_0 blocks interleaved by lane, followed by the
+// original half scales. One contiguous row per shared-expert channel.
+void pack_q8_shared(sycl::queue& queue, const DeviceBuffer<uint8_t>& input,
+                    DeviceBuffer<uint8_t>& output, size_t width);
+
+sycl::event shared_swiglu_q8(sycl::queue& queue, const uint8_t* gate, const uint8_t* up,
+                             const float* input, float* output, size_t batch);
+
 // Group each lane's eight IQ4_XS, Q4_K or Q5_K codes in place.
 void pack_dense(sycl::queue& queue, DeviceBuffer<uint8_t>& weights, uint32_t type);
 
@@ -95,6 +103,7 @@ struct Routes {
     bool interleaved_iq = false;
     bool packed_dense = false;
     bool packed_q8 = false;
+    bool shared_q8 = false;
     std::span<const ExpertGroup> grouped{};
     bool four_slot_groups = false;
 };

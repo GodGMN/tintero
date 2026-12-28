@@ -238,6 +238,96 @@ bool supports_bmg_tiles(sycl::device device) {
 #endif
 }
 
+void pack_q8_shared(sycl::queue& queue, const DeviceBuffer<uint8_t>& input,
+                    DeviceBuffer<uint8_t>& output, size_t width) {
+    constexpr unsigned size = 2048 * 512;
+    const auto* src = input.data();
+    auto* dst = output.data();
+    if ((width != 512 && width != 2048) || input.size() < size / 32 * 34 ||
+        output.size() != size / 32 * 34 || src == dst)
+        throw std::invalid_argument("Invalid SYCL Q8 shared storage");
+    const unsigned cols = width, stride = cols / 32 * 34;
+    queue.parallel_for(sycl::range<1>(size / 4), [=](sycl::id<1> id) {
+        const unsigned block = id[0] / 32, lane = id[0] % 32;
+        const unsigned row = block / (cols / 128), j = block % (cols / 128);
+        const auto* in = src + block * 136;
+        auto* out = dst + row * stride;
+        uint32_t codes = 0;
+#pragma unroll
+        for (unsigned r = 0; r < 4; ++r) codes |= uint32_t(in[r * 34 + 2 + lane]) << (8 * r);
+        std::memcpy(out + j * 128 + lane * 4, &codes, 4);
+        if (lane < 4) std::memcpy(out + cols + j * 8 + lane * 2, in + lane * 34, 2);
+    }).wait_and_throw();
+}
+
+namespace {
+template<unsigned width, unsigned n, bool fused>
+sycl::event shared_rows(sycl::queue& queue, const uint8_t* data, const uint8_t* up, const float* x,
+                        float* y, size_t tiles) {
+    constexpr unsigned rows = width == 2048 ? 512 : 2048, stride = width / 32 * 34;
+    constexpr unsigned height = width == 512 && n >= 4 ? 2 : 1, matrices = fused ? 2 : 1;
+    return queue.parallel_for(sycl::nd_range<1>(tiles * rows / height * 32, 32),
+                              [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const unsigned lane = it.get_local_id(0), idx = it.get_group(0);
+        const unsigned start = idx / (rows / height) * n, row = idx % (rows / height) * height;
+        float sums[matrices][height][n]{};
+#pragma unroll 2
+        for (unsigned j = 0; j < width; j += 128) {
+#pragma unroll
+            for (unsigned m = 0; m < matrices; ++m) {
+#pragma unroll
+                for (unsigned r = 0; r < height; ++r) {
+                    const auto* p = (m ? up : data) + (row + r) * stride;
+                    sycl::vec<int8_t, 4> codes;
+                    sycl::half4 scales;
+                    std::memcpy(&codes, p + j + 4 * lane, 4);
+                    std::memcpy(&scales, p + width + j / 16, 8);
+                    const auto w = codes.convert<float>() * scales.convert<float>();
+#pragma unroll
+                    for (unsigned k = 0; k < 4; ++k) {
+#pragma unroll
+                        for (unsigned t = 0; t < n; ++t)
+                            sums[m][r][t] += w[k] * x[(start + t) * width + j + k * 32 + lane];
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (unsigned t = 0; t < n; ++t) {
+#pragma unroll
+            for (unsigned r = 0; r < height; ++r) {
+                const auto sg = it.get_sub_group();
+                float v = sycl::reduce_over_group(sg, sums[0][r][t], sycl::plus<float>());
+                if constexpr (fused) {
+                    const float u = sycl::reduce_over_group(sg, sums[1][r][t], sycl::plus<float>());
+                    v = (v / (1.0f + sycl::exp(-v))) * u;
+                }
+                if (!lane) y[(start + t) * rows + row + r] = v;
+            }
+        }
+    });
+}
+
+template<unsigned width, bool fused = false>
+sycl::event shared_q8(sycl::queue& q, const uint8_t* data, const float* x, float* y, size_t batch,
+                      const uint8_t* up = nullptr) {
+    auto submit = [&]<unsigned n>() { return shared_rows<width, n, fused>(q, data, up, x, y, batch / n); };
+    if (batch == 1) return submit.template operator()<1>();
+    if (batch == 2) return submit.template operator()<2>();
+    if (batch == 3) return submit.template operator()<3>();
+    if (batch == 4) return submit.template operator()<4>();
+    if constexpr (!fused) {
+        if (batch && batch % 8 == 0) return submit.template operator()<8>();
+    }
+    throw std::invalid_argument("Invalid shared SYCL Q8 batch");
+}
+} // namespace
+
+sycl::event shared_swiglu_q8(sycl::queue& queue, const uint8_t* gate, const uint8_t* up,
+                             const float* input, float* output, size_t batch) {
+    return shared_q8<2048, true>(queue, gate, input, output, batch, up);
+}
+
 // Four adjacent down rows or one channel from each of the four up
 // streams. A lane reads four signed bytes and four half scales.
 void pack_q8_mixer(sycl::queue& queue, const DeviceBuffer<uint8_t>& input,
@@ -1232,6 +1322,16 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
     const float* inputs = input.data();
     float* y = output.data();
     sycl::event done;
+    if (routes.shared_q8) {
+        const size_t n = routes.tokens;
+        const bool valid = (width == 2048 && rows == 512) || (width == 512 && rows == 2048);
+        if (!valid || type != qwen4::QUANT_Q8_0 || !routes.subgroup32 || routes.packed_dense ||
+            routes.interleaved_iq || routes.packed_q8 || matrices != 1 || routes.count != n ||
+            (n > 1 && (!routes.prompt || !routes.separate_inputs || !qwen4::Weights::is_prompt_batch(n))))
+            throw std::invalid_argument("Invalid SYCL Q8 shared projection");
+        if (width == 2048) return shared_q8<2048>(queue, data, inputs, y, n);
+        return shared_q8<512>(queue, data, inputs, y, n);
+    }
     if (routes.packed_q8) {
         constexpr auto q8 = qwen4::QUANT_Q8_0;
         const size_t n = routes.tokens;

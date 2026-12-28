@@ -293,6 +293,16 @@ struct Weights::Impl {
         return (down || up) && !pinned.contains(t.data);
     }
 
+    bool packed_shared(const Tensor& t) const {
+        if (!bmg_tiles || t.info->type != QUANT_Q8_0 || t.info->shape.size() != 2 ||
+            t.total_bytes > std::min(budget, chunk)) return false;
+        const auto& name = t.info->name;
+        const bool down = t.width == 512 && t.rows == 2048 && name.ends_with("down_shexp.weight");
+        const bool up = t.width == 2048 && t.rows == 512 &&
+            (name.ends_with("gate_shexp.weight") || name.ends_with("up_shexp.weight"));
+        return (down || up) && !pinned.contains(t.data);
+    }
+
     bool pack_dense(const Tensor& t) const {
         const auto type = t.info->type;
         const bool tiled = bmg_tiles && (type == QUANT_Q5_K || type == QUANT_Q4_K);
@@ -344,10 +354,11 @@ struct Weights::Impl {
             if (!tintero::intel::router_words({data, t.total_bytes}, high))
                 throw std::runtime_error("SYCL router storage is no longer exact");
             queue->memcpy(buffer.data(), high.data(), bytes).wait_and_throw();
-        } else if (packed_mixer(t)) {
+        } else if (packed_mixer(t) || packed_shared(t)) {
             if (!transient || transient->size() < bytes) transient.emplace(*queue, bytes);
             queue->memcpy(transient->data(), data, bytes).wait_and_throw();
-            tintero::intel::pack_q8_mixer(*queue, *transient, buffer, t.width);
+            if (packed_shared(t)) tintero::intel::pack_q8_shared(*queue, *transient, buffer, t.width);
+            else tintero::intel::pack_q8_mixer(*queue, *transient, buffer, t.width);
         } else queue->memcpy(buffer.data(), data, bytes).wait_and_throw();
         if (pack_dense(t)) tintero::intel::pack_dense(*queue, buffer, t.info->type);
         cache.push_front({data, std::move(buffer)});
@@ -409,7 +420,7 @@ struct Weights::Impl {
                                         {.count = batch, .separate_inputs = batch > 1,
                                          .subgroup32 = subgroup32, .tokens = batch,
                                          .prompt = batch > 1, .packed_dense = pack_dense(t),
-                                         .packed_q8 = packed_mixer(t)});
+                                         .packed_q8 = packed_mixer(t), .shared_q8 = packed_shared(t)});
     }
 
     void project(const Tensor& t, const DeviceBuffer<uint8_t>& w,
@@ -477,6 +488,10 @@ struct Weights::Impl {
         const auto* wg = cached_weights(gate_tensor).data();
         const auto* wu = cached_weights(up_tensor).data();
         const auto* x = input->data();
+        if (packed_shared(gate_tensor)) {
+            tintero::intel::shared_swiglu_q8(*queue, wg, wu, x, y, batch);
+            return;
+        }
         queue->parallel_for(sycl::nd_range<1>(512 * 32, 32),
                             [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const unsigned lane = it.get_local_id(0), row = it.get_group(0);
@@ -514,7 +529,8 @@ struct Weights::Impl {
             return t.info->shape.size() <= 2 && size_t(t.width) == columns &&
                    t.rows == rows && cached_matrix(t);
         };
-        if (sg.info->type != QUANT_Q8_0 || su.info->type != QUANT_Q8_0 ||
+        if (packed_shared(sg) != packed_shared(su) ||
+            sg.info->type != QUANT_Q8_0 || su.info->type != QUANT_Q8_0 ||
             !ready(sg, 2048, 512) || !ready(su, 2048, 512) || !ready(sd, 512, 2048) ||
             !ready(ss, 2048, 1)) return;
         reserve(shared_hidden, 4 * 512);
@@ -1232,6 +1248,7 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
             logit = router->shared_logit;
         } else if (shared) {
             if (batch <= 4 && impl_->subgroup32 && width == 2048 && shared_width == 512 &&
+                impl_->packed_shared(sg) == impl_->packed_shared(su) &&
                 sg.info->type == QUANT_Q8_0 && su.info->type == QUANT_Q8_0) {
                 if (batch == 1) impl_->shared_swiglu<1>(sg, su, a);
                 else if (batch == 2) impl_->shared_swiglu<2>(sg, su, a);
@@ -1521,7 +1538,7 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
                                      {host ? host : output->data(), n}, n,
                                      {.subgroup32 = impl_->subgroup32, .interleaved_iq = interleaved,
                                       .packed_dense = impl_->pack_dense(t),
-                                      .packed_q8 = impl_->packed_mixer(t)});
+                                      .packed_q8 = impl_->packed_mixer(t), .shared_q8 = impl_->packed_shared(t)});
             if (host) impl_->read_result(result, host, true);
             else queue.memcpy(result.data() + start, output->data(), n * sizeof(float)).wait_and_throw();
         }
