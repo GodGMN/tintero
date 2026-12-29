@@ -140,6 +140,75 @@ create a missing pool or raise its limit. A mismatch fails the command.
 This tests internal consistency only. Use trusted inputs and neutral labels
 when sharing receipts, since they include the supplied offers.
 
+### Estimate a reference KV payload
+
+Use a saved local report and specify the geometry explicitly. For example,
+to estimate four independent 16K sessions and one 6,144-token restore per
+session, run
+
+```sh
+python3 -m serve.memory.replay footprint local-ram.json --model inkling-2-mini \
+    --kv fp8 --chunk 1024 --context 16384 --restore 6144 --sessions 4
+```
+
+This example gives 1,744,830,464 bytes of KV and 753,532,928 bytes of restore
+payload across the four sessions. Each Mini window reserves room for a
+prefill chunk. The snapshot contains the live rows and convolution state.
+If the local ring covers the entire configured context, a restore includes
+all local rows up to that point.
+
+| Reference shape | KV options | Extra input |
+| --- | --- | --- |
+| Inkling-2-Mini (`inkling-2-mini`) | `f16`, `fp8-global`, `fp8`, `fp4-global`, `fp4` | `--chunk 1024` or `--chunk 4096` |
+| Qwen4 35B A3B (`qwen4-35b`) | `f16`, `q8`, `k8v4`, `q4`, `q8-recent` | `q8-recent` assumes tensor cores and 16/2 heads of width 256 |
+| Muse Glimmer 1.5 (`muse-glimmer-1.5`) | `f16`, `q8` | Q8 assumes tiled flash and at least 16,384 positions per session |
+
+Use multiples of 128 from 4,096 through 1,048,576 positions. An interior
+restore must also align to the specified Mini chunk or the reference
+1,024-token Qwen4 chunk. The default uses the full context for sizing.
+The worker still determines checkpoint eligibility.
+
+The figures assume HIP on gfx1201 without a draft, including a 128-row
+Glimmer prefill chunk. The saved report supplies RAM headroom only. The
+command does not check hardware support. It omits weights, graph and scratch buffers,
+allocator overhead, disk headers and reuse between sessions. A shortfall of
+zero only covers the estimated restore payload in the available RAM sample.
+A missing complete RAM sample produces `null`. Rounded GPU readings cannot
+establish device capacity. No model is loaded and no policy changes.
+
+### Compare two Mini FP8 workloads offline
+
+The Python functions in [mini.py](../serve/memory/mini.py) return offers
+for the offline policy. They assume a dedicated gfx1201 GPU, linear FP8 KV
+and no draft. They neither grant access to prefixes nor start workers.
+
+| Forecast | Sessions | Prompt / output per session | Context / chunk | Original / candidate time margin |
+|---|---:|---|---|---|
+| `editing` | 1 | 15,360–16,384 / 8–64 | 32,768 / 4,096 | 3% / 6% |
+| `readers` | 4 | 8,192–9,216 / 32–128 | 10,240 / 1,024 | 5% / 10% |
+
+These are rounded engineering estimates from a single host. For prompt
+length N, output length O and p = `reuse_percent` / 100, the editor budgets
+`(1 + p) × (283 N + 4500 O)` microseconds for one history and a possible
+edit. Each additional interior capture costs 52 ms plus transfer time.
+The eight snapshot slots already exist on both paths.
+
+Four readers start at `4 × 340 N + 26000 O` microseconds. The alternatives
+add 350 ms for publication and lookups. The reuse forecast scales the
+avoided prefill. Transfers budget every reachable grant and three hits.
+Supply up to 128 approved cut lengths in multiples of 1,024 through 9,216.
+Set `share_pages=True` only to model permitted, live 2,048-token pages.
+Use `False` to price full host copies when the producer may have left.
+A private half-page is priced at host bandwidth and counted separately as
+device copy-on-write.
+
+Supply bandwidth in bytes per microsecond and the host cache budget in MiB.
+Both forecasts keep private KV capacity and add 2 GiB of staging per pool.
+Fixed RAM/GPU allowances before KV, cache and staging are 1,280/19,600 MiB
+for editing and 1,024/18,336 MiB for readers. Validate these assumptions
+locally. The time margins are heuristic and exclude worker launch and
+cold filesystem costs.
+
 ## RDNA 4 WMMA startup probe
 
 HIP builds of `tintero` and `tintero-glimmer` verify the Wave32 WMMA lane mapping on `gfx12*` GPUs before loading weights. The probe runs 6 single-1 basis products `A[r][k] * B[c][k]` on both `wmma_f32_16x16x16_f16_w32_gfx12` and `wmma_i32_16x16x16_iu8_w32_gfx12` and confirms each 1 lands at the expected `(lane, component)` slot. If a ROCm toolchain or target mismatch alters the layout, startup stops immediately with the expected and observed coordinates.
