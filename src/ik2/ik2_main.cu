@@ -1719,6 +1719,7 @@ int main(int argc, char** argv) {
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     int cache_slots = getenv("IK2_CACHE_SLOTS") ? std::atoi(getenv("IK2_CACHE_SLOTS")) : 1;
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
+    bool decision = false;                    // --decision: enable System One SCORE (else unknown command)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
     size_t cache_limit = SIZE_MAX, vram_limit = SIZE_MAX, ram_limit = SIZE_MAX;
     bool ram_limit_set = false;
@@ -1772,6 +1773,7 @@ int main(int argc, char** argv) {
         else if (a == "--lora") lora_args.push_back(next());
         else if (a == "--serve") serve = true;
         else if (a == "--serve-ik2") serve = true, serve_maya = false;
+        else if (a == "--decision") decision = true;
         else if (a == "--eos") {
             const std::string v = next();
             for (const char* p = v.c_str(); *p;) {
@@ -1904,6 +1906,8 @@ int main(int argc, char** argv) {
     const double t_start = now();
     Shards S(model);
     const auto* arch = S.get("general.architecture");
+    if (decision && (!arch || (arch->s != "qwen4exp" && arch->s != "qwen35")))
+        die("--decision is only supported for native qwen4exp/qwen35 models");
     if (arch && arch->s == "nemochonk") {
 #ifdef TINTERO_NEMOCHONK
         if (!serve_maya || n_gpu != 1 || cache_slots != 1 || batch_width != 1 || !dump.empty() ||
@@ -1922,7 +1926,7 @@ int main(int argc, char** argv) {
             die("native Qwen4 does not support IK2 serving options or layer dumps");
         if (n_gpu != 1 && !(n_gpu == 2 && arch->s == "qwen4exp"))
             die("only Qwen4 MoE supports --gpus 2, other Qwen models require --gpus 1");
-        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args, n_gpu);
+        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args, n_gpu, decision);
 #else
         die("native Qwen4 requires a CUDA build");
 #endif
