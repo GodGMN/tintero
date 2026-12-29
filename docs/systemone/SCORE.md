@@ -287,10 +287,12 @@ fix `124.53 ms` wall / `35.87 ms` rows (trace run `120.63 ms` wall /
 ## 7. SYCL backend (SO-M05b)
 
 `tintero-qwen4-sycl` (`src/sycl/`) implements the same contract v2 wire
-surface for dense `qwen35` models (accepted with Decider 2B Q8_0; Q4_K_M is
-not covered by SO-M05b, remains unsupported and fails the `calibrated-v2`
-gate, see `docs/systemone/Q4KM.md`) without any GPU headers in
-`src/systemone/`.  The `SCORE` branch lives in
+surface for dense `qwen35` models without any GPU headers in `src/systemone/`.
+Decider 2B **Q8_0** is the preferred configuration. **Q4_K_M is supported and
+accepted against the pinned dequant-F32 oracle on both SYCL B50 and HIP R9700
+under `calibrated-v2`**; its quality cost against Q8_0 (89/89/98% agreement
+on cases-v1/options/teacher300) is reported separately in
+`docs/systemone/Q4KM.md`.  The `SCORE` branch lives in
 `Session::respond` in `src/sycl/main.cpp`, and the adapter
 `qwen4::SyclScoreEngine` is in `src/sycl/score_engine.{hpp,cpp}` over the
 generic `src/systemone/score_session.{hpp,cpp}`.

@@ -1886,7 +1886,6 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                                disk_mib ? tintero::prefix_directory() : std::filesystem::path{},
                                env_flag("TINTERO_QWEN4_BATCH_TRACE"));
     uint64_t clock = 0;
-    uint64_t active_lora = 0;
     auto forget = [&](int slot) {
         gpu.select_slot(slot);
         gpu.forget_prefix();
@@ -2005,7 +2004,6 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                     }
                 }
                 gpu.unload_lora(generation);
-                if (active_lora == generation) active_lora = 0;
             }
             {
                 std::lock_guard lock(output_mutex);
@@ -2199,7 +2197,6 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                 gpu.select_slot(slot);
                 if (prototype.live_lora) {
                     gpu.select_lora(job->lora_generation);
-                    active_lora = job->lora_generation;
                 }
                 job->generation.advance();
                 if (job->generation.task.done()) {
