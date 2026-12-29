@@ -21,7 +21,12 @@ def doctor_pools(report: dict) -> dict[str, int]:
         validate_report_schema(report)
     except (AttributeError, KeyError, TypeError) as exc:
         raise ValueError("invalid doctor report") from exc
-    limits = report["hardware"].get("memory", {}).get("cgroup_v2")
+    return memory_pools(report["hardware"].get("memory", {}))
+
+
+def memory_pools(memory: dict) -> dict[str, int]:
+    """Accept the validated report section or the same live doctor probe."""
+    limits = memory.get("cgroup_v2")
     if not limits or limits["status"] not in ("limited", "no_visible_limit"):
         return {}
     host = limits["host_available_bytes"]
@@ -56,12 +61,17 @@ def _invalid_constant(_):
     raise ValueError("non-finite number")
 
 
+def decode_json(data: bytes):
+    """Use the same strict decoder for replay inputs and local calibration records."""
+    return json.loads(data.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_invalid_constant)
+
+
 def _read(path):
     with path.open("rb") as file:
         data = file.read((4 << 20) + 1)
     if len(data) > 4 << 20:
         raise ValueError("oversized input")
-    return json.loads(data.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_invalid_constant)
+    return decode_json(data)
 
 
 def _json(data):

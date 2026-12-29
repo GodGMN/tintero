@@ -209,6 +209,70 @@ for editing and 1,024/18,336 MiB for readers. Validate these assumptions
 locally. The time margins are heuristic and exclude worker launch and
 cold filesystem costs.
 
+### Optional Mini link calibration
+
+Calibration is a separate operator action on an idle, dedicated Linux x86-64
+host. Use a single visible R9700 (gfx1201), the supported Mini IQ4_NL file,
+a trusted Tintero executable, and a standard ROCm installation. The existing
+`doctor --no-bench --memory-limits` and offline replay commands never run
+this probe. The calibrator reuses the RAM probe and AMD telemetry. It reads
+the exact PCI function, negotiated links and power cap locally. Generic or
+rounded GPU readings cannot supply these facts.
+
+Set the shell variables `engine` and `model` to the local executable and
+[reference Mini GGUF](RDNA4.md) used by `tools/gpu_smoke.sh`. Export
+`ROCR_VISIBLE_DEVICES` with the single physical GPU's ROCr UUID. Remove
+other visibility and library overrides first. Build the probe from trusted
+source only. The command runs this program with your privileges.
+
+```sh
+work=$(mktemp -d)
+hipcc -std=c++17 -O2 --offload-arch=gfx1201 -x hip tools/memory_link.cpp -o "$work/memory_link"
+python3 -m serve.memory.calibration --engine "$engine" --model "$model" \
+    --probe "$work/memory_link" --output "$work/calibration.json"
+```
+
+The command hashes the model, executable and probe before starting a
+bounded transfer test. The probe allocates two 64 MiB pinned host buffers
+and one 64 MiB device buffer. It checks every timed round trip byte for
+byte. Extra transfers outside the timer keep the link active during the
+bridge walk. The estimate uses the median of twelve samples per direction
+and tolerates one sample above 1.5 times that median. Two slow samples,
+a missing link or a width or speed above its advertised maximum invalidate
+the measurement. The runtime must match `/opt/rocm/lib/libamdhip64.so`.
+Neither the model nor a serving process is launched.
+
+Use a new absolute output path in a private directory. The JSON file
+contains deployment metadata and is created with mode `0600`. The file is
+for the same trusted, immutable installation and boot, for less than 24
+hours. A changed route, power cap, model, runtime or executable requires
+a fresh measurement. The Python reader compares file identities, sizes and
+timestamps on reuse to avoid rehashing the model. The record is unsigned.
+Keep it under operator control.
+
+To check a saved record and inspect the measured rates without repeating
+the probe, keep the same environment and run this from the source tree.
+
+```sh
+python3 - "$engine" "$model" "$work/calibration.json" <<'PY'
+import os, sys
+from pathlib import Path
+from serve.memory import calibration as c
+
+engine, model, path = map(Path, sys.argv[1:])
+record = c.load_record(path)
+sample = c.inventory()
+link = c.validate(record, sample, os.environ, engine, model).link
+print("H2D and D2H in bytes per microsecond", link.h2d, link.d2h)
+PY
+```
+
+Pass `link` to `serve.memory.mini.editing` or `readers` in place of
+manually supplied rates for an offline comparison. The normal replay
+format stays unchanged. The server never loads this record. Transfer
+rates alone cannot predict model speed or authorize allocation. Remove
+the record and probe to discard the calibration.
+
 ## RDNA 4 WMMA startup probe
 
 HIP builds of `tintero` and `tintero-glimmer` verify the Wave32 WMMA lane mapping on `gfx12*` GPUs before loading weights. The probe runs 6 single-1 basis products `A[r][k] * B[c][k]` on both `wmma_f32_16x16x16_f16_w32_gfx12` and `wmma_i32_16x16x16_iu8_w32_gfx12` and confirms each 1 lands at the expected `(lane, component)` slot. If a ROCm toolchain or target mismatch alters the layout, startup stops immediately with the expected and observed coordinates.
