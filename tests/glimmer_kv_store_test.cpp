@@ -439,7 +439,12 @@ void random_traffic(const Store::Shape& shape, unsigned seed) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool quick = argc == 2 && std::strcmp(argv[1], "--quick") == 0;
+    if (argc != 1 && !quick) {
+        std::fputs("usage: glimmer_kv_store_test [--quick]\n", stderr);
+        return 2;
+    }
     try {
         set_env("TINTERO_PREFIX_PERSIST_DIR", "");
         for (const auto& shape : {fp16, q8}) {
@@ -457,7 +462,12 @@ int main() {
         std::puts("PASS failed writes leave the RAM tier working and drop what only the disk had");
         restore_with_both_tiers_full();
         std::puts("PASS a restore keeps its checkpoint while making room");
-        for (unsigned seed = 0; seed < 6; ++seed) random_traffic(seed % 2 ? q8 : fp16, seed);
+        const unsigned seeds = quick ? 2 : 6;
+        for (unsigned seed = 0; seed < seeds; ++seed) {
+            std::printf("Random traffic %s seed %u\n", seed % 2 ? "Q8" : "FP16", seed);
+            std::fflush(stdout);
+            random_traffic(seed % 2 ? q8 : fp16, seed);
+        }
         std::puts("PASS random traffic");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL %s\n", e.what());

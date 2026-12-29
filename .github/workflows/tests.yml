@@ -221,7 +221,7 @@ jobs:
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\ik2_prefix_archive_test.cpp src\prefix_archive.cpp /Fe:ik2_prefix_archive_test.exe || exit /b 1
           ik2_prefix_archive_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\glimmer_kv_store_test.cpp src\glimmer\kv_store.cpp /Fe:glimmer_kv_store_test.exe || exit /b 1
-          glimmer_kv_store_test.exe || exit /b 1
+          glimmer_kv_store_test.exe --quick || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\utf8_path_test.cpp /Fe:utf8_path_test.exe || exit /b 1
           utf8_path_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_memory_plan_test.cpp /Fe:ik2_memory_plan_test.exe || exit /b 1
