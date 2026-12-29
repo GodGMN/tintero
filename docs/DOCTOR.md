@@ -277,8 +277,9 @@ the record and probe to discard the calibration.
 
 The [profile helper](../serve/memory/profile.py) combines the two Mini
 workloads above with a saved link calibration and a fresh capacity sample.
-It is a Python API. The server and `doctor` do not call it. A forecast
-cannot reserve memory, share a prefix or change the launch.
+The default server and `doctor` do not call it. The optional
+[shadow mode](ADAPTIVE-MEMORY.md) supplies a verified worker binding.
+A forecast cannot reserve memory, share a prefix or change the launch.
 
 Use it only for a dedicated Linux HIP worker on the reference Ryzen 9
 9900X and gfx1201 card at 250 W. The caller must authenticate the operator

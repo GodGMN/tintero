@@ -15,6 +15,7 @@
 - [RX 7900 XTX preset](inkling2-mini/ik2-mini-gfx1100.json)
 - [Context size and FP4 cache profiles](HIP-PORT.md#named-fp4-profiles)
 - [Concurrent requests and batch size](HIP-PORT.md#concurrent-decode-for-short-chat-requests)
+- [Experimental adaptive memory management](ADAPTIVE-MEMORY.md)
 - [Runtime ablation](inkling2-mini/runtime-ablation-gfx1100.md)
 - [Sparse long-context decode](inkling2-mini/sparse-decode.md)
 
