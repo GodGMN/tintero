@@ -48,7 +48,9 @@ def build_trace(mode):
             emit("admit", rid, slot, serial)
             aliases = common if mode == "share" and slot else 0
             size = 2 if first in (10, 20, 30, 40) or (first == 91 and not restored) else 3
-            pages = [first * 100 + 10 * slot + offset for offset in range(size)]
+            # A second admission of RID 91 gets fresh allocation serials.
+            base = 9200 if first == 91 and restored else first * 100
+            pages = [base + 10 * slot + offset for offset in range(size)]
             if aliases:
                 pages[:aliases] = live[0][:aliases]
             live[slot] = pages
@@ -228,6 +230,27 @@ class TraceTest(unittest.TestCase):
         for mode in ("copy", "share"):
             with self.subTest(mode=mode):
                 trace(render(build_trace(mode)), mode)
+
+    def test_rejects_retired_page_serials(self):
+        for mode in ("copy", "share"):
+            events = build_trace(mode)
+            binds = {e["rid"]: e for e in events if e["event"] == "bind"}
+            binds[30]["pages"] = binds[10]["pages"]
+            with self.subTest(mode=mode), self.assertRaisesRegex(AssertionError, "retired page"):
+                trace(render(events), mode)
+
+    def test_rejects_restore_before_save(self):
+        for mode in ("copy", "share"):
+            events = build_trace(mode)
+            save = next(e for e in events if e["event"] == "save" and e["rid"] == 10)
+            events.remove(save)
+            reader = next(e for e in events if e["event"] == "bind" and e["rid"] == 11)
+            save.update(device=reader["device"], readers=reader["readers"])
+            events.insert(events.index(reader) + 1, save)
+            for fence, event in enumerate(events):
+                event["fence"] = fence
+            with self.subTest(mode=mode), self.assertRaisesRegex(AssertionError, "restore before save"):
+                trace(render(events), mode)
 
     def test_rejects_independent_faults(self):
         cases = []

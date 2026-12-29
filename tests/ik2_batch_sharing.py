@@ -267,6 +267,8 @@ def trace(log, mode):
             events.append(e)
     tickets, live, seen = {}, {}, {}
     borrowed, saved = set(), []
+    allocated = set()
+    expected_saves = [(10, 3 * CHUNK), (40, 4 * CHUNK)]
     stamp = last = binds = 0
     readers_together = False
     for e in events:
@@ -288,6 +290,7 @@ def trace(log, mode):
             pos = int(e["pos"])
             require(pos == expected_restore(rid, rid in seen), "wrong restored prefix")
             if pos:
+                require(any(cut == pos for _, cut in saved), "restore before save")
                 borrowed.add(slot)
             pages = [int(x) for x in e["pages"].split(",")]
             require(len(pages) == len(set(pages)), "duplicate within a slot")
@@ -300,7 +303,11 @@ def trace(log, mode):
             shared = {p for group in live.values() for p in group}
             require(0 <= aliases < len(pages) and aliases * 2 * CHUNK <= pos, "wrong alias count")
             require(mode == "share" or not aliases, "wrong alias count")
-            require(not (set(pages[aliases:]) & shared), "tail alias")
+            private = set(pages[aliases:])
+            require(not private & shared, "tail alias")
+            # Pool addresses can be recycled, but each allocation gets a fresh serial.
+            require(not private & allocated, "retired page")
+            allocated.update(private)
             # A different offset in a live page table may be another reader's tail.
             for index in range(aliases):
                 require(any(index < len(group) - 1 and group[index] == pages[index]
@@ -315,7 +322,9 @@ def trace(log, mode):
             del live[slot], tickets[slot]
         elif event == "save":
             require(slot in live, "save without binding")
-            saved.append((rid, int(e["pos"])))
+            pos = int(e["pos"])
+            require((rid, pos) in expected_saves, "unexpected saved prefixes")
+            saved.append((rid, pos))
         else:
             # This scenario stops only bound requests, after their first PP.
             require(event == "admit", "unexpected lifecycle event")
@@ -336,7 +345,7 @@ def trace(log, mode):
     require(sum(int(e["rid"]) == 91 and e["event"] == "bind" for e in events) == 2,
             "wrong RID reuse count")
     require(readers_together, "missing concurrent readers")
-    require(saved == [(10, 3 * CHUNK), (40, 4 * CHUNK)], "unexpected saved prefixes")
+    require(saved == expected_saves, "unexpected saved prefixes")
     for start, n in ((10, 1), (20, 1), (50, 2), (101, 2)):
         for i in range(4):
             pages, cow, aliases = seen[start + i]
