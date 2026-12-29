@@ -89,6 +89,8 @@ jobs:
           build-check/prefix_archive_test
           c++ -std=c++20 -O2 tests/ik2_prefix_points_test.cpp -o build-check/ik2_prefix_points_test
           build-check/ik2_prefix_points_test
+          c++ -std=c++20 -O2 -pthread tests/ik2_prefix_archive_test.cpp src/prefix_archive.cpp -o build-check/ik2_prefix_archive_test
+          build-check/ik2_prefix_archive_test
           c++ -std=c++20 -O2 -pthread tests/glimmer_kv_store_test.cpp src/glimmer/kv_store.cpp -o build-check/glimmer_kv_store_test
           build-check/glimmer_kv_store_test
           c++ -std=c++20 -O2 tests/utf8_path_test.cpp -o build-check/utf8_path_test
@@ -213,6 +215,8 @@ jobs:
           prefix_archive_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\ik2_prefix_points_test.cpp /Fe:ik2_prefix_points_test.exe || exit /b 1
           ik2_prefix_points_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\ik2_prefix_archive_test.cpp src\prefix_archive.cpp /Fe:ik2_prefix_archive_test.exe || exit /b 1
+          ik2_prefix_archive_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\glimmer_kv_store_test.cpp src\glimmer\kv_store.cpp /Fe:glimmer_kv_store_test.exe || exit /b 1
           glimmer_kv_store_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\utf8_path_test.cpp /Fe:utf8_path_test.exe || exit /b 1

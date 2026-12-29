@@ -358,7 +358,7 @@ intervals inside it (`TINTERO_GLIMMER_CHECKPOINT_STEP`, default 16384) and where
 reuse must be enabled. The RAM tier (`TINTERO_GLIMMER_ARCHIVE_MIB`) is optional. The API reports the
 selected tier in `timings.cache_tier`.
 
-**Inkling** (Linux) saves each completed text prompt, including its KV, recurrent state and final logits,
+**Inkling** (Linux) with `IK2_PREFIX_STEP=0` saves each completed text prompt, including its KV, recurrent state and final logits,
 before generating the reply. An exact match can use the saved logits; for an extended prompt it resumes
 at the saved length. It requires a single GPU, `IK2_BATCH=1`, contiguous or VMM-backed KV and no drafter
 (select `IK2_KV_SLABS=0` for the contiguous layout on HIP if needed). Allow RAM for one additional packed
@@ -370,6 +370,12 @@ A loaded direction, startup `--lora` or live LoRA (`lora_directory`) disables pe
 If the startup log says `persistent prefix disabled`, check the reason it gives. To verify a disk hit,
 wait for `persistent prefix: saved_tokens`, restart with the same files, settings and cache directory,
 then repeat the prompt and check for `persistent prefix: loaded_tokens`.
+
+With a positive `IK2_PREFIX_STEP` and persistence configured, looped Inkling uses
+[interior checkpoints](PREFIX-REPLAY.md#restarting-after-an-edit) instead. A restart always
+replays a suffix. The disk interval defaults to the in-memory step. An explicit
+`TINTERO_PREFIX_PERSIST_STEP` can space the writes further apart. Use a fresh directory
+for this experiment. If the disk profile is unsupported, the worker keeps only RAM points.
 
 **NemoChonk** (Linux and Windows) uses the same files and checkpoint interval as Qwen4: rows and recurrent
 state at the last complete chunk before the prompt ends. It needs no other setting. See its

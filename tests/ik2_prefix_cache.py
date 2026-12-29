@@ -235,7 +235,9 @@ def main():
         cmd.extend(["--draft", args.draft])
     if two:
         cmd.extend(["--cache-slots", "2"])
-        env = dict(os.environ, IK2_PREFIX_STEP=str(2 * args.chunk)) if args.prefix_points else None
+        # This smoke test exercises RAM. Never read or write an inherited archive.
+        env = (dict(os.environ, IK2_PREFIX_STEP=str(2 * args.chunk), TINTERO_PREFIX_PERSIST_DIR="")
+               if args.prefix_points else None)
         with subprocess.Popen(cmd, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as engine:
             if cancel:
                 receive(engine, "READY ")

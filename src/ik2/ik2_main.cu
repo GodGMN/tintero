@@ -26,6 +26,7 @@
 #include "ik2_draft_weights.hpp"
 #include "ik2_loop_q8.hpp"
 #include "ik2_memory_plan.hpp"
+#include "ik2_prefix_archive.hpp"
 #include "ik2_prefix_points.hpp"
 #include "ik2_slot_rows.hpp"
 #include "../hip_wmma_probe.cuh"
@@ -1995,10 +1996,6 @@ int main(int argc, char** argv) {
                        !draft_path.empty() || live_lora || !lora_args.empty() || env_enabled("IK2_SUFFIX") || g_sparse_decode))
         die("IK2_PREFIX_STEP requires looped Inkling --serve, one GPU, IK2_BATCH=1, at most four cache slots, "
             "no draft, LoRA, suffix or sparse decode");
-    if (point_step) {
-        if (const char* path = getenv("TINTERO_PREFIX_PERSIST_DIR"); path && *path)
-            die("IK2_PREFIX_STEP requires an in-memory worker without persistent prefixes");
-    }
     if (c.n_pass > 1) {
         c.core0 = (int) key("loop.core_start", "loop.start"), c.core1 = (int) key("loop.core_end", "loop.end"), c.rank = (int) key("loop.gate_rank");
         if (c.core0 <= 0 || c.core1 <= c.core0 || c.core0 % c.block || (c.core1 - c.core0) % c.block || c.rank <= 0)
@@ -3583,12 +3580,43 @@ int main(int argc, char** argv) {
         suffix_window = 0;
 
     tintero::PersistentPrefixes persistent;
+    tintero::PrefixArchive archive;
+    PrefixRows prefix_rows;
     if (serve) {
         const std::string layout = std::string("inkling/") + kv_format_name() + "/" + std::to_string(chunk) +
                                    "/" + std::to_string(paged_kv);
-        persistent.open(S.paths, layout, ctx, c.n_vocab,
-                        n_gpu == 1 && batch_width == 1 && !use_kv_slabs && !drafter &&
-                        !live_lora && lora_args.empty() && g_abl_r.empty());
+        const bool supported = n_gpu == 1 && batch_width == 1 && !use_kv_slabs && !drafter &&
+                               !live_lora && lora_args.empty() && g_abl_r.empty();
+        if (!point_step) {
+            persistent.open(S.paths, layout, ctx, c.n_vocab, supported);
+        } else if (const char* path = getenv("TINTERO_PREFIX_PERSIST_DIR"); path && *path) {
+#ifdef STRATA_USE_HIP
+            const std::string device = std::string("hip/") + hip_props.gcnArchName;
+            const bool compatible = prefix_replay_compatible(hip_props.gcnArchName, getenv("ROCBLAS_USE_HIPBLASLT"));
+#else
+            cudaDeviceProp prop{};
+            CU(cudaGetDeviceProperties(&prop, 0));
+            const std::string device = std::string("cuda/") + prop.name;
+            const bool compatible = true;
+#endif
+            if (!supported) {
+                std::fprintf(stderr, "ik2 prefix: disk reuse disabled for this KV or model configuration\n");
+            } else if (!compatible) {
+                std::fprintf(stderr, "ik2 prefix: disk reuse disabled on gfx1201. Set ROCBLAS_USE_HIPBLASLT=0 "
+                                     "on both runs for reproducible prefill. RAM reuse is still available.\n");
+            } else if (point_step < c.window || (paged_kv && point_step % 16)) {
+                std::fprintf(stderr, "ik2 prefix: disk reuse needs a full sliding window and whole KV pages per step\n");
+            } else {
+                for (const Visit& v : M.V) {
+                    const bool local = M.L[v.l].sliding;
+                    prefix_rows.add_visit(v.kc8 ? (void*)v.kc8 : (void*)v.kc, v.vc8 ? (void*)v.vc8 : (void*)v.vc,
+                                          kv_row_bytes(KD, local), local && v.kv_cap < ctx ? c.window : 0, KD, C);
+                }
+                const int coda_type = transcode_active ? coda_plan.target_type : 0;
+                archive.open(S.paths, prefix_archive_layout(layout, device, coda_type, g_dense_q8), ctx,
+                             prefix_rows.state_bytes(), true, point_step);
+            }
+        }
     }
     SlotStorage slot_storage;
     if (batch_width == 1 && (cache_slots > 1 || persistent)) {
@@ -4560,26 +4588,13 @@ int main(int argc, char** argv) {
         double t_exp = 0;
         // Save short conv histories and sliding KV at the prompt end, optionally also at
         // aligned chunk boundaries. Global rows before a checkpoint stay in place.
-        struct Snap {
-            int pos = -1;
-            std::vector<float*> h;   // device, indexed by visit * 4 + convolution
-            std::vector<std::vector<uint8_t>> kv_k, kv_v;  // host, oldest to newest
-            std::vector<float> logits;
-            std::vector<float> draft_rnn;
-
-            // Call only for an unused slot after its stream has finished.
-            void discard_windows() {
-                pos = -1;
-                logits.clear();
-                for (auto* rows : {&kv_k, &kv_v})
-                    for (auto& bytes : *rows) std::vector<uint8_t>().swap(bytes);
-            }
-        };
+        using Snap = PromptSnap;
         struct Conversation {
             std::vector<int> hist;
             std::vector<uint64_t> hist_sig;
             std::vector<float> last;
             std::vector<Snap> snaps;
+            tintero::PrefixArchive::Source disk_source;
             int snap_next = 0;
             uint64_t used = 0;
             bool ablate = false;
@@ -4690,6 +4705,7 @@ int main(int argc, char** argv) {
             }
             slot.hist.clear();
             slot.hist_sig.clear();
+            slot.disk_source.reset();
             slot.last.clear();
             slot.used = 0;
             slot.ablate = false;
@@ -5419,6 +5435,7 @@ int main(int argc, char** argv) {
                     L = checkpoint.pos;
                     empty->hist.assign(source.hist.begin(), source.hist.begin() + L);
                     empty->hist_sig.assign(source.hist_sig.begin(), source.hist_sig.begin() + std::min(L, source.hist_sig.size()));
+                    empty->disk_source.reset();
                     empty->ablate = source.ablate;
                     empty->lora_generation = source.lora_generation;
                     if (L == ids.size() && !checkpoint.logits.empty()) empty->last = checkpoint.logits;
@@ -5469,6 +5486,35 @@ int main(int argc, char** argv) {
             }
             slot.ablate = req_ablate;
             const bool persist_text = persistent && emb_path.empty() && !req_ablate;
+            const bool persist_points = archive && emb_path.empty() && !req_ablate;
+            if (slot.disk_source && slot.disk_source->length > L) slot.disk_source.reset();
+            if (persist_points && L < ids.size()) {
+                auto hit = archive.load(ids, L, std::cref(prefix_rows));
+                if (hit.length) {
+                    try {
+                        hist.reserve(hit.length);
+                        hist_sig.reserve(hit.length);
+                    } catch (const std::bad_alloc&) {
+                        hit = {};
+                        std::fprintf(stderr, "ik2 prefix: skipping disk restore, out of host memory\n");
+                    }
+                }
+                if (hit.length > L && hit.length < ids.size() && hit.length % point_step == 0) {
+                    clear_meta(slot);
+                    ensure_kv_slabs(M, int(hit.length));
+                    Snap& sn = slot.next_snapshot();
+                    if (prefix_rows.restore(sn, hit, SlotStorage::upload, SlotStorage::sync)) {
+                        snap_copy(sn, false);
+                        L = hit.length;
+                        hist.assign(ids.begin(), ids.begin() + L);
+                        hist_sig.assign(L, 0);
+                        slot.disk_source = std::move(hit.source);
+                    } else {
+                        reset(slot);
+                        L = 0;
+                    }
+                }
+            }
             bool loaded = false;
             if (persist_text && L < ids.size()) {
                 auto hit = persistent.load(ids, L, [&](size_t n, size_t boundary) {
@@ -5570,6 +5616,15 @@ int main(int argc, char** argv) {
                     persistent.save(ids, 0, last, packed_bytes(slot_storage.regions, ids.size()), [&] {
                         return pack_rows(slot_storage.regions, ids.size(), SlotStorage::download, SlotStorage::sync);
                     });
+                }
+                // Publish only after a complete prefill. Adjacent marks in an
+                // unchanged history append rows rather than copying the prefix.
+                if (persist_points) for (int pos : points) {
+                    auto mark = std::find_if(snaps.begin(), snaps.end(), [pos](const Snap& s) { return s.pos == pos; });
+                    if (mark == snaps.end()) continue;
+                    slot.disk_source = archive.save(ids, pos, std::cref(prefix_rows), [&](size_t a, size_t b, bool end) {
+                        return prefix_rows.capture(*mark, a, b, end, SlotStorage::download, SlotStorage::sync);
+                    }, slot.disk_source);
                 }
                 save_snapshot(slot, (int) hist.size(), &last);
             }
