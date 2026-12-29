@@ -846,6 +846,56 @@ class TestTinteroMongrelKV(unittest.TestCase):
                     self.assertEqual(_mongrel_kv_supported_formats(svc), [])
                 finally:
                     svc.engine = orig_engine
+
+                # 7. Pass 2 hardening: symlink allowed_dir, hybrid manifest<->envelope cross-check, thinking bypasses
+                sym_dir = Path(td) / "sym_pages"
+                os.symlink(pages, sym_dir)
+                sym_pol = mk_srv.MongrelKVPolicy(allowed_dirs=[str(sym_dir)])
+                with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                    mk_srv.validate_and_prepare_request(
+                        {"mongrel_kv_page_path": "q4.mhsp"}, policy=sym_pol, store=None, model_arch="qwen4"
+                    )
+                self.assertEqual(cm.exception.code, "security_violation")
+
+                # Hybrid manifest declaring wrong n_pos / family / model_fingerprint fails closed
+                for bad_key, bad_val in (
+                    ("n_pos", 999999),
+                    ("family", "cascade"),
+                    ("model_fingerprint", "0" * 64),
+                ):
+                    bad_dir = Path(td) / f"bad_hyb_{bad_key}"
+                    bad_dir.mkdir()
+                    (bad_dir / "h.mhsp").write_bytes(mhsp_bytes)
+                    (bad_dir / "h.manifest.json").write_text(
+                        json.dumps({"memory_id": 1, "revision_id": 1, "lineage_id": 1, bad_key: bad_val}),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(mk_srv.MongrelKVRequestError, msg=f"mismatch {bad_key}") as cm:
+                        mk_srv.validate_and_prepare_request(
+                            {"mongrel_kv_page_path": "h.mhsp"},
+                            policy=mk_srv.MongrelKVPolicy(allowed_dirs=[str(bad_dir)]),
+                            store=None,
+                            model_arch="qwen4",
+                        )
+                    self.assertEqual(cm.exception.code, "security_violation")
+
+                # Empty reasoning: {}, clear_thinking: False, and nested chat_template_kwargs.{reasoning,output_config}
+                for bad_extra in (
+                    {"reasoning": {}},
+                    {"clear_thinking": False},
+                    {"chat_template_kwargs": {"clear_thinking": False}},
+                    {"chat_template_kwargs": {"reasoning": {"effort": "high"}}},
+                    {"chat_template_kwargs": {"reasoning": {}}},
+                    {"chat_template_kwargs": {"output_config": {"effort": "medium"}}},
+                ):
+                    with self.assertRaises(mk_srv.MongrelKVRequestError, msg=f"must reject {bad_extra}") as cm:
+                        mk_srv.validate_and_prepare_request(
+                            {"mongrel_kv_page_path": "q4.mhsp", **bad_extra},
+                            policy=pol,
+                            store=None,
+                            model_arch="qwen4",
+                        )
+                    self.assertEqual(cm.exception.code, "security_violation")
             finally:
                 httpd.shutdown()
                 httpd.server_close()

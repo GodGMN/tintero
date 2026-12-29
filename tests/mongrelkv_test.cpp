@@ -936,6 +936,22 @@ void test_mhsp_qwen4_and_gpu_snapshot(const fs::path& conf) {
             std::vector<uint8_t> mtp_snap;
             T_CHECK(pack_qwen4_gpu_snapshot(st, geom, mtp_opts, mtp_snap, err) == Status::UnsupportedArchitecture);
         }
+
+        // MHSP header enable_thinking != 0 MUST fail closed SecurityViolation!
+        if (rt_v1.size() > 226u) {
+            std::vector<uint8_t> bad_th = rt_v1;
+            bad_th[226u] = 1u;
+            Qwen4MhspState st_th;
+            T_CHECK(hydrate_qwen4_mhsp(bad_th.data(), bad_th.size(), geom, opts, 0, pol, salt, st_th, err) != Status::Ok);
+        }
+    }
+
+    // Embedded-NUL salt starting with "mongrelkv:" MUST still be escaped!
+    {
+        const std::string nul_salt("mongrelkv:forged\0tail", 21);
+        const std::string esc = escape_standard_salt(nul_salt);
+        T_CHECK(esc.rfind("standard:mongrelkv:", 0) == 0);
+        T_CHECK(esc.size() == nul_salt.size() + 9u);
     }
     ++g_passed;
 }

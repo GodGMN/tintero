@@ -398,69 +398,122 @@ def _split_confined_rel_path(rel_path: str) -> list[str]:
     return parts
 
 
-def read_confined_file(allowed_dir: str, rel_path: str, max_bytes: int, *, missing_ok: bool = False) -> bytes | None:
-    """Component-wise openat(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) + fstat(S_ISREG) single read."""
+def _open_confined_parent_dirfd(allowed_dir: str, rel_path: str, *, missing_ok: bool = False) -> tuple[int, str] | None:
+    """Reject symlink allowlist roots and walk relative components via openat(O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC)."""
     parts = _split_confined_rel_path(rel_path)
     try:
-        root_real = os.path.realpath(allowed_dir, strict=True)
+        st_root = os.lstat(allowed_dir)
     except OSError as exc:
         raise MongrelKVRequestError("security_violation", f"allowed MongrelKV dir unavailable: {exc.strerror}") from None
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+        raise MongrelKVRequestError("security_violation", "allowed MongrelKV dir must be a real non-symlink directory")
+    step_dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
-        cur_fd = os.open(root_real, dir_flags)
+        cur_fd = os.open(allowed_dir, step_dir_flags)
     except OSError as exc:
         raise MongrelKVRequestError("security_violation", f"cannot open allowed dir: {exc.strerror}") from None
 
-    step_dir_flags = dir_flags | getattr(os, "O_NOFOLLOW", 0)
-    leaf_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         for comp in parts[:-1]:
             try:
                 nxt_fd = os.open(comp, step_dir_flags, dir_fd=cur_fd)
             except FileNotFoundError:
+                os.close(cur_fd)
                 if missing_ok:
                     return None
                 raise MongrelKVRequestError("io_error", f"path component not found: {rel_path}") from None
             except OSError as exc:
+                os.close(cur_fd)
                 raise MongrelKVRequestError(
                     "security_violation", f"intermediate path component rejected ({exc.strerror})"
                 ) from None
             os.close(cur_fd)
             cur_fd = nxt_fd
-
-        leaf = parts[-1]
+        return cur_fd, parts[-1]
+    except Exception:
         try:
-            leaf_fd = os.open(leaf, leaf_flags, dir_fd=cur_fd)
-        except FileNotFoundError:
-            if missing_ok:
-                return None
-            raise MongrelKVRequestError("io_error", f"MongrelKV file not found: {rel_path}") from None
-        except OSError as exc:
-            raise MongrelKVRequestError("security_violation", f"confined file open rejected ({exc.strerror})") from None
+            os.close(cur_fd)
+        except OSError:
+            pass
+        raise
 
-        try:
-            st = os.fstat(leaf_fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise MongrelKVRequestError(
-                    "security_violation", "MongrelKV target is not a regular file (FIFO/device/dir rejected)"
-                )
-            if st.st_size > max_bytes:
+
+def _read_confined_leaf_fd(dir_fd: int, leaf: str, max_bytes: int, *, missing_ok: bool = False) -> bytes | None:
+    leaf_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        leaf_fd = os.open(leaf, leaf_flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise MongrelKVRequestError("io_error", f"MongrelKV file not found: {leaf}") from None
+    except OSError as exc:
+        raise MongrelKVRequestError("security_violation", f"confined file open rejected ({exc.strerror})") from None
+
+    try:
+        st = os.fstat(leaf_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise MongrelKVRequestError(
+                "security_violation", "MongrelKV target is not a regular file (FIFO/device/dir rejected)"
+            )
+        if st.st_size > max_bytes:
+            raise MongrelKVRequestError("capacity_exceeded", f"MongrelKV file exceeds limit ({max_bytes} bytes)")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            buf = os.read(leaf_fd, 65536)
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
                 raise MongrelKVRequestError("capacity_exceeded", f"MongrelKV file exceeds limit ({max_bytes} bytes)")
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                buf = os.read(leaf_fd, 65536)
-                if not buf:
-                    break
-                total += len(buf)
-                if total > max_bytes:
-                    raise MongrelKVRequestError("capacity_exceeded", f"MongrelKV file exceeds limit ({max_bytes} bytes)")
-                chunks.append(buf)
-            return b"".join(chunks)
-        finally:
-            os.close(leaf_fd)
+            chunks.append(buf)
+        return b"".join(chunks)
     finally:
-        os.close(cur_fd)
+        os.close(leaf_fd)
+
+
+def read_confined_file(allowed_dir: str, rel_path: str, max_bytes: int, *, missing_ok: bool = False) -> bytes | None:
+    """Component-wise openat(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) + fstat(S_ISREG) single read."""
+    opened = _open_confined_parent_dirfd(allowed_dir, rel_path, missing_ok=missing_ok)
+    if opened is None:
+        return None
+    dir_fd, leaf = opened
+    try:
+        return _read_confined_leaf_fd(dir_fd, leaf, max_bytes, missing_ok=missing_ok)
+    finally:
+        os.close(dir_fd)
+
+
+def read_confined_bundle(
+    allowed_dir: str, rel_path: str, max_page_bytes: int, *, missing_ok: bool = False
+) -> tuple[bytes, bytes | None, bytes | None] | None:
+    """Read page + sibling .manifest.json + sibling .raw from ONE pinned parent dirfd (TOCTOU-free)."""
+    opened = _open_confined_parent_dirfd(allowed_dir, rel_path, missing_ok=missing_ok)
+    if opened is None:
+        return None
+    dir_fd, leaf = opened
+    try:
+        page_bytes = _read_confined_leaf_fd(dir_fd, leaf, max_page_bytes, missing_ok=missing_ok)
+        if page_bytes is None:
+            return None
+        stem = _strip_ext(leaf)
+        manifest_bytes = _read_confined_leaf_fd(dir_fd, stem + ".manifest.json", MAX_MANIFEST_BYTES, missing_ok=True)
+        if manifest_bytes is None and stem != leaf:
+            manifest_bytes = _read_confined_leaf_fd(dir_fd, leaf + ".manifest.json", MAX_MANIFEST_BYTES, missing_ok=True)
+        raw_bytes = _read_confined_leaf_fd(dir_fd, stem + ".raw", max_page_bytes, missing_ok=True)
+        return page_bytes, manifest_bytes, raw_bytes
+    finally:
+        os.close(dir_fd)
 
 
 def load_hmac_key_file(path: str) -> bytes:
@@ -679,6 +732,47 @@ def _extract_effective_system_prompt(req: dict[str, Any], endpoint: str) -> str 
     return "\n\n".join(sys_parts)
 
 
+def _reject_reasoning_value(reas: Any, label: str) -> None:
+    if reas is None or reas is False:
+        return
+    if isinstance(reas, dict):
+        if not reas:
+            raise MongrelKVRequestError(
+                "security_violation", f"empty {label} object activates default reasoning and is incompatible with MongrelKV"
+            )
+        if set(reas.keys()) - {"effort", "max_tokens", "budget_tokens", "summary"}:
+            raise MongrelKVRequestError(
+                "security_violation", f"{label} object contains unsupported/active keys under MongrelKV"
+            )
+        eff = reas.get("effort")
+        if eff is not None and eff not in ("none", "off", "disabled", ""):
+            raise MongrelKVRequestError(
+                "security_violation", f"{label}.effort={eff!r} is incompatible with MongrelKV"
+            )
+        for bk in ("max_tokens", "budget_tokens"):
+            bv = reas.get(bk)
+            if bv is not None and (isinstance(bv, bool) or bv != 0):
+                raise MongrelKVRequestError(
+                    "security_violation", f"{label}.{bk} is incompatible with MongrelKV"
+                )
+        if reas.get("summary") not in (None, "", "none"):
+            raise MongrelKVRequestError("security_violation", f"{label}.summary is incompatible with MongrelKV")
+        return
+    raise MongrelKVRequestError("security_violation", f"{label} is incompatible with MongrelKV")
+
+
+def _reject_output_config_value(oc: Any, label: str) -> None:
+    if oc is None:
+        return
+    if not isinstance(oc, dict):
+        raise MongrelKVRequestError("security_violation", f"{label} must be an object under MongrelKV")
+    eff = oc.get("effort")
+    if eff is not None and eff not in ("none", "off", "disabled", ""):
+        raise MongrelKVRequestError(
+            "security_violation", f"{label}.effort={eff!r} is incompatible with MongrelKV"
+        )
+
+
 def _reject_thinking_and_multimodal(req: dict[str, Any], endpoint: str) -> None:
     """Enforce spec/SECURITY.md §2.3: reject thinking/reasoning modes and multimodal parts."""
     if "enable_thinking" in req and req["enable_thinking"] is not None:
@@ -687,6 +781,12 @@ def _reject_thinking_and_multimodal(req: dict[str, Any], endpoint: str) -> None:
             raise MongrelKVRequestError(
                 "security_violation",
                 "enable_thinking=True (or non-bool) is incompatible with MongrelKV prefilled pages (must be false or absent)",
+            )
+    if "clear_thinking" in req and req["clear_thinking"] is not None:
+        if req["clear_thinking"] is not True:
+            raise MongrelKVRequestError(
+                "security_violation",
+                "clear_thinking=False (or non-true) preserves thinking state and is incompatible with MongrelKV",
             )
     ctk = req.get("chat_template_kwargs")
     if ctk is not None:
@@ -697,6 +797,12 @@ def _reject_thinking_and_multimodal(req: dict[str, Any], endpoint: str) -> None:
                 raise MongrelKVRequestError(
                     "security_violation",
                     "chat_template_kwargs.enable_thinking must be false or absent with MongrelKV",
+                )
+        if "clear_thinking" in ctk and ctk["clear_thinking"] is not None:
+            if ctk["clear_thinking"] is not True:
+                raise MongrelKVRequestError(
+                    "security_violation",
+                    "chat_template_kwargs.clear_thinking must be true or absent with MongrelKV",
                 )
         for bad_k in ("reasoning_effort", "effort", "effort_name", "thinking_mode", "preserve_thinking"):
             val = ctk.get(bad_k)
@@ -719,6 +825,8 @@ def _reject_thinking_and_multimodal(req: dict[str, Any], endpoint: str) -> None:
                 raise MongrelKVRequestError(
                     "security_violation", "chat_template_kwargs.thinking is incompatible with MongrelKV"
                 )
+        _reject_reasoning_value(ctk.get("reasoning"), "chat_template_kwargs.reasoning")
+        _reject_output_config_value(ctk.get("output_config"), "chat_template_kwargs.output_config")
         for bk in _THINKING_BUDGET_KEYS:
             bv = ctk.get(bk)
             if bv is not None and (isinstance(bv, bool) or bv != 0):
@@ -751,28 +859,7 @@ def _reject_thinking_and_multimodal(req: dict[str, Any], endpoint: str) -> None:
                 "security_violation", "thinking must be false or {'type': 'disabled'} with MongrelKV"
             )
 
-    reas = req.get("reasoning")
-    if reas is not None:
-        if isinstance(reas, dict):
-            if set(reas.keys()) - {"effort", "max_tokens", "budget_tokens", "summary"}:
-                raise MongrelKVRequestError(
-                    "security_violation", "reasoning object contains unsupported/active keys under MongrelKV"
-                )
-            eff = reas.get("effort")
-            if eff is not None and eff not in ("none", "off", "disabled", ""):
-                raise MongrelKVRequestError(
-                    "security_violation", f"reasoning.effort={eff!r} is incompatible with MongrelKV"
-                )
-            for bk in ("max_tokens", "budget_tokens"):
-                bv = reas.get(bk)
-                if bv is not None and (isinstance(bv, bool) or bv != 0):
-                    raise MongrelKVRequestError(
-                        "security_violation", f"reasoning.{bk} is incompatible with MongrelKV"
-                    )
-            if reas.get("summary") not in (None, "", "none"):
-                raise MongrelKVRequestError("security_violation", "reasoning.summary is incompatible with MongrelKV")
-        elif reas is not False:
-            raise MongrelKVRequestError("security_violation", "reasoning is incompatible with MongrelKV")
+    _reject_reasoning_value(req.get("reasoning"), "reasoning")
 
     if "n" in req and req["n"] is not None:
         n_val = req["n"]
@@ -795,15 +882,7 @@ def _reject_thinking_and_multimodal(req: dict[str, Any], endpoint: str) -> None:
             "invalid_request", "previous_response_id cannot be combined with MongrelKV pages"
         )
 
-    oc = req.get("output_config")
-    if oc is not None:
-        if not isinstance(oc, dict):
-            raise MongrelKVRequestError("security_violation", "output_config must be an object under MongrelKV")
-        eff = oc.get("effort")
-        if eff is not None and eff not in ("none", "off", "disabled", ""):
-            raise MongrelKVRequestError(
-                "security_violation", f"output_config.effort={eff!r} is incompatible with MongrelKV"
-            )
+    _reject_output_config_value(req.get("output_config"), "output_config")
 
     if req.get("preserve_thinking") not in (None, False):
         raise MongrelKVRequestError("security_violation", "preserve_thinking is incompatible with MongrelKV")
@@ -929,6 +1008,35 @@ def _verify_hybrid_envelope_fps(env: Any, policy: MongrelKVPolicy) -> None:
             raise MongrelKVRequestError("security_violation", f"hybrid envelope {label} mismatch")
 
 
+def _verify_hybrid_manifest_matches_envelope(mobj: dict[str, Any], env: Any, fmt: str) -> None:
+    """Cross-check declared hybrid manifest metadata against the binary hybrid envelope (spec/SECURITY.md §2)."""
+    if mobj.get("n_pos") is not None:
+        val = mobj["n_pos"]
+        if isinstance(val, bool) or not isinstance(val, int) or val != int(env.n_pos):
+            raise MongrelKVRequestError("security_violation", "manifest.n_pos does not match hybrid envelope")
+    if mobj.get("tmax") is not None:
+        val = mobj["tmax"]
+        if isinstance(val, bool) or not isinstance(val, int) or val != int(env.tmax):
+            raise MongrelKVRequestError("security_violation", "manifest.tmax does not match hybrid envelope")
+    if mobj.get("family") is not None:
+        exp_fam = "qwen4" if fmt == "mhsp" else "cascade"
+        if not isinstance(mobj["family"], str) or not hmac.compare_digest(mobj["family"], exp_fam):
+            raise MongrelKVRequestError("security_violation", f"manifest.family does not match {exp_fam}")
+    for key, env_bytes in (
+        ("model_fingerprint", env.model_fingerprint),
+        ("tokenizer_fingerprint", env.tokenizer_fingerprint),
+        ("adapter_fingerprint", env.adapter_fingerprint),
+        ("prefix_token_sha256", env.prefix_token_sha256),
+    ):
+        raw_val = mobj.get(key)
+        if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+            continue
+        want = _norm_hex64(raw_val, f"manifest.{key}")
+        got = bytes(env_bytes).hex()
+        if not hmac.compare_digest(got, want):
+            raise MongrelKVRequestError("security_violation", f"manifest.{key} does not match hybrid envelope")
+
+
 def validate_and_prepare_request(
     req: dict[str, Any],
     *,
@@ -985,8 +1093,8 @@ def validate_and_prepare_request(
         if src.get("mongrel_kv_sha256") is not None else None
 
     is_inline = page_path is None
-    matched_dir: str | None = None
     manifest_bytes: bytes | None = None
+    raw_sidecar_bytes: bytes | None = None
     inline_b64_out: str | None = None
     page_path_out: str | None = None
 
@@ -1029,26 +1137,20 @@ def validate_and_prepare_request(
         last_err: MongrelKVRequestError | None = None
         for d in policy.allowed_dirs:
             try:
-                got = read_confined_file(d, page_path, policy.max_page_bytes, missing_ok=True)
+                bundle = read_confined_bundle(d, page_path, policy.max_page_bytes, missing_ok=True)
             except MongrelKVRequestError as exc:
-                if exc.code == "security_violation":
+                if exc.code in ("security_violation", "capacity_exceeded"):
                     raise
                 last_err = exc
                 continue
-            if got is not None:
-                page_bytes = got
-                matched_dir = d
+            if bundle is not None:
+                page_bytes, manifest_bytes, raw_sidecar_bytes = bundle
                 break
-        if page_bytes is None or matched_dir is None:
+        if page_bytes is None:
             if last_err is not None:
                 raise last_err
             raise MongrelKVRequestError("io_error", f"MongrelKV page not found in allowed directories: {page_path}")
         page_path_out = page_path
-        manifest_bytes = None
-        for manifest_rel in (_strip_ext(page_path) + ".manifest.json", page_path + ".manifest.json"):
-            manifest_bytes = read_confined_file(matched_dir, manifest_rel, MAX_MANIFEST_BYTES, missing_ok=True)
-            if manifest_bytes is not None:
-                break
         if policy.manifest_required and manifest_bytes is None:
             raise MongrelKVRequestError(
                 "security_violation",
@@ -1080,6 +1182,7 @@ def validate_and_prepare_request(
     obs_folded = False
     obs_origin = 0
     manifest_model_fp = ""
+    mobj: dict[str, Any] | None = None
 
     if manifest_bytes is not None:
         mobj = _parse_strict_json_object(manifest_bytes, "sidecar manifest.json")
@@ -1148,9 +1251,7 @@ def validate_and_prepare_request(
                 "authenticated HMAC manifest must bind non-empty content_hash and checksum to .raw and page",
             )
         if has_ch or has_chk:
-            assert matched_dir is not None and page_path_out is not None
-            raw_rel = _strip_ext(page_path_out) + ".raw"
-            raw_bytes = read_confined_file(matched_dir, raw_rel, policy.max_page_bytes, missing_ok=True)
+            raw_bytes = raw_sidecar_bytes
             if raw_bytes is None:
                 raise MongrelKVRequestError(
                     "security_violation",
@@ -1220,6 +1321,8 @@ def validate_and_prepare_request(
         except Exception as exc:
             raise MongrelKVRequestError("invalid_request", f"invalid MongrelKV CHSP page: {exc}") from None
         _verify_hybrid_envelope_fps(cp.envelope, policy)
+        if mobj is not None:
+            _verify_hybrid_manifest_matches_envelope(mobj, cp.envelope, fmt)
         raise MongrelKVRequestError(
             "unsupported_architecture",
             "UnsupportedArchitecture: Tintero does not implement Cascade 3 / Mamba-2 (CHSP) models",
@@ -1234,7 +1337,11 @@ def validate_and_prepare_request(
             mp = parse_mhsp(page_bytes)
         except Exception as exc:
             raise MongrelKVRequestError("invalid_request", f"invalid MongrelKV MHSP page: {exc}") from None
+        if getattr(mp.header, "enable_thinking", 0):
+            raise MongrelKVRequestError("security_violation", "MHSP header has enable_thinking != 0 (fail closed)")
         _verify_hybrid_envelope_fps(mp.envelope, policy)
+        if mobj is not None:
+            _verify_hybrid_manifest_matches_envelope(mobj, mp.envelope, fmt)
         tok_le = struct.pack(f"<{len(mp.tok_hist)}I", *[int(t) & 0xFFFFFFFF for t in mp.tok_hist])
         got_tok_sha = hashlib.sha256(tok_le).digest()
         if not hmac.compare_digest(got_tok_sha, bytes(mp.envelope.prefix_token_sha256)):

@@ -43,6 +43,17 @@ struct MkBufGuard {
     MkBufGuard& operator=(const MkBufGuard&) = delete;
 };
 
+struct BundleGuard {
+    mk_confined_bundle_t bundle{};
+    bool active = false;
+    ~BundleGuard() {
+        if (active) mk_confined_bundle_free(&bundle);
+    }
+    BundleGuard() = default;
+    BundleGuard(const BundleGuard&) = delete;
+    BundleGuard& operator=(const BundleGuard&) = delete;
+};
+
 struct MkkvGuard {
     mk_mkkv_page_t page{};
     bool active = false;
@@ -152,13 +163,6 @@ std::string trim_lower_ascii(const std::string& s) {
 
 bool has_embedded_nul(const std::string& s) noexcept {
     return s.find('\0') != std::string::npos;
-}
-
-std::string strip_ext(const std::string& path) {
-    const size_t slash = path.find_last_of('/');
-    const size_t dot = path.find_last_of('.');
-    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return path;
-    return path.substr(0, dot);
 }
 
 bool validate_relative_path(const std::string& p) noexcept {
@@ -502,7 +506,13 @@ uint64_t isolation_tag(const std::string& isolation_salt) noexcept {
 }
 
 std::string escape_standard_salt(const std::string& caller_salt) {
-    if (caller_salt.empty() || has_embedded_nul(caller_salt)) return caller_salt;
+    if (caller_salt.empty()) return caller_salt;
+    if (has_embedded_nul(caller_salt)) {
+        if (caller_salt.rfind("mongrelkv:", 0) == 0) {
+            return "standard:" + caller_salt;
+        }
+        return caller_salt;
+    }
     std::string out(caller_salt.size() + 32u, '\0');
     size_t out_len = 0;
     if (mk_escape_standard_cache_salt(caller_salt.c_str(), out.data(), out.size(), &out_len) == MK_OK) {
@@ -538,7 +548,7 @@ Status load_and_verify(const Policy& policy,
     std::vector<uint8_t> manifest_bytes;
     std::vector<uint8_t> raw_sidecar_bytes;
     bool has_manifest = false;
-    std::string matched_dir;
+    int has_raw_sidecar = 0;
 
     if (req.is_inline) {
         if (!policy.allow_inline_pages) {
@@ -568,48 +578,37 @@ Status load_and_verify(const Policy& policy,
         Status last_st = Status::InvalidRequest;
         std::string last_err;
         for (const auto& dir : policy.allowed_dirs) {
-            MkBufGuard buf;
-            size_t len = 0;
-            const mk_status_t st = mk_read_file_confined(dir.c_str(), req.page_path.c_str(), max_page, &buf.ptr, &len);
+            // Read page + sibling .manifest.json + sibling .raw from ONE pinned parent dirfd (TOCTOU-free).
+            BundleGuard bg;
+            const mk_status_t st = mk_read_confined_bundle(dir.c_str(), req.page_path.c_str(), max_page, &bg.bundle);
             if (st == MK_OK) {
-                page_bytes.assign(buf.ptr, buf.ptr + len);
-                matched_dir = dir;
+                bg.active = true;
+                page_bytes.assign(bg.bundle.page_bytes, bg.bundle.page_bytes + bg.bundle.page_len);
+                if (bg.bundle.has_manifest && bg.bundle.manifest_json) {
+                    manifest_bytes.assign(bg.bundle.manifest_json, bg.bundle.manifest_json + bg.bundle.manifest_len);
+                    has_manifest = true;
+                }
+                if (bg.bundle.has_raw && bg.bundle.raw_bytes) {
+                    raw_sidecar_bytes.assign(bg.bundle.raw_bytes, bg.bundle.raw_bytes + bg.bundle.raw_len);
+                    has_raw_sidecar = 1;
+                }
                 found = true;
                 break;
             }
             if (st == MK_ERR_SECURITY) {
-                last_st = Status::SecurityViolation;
-                last_err = "confined file open rejected (symlink/FIFO/non-regular/traversal)";
-            } else if (st == MK_ERR_SIZE_LIMIT) {
-                last_st = Status::CapacityExceeded;
-                last_err = "MongrelKV page exceeds size limit";
-            } else {
-                last_st = Status::IoError;
-                last_err = std::string("MongrelKV page read failed: ") + mk_status_str(st);
+                err = "confined bundle open rejected (symlink/FIFO/non-regular/traversal)";
+                return Status::SecurityViolation;
             }
+            if (st == MK_ERR_SIZE_LIMIT) {
+                err = "MongrelKV page or sidecar exceeds size limit";
+                return Status::CapacityExceeded;
+            }
+            last_st = Status::IoError;
+            last_err = std::string("MongrelKV page read failed: ") + mk_status_str(st);
         }
         if (!found) {
             err = last_err.empty() ? ("MongrelKV page not found: " + req.page_path) : last_err;
             return last_st;
-        }
-
-        const std::array<std::string, 2> mcands = {
-            strip_ext(req.page_path) + ".manifest.json",
-            req.page_path + ".manifest.json",
-        };
-        for (const auto& mp : mcands) {
-            MkBufGuard mbuf;
-            size_t mlen = 0;
-            const mk_status_t mst = mk_read_file_confined(matched_dir.c_str(), mp.c_str(), kMaxManifestBytes, &mbuf.ptr, &mlen);
-            if (mst == MK_OK) {
-                manifest_bytes.assign(mbuf.ptr, mbuf.ptr + mlen);
-                has_manifest = true;
-                break;
-            }
-            if (mst == MK_ERR_SECURITY || mst == MK_ERR_SIZE_LIMIT) {
-                err = "sidecar manifest rejected by confinement or size cap";
-                return Status::SecurityViolation;
-            }
         }
         if (policy.manifest_required() && !has_manifest) {
             err = "manifest provenance is required by security policy (manifest-less page rejected fail closed)";
@@ -669,22 +668,6 @@ Status load_and_verify(const Policy& policy,
             !check_hex64_str(policy.expected_base_fingerprint, norm_vo)) {
             err = "invalid policy expected_base_fingerprint";
             return Status::SecurityViolation;
-        }
-
-        // Probe optional confined .raw sidecar before delegating complete bundle verification to canonical `<mongrelkv.h>`.
-        int has_raw_sidecar = 0;
-        if (!req.is_inline) {
-            const std::string raw_path = strip_ext(req.page_path) + ".raw";
-            MkBufGuard rbuf;
-            size_t rlen = 0;
-            const mk_status_t rst = mk_read_file_confined(matched_dir.c_str(), raw_path.c_str(), max_page, &rbuf.ptr, &rlen);
-            if (rst == MK_OK) {
-                raw_sidecar_bytes.assign(rbuf.ptr, rbuf.ptr + rlen);
-                has_raw_sidecar = 1;
-            } else if (rst == MK_ERR_SECURITY || rst == MK_ERR_SIZE_LIMIT) {
-                err = std::string("confined .raw sidecar rejected: ") + mk_status_str(rst);
-                return Status::SecurityViolation;
-            }
         }
 
         mk_bundle_policy_t bpol{};
@@ -1073,7 +1056,7 @@ Status SparseGlobalKvCache::hydrate_mkkv(const uint8_t* wire,
             rp.freq_scale = rope.freq_scale;
             rp.has_k_norm_after_rope = rope.post_rope_k_norm ? 1 : 0;
             const size_t n_vecs = static_cast<size_t>(n_tokens) * mg.page.n_kv_heads;
-            const mk_status_t rst = mk_rope_rebase_keys_f32(sl.k.data(), n_vecs, delta_pos, &rp);
+            const mk_status_t rst = mk_rope_rebase_keys_f32_checked(sl.k.data(), sl.k.size(), n_vecs, delta_pos, &rp);
             if (rst != MK_OK) {
                 err = std::string("RoPE rebasing failed: ") + mk_status_str(rst);
                 return map_mk_status(rst);
@@ -1740,11 +1723,18 @@ Status hydrate_qwen4_mhsp(const uint8_t* wire,
             }
             staged.qsa_layers.push_back(std::move(qs));
         } else if (lr.row.layer_type == MK_MHSP_LAYER_TYPE_MTP) {
+            if (staged.has_mtp_layer) {
+                err = "MHSP duplicate MTP layer";
+                return Status::InvalidRequest;
+            }
             staged.has_mtp_layer = true;
             if (lr.k_bytes && lr.v_bytes && lr.kv_bytes_len > 0) {
                 staged.mtp_k_bytes.assign(lr.k_bytes, lr.k_bytes + lr.kv_bytes_len);
                 staged.mtp_v_bytes.assign(lr.v_bytes, lr.v_bytes + lr.kv_bytes_len);
             }
+        } else {
+            err = "MHSP unknown layer_type";
+            return Status::InvalidRequest;
         }
     }
 
