@@ -22,6 +22,7 @@
 // prompt position, F32 raw files ([T][C], [T][n_vocab]) - what tools/ik2_compare.py holds against ref/inkling2.py's
 // seams.  Settings (IK2_*): docs/SETTINGS.md.
 #include "ik2_engine_internal.cuh"
+#include "ik2_batch_pool.hpp"
 #include "ik2_coda_transcode.hpp"
 #include "ik2_draft_weights.hpp"
 #include "ik2_loop_q8.hpp"
@@ -33,6 +34,7 @@
 #include "../persistent_prefix.hpp"
 #include "../utf8_path.hpp"
 #include <cerrno>
+#include <fstream>
 #include <list>
 #ifdef TINTERO_QWEN4_CUDA
 #include "../qwen4/protocol.hpp"
@@ -1703,6 +1705,7 @@ struct ExpertTraffic {
     }
 };
 
+#include "ik2_batch_pages.cuh"
 #include "ik2_batch_serve.cuh"
 
 }  // namespace ik2::engine
@@ -2415,6 +2418,46 @@ int main(int argc, char** argv) {
 
     // Validate KV flags early so invalid combinations and memory shortfalls fail before any heavy allocation.
     const bool paged_kv = getenv("IK2_PAGED_KV") && atoi(getenv("IK2_PAGED_KV"));
+    std::unique_ptr<BatchPages> batch_pages;
+    if (const char* value = getenv("IK2_BATCH_PREFIX"); value && *value && std::strcmp(value, "off")) {
+#ifdef STRATA_USE_HIP
+        namespace bp = ik2::batch_prefix;
+        const auto env = [](const char* key) { const char* p = std::getenv(key); return p ? p : ""; };
+        const std::string_view scope = env("TINTERO_PREFIX_SCOPE");
+        const std::string_view arch = hip_props.gcnArchName;
+        if (scope.size() != 64 || scope.find_first_not_of("0123456789abcdef") != std::string_view::npos)
+            die("IK2_BATCH_PREFIX requires a dedicated, authenticated TINTERO_PREFIX_SCOPE worker");
+        if (arch.substr(0, arch.find(':')) != "gfx1201" || batch_width < 2 || batch_width > 8 ||
+            chunk != bp::chunk || ctx % bp::slab || !slot_park_mib || slot_disk_mib ||
+            c.n_visit != bp::visits || !bp::supported_visits(c.sliding, c.core0, c.core1, c.n_pass) ||
+            c.C != 2304 || c.KV != 8 || c.D != 128 || c.H != 24 ||
+            c.window != bp::chunk || g_kv_precision != KVPrecision::fp8 || g_kv_managed || paged_kv ||
+            env_enabled("IK2_KV_SLABS") || !g_flash || g_attn_mma != 3 || !env_enabled("IK2_DECODE_SUBWAVE") ||
+            (getenv("IK2_RELB") && !env_enabled("IK2_RELB")) || std::strcmp(env("ROCBLAS_USE_HIPBLASLT"), "0"))
+            die("IK2_BATCH_PREFIX requires gfx1201 Mini, IK2_BATCH=2..8, --chunk 1024, 2048-aligned context per "
+                "slot, IK2_SLOT_PARK_MIB>0, linear FP8, flash, MMA=3, subwave decode and ROCBLAS_USE_HIPBLASLT=0");
+        if (batch_draft || live_lora || !lora_args.empty() || !g_abl_r.empty() || point_step || g_sparse_decode ||
+            env_enabled("IK2_SUFFIX") || *env("TINTERO_PREFIX_PERSIST_DIR"))
+            die("IK2_BATCH_PREFIX excludes draft, LoRA, ablation, suffix, sparse attention and persistent prefixes");
+        try {
+            std::ifstream input(env("IK2_BATCH_PREFIX_FILE"));
+            bp::Options opts;
+            opts.mode = bp::parse_mode(value);
+            if (const char* p = getenv("IK2_BATCH_PREFIX_POLICY"); p && std::strcmp(p, "lru"))
+                die("IK2_BATCH_PREFIX_POLICY only supports lru");
+            if (const char* p = getenv("IK2_BATCH_PREFIX_TTL")) opts.ttl = bp::parse_ttl(p);
+            opts.budget = slot_park_mib << 20;
+            opts.trace = env_enabled("IK2_SLOT_TRACE");
+            if (const char* p = getenv("IK2_BATCH_PREFIX_DEVICE_MIB"))
+                opts.pool_pages = bp::pool_pages(p, ctx, batch_width, BatchPages::page_bytes >> 20);
+            if (vram_limit != SIZE_MAX && !opts.pool_pages)
+                die("use IK2_BATCH_PREFIX_DEVICE_MIB with an explicit --vram-gb limit");
+            batch_pages = std::make_unique<BatchPages>(opts, batch_width, input, ctx, c.n_vocab);
+        } catch (const std::exception& e) { die(e.what()); }
+#else
+        die("IK2_BATCH_PREFIX requires HIP on gfx1201");
+#endif
+    }
 #ifdef STRATA_USE_HIP
     if (g_sparse_decode && (!byte_cache(false) || (paged_kv && !packed_cache(false)) || c.D != 128 || g_attn_mma != 3))
         die("IK2_SPARSE_DECODE on HIP requires quantized global KV (fp8/fp4/fp4-global) and IK2_ATTN_MMA=3 with 128-wide heads");
@@ -2617,6 +2660,12 @@ int main(int argc, char** argv) {
         pin_in.kv_vmm_granularity = g_kv_vmm_enabled ? qwen4::ElasticBuf::min_granularity(0) : (size_t(2) << 20);
 #endif
         pin_in.kv_slabs_enabled = use_kv_slabs;
+        if (batch_pages) {
+            pin_in.batch_global_bytes = batch_pages->reserved();
+            // The grouped checkpoint store pins host payloads independently of slot exchange.
+            pin_in.batch_host_bytes = batch_pages->options.budget;
+            pin_in.batch_table_bytes = size_t(ctx / BatchPages::slab) * batch_width * BatchPages::planes * sizeof(void*);
+        }
         pin_in.kv_slab_tokens = k::kKvSlabTokens;
         pin_in.dense_q8 = dense_q8_flag;
         pin_in.gate_q8 = gate_q8;
@@ -2758,10 +2807,12 @@ int main(int argc, char** argv) {
                                                             : ctx
 #endif
                                               );
-            if (!g_kv_managed || c.sliding[l])
+            if ((!g_kv_managed && !(batch_pages && batch_pages->reserved())) || c.sliding[l])
                 kv_b += (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * cap * kv_row_bytes(c.KV * c.D, c.sliding[l]) * 2;
         }
         kv_b *= (size_t) (slot_park_host ? 1 : cache_slots);   // parked slots keep their KV in host RAM
+        if (batch_pages) kv_b += batch_pages->reserved() +
+            size_t(ctx / BatchPages::slab) * batch_width * BatchPages::planes * sizeof(void*);
         const size_t fr0 = initial_dev_mem[0].free_bytes;
         // With resident-only loading the actual post-workspace budget decides how many experts fit.
         const size_t reserve = resident_only ? size_t{256} << 20 : size_t{3} << 29;
@@ -3160,7 +3211,9 @@ int main(int argc, char** argv) {
         use_dev(Ly.dev);
         Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlockMax)) : ctx;
         if (byte_cache(Ly.sliding)) {
-            if (use_kv_slabs && !Ly.sliding) {
+            if (batch_pages && !Ly.sliding) {
+                BatchPages::tables(Vi, batch_width);
+            } else if (use_kv_slabs && !Ly.sliding) {
                 Vi.kv_slab_shift = k::kKvSlabShift;
                 Vi.kv_slabs_max = (Vi.kv_cap + k::kKvSlabTokens - 1) / k::kKvSlabTokens;
                 Vi.kv_slab_bytes = (size_t)k::kKvSlabTokens * kv_row_bytes(KD, false);
@@ -3224,6 +3277,7 @@ int main(int argc, char** argv) {
         Vi.h_attn = dalloc<float>(batch_width * 3 * C);
         Vi.h_mlp = dalloc<float>(batch_width * 3 * C);
     }
+    if (batch_pages) batch_pages->reserve();
     c.n_rows = (int) (S.info("output.weight")->elements() / C);
     if (!lora_stack.empty()) {
         for (const ik2::ParsedLora& item : lora_stack) {
@@ -3324,7 +3378,12 @@ int main(int argc, char** argv) {
                 kv_bytes_init += Vi.kv_slab_shift > 0 ? Vi.kv_slab_bytes * 2 : (size_t) Vi.kv_cap * row_b;
             }
         }
-        if (use_kv_slabs)
+        if (batch_pages) {
+            std::printf("kv cache: %s, %d slots, %d-row global pages (%zu MiB reserved, %s), "
+                        "%.2f GiB logical KV if all slots are full\n",
+                        kv_format_name(), batch_width, BatchPages::slab, batch_pages->reserved() >> 20,
+                        batch_pages->reserved() ? "fixed pool" : "on demand", kv_bytes_max * batch_width / 1073741824.0);
+        } else if (use_kv_slabs)
             std::printf("kv cache: %s%s, 32k on-demand slabs (%.2f GiB initial / %.2f GiB max across %d layer%s)\n",
                         kv_format_name(), paged_kv ? ", 16-token global pages" : "",
                         kv_bytes_init / 1073741824.0, kv_bytes_max / 1073741824.0, c.n_visit,
@@ -5025,7 +5084,7 @@ int main(int argc, char** argv) {
         };
         if (batch_width > 1) {
             serve_sequences(M, batch_width, ctx, chunk, image_token, eos_ids, drafter, draft_head,
-                            slot_park_mib, live_lora, lora_command, select_live_lora,
+                            slot_park_mib, batch_pages.get(), live_lora, lora_command, select_live_lora,
                             [&](uint64_t id) { return id == 0 || live_loras.count(id); },
                             ensure_grammar_vocab);
             pop_dump();

@@ -67,8 +67,8 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
                             unmark_literals, LiteralMemo)
-from serve.prefix_scope import (DOMAIN, SCOPE, WorkerEnvironment, configure_prefix_scope,  # noqa: E402
-                                single_key, vision_config)
+from serve.prefix_scope import (DOMAIN, SCOPE, BatchGrant, WorkerEnvironment,  # noqa: E402
+                                configure_prefix_scope, single_key, vision_config)
 from serve.live_lora import Adapter, LiveLora  # noqa: E402
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
@@ -944,6 +944,7 @@ class StrataEngine:
         self._tls = threading.local()                   # the request this thread is generating (pause())
         self.last = {}
         self._worker_env = WorkerEnvironment.bound(env, self.__dict__.get("_worker_env"))
+        self._batch_grant = BatchGrant.bind(env, self.__dict__.get("_batch_grant"))
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total, reuse, ms) prompt progress while a prompt is read, from PP lines
@@ -960,22 +961,27 @@ class StrataEngine:
             threading.Thread(target=narrate_start, args=(loading,), daemon=True).start()
         self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env)
-        ready_ctx = 0
-        for line in self.proc.stdout:
-            if line.startswith("NOTE "):
-                print("[tintero] " + line[5:].strip(), flush=True)
-            if line.startswith("INFO "):
-                for kv in line.split()[1:]:
-                    k, _, v = kv.partition("=")
-                    self.info[k] = int(v) if v.lstrip("-").isdigit() else v
-            if line.startswith("READY"):
-                f = line.split()
-                ready_ctx = int(f[1])
-                self.can_stop = "stop" in f[2:]
-                self.can_wrap = "wrap" in f[2:]
-                self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
-                break
-        loading.set()
+        try:
+            ready_ctx = self._read_ready()
+            if self._batch_grant:
+                self._batch_grant.confirm(env, self.info, ready_ctx, self.multi, self.can_stop)
+            elif self.info.get("batch_prefix") not in (None, "off", 0):
+                raise ValueError("unexpected batch prefix policy")
+        except Exception:
+            if not self._batch_grant and "batch_prefix" not in self.info:
+                raise
+            self.ended = True
+            try:
+                self.proc.kill()
+                self.proc.wait(timeout=20)
+            finally:
+                self.proc.stdin.close()
+                self.proc.stdout.close()
+                if log:
+                    self.log.close()
+            raise RuntimeError("engine did not confirm the requested batch prefix policy") from None
+        finally:
+            loading.set()
         if ready_ctx <= 0:
             # its output closed: it is gone, even before the OS says so (as _pump) - alive() is False at once, not
             # only after the process is reaped (a busy CI runner saw it alive right after a failed restart)
@@ -990,6 +996,31 @@ class StrataEngine:
         self.lines: queue.Queue = queue.Queue()
         threading.Thread(target=self._pump, args=(self.proc, self.lines), daemon=True).start()
         self.protocol_ready = True
+
+    def _read_ready(self):
+        ready_ctx = 0
+        seen = set()
+        for line in self.proc.stdout:
+            if line.startswith("NOTE "):
+                print("[tintero] " + line[5:].strip(), flush=True)
+            if line.startswith("INFO "):
+                for kv in line.split()[1:]:
+                    k, _, v = kv.partition("=")
+                    if self._batch_grant or k == "batch_prefix":
+                        if not k or k in seen:
+                            raise ValueError("ambiguous engine report")
+                        seen.add(k)
+                    self.info[k] = int(v) if v.lstrip("-").isdigit() else v
+            if line.startswith("READY"):
+                f = line.split()
+                if self._batch_grant and (f[0] != "READY" or sum(t.startswith("multi=") for t in f[2:]) != 1):
+                    raise ValueError("ambiguous engine readiness")
+                ready_ctx = int(f[1])
+                self.can_stop = "stop" in f[2:]
+                self.can_wrap = "wrap" in f[2:]
+                self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
+                break
+        return ready_ctx
 
     def set_context(self, n: int):
         """The next start's context: --max-context in the command (restart() runs it)."""
@@ -1422,7 +1453,7 @@ class StrataEngine:
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             turn_mark("gen_start")
-            if prompt_memo_on():
+            if prompt_memo_on() and not getattr(self, "_batch_grant", None):
                 self.proc.stdin.write(f"{head} {join_ids_memo(self.__dict__.setdefault('_join_memo', {}), ids)}\n")
             else:
                 self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
@@ -2980,7 +3011,7 @@ class Service:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
         tokenized.  A special token's text inside a message or a tool is encoded as that text; only the literals the
         template (or the suffix) writes are special tokens."""
-        memo = prompt_memo_on()
+        memo = prompt_memo_on() and not self._approved_only()
         turn_mark("render_start")
         if memo:
             if getattr(self, "_lit_memo", None) is None:
@@ -4488,10 +4519,14 @@ class Service:
             norm.append([name, args])
         return text + ("\n\0" + json.dumps(norm, sort_keys=True, ensure_ascii=False) if norm else "")
 
+    def _approved_only(self):
+        # Shared worker state must not infer the private tail of a new request.
+        return isinstance(getattr(getattr(self, "engine", None), "_batch_grant", None), BatchGrant)
+
     def _remember_reasoning(self, ids, content, calls, reasoning):
         """Remember a finished reply's thinking by its answer and prompt tail for _restore_reasoning."""
         key = self._answer_key(content, calls)
-        if not key or not reasoning:
+        if not key or not reasoning or self._approved_only():
             return
         tail = self.tok.decode(ids[-512:])
         with self._reasoning_lock:
@@ -4528,7 +4563,7 @@ class Service:
     def _restore_reasoning(self, messages):
         """Restore server-generated reasoning_content dropped by clients so follow-up prompts keep KV prefix hits."""
         with self._reasoning_lock:
-            if not self.recent_reasoning:
+            if self._approved_only() or not self.recent_reasoning:
                 return messages
             restored = None
             for i, m in enumerate(messages):
@@ -5551,6 +5586,8 @@ def worker_env(cfg: dict, api_key, tokenizer, template) -> dict:
         for name in (DOMAIN, directory):
             if name in raw and not isinstance(raw[name], str):
                 raise ValueError(f"{name} must be a string")
+    if env.get("IK2_BATCH_PREFIX") in ("copy", "share") and cfg.get("vision"):
+        raise ValueError("approved batch prefixes require a text-only worker")
     return bind_worker_identity(env, api_key, tokenizer, template, cfg.get("backend", "native"))
 
 
