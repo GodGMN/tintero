@@ -17,7 +17,7 @@ from . import calibration
 from .calibration import Unavailable, check, private_file
 from .hip_facts import inventory
 from .mini import MIB, STEP, Workload, editing, readers
-from .policy import Admission, count
+from .policy import MAX_AGE_NS, Admission, Decision, count, decide
 
 # The gfx1201 prefill preset and the controls for the reference workloads.
 PREFILL = {
@@ -110,12 +110,16 @@ class Profile:
             lengths, stamp = cuts(raw), hashlib.sha256(raw).digest()
         return cls(work, worker_scope, Path(spec["calibration"]), catalog, stamp, lengths, quality, latency, caps)
 
+    @property
+    def geometry(self):
+        return (32768, STEP) if self.work.sessions == 1 else (10240, 1024)
+
     def inputs(self, spawn) -> tuple[Path, Path]:
         """Accept only the effective Mini command and environment used by the cost model."""
         check(isinstance(spawn, (tuple, list)) and len(spawn) == 5, "command")
         exe, args, cwd, _, env = spawn
         n = self.work.sessions
-        ctx, chunk = (32768, STEP) if n == 1 else (10240, 1024)
+        ctx, chunk = self.geometry
         check(isinstance(exe, (str, Path)) and os.path.dirname(exe)
               and (cwd is None or isinstance(cwd, (str, Path)))
               and isinstance(args, list) and len(args) == 6 and args[0] == "--model"
@@ -143,10 +147,19 @@ class Profile:
 
     def prepare(self, spawn) -> Admission:
         """Recheck the proposed launch and files, then sample capacity for one forecast."""
+        return self.snapshot(spawn).request
+
+    def read_catalog(self) -> bytes:
+        if self.catalog is None:
+            return b""
+        data = _catalog(self.catalog)
+        check(hashlib.sha256(data).digest() == self.catalog_stamp, "catalog_changed")
+        return data
+
+    def snapshot(self, spawn) -> Prepared:
         paths = self.inputs(spawn)
         record = calibration.load_record(self.calibration_file)
-        if self.catalog is not None:
-            check(hashlib.sha256(_catalog(self.catalog)).digest() == self.catalog_stamp, "catalog_changed")
+        data = self.read_catalog()
         sample = inventory()
         active = calibration.validate(record, sample, spawn[4], *paths)
         card, link = active.card, active.link
@@ -163,5 +176,82 @@ class Profile:
         else:
             offers = readers(self.work, gpu, link, self.lengths)
         age = time.monotonic_ns() - sample.sampled_ns
-        return Admission("ik2/hip/" + str(self.work.sessions), available, offers, age,
-                         self.quality, self.latency_us)
+        request = Admission("ik2/hip/" + str(self.work.sessions), available, offers, age,
+                            self.quality, self.latency_us)
+        return Prepared(self, request, paths, record, sample.sampled_ns, gpu, data)
+
+
+@dataclass(frozen=True, repr=False)
+class Prepared:
+    """Short-lived facts local to one launch. Never accept a serialized decision as input."""
+
+    profile: Profile
+    request: Admission
+    paths: tuple[Path, Path]
+    record: dict
+    sampled_ns: int
+    gpu: str
+    data: bytes
+
+    def change(self, choice: Decision, catalog_fd: int | None) -> dict[str, str]:
+        check(choice.admitted and choice == decide(self.request), "unqualified")
+        offer = next(o for o in self.request.offers if o.name == choice.selected)
+        edits = {"IK2_REPORT_PLAN": "1"}
+        if offer.name == "points":
+            check(catalog_fd is None and not self.data, "unexpected_catalog")
+            edits["IK2_PREFIX_STEP"] = str(STEP)
+        else:
+            check(offer.name in ("share", "copy") and self.data and type(catalog_fd) is int and catalog_fd >= 0,
+                  "grant")
+            edits.update(IK2_BATCH_PREFIX=offer.name, IK2_BATCH_PREFIX_TTL="64",
+                         IK2_BATCH_PREFIX_POLICY="lru", IK2_BATCH_PREFIX_FILE=f"/proc/self/fd/{catalog_fd}",
+                         IK2_SLOT_PARK_MIB=str(offer.counters["cache_bytes"] // MIB))
+        check(0 <= time.monotonic_ns() - self.sampled_ns < MAX_AGE_NS, "stale")
+        return edits
+
+    def confirm(self, choice: Decision, spawn, ready, env) -> None:
+        """Check the child's actual configuration and both device identities before publishing READY."""
+        check(self.profile.inputs(spawn) == self.paths, "command_changed")
+        self.profile.read_catalog()
+        check(calibration.load_record(self.profile.calibration_file) == self.record,
+              "calibration_changed")
+        sample = inventory()
+        active = calibration.validate(self.record, sample, env, *self.paths, ready=True)
+        check(active.card.resource == self.gpu, "device_changed")
+        info, ctx, multi, stop, _ = ready
+        size, chunk = self.profile.geometry
+        width = self.profile.work.sessions
+        check(ctx == size and multi == (0 if width == 1 else width) and stop, "ready_geometry")
+        expected = {"engine_kind": "ik2", "kv": "fp8", "gpus": 1, "ctx": size, "chunk": chunk, "cache_slots": width,
+                    "dflash": 0, "mtp": 0, "live_lora": 0, "ablate": 0, "experts_disk": 0, "experts_ram": 0,
+                    "plan_pci": active.card.pci, "plan_hip": self.record["link"]["runtime"],
+                    "slot_park_mib": int(env.get("IK2_SLOT_PARK_MIB", 0)),
+                    "prefix_step": int(env.get("IK2_PREFIX_STEP", 0))}
+        if width == 4:
+            # The batch worker only reports the policy after parsing
+            # the supplied catalog. Bind the input to the sealed bytes
+            # instead of requiring a public list of grants or their count.
+            expected.update(batch_prefix=choice.selected, prefix_ttl=64, prefix_policy="lru", prefix_device_mib=0)
+        else:
+            check("batch_prefix" not in info, "unexpected_prefix")
+            expected.update(slot_disk_mib=0, lookup=0)
+        check(all(type(info.get(k)) is type(v) and info[k] == v for k, v in expected.items()), "engine_receipt")
+        check(info.get("experts_total") == 3072 and info.get("experts_vram") == 3072,
+              "expert_placement")
+        for pool, key in (("ram", "plan_ram_bytes"), (self.gpu, "plan_vram_bytes")):
+            check(type(info.get(key)) is int and 0 < info[key] <= choice.reservation[pool], "underestimated")
+        # The remaining headroom must cover lazy host snapshots and (batch
+        # only) global pages. Do not charge already resident weights twice.
+        remaining = sample.available()
+        cache = next(o.counters["cache_bytes"] for o in self.request.offers if o.name == choice.selected)
+        check(remaining.get("ram", 0) >= cache + 512*MIB and
+              remaining.get(self.gpu, 0) >= (640*MIB if width == 4 else 0) + 512*MIB, "ready_pressure")
+        check(0 <= time.monotonic_ns() - sample.sampled_ns < MAX_AGE_NS, "stale")
+
+    def fallback_ready(self) -> bool:
+        """A reaped PID alone does not establish that the device has reclaimed its memory."""
+        sample = inventory()
+        available = sample.available()
+        needed = self.request.offers[0].peak
+        return (all(available.get(pool, 0) >= amount for pool, amount in needed.items())
+                and 0 <= time.monotonic_ns() - sample.sampled_ns < MAX_AGE_NS)

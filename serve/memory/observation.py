@@ -32,10 +32,11 @@ def check_catalog(path: Path, scope: str) -> None:
     directory = path.parent.lstat()
     check(stat.S_ISDIR(directory.st_mode) and directory.st_uid == os.geteuid()
           and stat.S_IMODE(directory.st_mode) == 0o700, "catalog_permissions")
+    check(stat.S_IMODE(path.lstat().st_mode) in (0o400, 0o600), "private_permissions")
 
 
-class Observer:
-    mode = "shadow"
+class Forecast:
+    """Common profile and diagnostic receipt. This class has no authority over a child."""
 
     def __init__(self, cfg: dict, *, authenticated: bool, worker_scope: str | None = None):
         self.last = None
@@ -63,13 +64,20 @@ class Observer:
         with contextlib.suppress(OSError, ValueError):
             print("[tintero] memory " + json.dumps(self.last, sort_keys=True, separators=(",", ":")), flush=True)
 
+    def check_grant(self):
+        if self.profile.catalog is not None:
+            check_catalog(self.profile.catalog, self.profile.worker_scope)
+
+
+class Observer(Forecast):
+    mode = "shadow"
+
     def observe(self, spawn):
         self.record()
         if not self.disabled:
             started = time.monotonic_ns()
             try:
-                if self.profile.catalog is not None:
-                    check_catalog(self.profile.catalog, self.profile.worker_scope)
+                self.check_grant()
                 self.last["trace"] = trace(self.profile.prepare(spawn))
                 self.last["reason"] = "shadow"
             except INVALID as exc:

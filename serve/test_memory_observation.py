@@ -130,9 +130,10 @@ class ObserverTest(unittest.TestCase):
                     patch.object(profile, "inventory", side_effect=fake_inventory) as probe, \
                     patch("subprocess.Popen", side_effect=AssertionError), contextlib.redirect_stdout(out):
                 for content, mode, reason in [(original, 0o600, "shadow"),
+                                              (original, 0o700, "private_permissions"),
                                               (original, 0o644, "private_permissions"),
                                               (original.replace(b"14", b"16"), 0o600, "catalog_changed"),
-                                              (original, 0o600, "shadow")]:
+                                              (original, 0o400, "shadow")]:
                     path.write_bytes(content)
                     path.chmod(mode)
                     observer.observe(spawn)
