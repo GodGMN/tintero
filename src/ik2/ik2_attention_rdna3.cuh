@@ -342,8 +342,7 @@ __global__ void rdna3_decode_split(const float* q, const float* r, const KV* kc,
         const int t = blockIdx.z;
         q += size_t(t) * ld;
         r += size_t(t) * ld;
-        kc += slots[t] * stride;
-        vc += slots[t] * stride;
+        sequence_slot(kc, vc, k_slabs, v_slabs, slab_shift, slots[t] * stride);
         position += t;
         scratch += (size_t)t * H * gridDim.y * 130;
     }

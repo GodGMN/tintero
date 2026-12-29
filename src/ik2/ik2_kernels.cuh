@@ -384,6 +384,8 @@ struct MvF16Job {
 struct MvF16Jobs { MvF16Job job[3] = {}; };
 void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
              cudaStream_t s);
+// HIP global_slabs takes a stride in pointer entries per slot. The caller supplies
+// both tables, with a row per addressable slot. Other layouts use byte strides.
 void sequence_attention_quantized(float* q, float* r, float* gate, int ld, const float* qclip, const float* rclip,
                             const float* keys, const float* values, uint8_t* kc, uint8_t* vc, Fp8KvLayout layout,
                             size_t stride, const int* slots, const int* pos, int T, int H, int KV, int dr,

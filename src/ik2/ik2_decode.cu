@@ -703,6 +703,13 @@ void tile_rows(const Mat& m, int r0, int n, const uint16_t* x16, int T, float* y
 Visit sequence_visit(Visit v, const Layer& ly, const Config& c, int slot) {
     const size_t kd = c.KV * c.D;
     const size_t cap = ly.paged_kv ? ((size_t)v.kv_cap + 15) / 16 * 16 : v.kv_cap;
+#ifdef STRATA_USE_HIP
+    if (v.kv_slab_shift > 0 && v.kc8_slabs_d && v.vc8_slabs_d) {
+        const size_t table = size_t(slot) * v.kv_slabs_max;
+        v.kc8_slabs_d += table;
+        v.vc8_slabs_d += table;
+    } else
+#endif
     if (v.kc8) {
         const size_t off = slot * cap * kv_row_bytes(kd, ly.sliding);
         v.kc8 += off;
@@ -797,9 +804,17 @@ void sequence_attention(Model& M, Work& W, int vis, bool sep, const SequenceRows
 #endif
     if (use_batch && ly.kc8 && scratch <= W.lg_cap) {
         const size_t cap = ly.paged_kv ? ((size_t)ly.kv_cap + 15) / 16 * 16 : ly.kv_cap;
+#ifdef STRATA_USE_HIP
+        const auto layout = ly.fp8_layout();
+        const size_t stride = layout.slab_shift > 0 ? M.V[vis].kv_slabs_max : cap * kv_row_bytes(KD, ly.sliding);
+#endif
         float* r = W.qkv + HD + (ly.sliding ? 2 * KD : 0);
         k::sequence_attention_quantized(W.qkv, r, r + c.H * c.d_rel, N, ly.q_clip, ly.r_clip, W.kconv, W.vconv,
+#ifdef STRATA_USE_HIP
+                                      ly.kc8, ly.vc8, layout, stride,
+#else
                                       ly.kc8, ly.vc8, ly.fp8_layout(), cap * kv_row_bytes(KD, ly.sliding),
+#endif
                                       rows.device_slots, W.pos, T, c.H, c.KV, c.d_rel, c.qk_clip, c.rel_clip,
                                       c.eps, c.alpha, c.n_floor, c.qk_clip <= 28.f ? 16.f : 1.f, 32.f, ly.rel_proj,
                                       ly.sliding ? c.extent_swa : c.extent, ly.sliding ? c.window : 1 << 30,
@@ -809,6 +824,9 @@ void sequence_attention(Model& M, Work& W, int vis, bool sep, const SequenceRows
     for (int t = 0; t < T; ++t) {
         const Visit v = sequence_visit(M.V[vis], ly, c, rows.slots[t]);
         ly.kc = v.kc; ly.vc = v.vc; ly.kc8 = v.kc8; ly.vc8 = v.vc8;
+#ifdef STRATA_USE_HIP
+        ly.kc8_slabs = v.kc8_slabs_d; ly.vc8_slabs = v.vc8_slabs_d;
+#endif
         float* q = W.qkv + t * N;
         float* r = q + HD + (ly.sliding ? 2 * KD : 0);
         decode_attention(c, ly, rows.buckets[t], q, r, r + c.H * c.d_rel, W.kconv + t * KD,
