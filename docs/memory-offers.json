@@ -1,0 +1,21 @@
+{
+  "profile": "example",
+  "age_ns": 0,
+  "quality": "evaluated",
+  "offers": [
+    {
+      "name": "original",
+      "steady": {"ram": 4194304},
+      "staging": {},
+      "expected_us": 200,
+      "error_us": 5
+    },
+    {
+      "name": "example",
+      "steady": {"ram": 6291456},
+      "staging": {"ram": 2097152},
+      "expected_us": 150,
+      "error_us": 5
+    }
+  ]
+}
