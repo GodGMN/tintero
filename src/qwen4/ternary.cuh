@@ -1224,7 +1224,7 @@ static __global__ void __launch_bounds__(128) prefill_tq1_0_tile_kernel(const ui
     __shared__ __align__(16) __half s_w[kTileRows][kTileStride];
     __shared__ __align__(16) __half s_x[kTileTokens][kTileStride];
 
-#if defined(STRATA_USE_HIP) && QWEN4_HAS_RDNA3_WMMA
+#if defined(STRATA_USE_HIP) && QWEN4_HAS_RDNA3_WMMA && defined(__gfx1100__)
     qwen4::mma_emu::WmmaFloat8 c_wmma[4] = {};
     const int tile_row = warp * 16 + (lane & 15);
     const int tok_groups = (tokens + 15) >> 4;
@@ -1237,7 +1237,7 @@ static __global__ void __launch_bounds__(128) prefill_tq1_0_tile_kernel(const ui
 
     auto mma_k32 = [&]() {
         __syncthreads();
-#if defined(STRATA_USE_HIP) && QWEN4_HAS_RDNA3_WMMA
+#if defined(STRATA_USE_HIP) && QWEN4_HAS_RDNA3_WMMA && defined(__gfx1100__)
         #pragma unroll
         for (int col = 0; col < kTileCols; col += 16) {
             const __half* w_col = &s_w[tile_row][col];
@@ -1373,7 +1373,7 @@ static __global__ void __launch_bounds__(128) prefill_tq1_0_tile_kernel(const ui
     }
 
     float* y_dst = out + size_t(blockIdx.z) * size_t(M) * size_t(N);
-#if defined(STRATA_USE_HIP) && QWEN4_HAS_RDNA3_WMMA
+#if defined(STRATA_USE_HIP) && QWEN4_HAS_RDNA3_WMMA && defined(__gfx1100__)
     #pragma unroll
     for (int g = 0; g < 4; ++g) {
         #pragma unroll

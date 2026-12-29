@@ -43,6 +43,9 @@ struct Shape {
 // K stays a multiple of the 32-half staging span, as every projection of the model is; M and N are chosen to
 // leave a partial 128-token block and a partial 64-row block in the last blocks on both axes.
 constexpr Shape kShapes[] = {
+    {2048, 4096, 32, "sixteen token blocks per wide weight tile"},
+    {512, 1024, 64, "paired token blocks"},
+    {257, 260, 64, "partial mixer output and token tiles"},
     {48, 96, 64, "the 64-token block: a partial token tile in the 4-warp launch"},
     {131, 200, 64, "one 128-token block plus a tail, partial row block"},
     {256, 128, 256, "two full token blocks, two full row blocks"},
@@ -110,6 +113,12 @@ static void bench(int M, int N, int K) {
     check(cudaFree(d_x), "bench free activations");
     check(cudaFree(d_y), "bench free output");
 }
+
+static_assert(qwen4::dense_wmma::supported_arch("gfx1151"));
+static_assert(qwen4::dense_wmma::supported_arch("gfx1151:xnack-"));
+static_assert(qwen4::dense_wmma::supported_arch("gfx1100"));
+static_assert(!qwen4::dense_wmma::supported_arch("gfx11510"));
+static_assert(!qwen4::dense_wmma::supported_arch("gfx1150"));
 
 int main() {
     if (!qwen4::dense_wmma::available()) {
