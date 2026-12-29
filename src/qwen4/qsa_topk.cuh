@@ -850,12 +850,12 @@ __global__ void qsa_topk_finalize_multi_kernel(const uint32_t* __restrict__ d_pi
     }
 }
 
-#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+#if defined(STRATA_USE_HIP) && (defined(__gfx1201__) || defined(__gfx1151__))
 namespace qsa_detail {
 
 // One block of eight Wave32s per query. Stripe each bin across four LDS
 // counters to reduce contention when many scores have the same exponent.
-__device__ __forceinline__ void select_pools_gfx1201(const float* scores, int pools, int pool_size,
+__device__ __forceinline__ void select_pools_wave32(const float* scores, int pools, int pool_size,
                                                     int top_pools, int* selected_pos) {
     constexpr int batch = 16;
     const int tid = threadIdx.x;
@@ -977,8 +977,8 @@ __global__ void qsa_topk_select_kernel(const float* __restrict__ scores,
 
     scores += size_t(blockIdx.x) * score_stride;
     selected_pos += size_t(blockIdx.x) * selected_stride;
-#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
-    if (top_pools > 0) qsa_detail::select_pools_gfx1201(scores, pools, pool_size, top_pools, selected_pos);
+#if defined(STRATA_USE_HIP) && (defined(__gfx1201__) || defined(__gfx1151__))
+    if (top_pools > 0) qsa_detail::select_pools_wave32(scores, pools, pool_size, top_pools, selected_pos);
 #else
     const int lane = tid & 31;
     const int warp = tid >> 5;

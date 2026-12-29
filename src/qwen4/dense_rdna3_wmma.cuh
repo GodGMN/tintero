@@ -27,6 +27,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 
 namespace qwen4::dense_wmma {
 
@@ -56,7 +57,7 @@ __device__ __forceinline__ void stage_16(const void* row, int k, __half* dst) {
     }
 }
 
-template <int Warps>
+template <int Warps, int Group = 1>
 __global__ void __launch_bounds__(Warps * 32) dense_gemm_kernel(const __half* __restrict__ w,
                                                                const __half* __restrict__ x,
                                                                float* __restrict__ y,
@@ -66,13 +67,20 @@ __global__ void __launch_bounds__(Warps * 32) dense_gemm_kernel(const __half* __
     __shared__ __align__(16) __half s_x[kTokens][kStride];
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int row0 = blockIdx.x * kRows, tok0 = blockIdx.y * kTokens;
+    int row0 = blockIdx.x * kRows, tok0 = blockIdx.y * kTokens;
+    // Reuse a weight tile across adjacent token blocks. The wide projections
+    // exceed the 8060S cache when the grid visits every output row first.
+    if constexpr (Group > 1) {
+        const int index = blockIdx.y * gridDim.x + blockIdx.x;
+        row0 = ((index / Group) % gridDim.x) * kRows;
+        tok0 = ((blockIdx.y & ~(Group - 1)) + (index & (Group - 1))) * kTokens;
+    }
     const int stage_row = tid >> 1, stage_half = (tid & 1) * (kColumns / 2);
     const bool stage_weight = tid < 2 * kRows;
-    const int w_row = row0 + stage_row;
+    const int w_row = row0 + (stage_row & (kRows - 1));
     const int t_row = tok0 + stage_row;
-    const void* w_src = (stage_weight && w_row < N) ? w + size_t(w_row) * K : nullptr;
-    const void* x_src = t_row < M ? x + size_t(t_row) * K : nullptr;
+    const void* w_src = (Group > 1 || (stage_weight && w_row < N)) ? w + size_t(w_row) * K : nullptr;
+    const void* x_src = (Group > 1 || t_row < M) ? x + size_t(t_row) * K : nullptr;
 
     // Four warps cover the 64 weight rows; the next four (128-token blocks) take the second token half.
     const int row_group = warp & 3;
@@ -101,29 +109,35 @@ __global__ void __launch_bounds__(Warps * 32) dense_gemm_kernel(const __half* __
         for (int i = 0; i < 8; ++i) {
             const int token = tok0 + tok_part + g * 16 + (lane & 15);
             const int row = row0 + row_group * 16 + 2 * i + (lane >> 4);
-            if (token < M && row < N) y[size_t(token) * N + row] = c[g][i];
+            if (Group > 1 || (token < M && row < N)) y[size_t(token) * N + row] = c[g][i];
         }
     }
 #endif
-    // Off gfx1100 nothing above runs and the body is empty: the launcher below refuses every other device,
+    // On unsupported targets nothing above runs and the body is empty: the launcher below refuses every other device,
     // where the arch-specific device pass compiles this kernel with QWEN4_HAS_RDNA3_WMMA == 0.
 }
 
+constexpr bool supported_arch(std::string_view arch) {
+    arch = arch.substr(0, arch.find(':'));
+    return arch == "gfx1100" || arch == "gfx1151";
+}
+
 // Use the launch stream's device, not the thread's current device: the latter can differ on mixed HIP systems.
-inline bool available(cudaStream_t stream = nullptr) {
+inline bool available(cudaStream_t stream = nullptr, bool* is_gfx1151 = nullptr) {
 #if defined(QWEN4_MMA_RDNA3_WMMA)
     hipDevice_t device = 0;
     const hipError_t status = stream ? hipStreamGetDevice(stream, &device) : hipGetDevice(&device);
     if (status != hipSuccess) return false;
     static thread_local int cached_device = -1;
-    static thread_local bool supported = false;
+    static thread_local bool supported = false, gfx1151 = false;
     if (cached_device != device) {
         hipDeviceProp_t properties{};
         if (hipGetDeviceProperties(&properties, device) != hipSuccess) return false;
-        const char* arch = properties.gcnArchName;
-        supported = std::strncmp(arch, "gfx1100", 7) == 0 && (arch[7] == '\0' || arch[7] == ':');
+        supported = supported_arch(properties.gcnArchName);
+        gfx1151 = supported && std::strncmp(properties.gcnArchName, "gfx1151", 7) == 0;
         cached_device = device;
     }
+    if (is_gfx1151) *is_gfx1151 = gfx1151;
     return supported;
 #else
     (void)stream;
@@ -134,7 +148,8 @@ inline bool available(cudaStream_t stream = nullptr) {
 // y = w^T x with the exact strides of the dense projection, or false when this device, shape or alignment
 // does not fit the tile and the caller must keep its hipBLAS product.
 inline bool launch_gemm(const void* w, const void* x, float* y, int M, int N, int K, cudaStream_t s) {
-    if (!available(s)) return false;
+    bool is_gfx1151 = false;
+    if (!available(s, &is_gfx1151)) return false;
     if (M < 1 || N < 1 || K < kColumns || (K % kColumns) != 0) return false;
     // Rows are 32-byte aligned once K is a multiple of the 32-half staging span, and the staging stores are
     // 8 bytes wide, so 16-byte aligned operands and outputs cover every load and store below.
@@ -144,7 +159,14 @@ inline bool launch_gemm(const void* w, const void* x, float* y, int M, int N, in
     }
     const __half* w_halves = static_cast<const __half*>(w);
     const __half* x_halves = static_cast<const __half*>(x);
-    if (M > 64) {
+    if (is_gfx1151 && M % 2048 == 0 && N % kRows == 0 && N >= 4096) {
+        dense_gemm_kernel<8, 16><<<dim3(N / kRows, M / 128), 256, 0, s>>>(w_halves, x_halves, y, M, N, K);
+    } else if (is_gfx1151 && M % 256 == 0 && N % kRows == 0 && N >= 1024) {
+        dense_gemm_kernel<8, 2><<<dim3(N / kRows, M / 128), 256, 0, s>>>(w_halves, x_halves, y, M, N, K);
+    } else if (is_gfx1151 && M >= 256 && N <= 320) {
+        dense_gemm_kernel<4><<<dim3((N + kRows - 1) / kRows, (M + 63) / 64), 128, 0, s>>>(
+            w_halves, x_halves, y, M, N, K);
+    } else if (M > 64) {
         dense_gemm_kernel<8><<<dim3((N + kRows - 1) / kRows, (M + 127) / 128), 256, 0, s>>>(
             w_halves, x_halves, y, M, N, K);
     } else {

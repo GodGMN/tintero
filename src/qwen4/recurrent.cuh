@@ -3,6 +3,7 @@
 #ifdef STRATA_USE_HIP
 #include <type_traits>
 #include "mma_emulation.cuh"
+#include "mma_rdna3_wmma.cuh"
 #include "prefill_fp16.cuh"
 
 namespace qwen4 {
@@ -296,6 +297,89 @@ __device__ __forceinline__ void wy_transform_rdna4(const __half t[32][40], const
         }
     }
 }
+
+#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA) && defined(__gfx1151__)
+// Every wave owns a 16x64 FP32 state tile. Two waves share a 16-row strip of S
+// and produce disjoint 16-token halves of V and O. Keep S in the native WMMA
+// accumulator layout between chunks, rounding only the inputs to S*W and S*Q.
+__device__ __forceinline__ void recurrent_wy_scan_gfx1151(
+        const __half* __restrict__ W, const __half* __restrict__ U,
+        const __half* __restrict__ Q, const __half* __restrict__ K,
+        const __half* __restrict__ mask, const float* __restrict__ decay,
+        float* __restrict__ state_mem, float* __restrict__ raw_out,
+        int heads, int M, int chunks) {
+    using qwen4::mma_emu::WmmaFloat8;
+    using qwen4::mma_emu::wmma_product_16;
+    constexpr int D = 128, B = 32;
+    const int head = blockIdx.x, row = blockIdx.y * B, tid = threadIdx.x;
+    const int wave = tid >> 5, p = tid & 15, parity = (tid >> 4) & 1;
+    const int r = (wave >> 1) * 16, col = (wave & 1) * 64, tok = (wave & 1) * 16 + p;
+    const float scale = rsqrtf(float(D));
+    float* state = state_mem + (size_t(head) * D + row) * D;
+    __shared__ __align__(16) __half sh[B][136], v[B][40], kt[D][40];
+    WmmaFloat8 s[4];
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            s[g][i] = state[(r + 2 * i + parity) * D + col + 16 * g + p];
+    }
+    for (int c = 0; c < chunks; ++c) {
+        const size_t chunk = size_t(head) * chunks + c;
+        const size_t off = chunk * B * D;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i)
+                sh[r + 2 * i + parity][col + 16 * g + p] = __float2half_rn(s[g][i]);
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int t = tid / 16 + 8 * j;
+            __half keys[8];
+            __builtin_memcpy(keys, K + off + t * D + 8 * p, sizeof(keys));
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) kt[8 * p + i][t] = keys[i];
+        }
+        __syncthreads();
+        WmmaFloat8 pred = {}, out = {};
+        #pragma unroll 2
+        for (int k = 0; k < D; k += 16) {
+            wmma_product_16(&sh[r + p][k], W + off + tok * D + k, pred);
+            wmma_product_16(&sh[r + p][k], Q + off + tok * D + k, out);
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int j = r + i * 2 + parity;
+            v[j][tok] = __float2half_rn(__half2float(U[off + tok * D + row + j]) - pred[i]);
+        }
+        __syncthreads();
+        const float factor = decay[chunk];
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) s[g] *= factor;
+        #pragma unroll
+        for (int k = 0; k < B; k += 16) {
+            wmma_product_16(&v[r + p][k], mask + chunk * B * B + tok * B + k, out);
+            #pragma unroll
+            for (int g = 0; g < 4; ++g)
+                wmma_product_16(&v[r + p][k], &kt[col + 16 * g + p][k], s[g]);
+        }
+        const int m = c * B + tok;
+        if (m < M) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i)
+                raw_out[(size_t(m) * heads + head) * D + row + r + 2 * i + parity] = scale * out[i];
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            state[(r + 2 * i + parity) * D + col + 16 * g + p] = s[g][i];
+    }
+}
+#endif
 
 // One 128-thread block owns 32 value rows of a 128-wide state.
 // Read full K16 operands from LDS instead of shuffling MMA fragments.

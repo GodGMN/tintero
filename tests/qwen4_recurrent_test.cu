@@ -310,7 +310,11 @@ static __global__ void scan(const __half* w, const __half* u, const __half* q, c
                             const __half* mat, const float* decay, float* state, float* out,
                             int heads, int tokens, int chunks) {
     if constexpr (!Reference) {
+#if defined(QWEN4_MMA_RDNA3_WMMA) && defined(__gfx1151__)
+        qwen4::recurrent_wy_scan_gfx1151(w, u, q, k, mat, decay, state, out, heads, tokens, chunks);
+#else
         qwen4::recurrent_wy_scan_rdna4(w, u, q, k, mat, decay, state, out, heads, tokens, chunks);
+#endif
         return;
     }
     const int h = blockIdx.x, row = threadIdx.x;
@@ -337,8 +341,30 @@ static __global__ void scan(const __half* w, const __half* u, const __half* q, c
     }
 }
 
-static void test_scan(std::mt19937& rng) {
-    constexpr int heads = 2, tokens = 65, chunks = 3;
+// WMMA sums FP16 products in a different order than the scalar reference.
+// Check both the FP32 state and the outputs. Padding must remain untouched.
+static void compare_wmma(const char* label, float* actual, const std::vector<float>& expected) {
+    std::vector<float> got(expected.size());
+    check(hipMemcpy(got.data(), actual, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+    double diff = 0, norm = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const double delta = double(got[i]) - expected[i];
+        if (!std::isfinite(delta) || std::abs(delta) > 0.003 || (expected[i] == -123 && delta != 0)) {
+            std::fprintf(stderr, "%s[%zu]: got %a, expected %a\n", label, i, got[i], expected[i]);
+            std::exit(1);
+        }
+        if (expected[i] == -123) continue;
+        diff += delta * delta;
+        norm += double(expected[i]) * expected[i];
+    }
+    const double relative = std::sqrt(diff / norm);
+    std::printf("%s relative L2 %.7g\n", label, relative);
+    if (!(relative < 0.002)) std::exit(1);
+}
+
+static void test_scan(std::mt19937& rng, int tokens = 65, bool native = false) {
+    constexpr int heads = 2;
+    const int chunks = (tokens + 31) / 32;
     std::uniform_real_distribution<float> sample(-0.15f, 0.15f);
     auto matrix = [&](int width) {
         std::vector<__half> data(heads * chunks * 32 * width);
@@ -358,8 +384,13 @@ static void test_scan(std::mt19937& rng) {
     check(hipGetLastError());
     check(hipMemcpy(state.data(), ref_s, state.size() * sizeof(float), hipMemcpyDeviceToHost));
     check(hipMemcpy(out.data(), ref_y, out.size() * sizeof(float), hipMemcpyDeviceToHost));
-    compare("WY output", y, out);
-    compare("WY state", s, state);
+    if (native) {
+        compare_wmma("WY output", y, out);
+        compare_wmma("WY state", s, state);
+    } else {
+        compare("WY output", y, out);
+        compare("WY state", s, state);
+    }
     for (auto p : {w, u, q, k, mat}) check(hipFree(p));
     for (auto p : {g, ref_s, ref_y, s, y}) check(hipFree(p));
 }
@@ -369,6 +400,15 @@ int main() {
     if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) return 77;
     hipDeviceProp_t prop{};
     check(hipGetDeviceProperties(&prop, 0));
+#if defined(QWEN4_MMA_RDNA3_WMMA)
+    if (std::strncmp(prop.gcnArchName, "gfx1151", 7) == 0 &&
+        (prop.gcnArchName[7] == 0 || prop.gcnArchName[7] == ':')) {
+        std::mt19937 rng(349);
+        test_solve(rng);
+        for (int n : {32, 33, 63, 64, 65, 257, 2048}) test_scan(rng, n, true);
+        return 0;
+    }
+#endif
     if (std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0) return 77;
 
     std::mt19937 rng(349);

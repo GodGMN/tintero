@@ -3458,6 +3458,52 @@ __global__ void hc_reduce_streams_16_kernel(const void* __restrict__ norm_16,
     reinterpret_cast<float4*>(hidden)[idx] = make_float4(sum.x * mean, sum.y * mean, sum.z * mean, sum.w * mean);
 }
 
+#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA)
+// Consume all four HC gates in registers. A wave computes 16 tokens by 16
+// channels for every stream. A holds the token rows so adjacent lanes write
+// adjacent hidden channels. Round each gate to half just as hipBLAS does.
+__global__ void hc_up_reduce_wmma_kernel(const __half* __restrict__ low,
+                                         const __half* __restrict__ weights,
+                                         const __half* __restrict__ norm,
+                                         float* __restrict__ hidden, int M) {
+#if defined(__gfx1151__)
+    constexpr int width = 2048, rank = 256;
+    const int tid = threadIdx.x, p = tid & 15, col = blockIdx.x * 16 + p;
+    const int first = blockIdx.y * 64, row = tid >> 1, half_col = (tid & 1) * 16;
+    const int wave = tid >> 5, tok = first + wave * 16;
+    __shared__ __align__(16) __half x[64][36], w[64][36];
+    qwen4::mma_emu::WmmaFloat8 gate[4] = {};
+    const __half* input = first + row < M ? low + (first + row) * rank : nullptr;
+    const __half* weight = weights + ((row >> 4) * width + blockIdx.x * 16 + (row & 15)) * rank;
+    #pragma unroll 1
+    for (int k = 0; k < rank; k += 32) {
+        qwen4::dense_wmma::stage_16(input, k + half_col, &x[row][half_col]);
+        qwen4::dense_wmma::stage_16(weight, k + half_col, &w[row][half_col]);
+        __syncthreads();
+        #pragma unroll
+        for (int j = 0; j < 32; j += 16) {
+            #pragma unroll
+            for (int st = 0; st < 4; ++st)
+                qwen4::mma_emu::wmma_product_16(&x[wave * 16 + p][j], &w[st * 16 + p][j], gate[st]);
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int t = tok + 2 * i + ((tid >> 4) & 1);
+        if (t >= M) continue;
+        float sum = 0;
+        #pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const float g = __half2float(__float2half_rn(gate[st][i]));
+            sum = fmaf(__half2float(norm[(t * 4 + st) * width + col]), d_sigmoid(g), sum);
+        }
+        hidden[t * width + col] = sum * 0.25f;
+    }
+#endif
+}
+#endif
+
 __global__ void hc_combine_kernel(float* __restrict__ residual, const float* __restrict__ block_out,
                                   const float* __restrict__ scatter, int width, int streams, int M) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4668,7 +4714,7 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
     const size_t hc_off = (size_t(head) * n_chunks + c) * BT * D;
     __half* dst_Qs = wy_Qs + hc_off;
     __half* dst_Ks = wy_Ks + hc_off;
-    // On gfx1201 each wave stages one row at a time in groups of four values.
+    // In wave preparation each wave stages one row at a time in groups of four values.
     constexpr int vec = WavePrep ? 4 : 1;
     for (int t = WavePrep ? warp : 0; t < BT; t += vec) {
         #pragma unroll
@@ -4699,6 +4745,32 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
         const int r_base = (warp & 1) * 16;
         const int r0 = r_base + group;
         const __half (*lhs)[136] = is_qk ? s_qv : s_k;
+#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA) && defined(__gfx1151__)
+        // The two native accumulators cover the whole 16x32 Gram strip.
+        const int p = lane & 15;
+        qwen4::mma_emu::WmmaFloat8 dot[2] = {};
+        #pragma unroll 2
+        for (int k = 0; k < D; k += 16) {
+            #pragma unroll
+            for (int g = 0; g < 2; ++g)
+                qwen4::mma_emu::wmma_product_16(&lhs[r_base + p][k], &s_k[16 * g + p][k], dot[g]);
+        }
+        __half* dst_M = wy_M + (size_t(head) * n_chunks + c) * BT * BT;
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = r_base + i * 2 + (lane >> 4), col = g * 16 + p;
+                if (is_qk) {
+                    const float x = row >= col && row < len ? expf(s_G[row] - s_G[col]) * dot[g][i] : 0.0f;
+                    dst_M[row * BT + col] = __float2half_rn(x);
+                } else {
+                    s_A[row][col] = row > col && row < len ?
+                        s_beta[row] * expf(s_G[row] - s_G[col]) * dot[g][i] : 0.0f;
+                }
+            }
+        }
+#else
         float acc[4][4] = {};
 #ifdef STRATA_USE_HIP
         if constexpr (Full) {
@@ -4735,6 +4807,7 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
                 }
             }
         }
+#endif
     }
     __syncthreads();
 
@@ -4788,6 +4861,29 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
     }
     __syncthreads();
 
+#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA) && defined(__gfx1151__)
+    // Compute T times the two 32x128 operands. Each wave owns 16x64 results.
+    const int p = lane & 15, rb = (warp >> 1) * 16, cb = (warp & 1) * 64;
+    for (int pass = 0; pass < 2; ++pass) {
+        const __half (*rhs)[136] = pass ? s_qv : s_k;
+        __half* dst = (pass ? wy_U : wy_W) + hc_off;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int col = cb + 16 * g + p;
+            qwen4::mma_emu::WmmaFloat8 acc = {};
+            #pragma unroll
+            for (int k = 0; k < BT; k += 16) {
+                __half x[16];
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) x[j] = rhs[k + j][col];
+                qwen4::mma_emu::wmma_product_16(&s_Th[rb + p][k], x, acc);
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i)
+                dst[(rb + 2 * i + (lane >> 4)) * D + col] = __float2half_rn(acc[i]);
+        }
+    }
+#else
 #ifdef STRATA_USE_HIP
     if constexpr (Full) {
         wy_transform_rdna4(s_Th, s_k, s_qv, wy_W + hc_off, wy_U + hc_off);
@@ -4834,6 +4930,7 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
             }
         }
     }
+#endif
 }
 
 #if QWEN4_DEVICE_RDNA2_SDOT4
@@ -5008,7 +5105,9 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) recurrent_wy_scan_kernel(const __
                                          const __half* __restrict__ wy_M, const float* __restrict__ wy_g_end,
                                          float* __restrict__ state_mem, float* __restrict__ raw_out,
                                          int value_heads, int M, int n_chunks) {
-#if QWEN4_DEVICE_RDNA2_SDOT4
+#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA) && defined(__gfx1151__)
+    recurrent_wy_scan_gfx1151(wy_W, wy_U, wy_Qs, wy_Ks, wy_M, wy_g_end, state_mem, raw_out, value_heads, M, n_chunks);
+#elif QWEN4_DEVICE_RDNA2_SDOT4
     recurrent_wy_scan_rdna2(wy_W, wy_U, wy_Qs, wy_Ks, wy_M, wy_g_end, state_mem, raw_out, value_heads, M, n_chunks);
 #elif defined(STRATA_USE_HIP) && defined(__gfx1201__)
     recurrent_wy_scan_rdna4(wy_W, wy_U, wy_Qs, wy_Ks, wy_M, wy_g_end, state_mem, raw_out, value_heads, M, n_chunks);
@@ -5607,6 +5706,49 @@ __global__ void qsa_pool_update_chunk_kernel(const float* __restrict__ raw_k, fl
 }
 
 // Reduces ReLU(iq[m, h] . pooled_key[p]) over index_heads after a batched FP16 Tensor-Core GEMM.
+#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA)
+// A 64x64 WMMA tile covers 16 queries (four heads each) and 64 pools.
+// Collapse the four positive scores before writing global memory.
+__global__ void qsa_score_gfx1151(const __half* __restrict__ keys, const __half* __restrict__ queries,
+                                  float* __restrict__ scores, int rows, int pools) {
+#if defined(__gfx1151__)
+    const int tid = threadIdx.x, p = tid & 15, wave = tid >> 5;
+    const int first = blockIdx.x * 64, m0 = blockIdx.y * 16;
+    const int r = tid >> 1, col = (tid & 1) * 16;
+    const __half* key = first + r < pools ? keys + size_t(first + r) * 128 : nullptr;
+    const __half* q = m0 + r / 4 < rows ? queries + (m0 * 4 + r) * 128 : nullptr;
+    __shared__ __align__(16) __half a[64][36], b[64][36];
+    qwen4::mma_emu::WmmaFloat8 dot[4] = {};
+    #pragma unroll 1
+    for (int k = 0; k < 128; k += 32) {
+        qwen4::dense_wmma::stage_16(q, k + col, &a[r][col]);
+        qwen4::dense_wmma::stage_16(key, k + col, &b[r][col]);
+        __syncthreads();
+        #pragma unroll
+        for (int j = 0; j < 32; j += 16) {
+            #pragma unroll
+            for (int g = 0; g < 4; ++g)
+                qwen4::mma_emu::wmma_product_16(&a[wave * 16 + p][j], &b[g * 16 + p][j], dot[g]);
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const int pool = first + g * 16 + p;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int m = m0 + wave * 4 + i;
+            const float h0 = fmaxf(0.0f, dot[g][2*i]), h2 = fmaxf(0.0f, dot[g][2*i+1]);
+            const float h1 = __shfl_xor_sync(0xffffffff, h0, 16);
+            const float h3 = __shfl_xor_sync(0xffffffff, h2, 16);
+            if (!(tid & 16) && m < rows && pool < pools)
+                scores[size_t(m) * pools + pool] = ((h0 + h1) + h2) + h3;
+        }
+    }
+#endif
+}
+#endif
+
 __global__ void qsa_relu_sum_heads_kernel(const float* __restrict__ raw_dots, float* __restrict__ scores,
                                           int M, int index_heads, int pools, int score_stride) {
     const int p = blockIdx.x * blockDim.x + threadIdx.x;
@@ -9130,6 +9272,48 @@ __device__ __forceinline__ void tile_fragment(const __half (*weights)[kTileStrid
 }
 
 // mid[bucket][row] = silu(gate[row] . x) * (up[row] . x) for every token routed to the expert.
+#if QWEN4_MOE_WMMA
+// gfx1151 prefers contiguous channel stores. Transpose the WMMA product
+// and its output indices together. Keep the existing gfx1100 layout.
+#if defined(__gfx1151__)
+constexpr bool kTokenRows = true;
+#else
+constexpr bool kTokenRows = false;
+#endif
+
+__device__ __forceinline__ void expert_product(const __half* weight, const __half* token,
+                                               qwen4::mma_emu::WmmaFloat8& acc) {
+    if constexpr (kTokenRows) qwen4::mma_emu::wmma_product_16(token, weight, acc);
+    else qwen4::mma_emu::wmma_product_16(weight, token, acc);
+}
+
+// Only shared memory is exchanged between waves. Each block owns disjoint
+// output rows and the inputs remain read-only for the duration of the launch.
+__device__ __forceinline__ void expert_tile_barrier() {
+#if defined(__gfx1151__) && defined(__CLK_LOCAL_MEM_FENCE)
+    __work_group_barrier(__CLK_LOCAL_MEM_FENCE);
+#else
+    __syncthreads();
+#endif
+}
+
+#endif
+
+// A busy expert can span many token tiles. Give expert e the interval
+// starting at e + floor(offset[e] / 64). The extra slot per expert covers
+// a partial tile even when its first token is not aligned. At most one
+// tile per expert is empty, and no extra prefix scan is needed.
+__device__ __forceinline__ int routed_tile_expert(const int* offsets, int experts, int& tile) {
+    int lo = 0, hi = experts;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) / 2;
+        if (mid + offsets[mid] / kTileTokens <= tile) lo = mid;
+        else hi = mid;
+    }
+    tile -= lo + offsets[lo] / kTileTokens;
+    return lo;
+}
+
 template <Quant Q>
 __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(2 * kTileRows) moe_tile_gate_up_kernel(const uint8_t* __restrict__ gate_exps, const uint8_t* __restrict__ up_exps,
                                         size_t row_bytes, size_t expert_bytes,
@@ -9138,8 +9322,9 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(2 * kTileRows) moe_tile_gate_up_kernel
                                         __half* __restrict__ mid, int K, int ff_dim,
                                         const int* __restrict__ slot_of, int exp_begin = 0, int slot_base = 0,
                                         const int* __restrict__ active_experts = nullptr,
-                                        const int* __restrict__ n_active = nullptr) {
-    int expert = exp_begin + blockIdx.y;
+                                        const int* __restrict__ n_active = nullptr, int tiled_experts = 0) {
+    int tile = tiled_experts ? int(blockIdx.y) : 0;
+    int expert = tiled_experts ? routed_tile_expert(exp_offsets, tiled_experts, tile) : exp_begin + blockIdx.y;
     if (active_experts) {
         if (blockIdx.y >= *n_active) return;
         expert = active_experts[blockIdx.y];
@@ -9147,7 +9332,9 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(2 * kTileRows) moe_tile_gate_up_kernel
     const int start = exp_offsets[expert];
     const int out_start = start - slot_base;
     const int count = exp_offsets[expert + 1] - start;
-    if (count <= 0) return;
+    const int first = tile * kTileTokens;
+    if (first >= count) return;
+    const int end = tiled_experts ? min(count, first + kTileTokens) : count;
     const int row0 = blockIdx.x * kTileRows;
     const size_t base = size_t(slot_of ? slot_of[expert] : expert) * expert_bytes;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
@@ -9156,7 +9343,7 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(2 * kTileRows) moe_tile_gate_up_kernel
     __shared__ __half s_gate[kTileRows][kTileStride], s_up[kTileRows][kTileStride];
     __shared__ __half s_x[kTileTokens][kTileStride];
 
-    for (int t0 = 0; t0 < count; t0 += kTileTokens) {
+    for (int t0 = first; t0 < end; t0 += kTileTokens) {
         const int tokens = min(kTileTokens, count - t0);
 #if QWEN4_MOE_WMMA
         const int groups = (tokens + 15) / 16;   // one WMMA tile carries 16 tokens
@@ -9169,16 +9356,13 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(2 * kTileRows) moe_tile_gate_up_kernel
         const uint8_t* gate = gate_exps + base + size_t(row0 + stage_row) * row_bytes;
         const uint8_t* up = up_exps + base + size_t(row0 + stage_row) * row_bytes;
 #if QWEN4_MOE_WMMA
-        // Lane & 15 selects the weight row of A and the token of B's column, so a staged line feeds the
-        // matrix core with one 32-byte load. The Float8 accumulators live across the whole K loop and D
-        // element i is weight row 2 i + (lane >> 4) of token lane & 15, as the hardware lays it out.
         qwen4::mma_emu::WmmaFloat8 cg[kTileTokens / 16] = {}, cu[kTileTokens / 16] = {};
         const int tile_row = warp * 16 + (lane & 15);
         for (int k = 0; k < K; k += kTileColumns) {
             stage_weights<Q>(gate, k + stage_half, live_row, &s_gate[stage_row][stage_half]);
             stage_weights<Q>(up, k + stage_half, live_row, &s_up[stage_row][stage_half]);
             stage_activations(x ? x + k + stage_half : nullptr, &s_x[stage_row][stage_half]);
-            __syncthreads();
+            expert_tile_barrier();
             #pragma unroll
             for (int column = 0; column < kTileColumns; column += 16) {
                 const __half* gate_col = &s_gate[tile_row][column];
@@ -9187,18 +9371,19 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(2 * kTileRows) moe_tile_gate_up_kernel
                 for (int g = 0; g < kTileTokens / 16; ++g) {
                     if (g >= groups) break;
                     const __half* token_col = &s_x[g * 16 + (lane & 15)][column];
-                    qwen4::mma_emu::wmma_product_16(gate_col, token_col, cg[g]);
-                    qwen4::mma_emu::wmma_product_16(up_col, token_col, cu[g]);
+                    expert_product(gate_col, token_col, cg[g]);
+                    expert_product(up_col, token_col, cu[g]);
                 }
             }
-            __syncthreads();
+            expert_tile_barrier();
         }
         #pragma unroll
         for (int g = 0; g < kTileTokens / 16; ++g) {
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int idx = t0 + g * 16 + (lane & 15);
-                const int row = row0 + warp * 16 + 2 * i + (lane >> 4);
+                const int r = 2 * i + (lane >> 4);
+                const int idx = t0 + g * 16 + (kTokenRows ? r : (lane & 15));
+                const int row = row0 + warp * 16 + (kTokenRows ? (lane & 15) : r);
                 if (idx >= count || row >= ff_dim) continue;
                 const float v = cg[g][i];
                 mid[size_t(out_start + idx) * ff_dim + row] = __float2half_rn(v * d_sigmoid(v) * cu[g][i]);
@@ -9271,8 +9456,9 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(2 * kTileRows) moe_tile_down_kernel(co
                                      float* __restrict__ out, int ff_dim, int width,
                                      const int* __restrict__ slot_of, int exp_begin = 0, int slot_base = 0,
                                      const int* __restrict__ active_experts = nullptr,
-                                     const int* __restrict__ n_active = nullptr) {
-    int expert = exp_begin + blockIdx.y;
+                                     const int* __restrict__ n_active = nullptr, int tiled_experts = 0) {
+    int tile = tiled_experts ? int(blockIdx.y) : 0;
+    int expert = tiled_experts ? routed_tile_expert(exp_offsets, tiled_experts, tile) : exp_begin + blockIdx.y;
     if (active_experts) {
         if (blockIdx.y >= *n_active) return;
         expert = active_experts[blockIdx.y];
@@ -9280,7 +9466,9 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(2 * kTileRows) moe_tile_down_kernel(co
     const int start = exp_offsets[expert];
     const int out_start = start - slot_base;
     const int count = exp_offsets[expert + 1] - start;
-    if (count <= 0) return;
+    const int first = tile * kTileTokens;
+    if (first >= count) return;
+    const int end = tiled_experts ? min(count, first + kTileTokens) : count;
     const int row0 = blockIdx.x * kTileRows;
     const size_t base = size_t(slot_of ? slot_of[expert] : expert) * expert_bytes;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tig = lane & 3;
@@ -9289,7 +9477,7 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(2 * kTileRows) moe_tile_down_kernel(co
     __shared__ __half s_down[kTileRows][kTileStride];
     __shared__ __half s_x[kTileTokens][kTileStride];
 
-    for (int t0 = 0; t0 < count; t0 += kTileTokens) {
+    for (int t0 = first; t0 < end; t0 += kTileTokens) {
         const int tokens = min(kTileTokens, count - t0);
 #if QWEN4_MOE_WMMA
         const int groups = (tokens + 15) / 16;   // one WMMA tile carries 16 tokens
@@ -9301,32 +9489,30 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(2 * kTileRows) moe_tile_down_kernel(co
         const bool live_row = row0 + stage_row < width;
         const uint8_t* down = down_exps + base + size_t(row0 + stage_row) * row_bytes;
 #if QWEN4_MOE_WMMA
-        // Same operand layout as the gate/up tile: lane & 15 is the weight row of A and the token of B's
-        // column, and the FP32 result i is weight row 2 i + (lane >> 4) of that token, so it lands in the
-        // slice's output without a cross-lane move.
         qwen4::mma_emu::WmmaFloat8 c[kTileTokens / 16] = {};
         const int tile_row = warp * 16 + (lane & 15);
         for (int k = 0; k < ff_dim; k += kTileColumns) {
             stage_weights<Q>(down, k + stage_half, live_row, &s_down[stage_row][stage_half]);
             stage_activations(x ? x + k + stage_half : nullptr, &s_x[stage_row][stage_half]);
-            __syncthreads();
+            expert_tile_barrier();
             #pragma unroll
             for (int column = 0; column < kTileColumns; column += 16) {
                 const __half* down_col = &s_down[tile_row][column];
                 #pragma unroll
                 for (int g = 0; g < kTileTokens / 16; ++g) {
                     if (g >= groups) break;
-                    qwen4::mma_emu::wmma_product_16(down_col, &s_x[g * 16 + (lane & 15)][column], c[g]);
+                    expert_product(down_col, &s_x[g * 16 + (lane & 15)][column], c[g]);
                 }
             }
-            __syncthreads();
+            expert_tile_barrier();
         }
         #pragma unroll
         for (int g = 0; g < kTileTokens / 16; ++g) {
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int idx = t0 + g * 16 + (lane & 15);
-                const int row = row0 + warp * 16 + 2 * i + (lane >> 4);
+                const int r = 2 * i + (lane >> 4);
+                const int idx = t0 + g * 16 + (kTokenRows ? r : (lane & 15));
+                const int row = row0 + warp * 16 + (kTokenRows ? (lane & 15) : r);
                 if (idx < count && row < width) out[size_t(out_start + idx) * width + row] = c[g][i];
             }
         }
@@ -10192,21 +10378,8 @@ __device__ __forceinline__ void rdna2_sdot4_tile(const int8_t (*__restrict__ s_w
 }
 #endif
 
-// A busy expert can span many token tiles. Give expert e the interval
-// starting at e + floor(offset[e] / 64). The extra slot per expert covers
-// a partial tile even when its first token is not aligned. At most one
-// tile per expert is empty, and no extra prefix scan is needed.
 constexpr int kIqTokens = kQ8DownTokens;
-__device__ __forceinline__ int iq_tile_expert(const int* offsets, int experts, int& tile) {
-    int lo = 0, hi = experts;
-    while (lo + 1 < hi) {
-        const int mid = (lo + hi) / 2;
-        if (mid + offsets[mid] / kIqTokens <= tile) lo = mid;
-        else hi = mid;
-    }
-    tile -= lo + offsets[lo] / kIqTokens;
-    return lo;
-}
+static_assert(kIqTokens == kTileTokens);
 
 #if QWEN4_DEVICE_RDNA4_WMMA
 #define QWEN4_IQ_LAUNCH_BOUNDS __launch_bounds__(256)
@@ -10249,7 +10422,7 @@ __global__ void QWEN4_IQ_LAUNCH_BOUNDS moe_tile_gate_up_iq_q8_kernel(const uint8
         tile = 0;
     } else {
 #if QWEN4_DEVICE_RDNA4_WMMA
-        if (tiled_experts) expert = iq_tile_expert(exp_offsets, tiled_experts, tile);
+        if (tiled_experts) expert = routed_tile_expert(exp_offsets, tiled_experts, tile);
 #endif
         if (active_experts) {
             if (blockIdx.z >= *n_active) return;
@@ -10557,7 +10730,7 @@ moe_tile_down_iq_q8_kernel(const uint8_t* __restrict__ down_exps, size_t row_byt
         tile = 0;
     } else {
 #if QWEN4_DEVICE_RDNA4_WMMA
-        if (tiled_experts) expert = iq_tile_expert(exp_offsets, tiled_experts, tile);
+        if (tiled_experts) expert = routed_tile_expert(exp_offsets, tiled_experts, tile);
 #endif
         if (active_experts) {
             if (blockIdx.z >= *n_active) return;
@@ -12201,6 +12374,108 @@ __global__ void QWEN4_FLASH_BOUNDS attn_flash_dense_mma_kernel(const __half* __r
     }
 }
 
+#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA)
+// Four queries share a 32-key slab. Each pair of waves covers two queries
+// (16 grouped query heads), splitting keys for QK and channels for PV.
+__global__ void flash_q8_gfx1151(const __half* __restrict__ qg, const float* __restrict__ gate,
+                                const int8_t* __restrict__ keys, const int8_t* __restrict__ values,
+                                const __half* __restrict__ ks, const __half* __restrict__ vs,
+                                const int* __restrict__ visible, float* __restrict__ out,
+                                int M, int kv_heads) {
+#if defined(__gfx1151__)
+    using qwen4::mma_emu::WmmaFloat8;
+    using qwen4::mma_emu::wmma_product_16;
+    constexpr int D = 256, H = 8;
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, p = lane & 15;
+    const int kv = blockIdx.y, m0 = blockIdx.x * 4, heads = kv_heads * H;
+    const int rows = visible[min(m0 + 3, M - 1)];
+    const int count = m0 + wave < M ? visible[m0 + wave] : 0;
+    const int qh = (wave / 2) * 16 + p, half = (wave & 1) * 16;
+    const int stride = kv_heads * D, sc_stride = stride / 32;
+    union Slab { __half key[32][264], vt[D][40]; };
+    __shared__ __align__(16) Slab slab;
+    __shared__ __align__(16) __half query[32][264], probs[32][40];
+    __shared__ float score[32][33], alpha[32], denom[32], peak[32];
+    for (int h = wave; h < 32; h += 4) {
+        const int m = m0 + h / H;
+        if (m < M)
+            __builtin_memcpy(&query[h][8 * lane], qg + ((size_t(m) * heads + kv * H + h % H) * 2 * D + lane * 8), 16);
+        else
+            __builtin_memset(&query[h][8 * lane], 0, 16);
+    }
+    if (tid < 32) {
+        peak[tid] = -INFINITY;
+        denom[tid] = 0;
+    }
+    WmmaFloat8 acc[8] = {};
+    for (int first = 0; first < rows; first += 32) {
+        for (int t = wave; t < 32; t += 4) {
+            __half* dst = &slab.key[t][lane * 8];
+            if (first + t < rows)
+                stage_kv_vec8<KvMode::Q8>(dst, keys + kv * D, ks + kv * 8, first + t, stride, sc_stride, lane);
+            else __builtin_memset(dst, 0, 16);
+        }
+        __syncthreads();
+        WmmaFloat8 dot = {};
+        #pragma unroll 2
+        for (int k = 0; k < D; k += 16)
+            wmma_product_16(&slab.key[half + p][k], &query[qh][k], dot);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) score[qh][half + 2 * i + (lane >> 4)] = dot[i];
+        __syncthreads();
+
+        // One wave handles the full online softmax for one query. A masked
+        // tail has zero probability and leaves the previous sum unchanged.
+        for (int h = wave * H; h < (wave + 1) * H; ++h) {
+            const bool valid = first + lane < count;
+            const float x = valid ? score[h][lane] * 0.0625f : -INFINITY;
+            float top = x;
+            #pragma unroll
+            for (int d = 16; d; d >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffff, top, d));
+            const float old = peak[h], next = fmaxf(top, old);
+            const float a = first >= count ? 1.0f : (first == 0 ? 0.0f : expf(old - next));
+            const float v = valid ? expf(x - next) : 0;
+            const float sum = warp_reduce_sum(v);
+            probs[h][lane] = __float2half_rn(v);
+            if (!lane) {
+                peak[h] = next;
+                alpha[h] = a;
+                denom[h] = denom[h] * a + sum;
+            }
+        }
+        for (int t = wave; t < 32; t += 4) {
+            alignas(16) __half vec[8] = {};
+            if (first + t < rows)
+                stage_kv_vec8<KvMode::Q8>(vec, values + kv * D, vs + kv * 8, first + t, stride, sc_stride, lane);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) slab.vt[lane * 8 + j][t] = vec[j];
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const int d = half * 8 + g * 16 + p;
+            acc[g] *= alpha[qh];
+            wmma_product_16(&slab.vt[d][0], &probs[qh][0], acc[g]);
+            wmma_product_16(&slab.vt[d][16], &probs[qh][16], acc[g]);
+        }
+        __syncthreads();
+    }
+    const int m = m0 + qh / H;
+    if (m >= M) return;
+    const size_t base = (size_t(m) * heads + kv * H + qh % H) * D;
+    const float inv = 1.0f / denom[qh];
+    #pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int d = half * 8 + g * 16 + 2 * i + (lane >> 4);
+            out[base + d] = acc[g][i] * inv * d_sigmoid(gate[2 * base + D + d]);
+        }
+    }
+#endif
+}
+#endif
+
 #undef QWEN4_FLASH_BOUNDS
 #undef QWEN4_FLASH_UNROLL
 
@@ -13567,6 +13842,7 @@ struct GpuModel::Impl {
     bool prefer_chunked_recurrent = false;
     bool rdna2 = false;
     bool gfx1201 = false;
+    bool gfx1151_wmma = false;
     bool rdna4_fp16 = false;
     bool rdna4_mixer = false;
     bool split_mixer = false;
@@ -13922,6 +14198,10 @@ struct GpuModel::Impl {
             cudaDeviceProp prop{};
             check_cuda(cudaGetDeviceProperties(&prop, device_id), "get device properties");
             // gcnArchName carries feature suffixes ("gfx1030:sramecc-:xnack-"); RDNA 2 is gfx1030..gfx1036.
+#if defined(QWEN4_MMA_RDNA3_WMMA)
+            const std::string_view arch_name(prop.gcnArchName);
+            gfx1151_wmma = arch_name.substr(0, arch_name.find(':')) == "gfx1151";
+#endif
             rdna2 = std::strncmp(prop.gcnArchName, "gfx103", 6) == 0;
             gfx1201 = std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0;
             rdna4_fp16 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_FP16");
@@ -17140,7 +17420,7 @@ struct GpuModel::Impl {
             const size_t low_count = size_t(M) * rank;
             d_linear_half.alloc(low_count * sizeof(__half));
             // Write the activated rank directly into the FP16 input of hc_up.
-            const bool direct_half = rdna4_fp16 && reading_prompt && gate_16_mode == 1;
+            const bool direct_half = (rdna4_fp16 || gfx1151_wmma) && reading_prompt && gate_16_mode == 1;
             if (direct_half) {
                 hc_low_act_kernel<<<(n_tot + 255) / 256, 256, 0, stream>>>(
                     d_down_out.as<float>(), d_linear_half.as<__half>(), d_scatter.as<float>(),
@@ -17161,6 +17441,15 @@ struct GpuModel::Impl {
                 const void* d_wh = get_f16_weight(mx.up);
                 if (!direct_half)
                     launch_float_to_half(d_low.as<float>(), d_linear_half.as<__half>(), low_count, stream);
+#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA)
+                if (gfx1151_wmma && reading_prompt && !verifying && norm_16_mode == 1 &&
+                    streams == 4 && width == 2048 && rank == 256 && M >= 64) {
+                    hc_up_reduce_wmma_kernel<<<dim3(width / 16, (M + 63) / 64), 128, 0, stream>>>(
+                        d_linear_half.as<__half>(), static_cast<const __half*>(d_wh),
+                        d_norm.as<__half>(), d_hidden.as<float>(), M);
+                    return;
+                }
+#endif
                 check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, ch, M, rank, &alpha,
                                           d_wh, CUDA_R_16F, rank, d_linear_half.ptr, CUDA_R_16F, rank,
                                           &beta, d_gate.ptr, CUDA_R_16F, ch, CUBLAS_COMPUTE_32F,
@@ -17836,7 +18125,7 @@ struct GpuModel::Impl {
             const float* a_base = L.ba_merged ? (d_ba.as<float>() + ssm_val_heads) : d_alpha.as<float>();
             const size_t a_stride = b_stride;
 
-            const bool wave_prep = rdna4_recurrent && reading_prompt && !verifying && ssm_dim == 128 && M >= 32;
+            const bool wave_prep = (rdna4_recurrent || gfx1151_wmma) && reading_prompt && !verifying && ssm_dim == 128 && M >= 32;
             const bool fused_norm = wave_prep && L.qkv_merged && M > kMaxVerifyTokens && ssm_taps == 4;
             const bool do_snap = snap_verifying(M);
             const bool short_verify = verifying && (!verify_from_batch || rdna4_batch_rows) && M <= 4 && ssm_dim == 128;
@@ -18333,20 +18622,31 @@ struct GpuModel::Impl {
                         cells = std::max(cells, std::min(limit, size_t(std::min(M, 256)) * (end / L.pool_size)));
                     }
                 }
-                d_qsa_raw_dots.alloc(cells * L.index_heads * sizeof(float), use);
+                const bool fused_scores = gfx1151_wmma && reading_prompt && !verifying &&
+                                          L.index_heads == 4 && L.index_dim == 128 && M >= 64;
+                if (!fused_scores) d_qsa_raw_dots.alloc(cells * L.index_heads * sizeof(float), use);
                 pscores_buf.alloc(cells * sizeof(float), use);
                 const float alpha = 1.0f, beta = 0.0f;
                 for (int m0 = 0; m0 < M; m0 += m_strip) {
                     const int mb = std::min(m_strip, M - m0);
-                    check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, pools, mb * L.index_heads, L.index_dim,
-                                              &alpha, L.d_pooled_keys.ptr, CUDA_R_16F, L.index_dim,
-                                              d_linear_half.as<__half>() + size_t(m0) * L.index_heads * L.index_dim, CUDA_R_16F, L.index_dim,
-                                              &beta, d_qsa_raw_dots.ptr, CUDA_R_32F, pools,
-                                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                                 "cublasGemmEx qsa_score_pools");
-                    qsa_relu_sum_heads_kernel<<<dim3((pools + 255) / 256, mb), 256, 0, stream>>>(
-                        d_qsa_raw_dots.as<float>(), pscores_buf.as<float>(),
-                        mb, L.index_heads, pools, pools);
+#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA)
+                    if (fused_scores) {
+                        qsa_score_gfx1151<<<dim3((pools + 63) / 64, (mb + 15) / 16), 128, 0, stream>>>(
+                            L.d_pooled_keys.as<__half>(), d_linear_half.as<__half>() + size_t(m0) * 4 * 128,
+                            pscores_buf.as<float>(), mb, pools);
+                    } else
+#endif
+                    {
+                        check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, pools, mb * L.index_heads, L.index_dim,
+                                                  &alpha, L.d_pooled_keys.ptr, CUDA_R_16F, L.index_dim,
+                                                  d_linear_half.as<__half>() + size_t(m0) * L.index_heads * L.index_dim, CUDA_R_16F, L.index_dim,
+                                                  &beta, d_qsa_raw_dots.ptr, CUDA_R_32F, pools,
+                                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                     "cublasGemmEx qsa_score_pools");
+                        qsa_relu_sum_heads_kernel<<<dim3((pools + 255) / 256, mb), 256, 0, stream>>>(
+                            d_qsa_raw_dots.as<float>(), pscores_buf.as<float>(),
+                            mb, L.index_heads, pools, pools);
+                    }
                     qsa_topk_select_kernel<<<mb, 256, 0, stream>>>(
                         pscores_buf.as<float>(), d_pos.as<int>(), m0, L.pool_size, L.top_pools,
                         sel_buf.as<int>() + size_t(m0) * selected_stride,
@@ -18422,6 +18722,18 @@ struct GpuModel::Impl {
                         };
                         if (dense) return launch(std::true_type{});
                         return launch(std::false_type{});
+                    }
+                }
+#endif
+#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA)
+                if constexpr (KV == KvMode::Q8) {
+                    if (dense && gfx1151_wmma && reading_prompt && !verifying &&
+                        attn_head_dim == 256 && attn_heads == 8 * attn_kv_heads) {
+                        flash_q8_gfx1151<<<dim3((M + 3) / 4, attn_kv_heads), 128, 0, stream>>>(
+                            d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.as<int8_t>(), L.d_v_cache.as<int8_t>(),
+                            L.d_k_scales.as<__half>(), L.d_v_scales.as<__half>(), d_chunk_visible.as<int>(),
+                            d_attn_in.as<float>(), M, attn_kv_heads);
+                        return;
                     }
                 }
 #endif
@@ -24215,6 +24527,12 @@ struct GpuModel::Impl {
         });
     }
 
+    // Large gfx1151 prompts can use wave32 WMMA directly on dequantized expert tiles.
+    // Keep decode and verification on their original path.
+    bool prefer_native_moe(int rows) const {
+        return gfx1151_wmma && reading_prompt && !verifying && rows >= 128;
+    }
+
     // INT8/FP16 tensor-core MoE path for intermediate and prefill chunks. Returns false when the layer needs the GEMV kernels.
     bool run_moe_mma(GpuLayer& L, int M, const int* slots_of, const int4* jobs) {
         const TensorView& gate = L.moe_fused ? L.gate_up_exps : L.gate_exps;
@@ -24234,7 +24552,8 @@ struct GpuModel::Impl {
         const size_t pairs = size_t(M) * k_used;
 
         const uint8_t* up_data = L.moe_fused ? up.data + size_t(ff_dim) * up.row_bytes : up.data;
-        const bool allow_i8 = (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") && (width % 256 == 0) && (ff_dim % 256 == 0);
+        const bool allow_i8 = !prefer_native_moe(M) && (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
+                              (width % 256 == 0) && (ff_dim % 256 == 0);
         const bool q4k_pair_i8 = allow_i8 && gate.type == QUANT_Q4_K && down.type == QUANT_Q4_K;
         const bool iq_i8 = iq_i8_tiles_ported() || env_flag("TINTERO_QWEN4_IQ_I8");
         const bool gate_i8 = allow_i8 &&
@@ -24278,6 +24597,8 @@ struct GpuModel::Impl {
 #if defined(STRATA_USE_HIP) && !defined(QWEN4_NO_RDNA4_WMMA)
         if (gfx1201 && !compact_active && M > kIqTokens) tiled_experts = n_experts;
 #endif
+        const int half_experts = gfx1151_wmma && !compact_active && M > kTileTokens ? n_experts : 0;
+        const int half_grid_y = half_experts ? half_experts + int(pairs / kTileTokens) : grid_y;
         const auto iq_grid = [&](int rows) {
             return tiled_experts ? dim3(rows, tiled_experts + pairs / kIqTokens, 1) : dim3(rows, 1, grid_y);
         };
@@ -24351,10 +24672,10 @@ struct GpuModel::Impl {
             dispatch_quant(gate.type, [&](auto tag) {
                 using Q = decltype(tag);
                 if constexpr (mma_rows_supported<Q::value>()) {
-                    moe_tile_gate_up_kernel<Q::value><<<dim3((ff_dim + kTileRows - 1) / kTileRows, grid_y), f16_block, 0, stream>>>(
+                    moe_tile_gate_up_kernel<Q::value><<<dim3((ff_dim + kTileRows - 1) / kTileRows, half_grid_y), f16_block, 0, stream>>>(
                         gate.data, up_data, gate.row_bytes, gate.expert_bytes, d_hidden_half.as<__half>(),
                         d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
-                        width, ff_dim, slots_of, 0, 0, act_ptr, n_act_ptr);
+                        width, ff_dim, slots_of, 0, 0, act_ptr, n_act_ptr, half_experts);
                 }
             });
         }
@@ -24421,10 +24742,10 @@ struct GpuModel::Impl {
             dispatch_quant(down.type, [&](auto tag) {
                 using Q = decltype(tag);
                 if constexpr (mma_rows_supported<Q::value>()) {
-                    moe_tile_down_kernel<Q::value><<<dim3((width + kTileRows - 1) / kTileRows, grid_y), f16_block, 0, stream>>>(
+                    moe_tile_down_kernel<Q::value><<<dim3((width + kTileRows - 1) / kTileRows, half_grid_y), f16_block, 0, stream>>>(
                         down.data, down.row_bytes, down.expert_bytes, d_moe_mid_half.as<__half>(),
                         d_exp_offsets.as<int>(), d_moe_slot_out.as<float>(),
-                        ff_dim, width, slots_of, 0, 0, act_ptr, n_act_ptr);
+                        ff_dim, width, slots_of, 0, 0, act_ptr, n_act_ptr, half_experts);
                 }
             });
         }
@@ -24817,7 +25138,8 @@ struct GpuModel::Impl {
         dispatch_quant(down.type, [&](auto tag) { supported &= mma_rows_supported<decltype(tag)::value>(); });
         if (!supported) return false;
 
-        const bool allow_i8 = (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") && (width % 256 == 0) && (ff_dim % 256 == 0);
+        const bool allow_i8 = !prefer_native_moe(BM) && (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
+                              (width % 256 == 0) && (ff_dim % 256 == 0);
         const bool q4k_pair_i8 = allow_i8 && gate.type == QUANT_Q4_K && down.type == QUANT_Q4_K;
         const bool iq_i8 = iq_i8_tiles_ported() || env_flag("TINTERO_QWEN4_IQ_I8");
         const bool gate_i8 = allow_i8 &&
