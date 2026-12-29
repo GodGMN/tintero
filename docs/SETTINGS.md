@@ -318,6 +318,14 @@ python3 tools/prefix_disk_bench.py --engine build/tintero --model /path/to/model
 
 ## Persistent text prefixes
 
+Two experimental settings cover [edited prompts and dedicated servers](PREFIX-REPLAY.md).
+`IK2_PREFIX_STEP` enables interior checkpoints on looped Inkling.
+In `serve/server.py`, `TINTERO_WORKER_DOMAIN` binds a dedicated native worker to the single
+`api_key` in its private server config. Leave this option unset for ordinary servers.
+An explicit empty domain is a configuration error.
+Both are off by default. On looped Inkling on gfx1201, either setting requires
+`ROCBLAS_USE_HIPBLASLT=0` for disk reuse. Otherwise the engine keeps RAM reuse and logs a warning.
+
 The native engine can keep text prompts it has read on disk, so a restarted engine (a new start, a
 crash, a stop for being stuck) goes on from there instead of reading them again. After restarting,
 load the same model and send the conversation history as usual. The client still manages the chat
@@ -408,7 +416,9 @@ entry for that profile is still on disk.
 
 The label applies to the whole process. Use a nonsecret value and a separate private
 directory per trusted user and engine. Labels provide no authorization or per-request
-isolation. They share the directory lock, eviction policy and budget.
+isolation. Labels in a single directory share its lock, eviction policy and budget.
+The [dedicated server](PREFIX-REPLAY.md#one-trust-boundary-per-worker) supplies its own
+compatibility label and creates a private subdirectory per credential and domain for disk replay.
 
 Scoped entries also check `ROCBLAS_USE_HIPBLASLT`, `ROCBLAS_USE_HIPBLASLT_BATCHED`,
 `ROCBLAS_DEFAULT_ATOMICS_MODE`, `HIPBLASLT_TUNING_OVERRIDE_FILE`, `CUBLAS_WORKSPACE_CONFIG`

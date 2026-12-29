@@ -19,6 +19,7 @@ import argparse
 import array
 import collections
 import contextlib
+import copy
 import dataclasses
 import glob
 import base64
@@ -66,6 +67,8 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
                             unmark_literals, LiteralMemo)
+from serve.prefix_scope import (DOMAIN, SCOPE, WorkerEnvironment, configure_prefix_scope,  # noqa: E402
+                                single_key, vision_config)
 from serve.live_lora import Adapter, LiveLora  # noqa: E402
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
@@ -940,6 +943,7 @@ class StrataEngine:
         self._rids = itertools.count(1)
         self._tls = threading.local()                   # the request this thread is generating (pause())
         self.last = {}
+        self._worker_env = WorkerEnvironment.bound(env, self.__dict__.get("_worker_env"))
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total, reuse, ms) prompt progress while a prompt is read, from PP lines
@@ -1192,6 +1196,8 @@ class StrataEngine:
         try:
             self.__init__(*self.spawn)
         except Exception:
+            if getattr(self, "_worker_env", None) is not None:
+                self.ended = True
             # (a start that fails - a GPU that fell off the bus - left max_context 0, so every later request
             #  failed its size check with "exceeds the context (0)" before ensure_engine could try again; the context
             #  stays what it was, the next request starts it again or says why it cannot)
@@ -1770,8 +1776,10 @@ class Vision:
         self.args, self.log, self.env = args, log, env
         self.engine_model = engine_model
         try:
-            self.projections = ProjectionCache.from_config(cfg.get("cache"))
+            self.projections = ProjectionCache.from_config(vision_config(cfg.get("cache"), env))
         except OSError as e:
+            if isinstance(env, WorkerEnvironment):
+                raise ValueError("cannot initialize the private vision cache") from None
             print(f"[tintero] persistent vision cache unavailable: {e}", flush=True)
             self.projections = None
         self._workdir = tempfile.TemporaryDirectory(prefix="tintero-vision-", ignore_cleanup_errors=True)
@@ -5521,6 +5529,31 @@ def key_list(value) -> list[str]:
     return [k.strip() for k in str(value).split(",") if k.strip()]
 
 
+def bind_worker_identity(env: dict, api_key, tokenizer, template, backend: str) -> dict:
+    key = single_key(api_key) if DOMAIN in env else None
+    configure_prefix_scope(env, [key] if key else [], tokenizer, template, backend)
+    return WorkerEnvironment(env, key) if DOMAIN in env else env
+
+
+def worker_env(cfg: dict, api_key, tokenizer, template) -> dict:
+    """Bind the effective HTTP identity before opening a worker or its caches."""
+    env = child_env(cfg)
+    # export_env stringifies config values. Validate the original values too.
+    raw = cfg.get("env") or {}
+    directory = "TINTERO_PREFIX_PERSIST_DIR"
+    if os.name == "nt":
+        for name in raw:
+            if name.upper() in ((DOMAIN, SCOPE, directory) if DOMAIN in env else (DOMAIN,)) and name != name.upper():
+                raise ValueError(f"{name.upper()} requires its uppercase spelling")
+    if DOMAIN in env:
+        if DOMAIN in os.environ and os.environ[DOMAIN] != env[DOMAIN]:
+            raise ValueError("conflicting TINTERO_WORKER_DOMAIN labels")
+        for name in (DOMAIN, directory):
+            if name in raw and not isinstance(raw[name], str):
+                raise ValueError(f"{name} must be a string")
+    return bind_worker_identity(env, api_key, tokenizer, template, cfg.get("backend", "native"))
+
+
 def parse_cors_origins(value) -> list[str]:
     """The config's "cors_origins": a list of page origins such as "http://127.0.0.1:8090" (or ["*"]) -> the list
     without trailing slashes; missing or empty = none (no CORS headers at all).  A ValueError says what is wrong."""
@@ -5532,6 +5565,13 @@ def parse_cors_origins(value) -> list[str]:
 
 
 def make_handler(svc: Service):
+    worker = getattr(getattr(svc, "engine", None), "_worker_env", None)
+    if isinstance(worker, WorkerEnvironment):
+        if not worker.accepts(single_key(svc.api_key)):
+            raise ValueError("the HTTP identity does not match the dedicated worker")
+    else:
+        worker = None
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
         answer_started = False                              # a malformed request's 400 only replaces an answer not begun
@@ -5687,17 +5727,22 @@ def make_handler(svc: Service):
             self.end_headers()
 
         def _authorized(self) -> bool:
-            if not svc.api_key:
+            if worker is None and not svc.api_key:
                 return True
             auth = self.headers.get("Authorization", "")
             given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
-            if given and any(hmac.compare_digest(given.encode(), k.encode()) for k in key_list(svc.api_key)):
+            if worker is not None:
+                # A scoped listener cannot silently become public or change owners.
+                n = len(self.headers.get_all("Authorization", [])) + len(self.headers.get_all("x-api-key", []))
+                if n == 1 and worker.accepts(single_key(svc.api_key)) and given and worker.accepts(given):
+                    return True
+            elif given and any(hmac.compare_digest(given.encode(), k.encode()) for k in key_list(svc.api_key)):
                 return True
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
 
         def _response_owner(self):
-            if not svc.api_key:
+            if worker is None and not svc.api_key:
                 return "public"
             auth = self.headers.get("Authorization", "")
             given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
@@ -6901,7 +6946,7 @@ def main(argv=None) -> int:
     ap.add_argument("--fit-max-tokens", action="store_true",
                     help="clamp max_tokens to the remaining context instead of rejecting the request "
                          "(default: reject with 400, like llama.cpp; also \"fit_max_tokens\": true in the config)")
-    ap.add_argument("--api-key", default=os.environ.get("MAYA_API_KEY", ""),
+    ap.add_argument("--api-key",
                     help="require API keys for generation and protected routes. Send Authorization: Bearer KEY "
                          "or x-api-key. Separate keys with commas. Also TINTERO_API_KEY.")
     ap.add_argument("--mcp-config", help="a JSON file with MCP servers in Claude Desktop's format ({\"mcpServers\": "
@@ -6915,6 +6960,11 @@ def main(argv=None) -> int:
     if a.engine in ("maya", "strata"):
         a.engine = "tintero"
     cfg = maya_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
+    if DOMAIN in os.environ or DOMAIN in (cfg.get("env") or {}):
+        if a.engine != "tintero" or a.api_key is not None or not single_key(cfg.get("api_key")):
+            ap.error("TINTERO_WORKER_DOMAIN requires the native server and one api_key in the server config")
+    if a.api_key is None:
+        a.api_key = os.environ.get("MAYA_API_KEY", "")
     if a.port is None:
         a.port = cfg.get("port", DEFAULT_PORT)
     start_unloaded = bool(a.start_unloaded) or cfg.get("start_unloaded") is True
@@ -6987,11 +7037,12 @@ def main(argv=None) -> int:
         template = ChatTemplate(chat_template_path(tpath) if tpath is not None else ROOT / "serve/chat_template.jinja",
                                 tokenizer_pre=getattr(tok, "pre", None))
     cfg = checked_config_effort(cfg, template, a.engine == "tintero")
+    api_key = a.api_key or cfg.get("api_key", "")
     hub = hub_from_config(cfg, a.mcp_config)
     if a.engine == "tintero":
         vision = None
         try:
-            env = child_env(cfg)
+            env = worker_env(cfg, api_key, tok, template)
         except ValueError as exc:
             ap.error(str(exc))
         if lora_directory:
@@ -7016,7 +7067,7 @@ def main(argv=None) -> int:
             print(f"[tintero] tool-call sampling overrides: {pretty}", flush=True)
         vcfg = cfg.get("vision") or None
         vlog = (open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None) if vcfg else None
-        venv = dict(env)
+        venv = copy.copy(env)  # retain the launch binding when narrowing vision to one GPU
         if vcfg and vcfg.get("gpu") and gpu_list(cfg) and cfg.get("backend") not in ("hip", "metal"):
             venv["CUDA_VISIBLE_DEVICES"] = str(gpu_list(cfg)[0])   # the encoder on the first GPU only
         if vcfg and template.nemochonk:
@@ -7128,7 +7179,7 @@ def main(argv=None) -> int:
     svc.loop_guard = loop_guard_setting(cfg)            # (MAYA_LOOP_GUARD=0 or "loop_guard": false: off)
     if not svc.loop_guard:
         print("[tintero] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
-    svc.api_key = a.api_key or cfg.get("api_key", "")
+    svc.api_key = api_key
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))
     except ValueError as e:
