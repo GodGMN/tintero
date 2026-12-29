@@ -78,9 +78,23 @@ def main(argv=None):
                                 allow_abbrev=False)
     check.add_argument("trace", type=Path)
     check.add_argument("--limit-mib", action="append", nargs=2, metavar=("POOL", "MIB"), default=[])
+    size = commands.add_parser("footprint", help="estimate only KV and restore payload in bytes",
+                               allow_abbrev=False)
+    size.add_argument("report", type=Path)
+    size.add_argument("--model", required=True)
+    size.add_argument("--kv", required=True)
+    size.add_argument("--context", type=int, required=True, help="positions per independent session")
+    size.add_argument("--sessions", type=int, default=1)
+    size.add_argument("--chunk", type=int, help="required for Mini only")
+    size.add_argument("--restore", type=int, help="restore position, default full context")
     args = parser.parse_args(argv)
     try:
-        if args.action == "from-doctor":
+        if args.action == "footprint":
+            from .layout import inspect_payload
+            ram = doctor_pools(_read(args.report)).get("ram")
+            result = inspect_payload(ram_bytes=ram, model=args.model, kv=args.kv, context=args.context,
+                                     sessions=args.sessions, chunk=args.chunk, restore=args.restore)
+        elif args.action == "from-doctor":
             result = from_doctor(_read(args.report), _read(args.offers))
         else:
             saved = _read(args.trace)
