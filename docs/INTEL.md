@@ -5734,3 +5734,19 @@ to the base `36a19d58` binary with `ONEAPI_DEVICE_SELECTOR` unset and with
 `level_zero:gpu`, at `--cache-mib 512`, `512 --preload-experts` and `0`. The
 35B-A3B `qwen4exp` GGUF is not present on this machine; its full-model benchmark
 could not be rerun.
+
+### System One SCORE on dense qwen35
+
+The SYCL engine also implements the opt-in System One `SCORE` command for
+dense `qwen35` models (`--decision`; contract v2 in
+[docs/systemone/CONTRACT.md](systemone/CONTRACT.md) and details in
+[docs/systemone/SCORE.md](systemone/SCORE.md)). Phase 1 recomputes each row
+from a clean state (`supports_snapshot() == false`) using the full float32
+output head; `SCORE` runs exclusively between serve commands. Without
+`--decision` `INFO`/`READY` and `GEN` are unchanged and any `SCORE` line is
+answered with one `SERR <rid> decision_disabled ...` line. With `--decision`
+the engine serves `SL`/`SDONE`/`SERR` lines and keeps the SO-M05a load-time
+refusal (`host_layers=0`, `host_calls=0`, no `--allow-host-layers` on the
+B50). Check it with `tools/systemone/score_check.py --backend sycl` and the
+SYCL CTest `sycl_score`; the B50 commands use
+`flock /tmp/tintero-b50.lock env ONEAPI_DEVICE_SELECTOR=level_zero:gpu ...`.
