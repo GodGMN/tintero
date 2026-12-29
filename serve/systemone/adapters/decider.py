@@ -433,6 +433,8 @@ class DeciderAdapter(DecisionAdapter):
         config: dict[str, Any] | None = None,
         limits: Limits | dict[str, Any] | None = None,
     ):
+        if model_dir is None:
+            model_dir = os.environ.get("DECIDER_MODEL")
         self.model_dir = model_dir
         self.limits = normalize_limits(limits)
 
