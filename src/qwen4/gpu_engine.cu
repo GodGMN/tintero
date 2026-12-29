@@ -19081,6 +19081,9 @@ struct GpuModel::Impl {
     bool use_wave_router(int M) const {
         if (n_experts != 256 || k_used != 8 || M <= 0) return false;
 #ifdef STRATA_USE_HIP
+        // Sort the few assignments of a verification step in one wave.
+        // Leave the large prompt buckets on their measured gfx1151 path.
+        if (gfx1151_wmma && (!reading_prompt || verifying) && M <= kMaxVerifyTokens) return true;
         if (!rdna4_moe_route) return false;
         if (reading_prompt && !verifying) return M > kMaxVerifyTokens;
         return rdna4_decode && M <= kMaxVerifyTokens;
