@@ -203,6 +203,12 @@ snapshot. A checkpoint candidate needs no catalog. Before a candidate can
 enter service it must match the calibrated executable, runtime, device,
 geometry, placement and memory envelope.
 
+On Linux HIP Mini, `apply` rejects a GPU vision encoder (`vision.gpu`)
+before constructing either worker. The encoder can start before the text
+worker acquires its lease, including with `--start-unloaded`. CPU vision
+keeps the original text command. For GPU vision use `off` or `shadow`
+and coordinate device use externally.
+
 The [native HIP fields](SETTINGS.md#inkling-plan-fields) `plan_pci` and
 `plan_hip` are optional for ordinary startup. If either is missing, the
 transaction cannot verify the candidate and must decline it. The original

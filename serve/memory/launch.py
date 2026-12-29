@@ -117,6 +117,11 @@ class Controller(Forecast):
         # An unsupported backend may only start the original command.
         self.exclusive = (sys.platform == "linux" and cfg.get("backend") == "hip"
                           and cfg.get("model_name") == "inkling-2-mini")
+        # Vision can start before the text worker claims its lease, even on
+        # a deferred load. Declining the forecast alone cannot protect VRAM.
+        vision = cfg.get("vision")
+        if self.exclusive and vision and (not isinstance(vision, dict) or vision.get("gpu")):
+            raise ValueError("Mini apply on Linux HIP does not support a GPU vision encoder")
         self.cancel = threading.Event()
         self._transaction = threading.Lock()
         # A shutdown may interrupt a blocking handshake. It must not split

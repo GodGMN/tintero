@@ -152,6 +152,40 @@ class LaunchTest(unittest.TestCase):
             server.StrataEngine(*self.cmd[:4], dict(env), supervisor=ctrl, start=False)
         self.assertFalse((self.root / "calls").exists())
 
+    @patch.dict(os.environ, {}, clear=True)
+    @patch.object(server, "TURN_TRACE", False)
+    def test_gpu_vision_is_refused_before_eager_or_deferred_construction(self):
+        class EncoderReached(Exception):
+            pass
+
+        config = self.root / "server.json"
+        vision = {"exe": "encoder", "mmproj": "projector.gguf", "model": "unused.gguf", "gpu": True}
+        cfg = dict(self.cfg, api_key="fixture", args=self.cmd[1], tokenizer_from_model=True, vision=vision)
+        argv = ["--engine", "tintero", "--config", str(config), "--experimental-memory"]
+        self.mock(server, "apply_server_env")
+        self.mock(server, "Server")  # no port probe
+        self.mock(server, "gguf_frontend", return_value=(None, SimpleNamespace(nemochonk=False, qwen4=False)))
+        self.mock(server, "gguf_sampling_defaults", return_value=({}, {}))
+        encoder = self.mock(server, "Vision", side_effect=EncoderReached)
+        self.mock(server, "StrataEngine", side_effect=AssertionError)
+
+        for deferred, flags in ((False, []), (True, []), (False, ["--start-unloaded"])):
+            config.write_text(json.dumps(dict(cfg, start_unloaded=deferred)))
+            err = io.StringIO()
+            with self.subTest(deferred=deferred, flags=flags), contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as failure:
+                    server.main([*argv, "apply", *flags])
+                self.assertEqual(failure.exception.code, 2)
+                self.assertIn("GPU vision encoder", err.getvalue())
+        encoder.assert_not_called()
+        self.samples.assert_not_called()
+
+        for mode, gpu in (("off", True), ("shadow", True), ("apply", False)):
+            vision["gpu"] = gpu
+            config.write_text(json.dumps(cfg))
+            with self.subTest(mode=mode, gpu=gpu), self.assertRaises(EncoderReached):
+                server.main([*argv, mode])
+
     def test_constraints_cannot_admit_an_override(self):
         for limit, reason in (({"quality": "original"}, "quality"),
                               ({"latency_ms": 1}, "latency"),
