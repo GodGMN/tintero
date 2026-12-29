@@ -17,6 +17,7 @@ Keeps the standard-library HTTP handler in ``serve/server.py`` thin:
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Mapping
 
 from .api import handle_systemone
@@ -25,6 +26,23 @@ from .types import Limits
 
 DEFAULT_MAX_REQUEST_BYTES = Limits().max_request_bytes
 DEFAULT_MAX_REQUESTS = 16
+DEFAULT_BODY_READ_TIMEOUT_S = 5.0
+GENERIC_ENGINE_ERROR_MESSAGE = "internal engine error"
+
+
+def _log_internal_error(where: str, exc: BaseException) -> None:
+    print(f"[tintero] System One {where}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+
+def _public_response(status: int, payload: Mapping) -> tuple[int, dict]:
+    """Return a client-safe response; detailed engine errors stay in the server log."""
+    err = payload.get("error") if isinstance(payload, Mapping) else None
+    if status == 500 and isinstance(err, dict) and err.get("code") == "engine_error":
+        detail = err.get("message", "")
+        if detail and detail != GENERIC_ENGINE_ERROR_MESSAGE:
+            _log_internal_error("engine_error", RuntimeError(str(detail)))
+        return status, {"error": {"code": "engine_error", "message": GENERIC_ENGINE_ERROR_MESSAGE}}
+    return status, dict(payload) if isinstance(payload, Mapping) else payload
 
 
 def read_limited_body(handler, limit: int) -> bytes:
@@ -87,18 +105,53 @@ def parse_json_body(raw: bytes):
         raise InvalidRequest(f"malformed JSON: {exc}") from None
 
 
+def _handle_payload_object(body, registry, backends):
+    try:
+        if not backends:
+            raise ModelNotLoaded("no System One decision model is loaded")
+        status, payload = handle_systemone(body, registry, backends)
+        return _public_response(status, payload)
+    except SystemOneError as exc:
+        return _public_response(exc.status, exc.to_json())
+    except Exception as exc:
+        _log_internal_error("unexpected error", exc)
+        err = EngineError(GENERIC_ENGINE_ERROR_MESSAGE)
+        return err.status, err.to_json()
+
+
 def handle_systemone_payload(raw: bytes, registry, backends):
     """Body bytes -> ``(status, json_body)``, with all errors in systemone shape."""
     try:
         body = parse_json_body(raw)
-        if not backends:
-            raise ModelNotLoaded("no System One decision model is loaded")
-        return handle_systemone(body, registry, backends)
     except SystemOneError as exc:
         return exc.status, exc.to_json()
     except Exception as exc:
-        err = EngineError(f"{type(exc).__name__}: {exc}")
+        _log_internal_error("body parse failed", exc)
+        err = EngineError(GENERIC_ENGINE_ERROR_MESSAGE)
         return err.status, err.to_json()
+    return _handle_payload_object(body, registry, backends)
+
+
+def _read_body_with_timeout(handler, limit: int) -> bytes:
+    conn = getattr(handler, "connection", None)
+    previous = None
+    if conn is not None and hasattr(conn, "gettimeout"):
+        try:
+            previous = conn.gettimeout()
+            conn.settimeout(DEFAULT_BODY_READ_TIMEOUT_S)
+        except OSError:
+            conn = None
+    try:
+        return read_limited_body(handler, limit)
+    except TimeoutError:
+        handler.close_connection = True
+        raise InvalidRequest("timed out reading request body") from None
+    finally:
+        if conn is not None and previous is not None:
+            try:
+                conn.settimeout(previous)
+            except OSError:
+                pass
 
 
 def write_json(handler, status: int, payload: dict) -> None:
@@ -113,7 +166,25 @@ def write_json(handler, status: int, payload: dict) -> None:
 
 def handle_systemone_http(handler, registry, backends, *, limit: int,
                           admission=None, max_requests: int = DEFAULT_MAX_REQUESTS) -> None:
-    """Serve one ``POST /v1/systemone`` request on a BaseHTTPRequestHandler."""
+    """Serve one ``POST /v1/systemone`` request on a BaseHTTPRequestHandler.
+
+    Reading/validating the request body happens before taking an admission slot,
+    with a short body-read timeout, so a slow-body client cannot occupy every
+    slot or hold it while trickling bytes.
+    """
+    try:
+        raw = _read_body_with_timeout(handler, limit)
+        body = parse_json_body(raw)
+        if not isinstance(body, dict):
+            raise InvalidRequest("request body must be a JSON object")
+    except SystemOneError as exc:
+        write_json(handler, exc.status, exc.to_json())
+        return
+    except Exception as exc:  # never leak a traceback through the request boundary
+        _log_internal_error("request body failed", exc)
+        err = EngineError(GENERIC_ENGINE_ERROR_MESSAGE)
+        write_json(handler, err.status, err.to_json())
+        return
     admitted = False
     if admission is not None:
         if not admission.acquire(blocking=False):
@@ -129,16 +200,7 @@ def handle_systemone_http(handler, registry, backends, *, limit: int,
             return
         admitted = True
     try:
-        try:
-            raw = read_limited_body(handler, limit)
-        except SystemOneError as exc:
-            write_json(handler, exc.status, exc.to_json())
-            return
-        except Exception as exc:  # never leak a traceback through the request boundary
-            err = EngineError(f"{type(exc).__name__}: {exc}")
-            write_json(handler, err.status, err.to_json())
-            return
-        status, payload = handle_systemone_payload(raw, registry, backends)
+        status, payload = _handle_payload_object(body, registry, backends)
         write_json(handler, status, payload)
     finally:
         if admitted:

@@ -16,6 +16,7 @@ import itertools
 import json
 import os
 import queue
+import socket
 import sys
 import tempfile
 import threading
@@ -26,9 +27,10 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
+from serve.prefix_scope import DOMAIN  # noqa: E402
 from serve.server import (ByteTokenizer, MockEngine, Service, StrataEngine, decision_config,  # noqa: E402
                           decision_engine_args, decision_engine_env, engine_args, serve,
-                          start_decision_stack)
+                          start_decision_stack, worker_env)
 from serve.systemone import registry as registry_mod  # noqa: E402
 from serve.systemone.errors import (EngineError, InvalidRequest, ModelNotLoaded,  # noqa: E402
                                     StateTooLong, SystemOneError)
@@ -679,6 +681,71 @@ class NoDecisionConfigTest(unittest.TestCase):
         self.assertEqual(_json(raw)["error"]["code"], "invalid_request")
 
 
+class SystemOneAuthParityTest(unittest.TestCase):
+    CHAT = {"model": "mock", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}
+
+    def _service(self, *, api_key: str, worker_domain: bool):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, "hello", max_context=4096)
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="mock")
+        svc.api_key = api_key
+        registry = ModelRegistry().register("decider-2b", lambda: make_tiny_adapter())
+        registry.get("decider-2b")
+        svc.systemone_registry = registry
+        svc.systemone_backends = {"decider-2b": FakeBackend(max_context=4096)}
+        if worker_domain:
+            with mock.patch.dict(os.environ, {}, clear=True):
+                engine._worker_env = worker_env({"env": {DOMAIN: "fixture"}}, api_key, None, None)
+        return svc
+
+    def _assert_parity(self, svc, cases):
+        httpd = serve(svc, port=0)
+        port = httpd.server_address[1]
+        try:
+            for label, headers, want in cases:
+                with self.subTest(case=label):
+                    s_sys, _, raw_sys = _send(port, "POST", "/v1/systemone", body=_body(),
+                                              headers=headers, timeout=5.0)
+                    s_chat, _, raw_chat = _send(port, "POST", "/v1/chat/completions",
+                                                body=self.CHAT, headers=headers, timeout=5.0)
+                    self.assertEqual(s_sys, s_chat, (label, raw_sys, raw_chat))
+                    self.assertEqual(s_sys, want, (label, raw_sys, raw_chat))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_plain_no_key_matches_chat_completions(self):
+        svc = self._service(api_key="", worker_domain=False)
+        self._assert_parity(svc, [
+            ("no-key", {}, 200),
+            ("foreign-origin", {"Origin": "http://evil.test"}, 403),
+        ])
+
+    def test_plain_key_matches_chat_completions(self):
+        svc = self._service(api_key="secret", worker_domain=False)
+        self._assert_parity(svc, [
+            ("no-key", {}, 401),
+            ("wrong-bearer", {"Authorization": "Bearer wrong"}, 401),
+            ("wrong-x-api-key", {"x-api-key": "wrong"}, 401),
+            ("correct-bearer", {"Authorization": "Bearer secret"}, 200),
+            ("correct-x-api-key", {"x-api-key": "secret"}, 200),
+            ("foreign-origin", {"Origin": "http://evil.test", "Authorization": "Bearer secret"}, 403),
+            ("foreign-origin-no-key", {"Origin": "http://evil.test"}, 401),
+        ])
+
+    def test_worker_domain_matches_chat_completions(self):
+        svc = self._service(api_key="secret", worker_domain=True)
+        self._assert_parity(svc, [
+            ("no-key", {}, 401),
+            ("wrong-bearer", {"Authorization": "Bearer wrong"}, 401),
+            ("wrong-x-api-key", {"x-api-key": "wrong"}, 401),
+            ("correct-bearer", {"Authorization": "Bearer secret"}, 200),
+            ("correct-x-api-key", {"x-api-key": "secret"}, 200),
+            ("foreign-origin", {"Origin": "http://evil.test", "Authorization": "Bearer secret"}, 403),
+            ("foreign-origin-no-key", {"Origin": "http://evil.test"}, 401),
+        ])
+
+
 class SystemOneTransportTest(unittest.TestCase):
     def test_engine_info_next_rid_and_rid_demux_over_fake_engine(self):
         with tempfile.TemporaryDirectory(prefix="systemone-transport-") as tmp:
@@ -1289,6 +1356,79 @@ class DecisionConfigTest(unittest.TestCase):
         env = decision_engine_env(cfg, decision)
         self.assertEqual(env.get("TINTERO_TEST_DECISION_ONLY"), "dec")
         self.assertNotIn("TINTERO_TEST_GENERATIVE_ONLY", env)
+
+    def test_decision_env_strips_inherited_worker_identity_and_ik2(self):
+        exported = {
+            "TINTERO_WORKER_DOMAIN": "worker-a",
+            "TINTERO_PREFIX_SCOPE": "a" * 64,
+            "TINTERO_PREFIX_PERSIST_DIR": "/tmp/private-worker",
+            "IK2_BATCH_PREFIX": "share",
+            "IK2_BATCH_PREFIX_FILE": "/tmp/catalog",
+            "IK2_BATCH_PREFIX_POLICY": "lru",
+            "IK2_BATCH": "4",
+            "IK2_SLOT_PARK_MIB": "128",
+            "TINTERO_UNRELATED": "kept",
+        }
+        cfg = {"decision": {"model": "m", "adapter": "decider", "gguf": "x.gguf"}}
+        decision = decision_config(cfg)
+        with mock.patch.dict(os.environ, exported):
+            env = decision_engine_env(cfg, decision)
+        for name in ("TINTERO_WORKER_DOMAIN", "TINTERO_PREFIX_SCOPE", "TINTERO_PREFIX_PERSIST_DIR",
+                     "IK2_BATCH_PREFIX", "IK2_BATCH_PREFIX_FILE", "IK2_BATCH_PREFIX_POLICY",
+                     "IK2_BATCH", "IK2_SLOT_PARK_MIB"):
+            self.assertNotIn(name, env)
+        self.assertEqual(env.get("TINTERO_UNRELATED"), "kept")
+
+    def test_decision_env_domain_only_in_cfg_env_stays_unscoped(self):
+        cfg = {
+            "env": {DOMAIN: "worker-a"},
+            "decision": {"model": "m", "adapter": "decider", "gguf": "x.gguf"},
+        }
+        decision = decision_config(cfg)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            env = decision_engine_env(cfg, decision)
+        self.assertNotIn(DOMAIN, env)
+        self.assertNotIn("TINTERO_PREFIX_SCOPE", env)
+
+    def test_start_decision_stack_gives_engine_no_worker_identity_or_memory(self):
+        with tempfile.TemporaryDirectory(prefix="systemone-env-") as tmp:
+            tmpdir = Path(tmp)
+            exe = _script_exe(tmpdir, "fake_engine")
+            cfg = self._stack_cfg(tmpdir, exe)
+            exported = {
+                "TINTERO_WORKER_DOMAIN": "worker-a",
+                "TINTERO_PREFIX_SCOPE": "a" * 64,
+                "TINTERO_PREFIX_PERSIST_DIR": "/tmp/private-worker",
+                "IK2_BATCH_PREFIX": "share",
+                "IK2_BATCH_PREFIX_FILE": "/tmp/catalog",
+                "IK2_BATCH": "4",
+            }
+            captured = {}
+            import serve.server as S
+
+            def factory(*args, **kwargs):
+                captured["args"] = args
+                captured["kwargs"] = kwargs
+                return S.StrataEngine(*args, **kwargs)
+
+            with mock.patch.dict(os.environ, exported), \
+                    mock.patch.dict(registry_mod.ADAPTERS, {"decider": (__name__, "StartupAdapter")}):
+                decision = decision_config(cfg)
+                stack = start_decision_stack(cfg, decision, engine_factory=factory,
+                                             native_backend_factory=TestNativeBackend)
+                self.assertIsNotNone(stack)
+                engine = stack[0]
+                try:
+                    self.assertTrue(engine.protocol_ready)
+                    self.assertNotIn("memory", captured["kwargs"])
+                    child_env = captured["kwargs"]["env"]
+                    for name in exported:
+                        self.assertNotIn(name, child_env)
+                    self.assertNotIn("TINTERO_WORKER_DOMAIN", child_env)
+                    self.assertNotIn("TINTERO_PREFIX_SCOPE", child_env)
+                    self.assertNotIn("TINTERO_PREFIX_PERSIST_DIR", child_env)
+                finally:
+                    _reap_engine(engine)
 
     def test_existing_decision_flag_is_not_duplicated(self):
         decision = decision_config({
@@ -1996,6 +2136,183 @@ class NarratorCleanupTest(unittest.TestCase):
                 if hasattr(engine.log, "close"):
                     with contextlib.suppress(Exception):
                         engine.log.close()
+
+
+class StartFailureCleanupTest(unittest.TestCase):
+    def test_timeout_during_read_ready_kills_child_and_closes_pipes(self):
+        import serve.server as S
+        with tempfile.TemporaryDirectory(prefix="systemone-timeout-ready-") as tmp:
+            tmpdir = Path(tmp)
+            exe = _script_exe(tmpdir, "fake_engine")
+            log_path = tmpdir / "engine.log"
+            engine = S.StrataEngine(exe, ["--model", "fake.gguf", "--decision"],
+                                    log=str(log_path), start=False)
+            seen = {}
+
+            def fake_read_ready(this):
+                seen["proc"] = this.proc
+                raise TimeoutError("forced _read_ready timeout")
+
+            try:
+                with mock.patch.object(S.StrataEngine, "_read_ready", fake_read_ready):
+                    with self.assertRaises(TimeoutError):
+                        engine.restart(start_timeout_s=5.0)
+                proc = seen["proc"]
+                self.assertTrue(engine.ended)
+                self.assertIsNotNone(proc.poll())
+                self.assertTrue(proc.stdin.closed)
+                self.assertTrue(proc.stdout.closed)
+                self.assertTrue(engine.log.closed)
+            finally:
+                _kill_engine(engine)
+                _reap_engine(engine)
+                if hasattr(engine, "log") and hasattr(engine.log, "close"):
+                    with contextlib.suppress(Exception):
+                        engine.log.close()
+
+    def test_timeout_during_batch_confirm_kills_child_and_closes_pipes(self):
+        import serve.server as S
+        with tempfile.TemporaryDirectory(prefix="systemone-timeout-confirm-") as tmp:
+            tmpdir = Path(tmp)
+            exe = _script_exe(tmpdir, "fake_engine")
+            log_path = tmpdir / "engine.log"
+            engine = S.StrataEngine(exe, ["--model", "fake.gguf", "--decision"],
+                                    log=str(log_path), start=False)
+            seen = {}
+
+            class RaisingGrant:
+                def confirm(self, env, info, ctx, width, stops):
+                    raise TimeoutError("forced confirm timeout")
+
+            def fake_read_ready(this):
+                seen["proc"] = this.proc
+                return 4096
+
+            try:
+                with mock.patch.object(S.BatchGrant, "bind", return_value=RaisingGrant()), \
+                        mock.patch.object(S.StrataEngine, "_read_ready", fake_read_ready):
+                    with self.assertRaises(TimeoutError):
+                        engine.restart(start_timeout_s=5.0)
+                proc = seen["proc"]
+                self.assertTrue(engine.ended)
+                self.assertIsNotNone(proc.poll())
+                self.assertTrue(proc.stdin.closed)
+                self.assertTrue(proc.stdout.closed)
+                self.assertTrue(engine.log.closed)
+            finally:
+                _kill_engine(engine)
+                _reap_engine(engine)
+                if hasattr(engine, "log") and hasattr(engine.log, "close"):
+                    with contextlib.suppress(Exception):
+                        engine.log.close()
+
+    def test_timer_firing_during_batch_confirm_is_rechecked(self):
+        import serve.server as S
+        with tempfile.TemporaryDirectory(prefix="systemone-timeout-f2-") as tmp:
+            tmpdir = Path(tmp)
+            exe = _script_exe(tmpdir, "fake_engine")
+            log_path = tmpdir / "engine.log"
+            engine = S.StrataEngine(exe, ["--model", "fake.gguf", "--decision"],
+                                    log=str(log_path), start=False)
+            seen = {}
+
+            class SlowGrant:
+                def confirm(self, env, info, ctx, width, stops):
+                    time.sleep(0.35)
+
+            def fake_read_ready(this):
+                seen["proc"] = this.proc
+                return 4096
+
+            try:
+                with mock.patch.object(S.BatchGrant, "bind", return_value=SlowGrant()), \
+                        mock.patch.object(S.StrataEngine, "_read_ready", fake_read_ready):
+                    started = time.monotonic()
+                    with self.assertRaises(TimeoutError):
+                        engine.restart(start_timeout_s=0.05)
+                    self.assertLess(time.monotonic() - started, 1.5)
+                proc = seen["proc"]
+                self.assertTrue(engine.ended)
+                self.assertIsNotNone(proc.poll())
+                self.assertTrue(proc.stdin.closed)
+                self.assertTrue(proc.stdout.closed)
+                self.assertTrue(engine.log.closed)
+            finally:
+                _kill_engine(engine)
+                _reap_engine(engine)
+                if hasattr(engine, "log") and hasattr(engine.log, "close"):
+                    with contextlib.suppress(Exception):
+                        engine.log.close()
+
+
+class SystemOneHttpHardeningTest(unittest.TestCase):
+    def test_slow_body_timeout_does_not_hold_admission_slot(self):
+        with tempfile.TemporaryDirectory(prefix="systemone-slowbody-") as tmp:
+            engine, svc = _make_service(Path(tmp), max_requests=1)
+            httpd = serve(svc, port=0)
+            port = httpd.server_address[1]
+            sock = None
+            try:
+                with mock.patch("serve.systemone.http.DEFAULT_BODY_READ_TIMEOUT_S", 0.25):
+                    sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                    sock.sendall(
+                        b"POST /v1/systemone HTTP/1.0\r\nHost: 127.0.0.1\r\n"
+                        b"Content-Type: application/json\r\nContent-Length: 100\r\n\r\n"
+                    )
+                    time.sleep(0.1)
+                    # The slow request must not hold the only admission slot.
+                    status, _, raw = _send(port, "POST", "/v1/systemone", body=_body(), timeout=3.0)
+                    self.assertEqual(status, 200, raw)
+                    sock.settimeout(3.0)
+                    chunks = []
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    reply = b"".join(chunks)
+                    self.assertIn(b"400", reply.split(b"\r\n", 1)[0])
+                    self.assertIn(b"timed out reading request body", reply)
+                status2, _, raw2 = _send(port, "POST", "/v1/systemone", body=_body(), timeout=3.0)
+                self.assertEqual(status2, 200, raw2)
+            finally:
+                if sock is not None:
+                    sock.close()
+                httpd.shutdown()
+                httpd.server_close()
+                _kill_engine(engine)
+                _reap_engine(engine)
+
+    def test_internal_exception_text_is_logged_not_returned(self):
+        class RaisingBackend:
+            def __init__(self, transport, *, model_sha256=None):
+                self.transport = transport
+
+            def describe(self):
+                return {"name": "raising", "simulated": False, "max_context": 4096}
+
+            def score(self, request):
+                raise RuntimeError("secret backend detail")
+
+        with tempfile.TemporaryDirectory(prefix="systemone-hideerr-") as tmp:
+            engine, svc = _make_service(Path(tmp), backend_cls=RaisingBackend)
+            httpd = serve(svc, port=0)
+            try:
+                with mock.patch("serve.systemone.http._log_internal_error") as logged:
+                    status, _, raw = _send(httpd.server_address[1], "POST", "/v1/systemone",
+                                           body=_body(), timeout=5.0)
+                self.assertEqual(status, 500, raw)
+                error = _json(raw)["error"]
+                self.assertEqual(error["code"], "engine_error")
+                self.assertEqual(error["message"], "internal engine error")
+                self.assertNotIn("secret backend detail", raw.decode())
+                self.assertTrue(logged.called)
+                self.assertIn("secret backend detail", repr(logged.call_args_list))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                _kill_engine(engine)
+                _reap_engine(engine)
 
 
 class BookkeepingLockTimeoutTest(unittest.TestCase):

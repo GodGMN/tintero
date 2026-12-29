@@ -987,9 +987,6 @@ class StrataEngine:
             self.proc = NoProcess()
             self.ended = True
             loading.set()
-            if self.log is not subprocess.DEVNULL:
-                with contextlib.suppress(Exception):
-                    self.log.close()
             raise RuntimeError("the engine start was aborted")
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
         if log:
@@ -1034,6 +1031,8 @@ class StrataEngine:
                     raise TimeoutError(f"the engine did not become ready within {start_timeout_s:g} s")
                 if self._batch_grant:
                     self._batch_grant.confirm(env, self.info, ready_ctx, self.multi, self.can_stop)
+                    if timed_out.is_set():
+                        raise TimeoutError(f"the engine did not become ready within {start_timeout_s:g} s")
                 elif self.info.get("batch_prefix") not in (None, "off", 0):
                     raise ValueError("unexpected batch prefix policy")
             except TimeoutError:
@@ -1053,6 +1052,13 @@ class StrataEngine:
                 raise RuntimeError("engine did not confirm the requested batch prefix policy") from None
         except TimeoutError:
             self.ended = True
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                self.proc.kill()
+                self.proc.wait(timeout=20)
+            for pipe in (getattr(self.proc, "stdin", None), getattr(self.proc, "stdout", None)):
+                if pipe is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        pipe.close()
             if self.log is not subprocess.DEVNULL:
                 with contextlib.suppress(Exception):
                     self.log.close()
@@ -2564,11 +2570,20 @@ def decision_engine_args(cfg: dict, decision: dict) -> list[str]:
 
 
 def decision_engine_env(cfg: dict, decision: dict) -> dict:
-    """Environment for the decision engine: the process environment plus explicit ``decision.env``.
+    """Environment for the decision engine: process env minus generative worker identity,
+    plus explicit ``decision.env``.
 
     The generative config's top-level ``"env"`` is intentionally not inherited.
+    Inherited worker-domain, prefix-scope/persistence and IK2_* (including
+    IK2_BATCH_PREFIX*) variables are stripped so the decision engine never joins
+    the generative worker's scoped identity. A domain set only in ``cfg["env"]``
+    is not inherited either: the decision engine stays unscoped by design.
     """
     env = dict(os.environ)
+    for name in (DOMAIN, SCOPE, "TINTERO_PREFIX_PERSIST_DIR"):
+        env.pop(name, None)
+    for name in [key for key in env if key.startswith("IK2_")]:
+        env.pop(name, None)
     gpu = decision.get("gpu") if decision.get("gpu") is not None else cfg.get("gpu")
     backend = decision.get("backend") if decision.get("backend") is not None else cfg.get("backend")
     gpus = gpu_list({"gpu": gpu})

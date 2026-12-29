@@ -70,7 +70,7 @@ Fields of `"decision"`:
 | `exe` | no | Decision engine executable; defaults to the top-level `exe`. |
 | `cwd`, `log` | no | Decision engine working directory / log file; default to top-level `cwd` / `log`. |
 | `gpu`, `backend` | no | Optional decision-engine overrides; default to top-level `gpu` / `backend`. |
-| `env` | no | Explicit environment entries for the decision engine only. The generative config's top-level `"env"` is **not** inherited. |
+| `env` | no | Explicit environment entries for the decision engine only. The generative config's top-level `"env"` is **not** inherited, and inherited `TINTERO_WORKER_DOMAIN`, `TINTERO_PREFIX_SCOPE`, `TINTERO_PREFIX_PERSIST_DIR` and all `IK2_*` variables (including `IK2_BATCH_PREFIX*`) are stripped before launch: the decision engine never joins the generative worker's scoped identity. A domain set only in the generative config's `env` therefore leaves the decision engine unscoped by design. |
 | `limits` | no | Request-work limits: `max_request_bytes` (default 4 MiB), `max_state_bytes` (4 MiB), `max_questions` (64), `max_rows` (512). |
 | `timeout_s` | no | Whole-wait timeout for one SCORE request from the moment it enters the transport (default 600 s; env `TINTERO_SYSTEMONE_SCORE_TIMEOUT_S` overrides when unset). It covers waiting for an abandoned drain, the slot/write locks and the response. A timeout is `500 engine_error`. |
 | `max_response_timeouts` | no | Consecutive SCORE response timeouts before the decision engine is marked ended/killed and restarted on the next request (default 2). |
@@ -102,10 +102,13 @@ progress. If `serve/systemone/native_backend.py` is not installed, the server st
 starts and answers `503 model_not_loaded` on `/v1/systemone`; `/v1/models` is
 unchanged.
 
-Body-limit enforcement happens while reading the request, before JSON parsing. The
-effective limit is the minimum of the server body limit (`TINTERO_MAX_BODY_MIB`,
-default 256 MiB; the legacy `MAYA_MAX_BODY_MIB` spelling is also accepted) and
-`decision.limits.max_request_bytes` (default 4 MiB).
+Body reading and JSON/schema-shape validation happen before an admission slot is
+taken, with a short body-read timeout (5 s; a timed-out body is `400 invalid_request`),
+so a slow-body client cannot hold every admission slot. Body-limit enforcement
+happens while reading, before JSON parsing. The effective limit is the minimum of
+the server body limit (`TINTERO_MAX_BODY_MIB`, default 256 MiB; the legacy
+`MAYA_MAX_BODY_MIB` spelling is also accepted) and `decision.limits.max_request_bytes`
+(default 4 MiB).
 
 ## Request
 
@@ -269,7 +272,7 @@ Every error response has the shape `{"error": {"code": "...", "message": "..."}}
 | 413 | `state_too_long` | State bytes exceed `max_state_bytes`, or a planned row (prefix + suffix) exceeds the backend's `max_context`, or the engine answers `SERR … too_long`. |
 | 503 | `model_not_loaded` | No decision model configured/loaded, unknown model id, `native_backend.py` missing, `SERR … decision_disabled` (engine started without `--decision`), admission limit reached (`decision.max_requests`; message notes the future `overloaded` code), a waiter whose restart lock acquisition expired ("restarting"), or restart backoff after `restart_failures` consecutive failures. |
 | 503 | `model_config_error` | Adapter/config for the selected model failed to construct or describes itself invalidly. |
-| 500 | `engine_error` | Unexpected backend/engine failure: engine death on the current request (the next request restarts on demand), a restart failure before the backoff threshold, a transport timeout, or `SERR` codes other than `too_long`/`invalid_request`/`decision_disabled`. |
+| 500 | `engine_error` | Unexpected backend/engine failure: engine death on the current request (the next request restarts on demand), a restart failure before the backoff threshold, a transport timeout, or `SERR` codes other than `too_long`/`invalid_request`/`decision_disabled`. The client message is the generic `internal engine error`; details are logged server-side only. |
 
 Engine `SERR` lines map as follows: `too_long` → `413 state_too_long`,
 `invalid_request` → `400 invalid_request`, `decision_disabled` → `503 model_not_loaded`,
@@ -301,9 +304,9 @@ available), and `timeout_s` is the request's own transport wait budget.
 
 These calls use the documented request shapes and the values are illustrative.
 `x_tintero.simulated` reflects the backend: the real `NativeBackend` reports
-`false` (as does the test-only reference backend driven by the fake `--decision`
-engine). Until SO-M04 native Decider support lands, model results in tests come from
-the test-only fake engine, not a real Decider model.
+`false`; the test-only reference backend driven by the fake `--decision` engine also
+reports `false`. Native Decider 2B results (Q8_0 and Q4_K_M) are validated through
+the real `NativeBackend` (see `M04.md` and `Q4KM.md`).
 
 ```sh
 BASE=http://127.0.0.1:8085
@@ -317,7 +320,7 @@ curl -fsS "$BASE/v1/models" -H "Authorization: Bearer $KEY"
 ```
 
 One decision (`"simulated"` reflects the backend: `false` with the real
-`NativeBackend` and the fake-engine test setup used until SO-M04):
+`NativeBackend` and with the fake-engine test setup):
 
 ```sh
 curl -fsS "$BASE/v1/systemone" \
