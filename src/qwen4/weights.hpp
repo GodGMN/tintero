@@ -97,6 +97,7 @@ public:
                n == 128 || n == prompt_batch;
     }
     bool can_batch() const;
+    void synchronize();
     bool mtp_enabled() const;
     void append_kv(const std::string& prefix, const Vec& x, AttentionState& state, size_t batch);
     void prefetch_ple_row(int64_t index) const;

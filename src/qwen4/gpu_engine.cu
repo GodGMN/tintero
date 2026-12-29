@@ -14,6 +14,7 @@
 #include "elastic_vmm.hpp"
 #include "allocation_retry.hpp"
 #include "prefill_defaults.hpp"
+#include "../systemone/score_profile.hpp"
 #include "prefill_fp16.cuh"
 #include "head_proxy.cuh"
 #include "../head_bitplane.cuh"
@@ -16820,6 +16821,8 @@ struct GpuModel::Impl {
     std::vector<uint8_t> save_window_state(int position) {
         if (position != pos || combine_pending || verifying || !mtp_backlog.empty())
             throw std::logic_error("Qwen4 GPU: invalid prefix window boundary");
+        const bool sp = systemone::profile::enabled();
+        const double t0 = sp ? systemone::profile::now_us() : 0.0;
         std::vector<uint8_t> data(prefix_state_bytes());
         size_t offset = 0;
         prefix_buffers([&](void* live, size_t bytes) {
@@ -16828,7 +16831,16 @@ struct GpuModel::Impl {
                        "save prefix window");
             offset += bytes;
         });
+        const double t1 = sp ? systemone::profile::now_us() : 0.0;
         check_cuda(cudaStreamSynchronize(stream), "finish saving prefix window");
+        if (sp) {
+            systemone::profile::log_line(
+                "gpu_phase req=%llu name=save_window_state pos=%d bytes=%zu enqueue_us=%.1f sync_us=%.1f "
+                "total_us=%.1f",
+                static_cast<unsigned long long>(systemone::profile::current_request_id()), position,
+                data.size(), t1 - t0, systemone::profile::now_us() - t1,
+                systemone::profile::now_us() - t0);
+        }
         return data;
     }
 
@@ -16846,6 +16858,8 @@ struct GpuModel::Impl {
     int restore_window_state(int position, const std::vector<uint8_t>& data) {
         if (position <= 0 || position > pos || data.size() != prefix_state_bytes())
             throw std::logic_error("Qwen4 GPU: invalid prefix window state");
+        const bool sp = systemone::profile::enabled();
+        const double t0 = sp ? systemone::profile::now_us() : 0.0;
         ensure_kv_capacity(position);
         size_t offset = 0;
         prefix_buffers([&](void* live, size_t bytes) {
@@ -16854,7 +16868,16 @@ struct GpuModel::Impl {
                        "restore prefix window");
             offset += bytes;
         });
+        const double t1 = sp ? systemone::profile::now_us() : 0.0;
         check_cuda(cudaStreamSynchronize(stream), "finish restoring prefix window");
+        if (sp) {
+            systemone::profile::log_line(
+                "gpu_phase req=%llu name=restore_window_state pos=%d bytes=%zu enqueue_us=%.1f sync_us=%.1f "
+                "total_us=%.1f",
+                static_cast<unsigned long long>(systemone::profile::current_request_id()), position,
+                data.size(), t1 - t0, systemone::profile::now_us() - t1,
+                systemone::profile::now_us() - t0);
+        }
         return resume_prefix(position);
     }
 
@@ -16999,6 +17022,10 @@ struct GpuModel::Impl {
         });
         end.position = snapshot.position;
         boundary.position = snapshot.boundary ? snapshot.boundary : -1;
+    }
+
+    void profile_sync() {
+        if (stream) cudaStreamSynchronize(stream);
     }
 
     void reset() {
@@ -25674,6 +25701,8 @@ struct GpuModel::Impl {
     }
 
     Vec read_logits(int rows, CandidateRows* compact, int first_row = 0) {
+        const bool sp = systemone::profile::enabled();
+        const double t0 = sp ? systemone::profile::now_us() : 0.0;
         last_logits_valid = true;
         const float* logits = d_logits.as<float>() + size_t(first_row) * vocab;
         if (!compact) {
@@ -25681,6 +25710,12 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpyAsync(full.data(), logits, full.size() * sizeof(float),
                                        cudaMemcpyDeviceToHost, stream), "copy logits");
             check_cuda(cudaStreamSynchronize(stream), "sync logits");
+            if (sp) {
+                systemone::profile::log_line(
+                    "gpu_phase req=%llu name=logits_download path=full rows=%d bytes=%zu us=%.1f",
+                    static_cast<unsigned long long>(systemone::profile::current_request_id()), rows,
+                    full.size() * sizeof(float), systemone::profile::now_us() - t0);
+            }
             return full;
         }
         // Cached graphs own their pinned destination. Resident reads finish on
@@ -25704,6 +25739,12 @@ struct GpuModel::Impl {
                                    cudaMemcpyDeviceToHost, stream), "copy top20");
         check_cuda(cudaStreamSynchronize(stream), "sync top20");
         unpack_ranked_top20(host, rows, compact);
+        if (sp) {
+            systemone::profile::log_line(
+                "gpu_phase req=%llu name=logits_download path=top20 rows=%d bytes=%zu us=%.1f",
+                static_cast<unsigned long long>(systemone::profile::current_request_id()), rows,
+                size_t(rows) * shortlist * sizeof(RankedLogit), systemone::profile::now_us() - t0);
+        }
         return {};
     }
 
@@ -27814,6 +27855,8 @@ struct GpuModel::Impl {
     Vec download_last_logits_row(int row) {
         if (row < 0 || row >= kMaxVerifyTokens)
             throw std::out_of_range("Qwen4 GPU: logits row out of range");
+        const bool sp = systemone::profile::enabled();
+        const double t0 = sp ? systemone::profile::now_us() : 0.0;
         if (!last_logits_valid) {
             dense_linear(output_w, d_hidden.as<float>() + size_t(row) * width,
                          d_logits.as<float>() + size_t(row) * vocab, 1);
@@ -27823,6 +27866,12 @@ struct GpuModel::Impl {
                                    out.size() * sizeof(float), cudaMemcpyDeviceToHost, stream),
                    "lazy copy logits row");
         check_cuda(cudaStreamSynchronize(stream), "lazy sync logits row");
+        if (sp) {
+            systemone::profile::log_line(
+                "gpu_phase req=%llu name=logits_download path=lazy_row row=%d bytes=%zu us=%.1f",
+                static_cast<unsigned long long>(systemone::profile::current_request_id()), row,
+                out.size() * sizeof(float), systemone::profile::now_us() - t0);
+        }
         return out;
     }
 
@@ -28568,6 +28617,7 @@ void GpuModel::replace_prefix(int prompt_tokens, bool extension) { impl_->replac
 void GpuModel::forget_prefix() { impl_->forget_prefix(); }
 GpuModel::~GpuModel() = default;
 void GpuModel::reset() { impl_->reset(); }
+void GpuModel::profile_sync() { impl_->profile_sync(); }
 bool GpuModel::supports_ablate() const { return impl_->d_ablate_directions.ptr != nullptr; }
 bool GpuModel::ablate_enabled() const { return impl_->ablate; }
 uint64_t GpuModel::active_lora_generation() const { return impl_->active_lora_generation; }
@@ -28661,8 +28711,19 @@ Vec GpuModel::prefill_chunk(const int* tokens, int count, bool logits, int check
         };
         const int boundary = local_point(checkpoint_at, PrefixPoint::ChunkBoundary);
         const int system = local_point(system_at, PrefixPoint::PromptEnd);
+        const bool sp = systemone::profile::enabled();
+        const double t0 = sp ? systemone::profile::now_us() : 0.0;
         out = impl_->run_window(tokens + off, w, logits && is_last, boundary, is_last ? compact : nullptr, system,
                                  is_last ? following : count - off - w);
+        if (sp) {
+            const double t1 = systemone::profile::now_us();
+            impl_->profile_sync();
+            const double t2 = systemone::profile::now_us();
+            systemone::profile::log_line(
+                "gpu_chunk req=%llu off=%d tokens=%d logits=%d host_us=%.1f sync_us=%.1f total_us=%.1f",
+                static_cast<unsigned long long>(systemone::profile::current_request_id()), off, w,
+                (logits && is_last) ? 1 : 0, t1 - t0, t2 - t1, t2 - t0);
+        }
         off += w;
     }
     if (!following && logits && impl_->in_prefill_mode) {

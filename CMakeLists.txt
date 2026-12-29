@@ -192,6 +192,16 @@ if(TINTERO_ENABLE_HIP)
   # engine, not the vendor).
   target_sources(tintero PRIVATE ${qwen4_sources})
   target_compile_definitions(tintero PRIVATE TINTERO_QWEN4_CUDA=1)
+  # Optional ROCTx ranges for TINTERO_SCORE_PROFILE=1 (no-op when unset).
+  find_path(TINTERO_ROCTX_INCLUDE_DIR NAMES roctracer/roctx.h
+            HINTS /opt/rocm/include ${ROCM_PATH}/include $ENV{ROCM_PATH}/include)
+  find_library(TINTERO_ROCTX_LIBRARY NAMES roctx64
+               HINTS /opt/rocm/lib ${ROCM_PATH}/lib $ENV{ROCM_PATH}/lib)
+  if(TINTERO_ROCTX_INCLUDE_DIR AND TINTERO_ROCTX_LIBRARY)
+    target_compile_definitions(tintero PRIVATE TINTERO_HAVE_ROCTX=1)
+    target_include_directories(tintero PRIVATE ${TINTERO_ROCTX_INCLUDE_DIR})
+    target_link_libraries(tintero PRIVATE ${TINTERO_ROCTX_LIBRARY})
+  endif()
   # Glimmer takes the shim and HIP runtime from ik2_kernels.
   add_executable(tintero-glimmer EXCLUDE_FROM_ALL src/glimmer/main.cu)
   target_link_libraries(tintero-glimmer PRIVATE ik2_kernels)

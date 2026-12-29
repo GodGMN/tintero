@@ -109,6 +109,8 @@ public:
     void replace_prefix(int prompt_tokens, bool extension);
 
     void reset();
+    // Synchronize the score stream for TINTERO_SCORE_PROFILE only.
+    void profile_sync();
     bool supports_ablate() const;
     // Actual per-sequence ablation flag (for callers that must preserve it).
     bool ablate_enabled() const;
