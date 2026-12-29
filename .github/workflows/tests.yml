@@ -69,6 +69,10 @@ jobs:
         run: |
           c++ -std=c++20 -pthread -Isrc/ik2 tests/ik2_memory_plan_test.cpp -o build-check/ik2_memory_plan_test
           build-check/ik2_memory_plan_test
+      - name: Mini prefix grants and private tails (host only)
+        run: |
+          c++ -std=c++20 -O2 tests/ik2_batch_prefix_test.cpp -o build-check/ik2_batch_prefix_test
+          build-check/ik2_batch_prefix_test
       - name: Coda 4-bit transcoding (Q8_0 to NVFP4 / IQ4_NL) and 16 GB resident plan
         run: |
           c++ -std=c++20 -O2 -Isrc/ik2 tests/ik2_coda_transcode_test.cpp -o build-check/ik2_coda_transcode_test
