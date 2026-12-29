@@ -66,6 +66,30 @@ class PrefixScopeTest(unittest.TestCase):
                 configure_prefix_scope({DOMAIN: label}, key_list(credential),
                                        self.tok, self.tpl, "hip")
 
+    def test_batch_prefix_needs_explicit_scope_and_single_credential(self):
+        for mode in ("copy", "share"):
+            env = {"IK2_BATCH_PREFIX": mode}
+            with self.assertRaises(ValueError):
+                configure_prefix_scope(env, ["one"], self.tok, self.tpl, "hip")
+            env[DOMAIN] = "case"
+            for keys in ([], ["one", "two"]):
+                with self.assertRaises(ValueError):
+                    configure_prefix_scope(env, keys, self.tok, self.tpl, "hip")
+            configure_prefix_scope(env, ["one"], self.tok, self.tpl, "hip")
+            self.assertRegex(env["TINTERO_PREFIX_SCOPE"], r"^[0-9a-f]{64}$")
+        for mode in ("off", ""):
+            configure_prefix_scope({"IK2_BATCH_PREFIX": mode}, [], None, None, "hip")
+
+    def test_batch_prefix_never_uses_an_unsupported_worker(self):
+        for mode, backend, directory in (("flat", "hip", ""), ("copy", "cuda", ""),
+                                         ("share", "hip", "not-a-disk-worker")):
+            env = {"IK2_BATCH_PREFIX": mode, DOMAIN: "case",
+                   "TINTERO_PREFIX_PERSIST_DIR": directory}
+            before = env.copy()
+            with self.subTest(mode=mode, backend=backend), self.assertRaises(ValueError):
+                configure_prefix_scope(env, ["one"], self.tok, self.tpl, backend)
+            self.assertEqual(env, before)
+
     def worker(self, root, key="fixture-first", label="../../not-a-path", backend="hip"):
         env = {"TINTERO_PREFIX_PERSIST_DIR": str(root), DOMAIN: label}
         configure_prefix_scope(env, [key], self.tok, self.tpl, backend)

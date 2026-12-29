@@ -5,6 +5,10 @@ in one trust domain. A cache slot is not an authorization boundary. For RAM
 only, leave `TINTERO_PREFIX_PERSIST_DIR` unset. To disable checkpoints, restart with
 `IK2_PREFIX_STEP=0` or remove it from the environment.
 
+For simultaneous text requests on a dedicated Linux HIP worker, see
+`docs/BATCH-PREFIX.md` in the source checkout for your release. The
+Windows CUDA package does not support this experiment.
+
 ## Interior checkpoints on Inkling-2-Mini
 
 Set `IK2_PREFIX_STEP=4096` in the engine environment to save positions inside long

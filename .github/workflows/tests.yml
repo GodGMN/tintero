@@ -75,6 +75,8 @@ jobs:
           build-check/ik2_batch_prefix_test
           c++ -std=c++20 -O2 tests/ik2_batch_checkpoints_test.cpp -o build-check/ik2_batch_checkpoints_test
           build-check/ik2_batch_checkpoints_test
+          c++ -std=c++20 -O2 tests/ik2_batch_queue_test.cpp -o build-check/ik2_batch_queue_test
+          build-check/ik2_batch_queue_test
       - name: Coda 4-bit transcoding (Q8_0 to NVFP4 / IQ4_NL) and 16 GB resident plan
         run: |
           c++ -std=c++20 -O2 -Isrc/ik2 tests/ik2_coda_transcode_test.cpp -o build-check/ik2_coda_transcode_test

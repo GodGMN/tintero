@@ -120,21 +120,35 @@ public:
         friend class Directory;
         Match grant;
         std::vector<std::shared_ptr<Page>> pages;
-        size_t frozen;
+        size_t frozen, limit;
         Mapping mapping;
-        Binding(const Match& match, size_t reused, Mapping mode)
-            : grant(match), frozen(reused), mapping(mode) {}
+        Binding(const Match& match, size_t reused, Mapping mode, size_t through)
+            : grant(match), frozen(reused), limit(through), mapping(mode) {}
 
     public:
         Binding(Binding&&) = default;
         Binding& operator=(Binding&&) = default;
 
+        size_t size() const { return pages.size(); }
         const Page& page(size_t i) const { return *pages.at(i); }
         Chunk& writable_chunk(size_t i) {
             if (i < frozen / chunk) throw std::logic_error("immutable prefix chunk");
+            if (i >= (limit + chunk - 1) / chunk) throw std::out_of_range("past the private tail");
             return pages.at(i / 2)->at(i % 2);
         }
     };
+
+    // Never count a partial page as free. Copy its first chunk privately.
+    size_t private_pages(const Match& grant, size_t reused, Mapping mapping, size_t limit) const {
+        if (grant.owner.lock() != nodes || (reused && !grant.allows(reused)) ||
+            reused > limit || limit > size_t(capacity))
+            throw std::invalid_argument("invalid prefix reservation");
+        size_t need = (limit + slab - 1) / slab;
+        if (mapping == Mapping::ShareFullPages)
+            for (size_t i = 1; i < reused / chunk; i += 2)
+                if (!nodes->at(grant.path[i]).live.expired()) --need;
+        return need;
+    }
 
     // The allocator supplies a fresh private page. The two callbacks must
     // finish before returning. A failed bind drops all temporary references
@@ -142,11 +156,11 @@ public:
     // when the grant ends halfway through a page.
     template<class Allocate, class Restore, class Copy>
     std::optional<Binding> bind(const Match& grant, size_t reused, Mapping mapping,
-                                Allocate allocate, Restore restore, Copy copy) const {
-        if (grant.owner.lock() != nodes || (reused && !grant.allows(reused)))
-            throw std::invalid_argument("unauthorized prefix");
-        Binding result(grant, reused, mapping);
-        for (size_t start = 0; start < size_t(capacity); start += slab) {
+                                Allocate allocate, Restore restore, Copy copy, size_t limit = 0) const {
+        if (!limit) limit = capacity;
+        private_pages(grant, reused, mapping, limit);
+        Binding result(grant, reused, mapping, limit);
+        for (size_t start = 0; start < limit; start += slab) {
             const size_t count = start >= reused ? 0 : (reused - start >= slab ? 2 : 1);
             std::shared_ptr<Page> source;
             if (count && mapping == Mapping::ShareFullPages)
@@ -172,6 +186,7 @@ public:
     // The binding carries its own path, so pages cannot be relabelled.
     void publish(Binding& slot, size_t length) {
         if (slot.grant.owner.lock() != nodes || slot.mapping != Mapping::ShareFullPages ||
+            length > slot.limit || length > slot.pages.size() * slab ||
             !slot.grant.allows(length) || length < slot.frozen)
             throw std::invalid_argument("unauthorized publication");
         for (size_t i = 0; i < length / chunk; ++i)

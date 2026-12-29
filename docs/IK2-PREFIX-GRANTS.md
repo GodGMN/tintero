@@ -1,8 +1,9 @@
 # Mini prefix grants and private tails
 
-The header `src/ik2/ik2_batch_prefix.hpp` defines a host-only contract. Only the
-test creates a directory. No worker reads a catalog, shares a cache, or changes
-how it handles a request.
+The header `src/ik2/ik2_batch_prefix.hpp` defines the host contract. The
+default batch path does not load a grant catalog. The optional
+[Mini batch worker](BATCH-PREFIX.md) uses this contract when the operator
+explicitly selects `copy` or `share`. The tests below run without a GPU.
 
 ## Scope and identity
 

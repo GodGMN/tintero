@@ -11,6 +11,7 @@ struct BatchRequest {
     int rid = 0, limit = 0, generated = 0, pos = 0, token = 0;
     bool ablate = false;
     uint64_t generation = 0;
+    uint64_t prefix_ticket = 0;
     int reused = 0;
     std::vector<int> ids, stops;
     std::string image_path;
@@ -146,10 +147,23 @@ struct BatchPrefixCache {
 template<class Command, class Select, class Known, class GetGrammarVocab>
 void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, std::vector<int> eos,
                      ik2::draft::Drafter* drafter, const uint16_t* draft_head,
-                     size_t park_mib, bool live_lora, Command command, Select select, Known known,
+                     size_t park_mib, BatchPages* pages, bool live_lora, Command command, Select select, Known known,
                      GetGrammarVocab get_grammar_vocab) {
-    BatchPrefixCache prefixes{park_mib << 20};
+    BatchPrefixCache prefixes{pages ? 0 : park_mib << 20};
     const Config& c = M.c;
+    if (pages) {
+        int globals = 0;
+        for (auto& v : M.V) {
+            if (M.L[v.l].sliding) {
+                if (v.kv_cap != batch_prefix::slab || !v.kc8 || !v.vc8) die("invalid local batch ring");
+            } else {
+                if (v.kv_slab_shift != batch_prefix::shift || !v.kc8_slabs_d || !v.vc8_slabs_d)
+                    die("invalid global batch tables");
+                ++globals;
+            }
+        }
+        if (2 * globals != int(BatchPages::planes)) die("invalid Mini global batch profile");
+    }
     Work& W = dev_work(0);
     if (!g_fast || gpu_served || g_managed_experts || host_plan.forced || !M.out_w.q8 ||
         !std::all_of(M.L.begin(), M.L.end(), [](const Layer& l) {
@@ -260,6 +274,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         ctl.reset_request();
         // Preserve the legacy reuse prior only for the time-calibrated policy.
         if (!ctl.deterministic) ctl.S = 1;
+        if (pages) pages->finish(s, slots[s]->prefix_ticket);
         done(*slots[s], reason);
         slots[s].reset();
     };
@@ -366,16 +381,27 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             std::printf("ERR %d %s\n", r.rid, free == slots.end() ? "all slots busy" : "invalid prompt or context length");
             return;
         }
+        if (pages && (image || r.ablate || std::any_of(slots.begin(), slots.end(),
+                      [&](const auto& live) { return live && live->rid == r.rid; }))) {
+            std::printf("ERR %d incompatible or duplicate batch prefix request\n", r.rid);
+            return;
+        }
         r.penalties.reset(r.sampling, r.ids);
         r.start = now();
+        if (pages) r.prefix_ticket = pages->admit(int(free - slots.begin()), r.rid, r.ids);
         if (!waiting.empty() || free == slots.end()) waiting.push_back(std::move(request));
         else *free = std::move(request);
     };
 
     const int has_ablate = g_abl_r.empty() ? 0 : 1;
-    std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=1 cache_slots=%d ablate=%d ablate_per_request=%d dflash=%d mtp=%d live_lora=%d json_grammar=1 slot_park_mib=%zu%s\n",
+    const std::string prefix_info = pages ?
+        std::string(" batch_prefix=") + getenv("IK2_BATCH_PREFIX") +
+        " prefix_policy=lru" +
+        " prefix_ttl=" + std::to_string(pages->options.ttl) +
+        " prefix_device_mib=" + std::to_string(pages->reserved() >> 20) : "";
+    std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=1 cache_slots=%d ablate=%d ablate_per_request=%d dflash=%d mtp=%d live_lora=%d json_grammar=1 slot_park_mib=%zu%s%s\n",
                 kv_format_name(), ctx, width, has_ablate, has_ablate, drafter && dflash ? 1 : 0, drafter && !dflash ? 1 : 0,
-                int(live_lora), park_mib, g_expert_info.c_str());
+                int(live_lora), park_mib, g_expert_info.c_str(), prefix_info.c_str());
     std::printf("READY %d stop multi=%d\n", ctx, width);
     std::fflush(stdout);
     int next_prefill = 0, next_decode = 0;
@@ -427,11 +453,21 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         for (int i = 0; i < width; ++i) {
             const int s = (next_prefill + i) % width;
             if (!slots[s] || slots[s]->ready) continue;
+            if (pages && pages->defer(s, int(slots[s]->ids.size()) + slots[s]->limit)) continue;
             next_prefill = (s + 1) % width;
             BatchRequest& r = *slots[s];
             select(r.generation);
             bind_slot(s, r.pos == 0);
-            if (!r.pos && park_mib) {
+            if (!r.pos && pages) {
+                int restored = pages->start(M, s, int(r.ids.size()) + r.limit);
+                if (restored < 0) {
+                    pages->finish(s, r.prefix_ticket);
+                    std::printf("ERR %d not enough VRAM for batch prefix pages\n", r.rid);
+                    slots[s].reset();
+                    break;
+                }
+                r.reused = r.pos = restored;
+            } else if (!r.pos && park_mib) {
                 if (drafter) ik2::draft::select_slot(drafter, s);
                 prefixes.transfer(r, M, drafter, false);
             }
@@ -453,6 +489,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
             g_graph = false;
             g_abl_active = r.ablate;
             g_abl_use_srow = false;
+            const double reading = pages ? now() : 0;
             forward(M, r.ids.data() + r.pos, n, r.pos, false, (last || (drafter && n == 1)) ? OutMode::kLogits : OutMode::kNone,
                     {}, logits, nullptr, t_exp);
             g_graph = graphs;
@@ -462,7 +499,9 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
                 if (last) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
             }
             r.pos += n;
-            if (last) prefixes.transfer(r, M, drafter, true);
+            if (pages) {
+                if (pages->advance(M, s, r.prefix_ticket, r.pos, reading)) next_prefill = s;
+            } else if (last) prefixes.transfer(r, M, drafter, true);
             const double ms = (now() - r.start) * 1e3;
             std::printf("PP %d %d %zu %.1f %.1f %d\n", r.rid, r.pos, r.ids.size(), ms, 1e3 * (r.pos - r.reused) / ms, r.reused);
             if (last) {
