@@ -1,0 +1,208 @@
+"""HTTP glue for Tintero's ``POST /v1/systemone`` and decision-model discovery.
+
+Keeps the standard-library HTTP handler in ``serve/server.py`` thin:
+
+* the request body limit is enforced while reading, **before** JSON parsing
+  (413 ``request_too_large``);
+* malformed JSON is a 400 ``invalid_request``;
+* every response uses the exact ``{"error": {"code", "message"}}`` shape produced
+  by :func:`serve.systemone.api.handle_systemone`;
+* JSON response headers match the other ``/v1/*`` routes, and CORS headers are
+  added by the server handler's ``end_headers`` override (so ``/v1/systemone``
+  behaves exactly like the rest of ``/v1/``);
+* ``/v1/models`` decision entries expose the adapter's ``capabilities()`` and
+  ``describe()`` plus the backend's ``describe()`` (including ``simulated``).
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+
+from .api import handle_systemone
+from .errors import EngineError, InvalidRequest, ModelNotLoaded, RequestTooLarge, SystemOneError
+from .types import Limits
+
+DEFAULT_MAX_REQUEST_BYTES = Limits().max_request_bytes
+DEFAULT_MAX_REQUESTS = 16
+
+
+def read_limited_body(handler, limit: int) -> bytes:
+    """Read the HTTP request body, rejecting anything over ``limit`` before parsing.
+
+    Mirrors the server's own ``_body`` framing (Content-Length or chunked), but
+    raises System One errors so the endpoint answers with the systemone error JSON.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise RequestTooLarge("the System One request body limit is invalid")
+    te = handler.headers.get("Transfer-Encoding", "") or ""
+    if te.split(",")[-1].strip().lower() == "chunked":
+        parts: list[bytes] = []
+        total = 0
+        while True:
+            line = handler.rfile.readline(1025)
+            try:
+                size = int(line.split(b";", 1)[0].strip(), 16)
+            except ValueError:
+                raise InvalidRequest("malformed chunked request body") from None
+            if size < 0 or not line.endswith(b"\n"):
+                raise InvalidRequest("malformed chunked request body")
+            if size == 0:
+                for _ in range(64):
+                    if handler.rfile.readline(8193).strip() == b"":
+                        break
+                return b"".join(parts)
+            total += size
+            if total > limit:
+                handler.close_connection = True
+                raise RequestTooLarge(
+                    f"the request body is larger than {limit} bytes (max_request_bytes)"
+                )
+            piece = handler.rfile.read(size)
+            if len(piece) != size or handler.rfile.read(2) != b"\r\n":
+                raise InvalidRequest("malformed chunked request body")
+            parts.append(piece)
+    try:
+        length = int(handler.headers.get("Content-Length", 0))
+    except (TypeError, ValueError):
+        raise InvalidRequest("invalid Content-Length") from None
+    if length < 0:
+        raise InvalidRequest("invalid Content-Length")
+    if length > limit:
+        handler.close_connection = True
+        raise RequestTooLarge(
+            f"the request body is larger than {limit} bytes (max_request_bytes)"
+        )
+    return handler.rfile.read(length)
+
+
+def parse_json_body(raw: bytes):
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise InvalidRequest(f"request body is not valid UTF-8: {exc}") from None
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError) as exc:
+        raise InvalidRequest(f"malformed JSON: {exc}") from None
+
+
+def handle_systemone_payload(raw: bytes, registry, backends):
+    """Body bytes -> ``(status, json_body)``, with all errors in systemone shape."""
+    try:
+        body = parse_json_body(raw)
+        if not backends:
+            raise ModelNotLoaded("no System One decision model is loaded")
+        return handle_systemone(body, registry, backends)
+    except SystemOneError as exc:
+        return exc.status, exc.to_json()
+    except Exception as exc:
+        err = EngineError(f"{type(exc).__name__}: {exc}")
+        return err.status, err.to_json()
+
+
+def write_json(handler, status: int, payload: dict) -> None:
+    """Write a JSON response with the same headers as the server's ``_json``."""
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def handle_systemone_http(handler, registry, backends, *, limit: int,
+                          admission=None, max_requests: int = DEFAULT_MAX_REQUESTS) -> None:
+    """Serve one ``POST /v1/systemone`` request on a BaseHTTPRequestHandler."""
+    admitted = False
+    if admission is not None:
+        if not admission.acquire(blocking=False):
+            # No overloaded code exists in errors.py yet; ModelNotLoaded is the closest
+            # stable 503 shape and the message names the future code.
+            err = ModelNotLoaded(
+                f"System One is busy: {max_requests} request(s) already in flight or queued "
+                "(decision.max_requests); retry shortly "
+                "(candidate for a future overloaded error code)"
+            )
+            handler.close_connection = True
+            write_json(handler, err.status, err.to_json())
+            return
+        admitted = True
+    try:
+        try:
+            raw = read_limited_body(handler, limit)
+        except SystemOneError as exc:
+            write_json(handler, exc.status, exc.to_json())
+            return
+        except Exception as exc:  # never leak a traceback through the request boundary
+            err = EngineError(f"{type(exc).__name__}: {exc}")
+            write_json(handler, err.status, err.to_json())
+            return
+        status, payload = handle_systemone_payload(raw, registry, backends)
+        write_json(handler, status, payload)
+    finally:
+        if admitted:
+            admission.release()
+
+
+def systemone_model_entries(registry, backends) -> list[dict]:
+    """Additive ``/v1/models`` entries for configured decision models."""
+    if not backends:
+        return []
+    if registry is not None:
+        lister = getattr(registry, "model_ids", None)
+        ids = list(lister()) if callable(lister) else []
+    else:
+        ids = []
+    if not ids and isinstance(backends, Mapping):
+        ids = list(backends.keys())
+    entries: list[dict] = []
+    for model_id in ids:
+        if isinstance(backends, Mapping):
+            backend = backends.get(model_id)
+        else:
+            backend = backends
+        if backend is None:
+            continue
+        try:
+            caps: dict = {}
+            adapter_desc: dict = {}
+            if registry is not None:
+                adapter = registry.get(model_id)
+                capabilities = getattr(adapter, "capabilities", None)
+                if callable(capabilities):
+                    raw_caps = capabilities()
+                    caps = dict(raw_caps) if isinstance(raw_caps, Mapping) else {}
+                describe = getattr(adapter, "describe", None)
+                if callable(describe):
+                    raw_desc = describe()
+                    adapter_desc = dict(raw_desc) if isinstance(raw_desc, Mapping) else {}
+            describe_status = getattr(backend, "describe_status", None)
+            if callable(describe_status):
+                backend_desc = dict(describe_status())
+            else:
+                backend_desc = dict(backend.describe())
+        except Exception as exc:
+            entries.append({
+                "id": model_id,
+                "object": "model",
+                "status": {"value": "error"},
+                "error": {"code": getattr(exc, "code", "model_config_error"), "message": str(exc)},
+            })
+            continue
+        max_context = backend_desc.get("max_context")
+        if isinstance(max_context, bool) or not isinstance(max_context, int) or max_context < 1:
+            max_context = 0
+        entries.append({
+            "id": model_id,
+            "object": "model",
+            "status": {"value": "loaded"},
+            "meta": {"n_ctx": max_context},
+            "context_length": max_context,
+            "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+            "capabilities": caps,
+            "adapter": adapter_desc,
+            "backend": backend_desc,
+            "simulated": bool(backend_desc.get("simulated", False)),
+        })
+    return entries
