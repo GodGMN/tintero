@@ -9,8 +9,8 @@
 # - phase 2: rocprofv3 --kernel-trace --hip-trace --memory-copy-trace --marker-trace --stats
 # - phase 3: parser attributes time to kernels, copies, syncs and host gaps
 #
-# Expected duration: ~5-10 min on an exclusive R9700 (4 engine loads, ~9 s SCORE work
-# plus rocprofv3 overhead).  Never starts/stops/restarts any systemd unit.
+# Expected duration: ~2-4 min on an exclusive R9700 (4 engine loads, ~9 s SCORE work
+# per mode plus the 16-request traces).  Never starts/stops/restarts any systemd unit.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -78,26 +78,26 @@ for mode in on off; do
 done
 
 # --- Phase 2: rocprofv3 trace session (also enables SPROF for correlation) ---
+# Drive stdin interactively over a pipe: the non-batch engine treats QUIT/EOF
+# on stdin as a shutdown that discards queued lines (ik2_metal::serve), so a
+# redirected request file would only run the in-flight request.
 for mode in on off; do
     dir="$OUT/rocprof-$mode"
     rm -rf "$dir/rocprof"
     mkdir -p "$dir/rocprof"
     check_r9700_idle
-    echo "[profile] emitting requests snapshot=$mode ..."
-    env TINTERO_QWEN4_MTP=0 \
+    echo "[profile] rocprofv3 snapshot=$mode ..."
+    env TINTERO_SCORE_PROFILE=1 TINTERO_QWEN4_MTP=0 \
         "$PY" "$ROOT/tools/systemone/score_profile_driver.py" \
-        --mode emit-lines --snapshot "$mode" \
-        --model-dir "$MODEL_DIR" \
+        --mode trace --snapshot "$mode" \
+        --rocprof "$ROCPROF" --rocprof-dir "$dir/rocprof" \
+        --engine "$ENGINE" --model "$MODEL" --model-dir "$MODEL_DIR" \
+        --max-context 4096 \
         --scenarios short_state_1q,short_state_8q,long_state_1q,long_state_8q \
         --short-tokens 64 --long-tokens 1024 \
         --warmup "$WARMUP" --repeats "$REPEATS" \
-        --out-lines "$dir/requests.txt" --manifest "$dir/manifest.json"
-    echo "[profile] rocprofv3 snapshot=$mode ..."
-    env TINTERO_SCORE_PROFILE=1 TINTERO_QWEN4_MTP=0 \
-        "$ROCPROF" --kernel-trace --hip-trace --memory-copy-trace --marker-trace --stats \
-        --output-format csv --output-directory "$dir/rocprof" --output-file run \
-        -- "$ENGINE" --model "$MODEL" --max-context 4096 --serve --decision \
-        < "$dir/requests.txt" > "$dir/responses.txt" 2> "$dir/engine.log"
+        --out-log "$dir/engine.log" --manifest "$dir/manifest.json" \
+        > "$dir/driver.log" 2>&1
 done
 
 # --- Phase 3: parser ---

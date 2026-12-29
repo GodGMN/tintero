@@ -5,8 +5,11 @@ Two modes:
   run         spawn the engine, send warm-up + timed requests for the selected
               scenarios, capture engine stderr (including SPROF lines) to a log
               and write a rid -> scenario manifest JSON.
+  trace       spawn rocprofv3 around the engine (interactive stdin/stdout
+              pipe, one request line per response) so the engine never sees
+              EOF/QUIT before the queued requests are answered.
   emit-lines  write the same SCORE lines to a file and manifest without
-              spawning the engine (for ``rocprofv3 ... -- engine < lines``).
+              spawning the engine.
 """
 from __future__ import annotations
 
@@ -95,12 +98,15 @@ def write_manifest(path: Path, args, rid_map: list[dict], snapshot_on: bool) -> 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["run", "emit-lines"], required=True)
+    ap.add_argument("--mode", choices=["run", "trace", "emit-lines"], required=True)
     ap.add_argument("--model-dir", type=Path, required=True)
     ap.add_argument("--engine", type=Path, default=None)
     ap.add_argument("--model", type=Path, default=None)
     ap.add_argument("--max-context", type=int, default=4096)
     ap.add_argument("--engine-arg", action="append", default=[])
+    ap.add_argument("--rocprof", type=Path, default=Path("/opt/rocm/bin/rocprofv3"))
+    ap.add_argument("--rocprof-dir", type=Path, default=None)
+    ap.add_argument("--rocprof-output-file", default="run")
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--scenarios", default="short_state_1q,short_state_8q,long_state_1q,long_state_8q")
     ap.add_argument("--short-tokens", type=int, default=64)
@@ -148,12 +154,28 @@ def main() -> int:
         return 0
 
     if args.engine is None or args.model is None or args.out_log is None:
-        raise SystemExit("--engine, --model and --out-log are required for run")
-    cmd = [
-        str(args.engine), "--model", str(args.model),
-        "--max-context", str(args.max_context), "--serve", "--decision",
-        *args.engine_arg,
-    ]
+        raise SystemExit("--engine, --model and --out-log are required for run/trace")
+    if args.mode == "trace":
+        if args.rocprof_dir is None:
+            raise SystemExit("--rocprof-dir is required for trace")
+        args.rocprof_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            str(args.rocprof),
+            "--kernel-trace", "--hip-trace", "--memory-copy-trace", "--marker-trace", "--stats",
+            "--output-format", "csv", "rocpd",
+            "--output-directory", str(args.rocprof_dir),
+            "--output-file", args.rocprof_output_file,
+            "--",
+            str(args.engine), "--model", str(args.model),
+            "--max-context", str(args.max_context), "--serve", "--decision",
+            *args.engine_arg,
+        ]
+    else:
+        cmd = [
+            str(args.engine), "--model", str(args.model),
+            "--max-context", str(args.max_context), "--serve", "--decision",
+            *args.engine_arg,
+        ]
     args.out_log.parent.mkdir(parents=True, exist_ok=True)
     with open(args.out_log, "w", encoding="utf-8") as errf:
         proc = subprocess.Popen(

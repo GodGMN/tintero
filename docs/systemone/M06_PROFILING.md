@@ -130,19 +130,177 @@ The script:
 2. refuses if the R9700 is occupied (`rocm-smi --showpids` / KFD via
    `m04_run.check_r9700_idle`);
 3. runs Q8_0 only, `short_state_1q`, `short_state_8q`, `long_state_1q`,
-   `long_state_8q`, snapshot on and off:
-   - `TINTERO_SCORE_PROFILE=1` driver run (warm-up 1 + 3 timed per scenario);
+   `long_state_8q`, snapshot on and off, with distinct teacher states
+   (`score_profile_driver.py` uses `TeacherStateBuilder`, warm-up 1 + 3 timed
+   per scenario):
+   - `TINTERO_SCORE_PROFILE=1` driver run (interactive stdin/stdout pipe);
    - `rocprofv3 --kernel-trace --hip-trace --memory-copy-trace --marker-trace
-     --stats --output-format csv ...` with the same requests;
+     --stats --output-format csv rocpd ...` driven by the same interactive
+     `--mode trace` pipe (do **not** redirect a request file: see §4);
 4. parses with `tools/systemone/parse_hip_score_profile.py` into
    `profile.json` and `profile.md`, attributing time to kernels, copies
-   (H2D/D2H/D2D + bytes), sync API calls, host gaps (`wall - device union`)
-   and the SPROF phase breakdown.
+   (H2D/D2H/D2D + bytes/stream from the rocpd SQLite DB), sync API calls,
+   host gaps (`wall - device union`), marker phases and the SPROF phase
+   breakdown.
 
-Expected duration: ~5–10 minutes on an exclusive R9700 (four engine loads and
-~9 s of SCORE work plus rocprofv3 overhead; no 30 s idle/energy phase).
+Expected duration: ~2–4 minutes on an exclusive R9700 (four engine loads,
+~9 s of SCORE work per mode and the 16-request traces; the previous partial
+window took ~1 minute; no 30 s idle/energy phase).  The R9700 window has not
+been rerun with the fix yet.
 
-## 4. Instrumentation validation on SYCL/B50
+## 4. Partial R9700 window (warm-up only; 2026-12-30, e8d5ec77)
+
+The first R9700 profiling window ran `profile_hip_score.sh` at `e8d5ec77`
+(00:30–00:31, production restored afterwards), with outputs in
+`/mnt/pny/Modelos/systemone-ref/m06-hip-profile/` and log
+`../m06-hip-profile.log`.  **The rocprofv3 part is partial: only request 1
+(warm-up `short_state_1q`, 68 tokens) was traced in each mode.**  Root cause:
+the old script redirected `requests.txt` (16 requests + `QUIT`) to rocprofv3's
+stdin; the engine's non-batch `ik2_metal::serve` reader thread treats
+`QUIT`/EOF as shutdown, clears the queued requests and closes the loop, so only
+the in-flight request ran.  This is not a timeout or crash, and not rocprof
+finalizing early.  A second bug in the old rocprof loop: it did not set
+`TINTERO_SCORE_NO_SNAPSHOT=1` for mode `off`, so both traces actually have
+`snapshot=1` (both SPROF logs show this; the reported snapshot-off numbers
+below come from the separate SPROF phase, which did set the knob).
+
+### 4.1 SPROF host phases (complete 16-request runs per mode)
+
+Snapshot-on, median ms over the 3 timed requests per scenario:
+
+| scenario | total | reset | prefix prefill | suffix prefill | save | restore | logits download |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| short_state_1q | 106.55 | 0.18 | 82.61 | 19.77 | 2.46 | 1.49 | 18.77 |
+| short_state_8q | 258.96 | 0.19 | 82.00 | 161.29 | 2.50 | 12.42 | 152.53 |
+| long_state_1q | 94.10 | 0.19 | 69.33 | 20.57 | 2.75 | 1.50 | 19.46 |
+| long_state_8q | 238.71 | 0.19 | 56.44 | 167.31 | 2.42 | 12.13 | 162.34 |
+
+Snapshot-off (recompute), median ms:
+
+| scenario | total | reset | row prefill | logits download |
+| --- | ---: | ---: | ---: | ---: |
+| short_state_1q | 89.30 | 0.16 | 89.12 | 88.54 |
+| short_state_8q | 727.48 | 1.42 | 725.93 | 718.55 |
+| long_state_1q | 137.99 | 0.18 | 137.80 | 77.47 |
+| long_state_8q | 586.95 | 1.39 | 585.45 | 131.89 |
+
+The snapshot-off per-request spread is wide (long 1q: 79.70, 137.99, 140.40
+ms): `logits_download` is the sync point that absorbs the queued GPU work, so
+host timing alone cannot attribute the recompute path; this is why the
+kernel/copy/sync traces are needed.  Snapshot-on steady prefix prefill is still
+~82.6 ms for 65-token short states vs ~56–69 ms for ~1024-token long states.
+
+### 4.2 Partial rocprof trace: warm-up short 1q only
+
+One traced warm-up (`short_state_1q`, 68 tokens, snapshot on; the
+`rocprof-off` trace is also snapshot on):
+
+- `score_request` 313.57 ms; `prefill_prefix_chunk` marker 283.29 ms:
+  - kernels 82.90 ms: `linear_tile_kernel<Q8>` 78.62 ms across 186 calls
+    (94.8% of prefix kernel time), `linear_sum_kernel` 2.03 ms,
+    `recurrent_wy_prep/scan` ~0.6 ms, `float_to_half` 0.48 ms;
+  - memory copies 0.00 ms / 0 bytes;
+  - host gap 200.39 ms, dominated by the first `hipLaunchKernel` blocking
+    195.3 ms (first-launch/warm-up overhead; not steady state);
+  - sync API 83.54 ms (`hipStreamSynchronize` 78.47 ms + `hipDeviceSynchronize`
+    5.07 ms), during which the queued kernels ran;
+- `save_state` marker 6.88 ms: 36 D2H copies, 20,643,840 bytes in total
+  (18×98,304 B + 18×1,048,576 B), copy time 0.90 ms, host gap 5.98 ms
+  (host buffer zero-init/enqueue on first allocation; steady SPROF save ~2.5 ms);
+- `restore_state` marker 1.37 ms: 36 H2D copies, 20,643,840 bytes, copy time
+  0.89 ms, host gap 0.48 ms;
+- `prefill_suffix_chunk` marker 21.45 ms: kernels 18.24 ms, 1 D2H copy
+  993,280 bytes (full logits row, 0.04 ms), sync API 0.63 ms.
+
+The earlier attribution of "275 H2D copies / 79.3 ms" was the **whole process**,
+not the request: all 275 H2D copies (79.3 ms, 2.02 GB total) occur before the
+`score_request` marker during model load/weight upload.  Inside
+`prefill_prefix_chunk` there are zero memory-copy records; the only two
+`hipMemcpyAsync` calls are tiny runtime copy-buffer kernels for `d_pos` (4 B)
+and `d_tokens` (M×4 = 272 B).  This model has no PLE (`per_layer_token_embd` /
+`ple.layers` keys absent from the GGUF, no PLE kernels in the trace), so none of
+the H2D copies are PLE row uploads.  The request H2D copies are only
+`restore_state` (36 buffers, 19.69 MB, stream 1).
+
+### 4.3 Why does a 65-token prefix cost more than a 1024-token prefix?
+
+The kernel trace and the static dispatch explain the inversion.  In
+`launch_linear` (`src/qwen4/gpu_engine.cu`), prefill shapes with
+`M <= 2*kTileTokens` (kTileTokens = 64, so M <= 128) use the fused
+`linear_tile_kernel`; at M=65, `token_tiles = ceil(65/64) = 2` (one full
+64-token tile and one 1-token tile, ~2× padded rows) plus split-k
+`linear_sum_kernel` reductions.  For M=1024 (>128), `dense_base_linear`
+instead takes the cached FP16/BF16 weight path with `dense_wmma::launch_gemm`
+on gfx1201 (or hipBLAS/rocBLAS FP16 GEMM if the WMMA tile declines), which is
+far more efficient per token.  The R9700 warm-up trace confirms that the
+short prefix spends 94.8% of its kernel time in `linear_tile_kernel<Q8>`
+(78.6 ms of 82.9 ms).  The iGPU validation in §5 reproduces the same inversion
+and catches both kernels in the same WARM/Cold trace (see §5.3).
+
+## 5. iGPU (gfx1036) end-to-end rocprof validation (never R9700)
+
+All validation used `ROCR_VISIBLE_DEVICES=1` (Ryzen 9900X iGPU, gfx1036;
+engine built for gfx1036 only in `build-hip-igpu/tintero`), Decider Q8_0 with
+`--max-context 2048`, `TINTERO_QWEN4_MTP=0`, `TINTERO_SCORE_PROFILE=1`,
+warm-up 1 + 3 timed distinct teacher states per scenario; outputs in
+`/mnt/pny/Modelos/systemone-ref/m06-hip-profile-igpu/` (`profile.md` /
+`profile.json`).  Every kernel in every trace is `Agent 2` (gfx1036); the
+R9700 agent has no runtime visibility.
+
+### 5.1 Pipeline fix and validation
+
+- `score_profile_driver.py --mode trace` now spawns rocprofv3 with
+  `stdin=PIPE/stdout=PIPE`, sends one SCORE line at a time and waits for its
+  `SDONE` before sending the next; it sets `TINTERO_SCORE_NO_SNAPSHOT=0/1`
+  from `--snapshot` and stops only after `QUIT` while responses are complete.
+  The old file-redirect path is gone.
+- rocprofv3 is invoked with the required flags plus `--output-format csv rocpd`
+  and `--marker-trace`; rocprofv3 1.3.5's memory-copy CSV omits copy size, but
+  the rocpd SQLite DB carries `size` and `stream_id`.  The parser reads the
+  rocpd DB for copy bytes/streams, fixes direction parsing, and attributes
+  kernels, copies, sync API time and host gaps per marker phase and per
+  request.
+- Validation runs: snapshot-off (8/8 requests matched), snapshot-on (8/8) for
+  `short_state_1q`/`long_state_1q`, plus snapshot-on `short_state_8q` (4/4);
+  all `score_request` markers and all requests are parsed.  Marker windows are
+  used for attribution (`window_source=roctx_markers`).
+
+### 5.2 Per-phase device attribution and copy sizes
+
+iGPU medians (ms per timed request):
+
+| mode / scenario | phase | marker total | kernels | copies | sync API | host gap |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| on / short_1q | prefill_prefix_chunk | 5929.56 | 5926.84 | 0.00 (0 B) | 5925.15 | 2.74 |
+| on / short_1q | prefill_suffix_chunk | 2714.00 | 2710.97 | 0.05 (0.95 MB) | 0.03 | 2.97 |
+| on / short_1q | save_state | 2.12 | 0.00 | 1.03 (19.69 MB) | 0.02 | 1.09 |
+| on / short_1q | restore_state | 1.28 | 0.00 | 0.99 (19.69 MB) | 0.01 | 0.29 |
+| on / long_1q | prefill_prefix_chunk | 5178.92 | 5171.66 | 0.00 (0 B) | 5169.49 | 7.08 |
+| off / short_1q | prefill_row_chunk | 8368.11 | 8365.19 | 0.05 (0.95 MB) | 0.03 | 2.94 |
+
+Copy groups (rocpd, timed requests): save_state = 36 D2H copies
+(18×98,304 B + 18×1,048,576 B = 20,643,840 B = 19.69 MB) on stream 1;
+restore_state = 36 H2D copies of the same sizes (19.69 MB, stream 1);
+suffix prefill = 1 D2H logits copy of 993,280 B (0.95 MB, stream 1) per row;
+snapshot-off = 1 D2H logits copy 0.95 MB per row; prefix prefill = **0 copies**
+in all snapshot-on requests.  In `short_state_8q`, each of the 8 rows repeats
+the 36-copy restore and the 1-copy logits download on stream 1
+(8×19.69 MB H2D restoration + 8×0.95 MB D2H logits, plus one 19.69 MB D2H save
+and per-batch D2H logits).
+
+### 5.3 Short vs long prefix kernels on iGPU
+
+- short_state_1q prefix (5929.56 ms): `linear_tile_kernel<Q8>` 5808.91 ms
+  (98% of prefix kernels) + `linear_sum_kernel` 65.41 ms + recurrent/attention
+  ~33 ms; 186 `linear_tile_kernel` calls.
+- long_state_1q prefix (5178.92 ms): hipBLAS/rocBLAS `Cijk_*` FP16 GEMM
+  kernels 3241 ms (three tiling variants), `linear_tile_kernel<Q8>` 416.46 ms,
+  attention 391.20 ms, recurrent ~400 ms, `dequant_to_f16` 182 ms, etc.
+  Long 1q prefix does ~15× more tokens in ~13% less time than short 65-token
+  prefix because it takes the large-M GEMM path while short takes the tiled
+  small-M path with 2 token tiles (65 = 64 + 1).
+
+## 6. Instrumentation validation on SYCL/B50
 
 `build-sycl/tintero-qwen4-sycl` was built from the branch and validated with the
 CPU `systemone_score_session_test` (stdout identical with/without profiling,

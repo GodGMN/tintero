@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import sqlite3
 import statistics
 from pathlib import Path
 from typing import Any
@@ -164,9 +165,10 @@ def read_csv_rows(path: Path) -> list[dict[str, str]]:
 
 
 def classify_roc_files(root: Path) -> dict[str, list[Path]]:
-    out: dict[str, list[Path]] = {"kernel": [], "copy": [], "hip_api": [], "marker": [], "stats": []}
+    out: dict[str, list[Path]] = {"kernel": [], "copy": [], "hip_api": [], "marker": [], "stats": [], "rocpd": []}
     if not root.exists():
         return out
+    out["rocpd"] = sorted(root.rglob("*.db"))
     for path in sorted(root.rglob("*.csv")):
         name = path.name.lower()
         if "stats" in name or "summary" in name:
@@ -180,6 +182,17 @@ def classify_roc_files(root: Path) -> dict[str, list[Path]]:
         elif "marker" in name or "roctx" in name:
             out["marker"].append(path)
     return out
+
+
+def copy_direction(text: str) -> str:
+    low = text.lower()
+    if "h2d" in low or "host_to_device" in low or "host to device" in low:
+        return "H2D"
+    if "d2h" in low or "device_to_host" in low or "device to host" in low:
+        return "D2H"
+    if "d2d" in low or "device_to_device" in low or "device to device" in low:
+        return "D2D"
+    return "OTHER"
 
 
 def load_rocprof_events(roc_dir: Path) -> dict[str, list[dict[str, Any]]]:
@@ -197,28 +210,46 @@ def load_rocprof_events(roc_dir: Path) -> dict[str, list[dict[str, Any]]]:
                             "grid": num(row, "Grid_Size", "Grid Size"),
                             "wg": num(row, "Workgroup_Size", "Workgroup Size")})
     copies: list[dict[str, Any]] = []
-    for path in files["copy"]:
-        for row in read_csv_rows(path):
-            start = as_int(num(row, "Start_Timestamp", "start_timestamp", "Start"))
-            end = as_int(num(row, "End_Timestamp", "end_timestamp", "End"))
-            if start is None or end is None:
-                continue
-            fn = str(num(row, "Function", "Name", "Operation", "Kind") or "?")
-            kind = str(num(row, "Kind", "Direction", "Copy_Kind", "Operation") or fn)
-            blob = " ".join(str(v) for v in row.values() if v).lower()
-            if "h2d" in blob or "host to device" in blob:
-                direction = "H2D"
-            elif "d2h" in blob or "device to host" in blob:
-                direction = "D2H"
-            elif "d2d" in blob or "device to device" in blob:
-                direction = "D2D"
-            else:
-                direction = "OTHER"
+    # rocprofv3 1.3.5 CSV omits copy size; the rocpd SQLite output retains bytes
+    # and stream_id.  Prefer it when present.
+    for db_path in files.get("rocpd", []):
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            rows = conn.execute(
+                "SELECT m.start, m.end, s.string, m.size, m.stream_id "
+                "FROM rocpd_memory_copy m JOIN rocpd_string s "
+                "ON s.id = m.name_id AND s.guid = m.guid ORDER BY m.start"
+            ).fetchall()
+            conn.close()
+        except sqlite3.Error:
+            continue
+        for start, end, direction_text, size, stream_id in rows:
+            direction = copy_direction(str(direction_text))
             copies.append({
-                "name": fn, "kind": kind, "direction": direction,
-                "start": start, "end": end, "dur": end - start,
-                "bytes": as_float(num(row, "Bytes", "bytes", "Size")),
+                "name": str(direction_text), "kind": str(direction_text), "direction": direction,
+                "start": int(start), "end": int(end), "dur": int(end) - int(start),
+                "bytes": float(size) if size is not None else None,
+                "stream": str(stream_id) if stream_id is not None else None,
             })
+        if copies:
+            break
+    if not copies:
+        for path in files["copy"]:
+            for row in read_csv_rows(path):
+                start = as_int(num(row, "Start_Timestamp", "start_timestamp", "Start"))
+                end = as_int(num(row, "End_Timestamp", "end_timestamp", "End"))
+                if start is None or end is None:
+                    continue
+                fn = str(num(row, "Function", "Name", "Operation", "Kind") or "?")
+                kind = str(num(row, "Kind", "Direction", "Copy_Kind", "Operation") or fn)
+                blob = " ".join(str(v) for v in row.values() if v).lower()
+                direction = copy_direction(blob + " " + fn + " " + kind)
+                copies.append({
+                    "name": fn, "kind": kind, "direction": direction,
+                    "start": start, "end": end, "dur": end - start,
+                    "bytes": as_float(num(row, "Bytes", "bytes", "Size")),
+                    "stream": str(num(row, "Stream_Id", "Stream Id") or ""),
+                })
     hip_apis: list[dict[str, Any]] = []
     for path in files["hip_api"]:
         for row in read_csv_rows(path):
@@ -336,12 +367,29 @@ def analyze_rocprof_run(events: list[dict[str, Any]], manifest: dict[str, Any],
             m_copy_us = sum(min(c["end"], mhi) - max(c["start"], mlo) for c in m_copy) / 1000.0
             m_dev = union_ns(kernel_intervals + copy_intervals, mlo, mhi) / 1000.0
             m_sync_us = sum(min(h["end"], mhi) - max(h["start"], mlo) for h in m_sync) / 1000.0
+            m_by_kernel: dict[str, float] = {}
+            for k in m_kern:
+                d = (min(k["end"], mhi) - max(k["start"], mlo)) / 1000.0
+                m_by_kernel[k["name"]] = m_by_kernel.get(k["name"], 0.0) + d
+            copy_groups: dict[tuple[str, float | None, str], dict[str, float]] = {}
+            for c in m_copy:
+                key = (str(c.get("direction") or "?"), c.get("bytes"), str(c.get("stream") or ""))
+                slot = copy_groups.setdefault(key, {"count": 0.0, "us": 0.0})
+                slot["count"] += 1
+                slot["us"] += (min(c["end"], mhi) - max(c["start"], mlo)) / 1000.0
             marker_phases.append({
                 "name": m["name"], "start_us": m["start"] / 1000.0, "end_us": m["end"] / 1000.0,
                 "total_us": m_dur, "kernel_us": m_kern_us, "copy_us": m_copy_us,
                 "device_us": m_dev, "host_gap_us": max(0.0, m_dur - m_dev),
                 "sync_api_us": m_sync_us,
                 "copy_bytes": sum(c["bytes"] or 0.0 for c in m_copy),
+                "copy_count": len(m_copy),
+                "streams": sorted({str(c.get("stream")) for c in m_copy if c.get("stream")}),
+                "top_kernels": sorted(m_by_kernel.items(), key=lambda kv: -kv[1])[:8],
+                "copy_groups": [
+                    {"direction": d, "bytes": b, "stream": st, "count": v["count"], "us": v["us"]}
+                    for (d, b, st), v in sorted(copy_groups.items(), key=lambda kv: -kv[1]["us"])
+                ],
             })
         req["roc"] = {
             "wall_us": wall_us,
@@ -357,6 +405,7 @@ def analyze_rocprof_run(events: list[dict[str, Any]], manifest: dict[str, Any],
             "copy_bytes": sum(c["bytes"] or 0.0 for c in req_copies),
             "copy_by_direction_us": by_dir,
             "copy_by_direction_bytes": by_dir_bytes,
+            "copy_streams": sorted({str(c.get("stream")) for c in req_copies if c.get("stream")}),
             "top_kernels": sorted(by_kernel.items(), key=lambda kv: -kv[1])[:12],
             "marker_phases": marker_phases,
         }
@@ -445,10 +494,19 @@ def med(values: list[float]) -> float | None:
 
 def group_timed(requests: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     groups: dict[str, list[dict[str, Any]]] = {}
+    all_groups: dict[str, list[dict[str, Any]]] = {}
     for req in requests:
+        if req.get("total_us") is None and req.get("end_us") is None:
+            continue
+        all_groups.setdefault(req["scenario"], []).append(req)
         if req.get("warmup") or req.get("end_us") is None:
             continue
         groups.setdefault(req["scenario"], []).append(req)
+    # Partial/aborted runs may contain only warm-up requests; keep them visible
+    # in the summary (the per-request table labels warm-up).
+    for scenario, reqs in all_groups.items():
+        if scenario not in groups:
+            groups[scenario] = reqs
     return groups
 
 
@@ -458,6 +516,10 @@ def fmt_ms(us: float | None) -> str:
 
 def fnum_ms(us: float | None) -> str:
     return "n/a" if us is None else f"{us:.1f}"
+
+
+def fnum(value: float | None, digits: int = 2) -> str:
+    return "n/a" if value is None else f"{value:.{digits}f}"
 
 
 def summarize_groups(groups: dict[str, list[dict[str, Any]]], fields: list[str]) -> dict[str, dict[str, float | None]]:
@@ -578,9 +640,9 @@ def main() -> int:
                     f"{fmt_ms(row.get('sprof.restore_state_us'))} | {fmt_ms(row.get('sprof.prefill_suffix_us'))} | "
                     f"{fmt_ms(row.get('sprof.sync_us'))} |")
             # marker-phase attribution (from timed requests)
-            md_lines += ["", "### rocprof marker-phase attribution (median us per request)", "",
-                         "| scenario | phase | marker total | kernel | copy | device union | host gap | sync API |",
-                         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+            md_lines += ["", "### rocprof marker-phase attribution (median ms per request)", "",
+                         "| scenario | phase | marker total | kernel | copy | copy MB | device union | host gap | sync API | streams |",
+                         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"]
             for scenario, reqs in groups.items():
                 by_phase: dict[str, list[dict[str, float]]] = {}
                 for req in reqs:
@@ -589,10 +651,23 @@ def main() -> int:
                 for name, entries in sorted(by_phase.items()):
                     def pmed(key: str) -> float | None:
                         return med([float(e.get(key, 0.0)) for e in entries])
+                    streams = sorted({s for e in entries for s in (e.get("streams") or [])})
                     md_lines.append(
                         f"| {scenario} | {name} | {fmt_ms(pmed('total_us'))} | {fmt_ms(pmed('kernel_us'))} | "
-                        f"{fmt_ms(pmed('copy_us'))} | {fmt_ms(pmed('device_us'))} | "
-                        f"{fmt_ms(pmed('host_gap_us'))} | {fmt_ms(pmed('sync_api_us'))} |")
+                        f"{fmt_ms(pmed('copy_us'))} | {fnum(pmed('copy_bytes') / (1024.0 * 1024.0), 2)} | "
+                        f"{fmt_ms(pmed('device_us'))} | "
+                        f"{fmt_ms(pmed('host_gap_us'))} | {fmt_ms(pmed('sync_api_us'))} | "
+                        f"{','.join(streams) or '—'} |")
+            md_lines += ["", "### Top kernels inside marker phases (timed requests, median ms per request)", ""]
+            for scenario, reqs in groups.items():
+                by_name: dict[str, list[float]] = {}
+                for req in reqs:
+                    for ph in (req.get("roc", {}).get("marker_phases") or []):
+                        for kname, kus in (ph.get("top_kernels") or []):
+                            by_name.setdefault(f"{ph['name']} / {kname}", []).append(float(kus))
+                top = sorted(((med(v) or 0.0, k) for k, v in by_name.items()), reverse=True)[:12]
+                md_lines.append(f"- **{scenario}**: " + ", ".join(
+                    f"`{k}` {v / 1000.0:.2f} ms" for v, k in top))
             # per-scenario top kernels and copy directions (from timed requests)
             md_lines += ["", "### Top kernels (timed requests, median total us per request)", ""]
             for scenario, reqs in groups.items():
