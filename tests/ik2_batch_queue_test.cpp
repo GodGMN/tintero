@@ -143,6 +143,63 @@ void failure() {
     require(d.private_pages(match, 2 * chunk, Mapping::ShareFullPages, 4 * chunk) == 2);
 }
 
+size_t live_host = 0;
+void admission_lifetime(Mapping mode) {
+    // Every host allocation in this fixture is one byte. Check actual ownership
+    // as well as accounting, including eviction and destruction of the last entry.
+    require(live_host == 0);
+    auto tracked = [](size_t n) -> Store::Buffer {
+        require(n == 1);
+        auto* p = new uint8_t[n];
+        ++live_host;
+        return {p, [](uint8_t* b) { delete[] b; --live_host; }};
+    };
+    auto in = catalog();
+    // Four host bytes fit three chunks and one state, not two states.
+    Queue q(in, 6 * chunk, 32, 4, 4, 1, 1, 2, mode);
+    Transfers t;
+    const auto producer = q.admit(0, input(8));
+    const auto waiting = q.admit(1, input(9));
+    require(q.defer(1, 4 * chunk, 2) && !q.bound(1));
+    q.finish(1, waiting);  // STOP before binding must release the ticket only.
+    require(!q.serial(1) && !q.stats().readers && !q.stats().payload);
+
+    require(t.bind(q, 0) == 0);
+    for (size_t j = 0; j < 3; ++j)
+        *q.bound(0)->page(j / 2)[j % 2] = int(41 + j);
+    require(q.advance(0, producer, 2 * chunk, tracked, capture));
+    require(live_host == 3 && q.stats().payload == 3 && q.stats().evictions == 0);
+    require(q.advance(0, producer, 3 * chunk, tracked, capture));
+    require(q.stats().payload == 4 && q.stats().evictions == 1 && q.stats().checkpoints == 1);
+    const auto reader = q.admit(1, input(10));
+    reject([&] { q.finish(1, waiting); });
+    require(t.bind(q, 1) == 3 * chunk && q.stats().readers == 1);
+    std::weak_ptr<int> first = q.bound(0)->page(0)[0], suffix = q.bound(0)->page(1)[1];
+    std::weak_ptr<int> borrowed = q.bound(1)->page(0)[0], copied = q.bound(1)->page(1)[0];
+    q.finish(0, producer);
+    require(suffix.expired() && first.expired() == (mode == Mapping::Private));
+    require(!borrowed.expired() && !copied.expired() && live_host == 4);
+
+    // Age advances on admission, even for an unrelated cancelled request.
+    auto other = input(11);
+    other[0] = 5;
+    q.finish(2, q.admit(2, other));
+    const auto fresh = q.admit(2, input(12));
+    require(t.bind(q, 2) == 0);  // expired grants give no new host or page hits
+    require(&q.bound(2)->page(0) != &q.bound(1)->page(0));
+    require(*q.bound(1)->page(0)[0] == 41 && *q.bound(2)->page(0)[0] == -1);
+    require(!q.advance(2, fresh, 3 * chunk, tracked, capture));  // old reader pins the budget
+    require(q.stats().readers == 1 && q.stats().payload == 4 && !q.stats().expirations);
+    q.finish(1, reader);
+    require(first.expired() && borrowed.expired() && copied.expired() && live_host == 0);
+    require(!q.stats().payload && !q.stats().readers && q.stats().expirations == 1);
+    require(q.advance(2, fresh, 3 * chunk, tracked, capture));  // retry at the same live boundary
+    std::weak_ptr<int> retried = q.bound(2)->page(0)[0];
+    q.finish(2, fresh);
+    require(retried.expired() && live_host == 4);
+    require(q.stats().peak == 4 && q.stats().payload == 4 && !q.stats().readers);
+}
+
 void pool_bounds() {
     require(pool_pages("96", 3 * slab, 4, 32) == 3);
     for (auto n : {"0","-1","95","97","416","invalid"})
@@ -164,6 +221,9 @@ int main() try {
     cohort(Mapping::ShareFullPages);
     cohort(Mapping::Private);
     failure();
+    admission_lifetime(Mapping::Private);
+    admission_lifetime(Mapping::ShareFullPages);
+    require(live_host == 0);
     pool_bounds();
     std::cout << "PASS private tails, capacity, rollback, stale releases and reader lifetimes\n";
 } catch (const std::exception& e) { std::cerr << e.what() << "\n"; return 1; }
