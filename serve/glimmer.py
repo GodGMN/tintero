@@ -7,6 +7,9 @@ import os
 import re
 import threading
 
+from pathlib import Path
+
+from serve import mongrelkv as mongrelkv_api
 from serve.frontend import ChatTemplate, Event, OutputParser, ToolCall
 from serve.server import Service, StrataEngine, Vision, mcp_requested, serve
 
@@ -97,6 +100,7 @@ def _call(name, body, schema):
 
 class GlimmerTemplate(ChatTemplate):
     tool_links = True
+    glimmer = True
 
     def __init__(self, metadata, tokenizer, effort="low"):
         super().__init__(source=metadata["tokenizer.chat_template"])
@@ -115,10 +119,13 @@ class GlimmerTemplate(ChatTemplate):
                 fn = c["function"]
                 if not _valid_name(fn.get("name")) or not isinstance(fn.get("arguments"), dict):
                     raise ValueError("invalid Glimmer tool call in message history")
-        effort = kwargs.get("effort_name") or kwargs.get("reasoning_effort") or self.effort
-        if kwargs.get("enable_thinking") is False:
-            raise ValueError("Glimmer requires reasoning. Use reasoning_effort=low for short answers.")
-        effort = {"max": "xhigh", "auto": None}.get(effort, effort)
+        if kwargs.get("_mongrel_kv") is not None:
+            effort = None
+        else:
+            effort = kwargs.get("effort_name") or kwargs.get("reasoning_effort") or self.effort
+            if kwargs.get("enable_thinking") is False:
+                raise ValueError("Glimmer requires reasoning. Use reasoning_effort=low for short answers.")
+            effort = {"max": "xhigh", "auto": None}.get(effort, effort)
         functions = [{"type": "function", "function": t} for t in tools or []]
         return self.template.render(messages=messages, tools=functions, bos_token=self.bos,
                                     reasoning_effort=effort, add_generation_prompt=add_generation_prompt)
@@ -259,7 +266,12 @@ class GlimmerService(Service):
 
 
 def run_server(args, tokenizer, template):
-    command = [args.model, str(args.context)]
+    mk_policy = mongrelkv_api.policy_from_args(args)
+    if mk_policy.enabled and getattr(args, "model", None):
+        model_parent = Path(args.model).parent
+        if model_parent.is_dir():
+            mongrelkv_api.apply_model_dir_base_fingerprint(model_parent, mk_policy)
+    command = mk_policy.to_engine_args() + [args.model, str(args.context)]
     if args.draft:
         command.extend([args.draft, str(args.width)])
     if args.mmproj:
@@ -278,7 +290,8 @@ def run_server(args, tokenizer, template):
             vision = Vision({"exe": args.vision_exe, "mmproj": args.mmproj, "model": args.model,
                              "threads": 6, "max_tokens": 512}, start=False)
         service = GlimmerService(engine, tokenizer, template, "glimmer", vision=vision,
-                                 sampling_defaults={"temperature": 0})
+                                 sampling_defaults={"temperature": 0},
+                                 mongrel_kv_policy=mk_policy)
         if engine.multi:
             service.fifo.set_capacity(engine.multi)
         service.stop_ids = service.eos_ids = {tokenizer.special_ids["tokenizer.ggml." + name + "_token_id"]

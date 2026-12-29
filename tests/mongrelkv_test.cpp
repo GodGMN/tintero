@@ -1,0 +1,964 @@
+// tests/mongrelkv_test.cpp - Comprehensive conformance, RoPE, security, empty-SWA,
+// Glimmer PromptKey isolation, and native MHSP v1/v2 <-> Qwen4 GPU snapshot tests for Tintero.
+
+#include "mongrelkv.hpp"
+#include "glimmer/prefix.hpp"
+
+#include <mongrelkv.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
+using namespace tintero::mongrelkv;
+
+namespace {
+
+int g_passed = 0;
+int g_failed = 0;
+
+#define T_CHECK_MSG(cond, msg)                                                                  \
+    do {                                                                                        \
+        if (!(cond)) {                                                                          \
+            std::fprintf(stderr, "FAIL %s:%d: %s (%s)\n", __FILE__, __LINE__, #cond,            \
+                         std::string(msg).c_str());                                             \
+            ++g_failed;                                                                         \
+            return;                                                                             \
+        }                                                                                       \
+    } while (0)
+
+#define T_CHECK(cond) T_CHECK_MSG(cond, "")
+
+std::vector<uint8_t> read_raw_file(const fs::path& p) {
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs) return {};
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+}
+
+bool write_raw_file(const fs::path& p, const void* data, size_t len) {
+    std::ofstream ofs(p, std::ios::binary);
+    if (!ofs) return false;
+    if (len > 0) ofs.write(static_cast<const char*>(data), static_cast<std::streamsize>(len));
+    return ofs.good();
+}
+
+std::string sha256_hex_of(const void* data, size_t len) {
+    uint8_t d[MK_SHA256_BYTES];
+    mk_sha256(static_cast<const uint8_t*>(data), len, d);
+    char hex[65];
+    mk_hex_encode(d, MK_SHA256_BYTES, hex);
+    return std::string(hex);
+}
+
+std::string resolve_conformance_dir(int argc, char** argv) {
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--conformance") == 0) return argv[i + 1];
+    }
+    if (const char* env = std::getenv("MONGRELKV_CONFORMANCE_DIR"); env && env[0]) {
+        if (fs::exists(fs::path(env) / "vectors.json")) return env;
+    }
+    const fs::path src_dir = fs::path(__FILE__).parent_path();
+    const fs::path cand = (src_dir / ".." / ".." / "mongrelkv" / "conformance").lexically_normal();
+    if (fs::exists(cand / "vectors.json")) return cand.string();
+    return {};
+}
+
+fs::path make_temp_dir(const char* tag) {
+    fs::path base = fs::temp_directory_path();
+#if defined(__unix__) || defined(__APPLE__)
+    std::string tmpl = (base / (std::string("tintero_mk_") + tag + "_XXXXXX")).string();
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    if (char* out = ::mkdtemp(buf.data())) return fs::path(out);
+#endif
+    return {};
+}
+
+struct DirGuard {
+    fs::path dir;
+    ~DirGuard() {
+        if (!dir.empty()) {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    }
+};
+
+bool extract_json_str_after(const std::string& text, size_t from, const std::string& key,
+                            std::string& val_out, size_t& end_pos) {
+    const std::string pat = "\"" + key + "\"";
+    const size_t kpos = text.find(pat, from);
+    if (kpos == std::string::npos) return false;
+    size_t p = text.find(':', kpos + pat.size());
+    if (p == std::string::npos) return false;
+    ++p;
+    while (p < text.size() && (text[p] == ' ' || text[p] == '\t' || text[p] == '\n' || text[p] == '\r')) ++p;
+    if (p >= text.size() || text[p] != '"') return false;
+    ++p;
+    size_t q = p;
+    while (q < text.size() && text[q] != '"') {
+        if (text[q] == '\\' && q + 1 < text.size()) ++q;
+        ++q;
+    }
+    if (q >= text.size()) return false;
+    val_out = text.substr(p, q - p);
+    end_pos = q + 1;
+    return true;
+}
+
+bool extract_json_u64_after(const std::string& text, size_t from, const std::string& key, uint64_t& val_out) {
+    const std::string pat = "\"" + key + "\"";
+    const size_t kpos = text.find(pat, from);
+    if (kpos == std::string::npos) return false;
+    size_t p = text.find(':', kpos + pat.size());
+    if (p == std::string::npos) return false;
+    ++p;
+    while (p < text.size() && (text[p] == ' ' || text[p] == '\t' || text[p] == '\n' || text[p] == '\r')) ++p;
+    char* ep = nullptr;
+    val_out = std::strtoull(text.c_str() + p, &ep, 10);
+    return ep > text.c_str() + p;
+}
+
+// ---- Group 1: All 11 Positive Conformance Vectors from vectors.json ----
+
+void test_conformance_positive(const fs::path& conf) {
+    const auto vraw = read_raw_file(conf / "vectors.json");
+    T_CHECK(!vraw.empty());
+    const std::string vjson(vraw.begin(), vraw.end());
+    const size_t pos_start = vjson.find("\"positive\"");
+    const size_t rope_start = vjson.find("\"rope\"", pos_start);
+    T_CHECK(pos_start != std::string::npos && rope_start != std::string::npos && rope_start > pos_start);
+    const std::string pos_sec = vjson.substr(pos_start, rope_start - pos_start);
+
+    size_t cursor = 0;
+    int count = 0;
+    while (true) {
+        const size_t bpos = pos_sec.find("\"byte_len\"", cursor);
+        if (bpos == std::string::npos) break;
+        const size_t next_bpos = pos_sec.find("\"byte_len\"", bpos + 10);
+        const std::string block = pos_sec.substr(bpos, next_bpos == std::string::npos ? std::string::npos : next_bpos - bpos);
+
+        std::string rel_path, fmt, exp_sha;
+        size_t e1 = 0;
+        uint64_t exp_bytes = 0, exp_crc = 0;
+        T_CHECK(extract_json_u64_after(block, 0, "byte_len", exp_bytes));
+        T_CHECK(extract_json_u64_after(block, 0, "crc32", exp_crc));
+        T_CHECK(extract_json_str_after(block, 0, "format", fmt, e1));
+        T_CHECK(extract_json_str_after(block, 0, "path", rel_path, e1));
+        T_CHECK(extract_json_str_after(block, 0, "sha256", exp_sha, e1));
+
+        const auto raw = read_raw_file(conf / rel_path);
+        T_CHECK_MSG(raw.size() == exp_bytes, rel_path);
+        T_CHECK_MSG(mk_crc32(raw.data(), raw.size()) == static_cast<uint32_t>(exp_crc), rel_path);
+        T_CHECK_MSG(sha256_hex_of(raw.data(), raw.size()) == exp_sha, rel_path);
+
+        if (fmt == "MKKV") {
+            mk_mkkv_page_t page{};
+            T_CHECK_MSG(mk_mkkv_parse(raw.data(), raw.size(), 0, &page) == MK_OK, rel_path);
+            mk_sha256_ctx_t ctx;
+            mk_sha256_init(&ctx);
+            for (uint32_t li = 0; li < page.n_layers; ++li) {
+                const size_t elems = static_cast<size_t>(page.n_tokens) * page.n_kv_heads * page.layers[li].head_dim;
+                std::vector<float> k(elems), vv(elems);
+                T_CHECK_MSG(mk_mkkv_dequantize_layer(&page, li, k.data(), vv.data(), elems) == MK_OK, rel_path);
+                mk_sha256_update(&ctx, reinterpret_cast<const uint8_t*>(k.data()), elems * sizeof(float));
+                mk_sha256_update(&ctx, reinterpret_cast<const uint8_t*>(vv.data()), elems * sizeof(float));
+            }
+            uint8_t dig[32];
+            mk_sha256_final(&ctx, dig);
+            char hex[65];
+            mk_hex_encode(dig, 32, hex);
+            mk_mkkv_page_free(&page);
+            std::string exp_deq;
+            T_CHECK(extract_json_str_after(block, 0, "dequant_f32_le_sha256", exp_deq, e1));
+            T_CHECK_MSG(std::string(hex) == exp_deq, rel_path);
+        } else if (fmt == "MHSP") {
+            mk_mhsp_page_t mp{};
+            T_CHECK_MSG(mk_mhsp_decode(raw.data(), raw.size(), &mp) == MK_OK, rel_path);
+            mk_mhsp_page_free(&mp);
+        } else if (fmt == "CHSP") {
+            std::string err;
+            Policy pol;
+            T_CHECK_MSG(validate_chsp_fail_closed(raw.data(), raw.size(), pol, err) == Status::UnsupportedArchitecture,
+                        rel_path);
+        }
+        ++count;
+        cursor = bpos + 10;
+    }
+    T_CHECK(count == 11);
+    ++g_passed;
+}
+
+// ---- Group 2: All Negative Conformance Vectors from vectors.json + Corrupt CRC32 ----
+
+void test_conformance_negative(const fs::path& conf) {
+    const auto vraw = read_raw_file(conf / "vectors.json");
+    T_CHECK(!vraw.empty());
+    const std::string vjson(vraw.begin(), vraw.end());
+    const size_t neg_start = vjson.find("\"negative\"");
+    const size_t neg_sec_start = vjson.find("\"negative_security\"", neg_start);
+    T_CHECK(neg_start != std::string::npos && neg_sec_start != std::string::npos && neg_sec_start > neg_start);
+    const std::string neg_sec = vjson.substr(neg_start, neg_sec_start - neg_start);
+
+    size_t structural_checked = 0;
+    size_t cursor = 0;
+    while (true) {
+        std::string rel_path;
+        size_t end_p = 0;
+        if (!extract_json_str_after(neg_sec, cursor, "path", rel_path, end_p)) break;
+        cursor = end_p;
+        const fs::path fpath = conf / rel_path;
+        const std::string ext = fpath.extension().string();
+        const auto raw = read_raw_file(fpath);
+        T_CHECK_MSG(!raw.empty(), rel_path);
+        if (ext == ".bin") {
+            T_CHECK_MSG(mk_detect_format(raw.data(), raw.size()) == MK_FORMAT_UNKNOWN, rel_path);
+        } else if (ext == ".mkkv") {
+            mk_mkkv_page_t page{};
+            const mk_status_t st = mk_mkkv_parse(raw.data(), raw.size(), 0, &page);
+            if (st == MK_OK) mk_mkkv_page_free(&page);
+            T_CHECK_MSG(st != MK_OK, rel_path);
+            std::string err;
+            const Status wst = validate_mkkv_fail_closed(raw.data(), raw.size(), err);
+            T_CHECK_MSG(wst != Status::Ok && wst != Status::UnsupportedArchitecture, rel_path);
+        } else if (ext == ".mhsp") {
+            mk_mhsp_page_t mp{};
+            const mk_status_t st = mk_mhsp_decode(raw.data(), raw.size(), &mp);
+            if (st == MK_OK) mk_mhsp_page_free(&mp);
+            T_CHECK_MSG(st != MK_OK, rel_path);
+        } else if (ext == ".chsp") {
+            mk_chsp_page_t cp{};
+            const mk_status_t st = mk_chsp_decode(raw.data(), raw.size(), &cp);
+            if (st == MK_OK) mk_chsp_page_free(&cp);
+            T_CHECK_MSG(st != MK_OK, rel_path);
+            std::string err;
+            Policy pol;
+            T_CHECK_MSG(validate_chsp_fail_closed(raw.data(), raw.size(), pol, err) != Status::UnsupportedArchitecture,
+                        rel_path);
+        }
+        ++structural_checked;
+    }
+    T_CHECK(structural_checked >= 24);
+
+    // Corrupt CRC32 security fixture
+    {
+        const fs::path neg_dir = conf / "negative";
+        const auto raw = read_raw_file(neg_dir / "mkkv_corrupt_crc32.mkkv");
+        T_CHECK(!raw.empty());
+        T_CHECK(mk_crc32(raw.data(), raw.size()) != 1280629799u);
+        Policy pol;
+        pol.allowed_dirs.push_back(neg_dir.string());
+        LoadRequest req;
+        req.page_path = "mkkv_corrupt_crc32.mkkv";
+        req.check_crc32 = true;
+        req.expected_crc32 = 1280629799u;
+        LoadedPage lp;
+        std::string err;
+        T_CHECK(load_and_verify(pol, req, lp, err) == Status::SecurityViolation);
+    }
+    ++g_passed;
+}
+
+// ---- Group 3: Exact FP64 RoPE Rebasing + Unrotated Tails + K-norm/YaRN Fail-Closed Guards ----
+
+void test_conformance_rope(const fs::path& conf) {
+    struct RopeCase {
+        const char* in_rel;
+        const char* out_rel;
+        mk_rope_style_t style;
+        uint32_t head_dim;
+        uint32_t rope_dim;
+        double base;
+        int64_t delta;
+    };
+    static constexpr RopeCase kCases[] = {
+        {"rope/gemma4_proportional_hd512_rd128_d64_in.f32",
+         "rope/gemma4_proportional_hd512_rd128_d64_out.f32",
+         MK_ROPE_PROPORTIONAL, 512, 128, 1000000.0, 64},
+        {"rope/neox_hd64_rd32_d16_in.f32",
+         "rope/neox_hd64_rd32_d16_out.f32",
+         MK_ROPE_NEOX, 64, 32, 10000.0, 16},
+        {"rope/norm_hd64_rd32_dneg8_in.f32",
+         "rope/norm_hd64_rd32_dneg8_out.f32",
+         MK_ROPE_NORM, 64, 32, 10000.0, -8},
+    };
+    for (const auto& rc : kCases) {
+        const auto in_b = read_raw_file(conf / rc.in_rel);
+        const auto out_b = read_raw_file(conf / rc.out_rel);
+        T_CHECK_MSG(!in_b.empty() && in_b.size() == out_b.size(), rc.in_rel);
+        const size_t n_floats = in_b.size() / sizeof(float);
+        T_CHECK_MSG((n_floats % rc.head_dim) == 0, rc.in_rel);
+        const size_t n_vecs = n_floats / rc.head_dim;
+
+        std::vector<float> got(n_floats), expected(n_floats), orig(n_floats);
+        std::memcpy(got.data(), in_b.data(), in_b.size());
+        std::memcpy(orig.data(), in_b.data(), in_b.size());
+        std::memcpy(expected.data(), out_b.data(), out_b.size());
+
+        mk_rope_params_t params{};
+        params.style = rc.style;
+        params.head_dim = rc.head_dim;
+        params.rope_dim = rc.rope_dim;
+        params.rope_base = rc.base;
+        params.freq_scale = 1.0;
+        params.has_k_norm_after_rope = 0;
+
+        T_CHECK_MSG(mk_rope_rebase_keys_f32(got.data(), n_vecs, rc.delta, &params) == MK_OK, rc.in_rel);
+        float max_abs = 0.0f;
+        for (size_t i = 0; i < n_floats; ++i) {
+            max_abs = std::max(max_abs, std::fabs(got[i] - expected[i]));
+        }
+        T_CHECK_MSG(max_abs < 1e-6f, rc.in_rel);
+
+        if (rc.style == MK_ROPE_PROPORTIONAL) {
+            const uint32_t half_h = rc.head_dim / 2u;
+            const uint32_t half_r = rc.rope_dim / 2u;
+            for (size_t v = 0; v < n_vecs; ++v) {
+                for (uint32_t d = half_r; d < half_h; ++d) {
+                    T_CHECK(std::memcmp(&got[v * rc.head_dim + d], &orig[v * rc.head_dim + d], 4) == 0);
+                    T_CHECK(std::memcmp(&got[v * rc.head_dim + half_h + d], &orig[v * rc.head_dim + half_h + d], 4) == 0);
+                }
+            }
+        }
+    }
+
+    std::vector<float> dummy(128, 1.0f);
+    mk_rope_params_t bad{};
+    bad.style = MK_ROPE_NEOX;
+    bad.head_dim = 128;
+    bad.rope_dim = 64;
+    bad.rope_base = 10000.0;
+    bad.freq_scale = 1.0;
+    bad.has_k_norm_after_rope = 1;
+    T_CHECK(mk_rope_rebase_keys_f32(dummy.data(), 1, 5, &bad) != MK_OK);
+    ++g_passed;
+}
+
+// ---- Group 4: Security, HMAC-SHA256, Provenance, POSIX Confinement & Salt Isolation ----
+
+void test_security_and_filesystem(const fs::path& conf) {
+    // 4a. Default-disabled policy fails closed immediately.
+    {
+        Policy p_off;
+        T_CHECK(!p_off.enabled());
+        LoadRequest r;
+        r.page_path = "security/bound_page.mkkv";
+        LoadedPage lp;
+        std::string err;
+        T_CHECK(load_and_verify(p_off, r, lp, err) == Status::Disabled);
+    }
+
+    // 4b. Golden manifest HMAC verification + wrong key.
+    {
+        const auto mraw = read_raw_file(conf / "security/golden_manifest.json");
+        T_CHECK(!mraw.empty());
+        const char* key = "mindfall-hmac-golden-key";
+        T_CHECK(mk_verify_manifest_json_hmac(mraw.data(), mraw.size(),
+                                             reinterpret_cast<const uint8_t*>(key), std::strlen(key)) == MK_OK);
+        const char* wrong = "wrong-hmac-key";
+        T_CHECK(mk_verify_manifest_json_hmac(mraw.data(), mraw.size(),
+                                             reinterpret_cast<const uint8_t*>(wrong), std::strlen(wrong)) == MK_ERR_HMAC_MISMATCH);
+    }
+
+    // 4c. Full bound provenance bundle + negative security + 7-flag manifest_required inline rejection.
+    {
+        Policy pol;
+        pol.allowed_dirs.push_back(conf.string());
+        pol.hmac_key = "mongrelkv-conformance-bundle-key";
+        pol.require_hmac = true;
+        pol.expected_system_prompt_sha256 = "e72ee908c9e5a8f5a3f9ff0aa8f17df2d9a840a401d5358cf93d97c440b5ac1b";
+        pol.require_system_prompt_sha256 = true;
+        pol.expected_base_fingerprint = "19bc4da26d8ec113e3c5dc42dca2cc9227f249accc8e9dbc021266ee3687d420";
+        pol.require_base_fingerprint = true;
+        pol.check_is_oscar_rv_folded = true;
+        pol.expected_is_oscar_rv_folded = true;
+
+        LoadRequest req;
+        req.page_path = "security/bound_page.mkkv";
+        req.tenant_id = "tenant-alpha";
+        req.check_crc32 = true;
+        req.expected_crc32 = 1280629799u;
+
+        LoadedPage out;
+        std::string err;
+        T_CHECK_MSG(load_and_verify(pol, req, out, err) == Status::Ok, err);
+        T_CHECK(out.format == Format::Mkkv);
+        T_CHECK(out.isolation_salt.rfind("mongrelkv:", 0) == 0);
+        T_CHECK(out.isolation_tag != 0);
+
+        Policy bad_hmac = pol;
+        bad_hmac.hmac_key = "wrong-hmac";
+        T_CHECK(load_and_verify(bad_hmac, req, out, err) == Status::SecurityViolation);
+
+        Policy bad_fold = pol;
+        bad_fold.expected_is_oscar_rv_folded = false;
+        T_CHECK(load_and_verify(bad_fold, req, out, err) == Status::SecurityViolation);
+
+        Policy pol_inline;
+        pol_inline.allow_inline_pages = true;
+        pol_inline.require_base_fingerprint = true;
+        LoadRequest ireq;
+        ireq.is_inline = true;
+        ireq.inline_bytes = read_raw_file(conf / "security/bound_page.mkkv");
+        T_CHECK(load_and_verify(pol_inline, ireq, out, err) == Status::SecurityViolation);
+    }
+
+    // 4d. Manifest-less bypass, non-boolean is_oscar_rv_folded, enable_thinking=true, missing .raw,
+    //     POSIX traversal, leaf/intra/dir symlinks, and FIFO named pipe!
+    {
+        DirGuard dg{make_temp_dir("sec")};
+        T_CHECK(!dg.dir.empty());
+        const fs::path allow = dg.dir / "allow";
+        const fs::path outside = dg.dir / "outside";
+        fs::create_directories(allow / "sub");
+        fs::create_directories(outside);
+
+        const auto page_b = read_raw_file(conf / "security/bound_page.mkkv");
+        T_CHECK(write_raw_file(allow / "bare.mkkv", page_b.data(), page_b.size()));
+        T_CHECK(write_raw_file(allow / "sub/real.mkkv", page_b.data(), page_b.size()));
+        T_CHECK(write_raw_file(outside / "secret.mkkv", page_b.data(), page_b.size()));
+
+        T_CHECK(write_raw_file(allow / "bad_bool.mkkv", page_b.data(), page_b.size()));
+        const std::string bad_bool_m =
+            "{\"base_fingerprint\":{\"schema\":\"mindfall.base_vo_fingerprint.v1\","
+            "\"vo_basis_sha256\":\"19bc4da26d8ec113e3c5dc42dca2cc9227f249accc8e9dbc021266ee3687d420\","
+            "\"is_oscar_rv_folded\":1}}";
+        T_CHECK(write_raw_file(allow / "bad_bool.manifest.json", bad_bool_m.data(), bad_bool_m.size()));
+
+        T_CHECK(write_raw_file(allow / "think.mkkv", page_b.data(), page_b.size()));
+        const std::string think_m = "{\"enable_thinking\":true}";
+        T_CHECK(write_raw_file(allow / "think.manifest.json", think_m.data(), think_m.size()));
+
+        T_CHECK(write_raw_file(allow / "no_raw.mkkv", page_b.data(), page_b.size()));
+        const std::string noraw_m = "{\"checksum\":\"" + std::string(64, '0') + "\"}";
+        T_CHECK(write_raw_file(allow / "no_raw.manifest.json", noraw_m.data(), noraw_m.size()));
+
+#if defined(__unix__) || defined(__APPLE__)
+        std::error_code ec;
+        fs::create_symlink(outside / "secret.mkkv", allow / "leaf_link.mkkv", ec);
+        T_CHECK(!ec);
+        fs::create_symlink(allow / "sub/real.mkkv", allow / "intra_link.mkkv", ec);
+        T_CHECK(!ec);
+        fs::create_symlink(outside, allow / "dir_link", ec);
+        T_CHECK(!ec);
+        T_CHECK(::mkfifo((allow / "pipe.mkkv").c_str(), 0600) == 0);
+#endif
+
+        Policy pol;
+        pol.allowed_dirs.push_back(allow.string());
+        LoadedPage lp;
+        std::string err;
+
+        for (const char* bad : {"../outside/secret.mkkv", "/etc/passwd", "sub/../../outside/secret.mkkv",
+                                "bad_bool.mkkv", "think.mkkv", "no_raw.mkkv",
+#if defined(__unix__) || defined(__APPLE__)
+                                "leaf_link.mkkv", "intra_link.mkkv", "dir_link/secret.mkkv", "pipe.mkkv"
+#endif
+                                }) {
+            LoadRequest r;
+            r.page_path = bad;
+            T_CHECK_MSG(load_and_verify(pol, r, lp, err) == Status::SecurityViolation, std::string(bad) + ": " + err);
+        }
+
+        Policy pol_req = pol;
+        pol_req.require_hmac = true;
+        LoadRequest rb;
+        rb.page_path = "bare.mkkv";
+        T_CHECK(load_and_verify(pol_req, rb, lp, err) == Status::SecurityViolation);
+
+        // Closed manifest schema, duplicate keys (plain & \u-escaped), untrusted page-dir base_fp,
+        // unbound HMAC manifest, GEN whitespace injection, and captured_token_origin!
+        const auto m_bfp_json = read_raw_file(conf / "security/mindfall_base_fingerprint.json");
+        T_CHECK(!m_bfp_json.empty());
+        T_CHECK(write_raw_file(allow / "mindfall_base_fingerprint.json", m_bfp_json.data(), m_bfp_json.size()));
+
+        auto write_case = [&](const char* stem, const std::string& mjson) {
+            T_CHECK(write_raw_file(allow / (std::string(stem) + ".mkkv"), page_b.data(), page_b.size()));
+            T_CHECK(write_raw_file(allow / (std::string(stem) + ".manifest.json"), mjson.data(), mjson.size()));
+        };
+        write_case("alias_vo", "{\"vo_basis_sha256\":\"19bc4da26d8ec113e3c5dc42dca2cc9227f249accc8e9dbc021266ee3687d420\"}");
+        write_case("str_bfp", "{\"base_fingerprint\":\"19bc4da26d8ec113e3c5dc42dca2cc9227f249accc8e9dbc021266ee3687d420\"}");
+        write_case("dup_key", "{\"enable_thinking\":false,\"enable_thinking\":true}");
+        write_case("dup_u", "{\"enable_thinking\":false,\"\\u0065nable_thinking\":true}");
+        write_case("no_bfp", "{\"enable_thinking\":false}");
+        write_case("x.mkkv ckpt=1", "{\"enable_thinking\":false}");
+
+        for (const char* bad2 : {"alias_vo.mkkv", "str_bfp.mkkv", "dup_key.mkkv", "dup_u.mkkv", "x.mkkv ckpt=1"}) {
+            LoadRequest r2;
+            r2.page_path = bad2;
+            T_CHECK_MSG(load_and_verify(pol, r2, lp, err) == Status::SecurityViolation, bad2);
+        }
+        {
+            Policy pol_bfp = pol;
+            pol_bfp.require_base_fingerprint = true;
+            pol_bfp.expected_base_fingerprint = "19bc4da26d8ec113e3c5dc42dca2cc9227f249accc8e9dbc021266ee3687d420";
+            LoadRequest r_nb;
+            r_nb.page_path = "no_bfp.mkkv";
+            T_CHECK(load_and_verify(pol_bfp, r_nb, lp, err) == Status::SecurityViolation);
+        }
+        {
+            const fs::path model_dir = dg.dir / "trusted_model";
+            fs::create_directories(model_dir);
+            T_CHECK(write_raw_file(model_dir / "mindfall_base_fingerprint.json", m_bfp_json.data(), m_bfp_json.size()));
+            Policy mp;
+            T_CHECK_MSG(apply_model_dir_base_fingerprint(model_dir.string(), mp, err) == Status::Ok, err);
+            T_CHECK(mp.require_base_fingerprint && mp.expected_base_fingerprint == "19bc4da26d8ec113e3c5dc42dca2cc9227f249accc8e9dbc021266ee3687d420");
+            T_CHECK(mp.check_is_oscar_rv_folded && mp.expected_is_oscar_rv_folded);
+        }
+        if (fs::is_regular_file(conf / "security/unbound_hmac_manifest.json")) {
+            const auto ub = read_raw_file(conf / "security/unbound_hmac_manifest.json");
+            const auto rb2 = read_raw_file(conf / "security/bound_page.raw");
+            T_CHECK(write_raw_file(allow / "unbound.mkkv", page_b.data(), page_b.size()));
+            T_CHECK(write_raw_file(allow / "unbound.raw", rb2.data(), rb2.size()));
+            T_CHECK(write_raw_file(allow / "unbound.manifest.json", ub.data(), ub.size()));
+            Policy pol_ub = pol;
+            pol_ub.hmac_key = "mongrelkv-conformance-bundle-key";
+            pol_ub.require_hmac = true;
+            LoadRequest r_ub;
+            r_ub.page_path = "unbound.mkkv";
+            T_CHECK(load_and_verify(pol_ub, r_ub, lp, err) == Status::SecurityViolation);
+        }
+        {
+            const auto mhsp_b = read_raw_file(conf / "positive/mhsp_v1.mhsp");
+            const auto swa_b = read_raw_file(conf / "positive/mkkv_v1_fa_plus_22_int4.mkkv");
+            mk_hybrid_envelope_t henv{};
+            T_CHECK(mk_hybrid_envelope_decode(mhsp_b.data(), mhsp_b.size(), &henv) == MK_OK);
+            char mfp_hex[65], tfp_hex[65];
+            mk_hex_encode(henv.model_fingerprint, 32, mfp_hex);
+            mk_hex_encode(henv.tokenizer_fingerprint, 32, tfp_hex);
+            auto make_canonical_manifest = [&](uint32_t origin, int64_t valid_to) {
+                return std::string("{\"memory_id\":1,\"revision_id\":1,\"parent_id\":null,\"lineage_id\":1,"
+                                   "\"principal_scope\":[1,1],\"policy_generation\":1,\"transaction_generation\":1,"
+                                   "\"valid_from_ts\":1700000000,\"valid_to_ts\":") + std::to_string(valid_to) +
+                       ",\"content_hash\":\"\",\"source_byte_ranges\":[],\"tokenizer_fingerprint\":\"" + tfp_hex +
+                       "\",\"token_ids\":[1,2],\"byte_token_map\":[],\"embedder_fingerprint\":\"none\","
+                       "\"representation_kind\":\"mongrel_kv\",\"model_fingerprint\":\"" + mfp_hex +
+                       "\",\"adapter_fingerprint\":null,\"layer_set\":[5],\"shape\":[1],\"dtype\":\"f16\","
+                       "\"quantization\":\"f16\",\"position_contract\":\"rope_delta\",\"payload_reference\":\"p\","
+                       "\"checksum\":\"\",\"enable_thinking\":false,\"captured_token_origin\":" +
+                       std::to_string(origin) + "}";
+            };
+            T_CHECK(write_raw_file(allow / "hyb_orig.mhsp", mhsp_b.data(), mhsp_b.size()));
+            const std::string hm = make_canonical_manifest(42, 0);
+            T_CHECK(write_raw_file(allow / "hyb_orig.manifest.json", hm.data(), hm.size()));
+            T_CHECK(write_raw_file(allow / "swa_orig.mkkv", swa_b.data(), swa_b.size()));
+            const std::string sm = make_canonical_manifest(10, 0);
+            T_CHECK(write_raw_file(allow / "swa_orig.manifest.json", sm.data(), sm.size()));
+            T_CHECK(write_raw_file(allow / "valid0.mhsp", mhsp_b.data(), mhsp_b.size()));
+            const std::string vm0 = make_canonical_manifest(0, 0);
+            T_CHECK(write_raw_file(allow / "valid0.manifest.json", vm0.data(), vm0.size()));
+            T_CHECK(write_raw_file(allow / "expired.mhsp", mhsp_b.data(), mhsp_b.size()));
+            const std::string vme = make_canonical_manifest(0, 1);
+            T_CHECK(write_raw_file(allow / "expired.manifest.json", vme.data(), vme.size()));
+
+            LoadRequest rh;
+            rh.page_path = "hyb_orig.mhsp";
+            T_CHECK(load_and_verify(pol, rh, lp, err) == Status::SecurityViolation);
+            LoadRequest rs;
+            rs.page_path = "swa_orig.mkkv";
+            rs.pos_offset = 0;
+            T_CHECK(load_and_verify(pol, rs, lp, err) == Status::InvalidRequest);
+            // valid_to_ts == 0 is unbounded -> Ok; valid_to_ts == 1 is expired -> SecurityViolation!
+            LoadRequest rv0;
+            rv0.page_path = "valid0.mhsp";
+            T_CHECK_MSG(load_and_verify(pol, rv0, lp, err) == Status::Ok, err);
+            LoadRequest rve;
+            rve.page_path = "expired.mhsp";
+            T_CHECK(load_and_verify(pol, rve, lp, err) == Status::SecurityViolation);
+        }
+
+        // Exact spec/SECURITY.md §5 golden cache salt + order sensitivity + NUL rejection!
+        const std::string golden = compute_cache_salt(
+            "tenant-alpha", 128,
+            "e72ee908c9e5a8f5a3f9ff0aa8f17df2d9a840a401d5358cf93d97c440b5ac1b",
+            "19bc4da26d8ec113e3c5dc42dca2cc9227f249accc8e9dbc021266ee3687d420",
+            {"99fa206f7fbf42d3295463ea38b1cf5718bf473bd01eb88b2a16c18ae519b746",
+             "0101010101010101010101010101010101010101010101010101010101010101"});
+        T_CHECK_MSG(golden == "mongrelkv:c4a4c0bd7c72bfb93c9de369c2dfae91d44f57a085fcec3b58ab686396794ed6", golden);
+        const std::string swapped = compute_cache_salt(
+            "tenant-alpha", 128,
+            "e72ee908c9e5a8f5a3f9ff0aa8f17df2d9a840a401d5358cf93d97c440b5ac1b",
+            "19bc4da26d8ec113e3c5dc42dca2cc9227f249accc8e9dbc021266ee3687d420",
+            {"0101010101010101010101010101010101010101010101010101010101010101",
+             "99fa206f7fbf42d3295463ea38b1cf5718bf473bd01eb88b2a16c18ae519b746"});
+        T_CHECK(!swapped.empty() && swapped != golden);
+        std::string nul_t("a", 1);
+        nul_t.push_back('\0');
+        nul_t += "b";
+        T_CHECK(compute_cache_salt(nul_t, 0, "", "", {"aa"}).empty());
+
+        T_CHECK(escape_standard_salt("mongrelkv:forged") == "standard:mongrelkv:forged");
+        T_CHECK(escape_standard_salt("user-salt") == "user-salt");
+    }
+    ++g_passed;
+}
+
+// ---- Group 5: Sparse Global-Only MKKV + Empty-SWA + Tintero Glimmer PromptKey Isolation ----
+
+void test_sparse_mkkv_empty_swa_and_glimmer_isolation(const fs::path& conf) {
+    const auto mkkv_b = read_raw_file(conf / "positive/mkkv_v2_mixed_l23q8_restq4.mkkv");
+    T_CHECK(!mkkv_b.empty());
+
+    std::vector<SparseLayerConfig> cfgs;
+    for (uint16_t l : {0u, 1u, 2u}) cfgs.push_back(SparseLayerConfig{l, false, 2, 256, 512});
+    for (uint16_t l : {5u, 11u, 17u, 23u}) cfgs.push_back(SparseLayerConfig{l, true, 2, 512, 0});
+    SparseGlobalKvCache cache(cfgs, 64);
+
+    // Poison SWA layer 0 with prior-tenant canary to prove scrubbing.
+    {
+        auto& l0 = cache.mutable_layers()[0];
+        std::fill(l0.k.begin(), l0.k.end(), 99.0f);
+        std::fill(l0.v.begin(), l0.v.end(), -77.0f);
+        std::fill(l0.populated.begin(), l0.populated.end(), 1u);
+    }
+
+    // Set up Tintero Glimmer PromptKey that would match [1,2,3,4,5] before isolation.
+    glimmer::PromptKey pkey;
+    pkey.ids = {1, 2, 3, 4, 5};
+    pkey.first = 6;
+    pkey.earliest = 0;
+    T_CHECK(pkey.match({1, 2, 3, 4, 5}, 1) == 5);
+    T_CHECK(pkey.common({1, 2, 3, 4, 5}) == 5);
+    T_CHECK(pkey.gain({1, 2, 3, 4, 5}, 1) > 0);
+
+    RopeConfig rope;
+    rope.style = RopeStyle::Gemma4Proportional;
+    rope.head_dim = 512;
+    rope.rot_dim = 128;
+    rope.freq_base = 1000000.0;
+    rope.freq_scale = 1.0;
+
+    const std::string salt = compute_cache_salt("tenant-glimmer", 0, "", "", {sha256_hex_of(mkkv_b.data(), mkkv_b.size())});
+    std::string err;
+    T_CHECK_MSG(cache.hydrate_mkkv(mkkv_b.data(), mkkv_b.size(), 0, 0, rope, salt, false, err, &pkey) == Status::Ok, err);
+
+    // Glimmer PromptKey is now isolated: match(), common(), gain() MUST all return 0!
+    T_CHECK(pkey.mongrel_kv_isolated);
+    T_CHECK(pkey.isolation_tag == isolation_tag(salt));
+    T_CHECK(pkey.match({1, 2, 3, 4, 5}, 1) == 0);
+    T_CHECK(pkey.common({1, 2, 3, 4, 5}) == 0);
+    T_CHECK(pkey.gain({1, 2, 3, 4, 5}, 1) == 0);
+
+    // Prior-tenant SWA canary in [0, 4) was completely scrubbed!
+    const uint32_t n_hyd = cache.seq_len();
+    T_CHECK(n_hyd == 4u);
+    {
+        const auto& l0 = cache.layers()[0];
+        for (uint32_t p = 0; p < n_hyd; ++p) {
+            T_CHECK(l0.populated[p] == 0u);
+            for (size_t i = 0; i < 512; ++i) {
+                T_CHECK(l0.k[static_cast<size_t>(p) * 512 + i] == 0.0f);
+                T_CHECK(l0.v[static_cast<size_t>(p) * 512 + i] == 0.0f);
+            }
+        }
+    }
+
+    // Append 1 suffix continuation token at pos = 4 -> exact 1.0 softmax weight on pos 4 (ZERO dilution)!
+    for (const auto& l : cache.layers()) {
+        const size_t stride = static_cast<size_t>(l.cfg.n_kv_heads) * l.cfg.head_dim;
+        std::vector<float> suf_k(stride, 0.25f), suf_v(stride, 7.5f);
+        T_CHECK(cache.append_token_kv(l.cfg.layer_id, suf_k.data(), suf_v.data(), stride));
+    }
+    cache.advance_seq_len(n_hyd + 1u);
+
+    const auto swa_vis = cache.visible_positions(0, 4);
+    T_CHECK(swa_vis.size() == 1 && swa_vis[0] == 4);
+    std::vector<float> q(256, 1.0f), out_swa;
+    T_CHECK(cache.attend_head(0, 0, 4, q.data(), out_swa, err));
+    for (float x : out_swa) T_CHECK(std::fabs(x - 7.5f) < 1e-5f);
+
+    const auto glob_vis = cache.visible_positions(5, 4);
+    T_CHECK(glob_vis.size() == 5 && glob_vis[0] == 0 && glob_vis[4] == 4);
+
+    // Two-phase atomicity: rejected post-RoPE K-norm rebase leaves live cache untouched!
+    RopeConfig bad_rope = rope;
+    bad_rope.post_rope_k_norm = true;
+    const auto before_k5 = cache.layers()[3].k;
+    T_CHECK(cache.hydrate_mkkv(mkkv_b.data(), mkkv_b.size(), 10, 0, bad_rope, salt, false, err) ==
+            Status::UnsupportedArchitecture);
+    T_CHECK(cache.layers()[3].k == before_k5);
+    T_CHECK(cache.seq_len() == n_hyd + 1u);
+
+    // Prior-tenant SWA scrubbing on [0, pos_offset) when switching isolation context!
+    {
+        auto& l0 = cache.mutable_layers()[0];
+        std::fill(l0.k.begin(), l0.k.begin() + 8 * 512, 88.0f);
+        std::fill(l0.v.begin(), l0.v.begin() + 8 * 512, -55.0f);
+        for (size_t i = 0; i < 8; ++i) l0.populated[i] = 1u;
+        const std::string salt2 = compute_cache_salt("tenant-2", 4, "", "", {sha256_hex_of(mkkv_b.data(), mkkv_b.size())});
+        T_CHECK_MSG(cache.hydrate_mkkv(mkkv_b.data(), mkkv_b.size(), 4, 0, rope, salt2, true, err) == Status::Ok, err);
+        T_CHECK(cache.visible_positions(0, 7).empty());
+        for (size_t i = 0; i < 8; ++i) T_CHECK(cache.layers()[0].populated[i] == 0u);
+    }
+
+    // rot_dim == 0 means NoPE (never coerced to head_dim); symmetric is_global check; overflow guard!
+    {
+        SparseGlobalKvCache c0(cfgs, 64), cref(cfgs, 64);
+        RopeConfig r0 = rope;
+        r0.rot_dim = 0;
+        RopeConfig rnone = rope;
+        rnone.style = RopeStyle::None;
+        rnone.rot_dim = 0;
+        T_CHECK(c0.hydrate_mkkv(mkkv_b.data(), mkkv_b.size(), 12, 0, r0, "mongrelkv:x", true, err) == Status::Ok);
+        T_CHECK(cref.hydrate_mkkv(mkkv_b.data(), mkkv_b.size(), 12, 0, rnone, "mongrelkv:x", true, err) == Status::Ok);
+        T_CHECK(c0.layers()[3].k == cref.layers()[3].k);
+
+        const auto local_b = read_raw_file(conf / "positive/mkkv_v1_fa_plus_22_int4.mkkv");
+        std::vector<SparseLayerConfig> bad_cfgs;
+        for (uint16_t l : {5u, 11u, 17u, 23u}) bad_cfgs.push_back(SparseLayerConfig{l, true, 2, 512, 0});
+        bad_cfgs.push_back(SparseLayerConfig{22u, true, 2, 256, 0}); // mismatch: page layer 22 is local SWA!
+        SparseGlobalKvCache bad_c(bad_cfgs, 64);
+        T_CHECK(bad_c.hydrate_mkkv(local_b.data(), local_b.size(), 0, 0, rope, "mongrelkv:y", false, err) ==
+                Status::UnsupportedArchitecture);
+        T_CHECK(cache.hydrate_mkkv(mkkv_b.data(), mkkv_b.size(), std::numeric_limits<int64_t>::max(), 0,
+                                   rope, salt, false, err) == Status::InvalidRequest);
+    }
+
+    // Glimmer FP16 hydration rejects pos_offset > 0 (global attention starts at pos 0 -> would leave [0..pos_offset) zeroed)
+    // AND rejects non-Glimmer layer IDs (Bolt layers 5,11,17,23 vs Glimmer i%4==3)!
+    GlimmerMkkvHydration gh;
+    T_CHECK(hydrate_glimmer_mkkv_fp16(mkkv_b.data(), mkkv_b.size(), 4, 52, 2, 128, salt, gh, err) ==
+            Status::InvalidRequest);
+    T_CHECK(hydrate_glimmer_mkkv_fp16(mkkv_b.data(), mkkv_b.size(), 0, 52, 2, 128, salt, gh, err) ==
+            Status::UnsupportedArchitecture);
+    ++g_passed;
+}
+
+// ---- Group 6: Native MHSP v1/v2 <-> Tintero Qwen4 Hybrid State & GPU Snapshot Packing ----
+
+void test_mhsp_qwen4_and_gpu_snapshot(const fs::path& conf) {
+    for (const char* rel : {"positive/mhsp_v1.mhsp",
+                            "positive/mhsp_v2_int8_g32.mhsp",
+                            "positive/mhsp_v2_bf16.mhsp"}) {
+        const auto wire = read_raw_file(conf / rel);
+        T_CHECK_MSG(!wire.empty(), rel);
+        mk_mhsp_page_t raw{};
+        T_CHECK_MSG(mk_mhsp_decode(wire.data(), wire.size(), &raw) == MK_OK, rel);
+
+        Qwen4Geometry geom{};
+        geom.n_layers = raw.header.n_layers;
+        geom.n_gdn = raw.header.n_gdn;
+        geom.n_qsa = raw.header.n_qsa;
+        geom.qsa_interval = geom.n_qsa ? (geom.n_layers / geom.n_qsa) : 4u;
+        geom.hidden = raw.header.hidden;
+        geom.hc = raw.header.hc;
+        geom.gdn_nk = raw.header.gdn_nk;
+        geom.gdn_nv = raw.header.gdn_nv;
+        geom.gdn_dk = raw.header.gdn_dk;
+        geom.gdn_dv = raw.header.gdn_dv;
+        geom.gdn_dconv = raw.header.gdn_dconv;
+        geom.n_kv_heads = raw.header.n_kv_heads;
+        geom.head_dim = raw.header.head_dim;
+        geom.idx_hd = raw.header.idx_hd;
+        geom.idx_kpool = raw.header.idx_kpool ? raw.header.idx_kpool : 4u;
+        geom.ple_index = raw.header.ple_index;
+        geom.ple_conv_k = raw.header.ple_conv_k;
+        geom.ple_ngram = raw.header.ple_ngram;
+        geom.vocab = raw.header.vocab;
+        geom.ple_eos = 0;
+
+        char mhex[65], thex[65], ahex[65];
+        mk_hex_encode(raw.envelope.model_fingerprint, 32, mhex);
+        mk_hex_encode(raw.envelope.tokenizer_fingerprint, 32, thex);
+        mk_hex_encode(raw.envelope.adapter_fingerprint, 32, ahex);
+        const uint8_t orig_kv_type = raw.header.kv_type;
+        uint8_t mfp[32], tfp[32], afp[32];
+        std::memcpy(mfp, raw.envelope.model_fingerprint, 32);
+        std::memcpy(tfp, raw.envelope.tokenizer_fingerprint, 32);
+        std::memcpy(afp, raw.envelope.adapter_fingerprint, 32);
+        mk_mhsp_page_free(&raw);
+
+        Policy pol;
+        pol.expected_model_fingerprint = mhex;
+        pol.expected_tokenizer_fingerprint = thex;
+        pol.expected_adapter_fingerprint = ahex;
+
+        // Fingerprint mismatch -> SecurityViolation + atomic target preservation!
+        Qwen4MhspState st;
+        st.n_pos = 777;
+        std::string err;
+        {
+            Policy bad_pol = pol;
+            bad_pol.expected_model_fingerprint = std::string(64, 'f');
+            T_CHECK(hydrate_qwen4_mhsp(wire.data(), wire.size(), geom, Qwen4MhspOptions{}, 0, bad_pol,
+                                       "mongrelkv:test", st, err) == Status::SecurityViolation);
+            T_CHECK(st.n_pos == 777);
+        }
+
+        // Unsupported runtime modes (DFlash2, recent KV ring, Q4 KV mode) fail closed!
+        {
+            Qwen4MhspOptions bad_df;
+            bad_df.has_dflash = true;
+            T_CHECK(hydrate_qwen4_mhsp(wire.data(), wire.size(), geom, bad_df, 0, pol,
+                                       "mongrelkv:test", st, err) == Status::UnsupportedArchitecture);
+            Qwen4MhspOptions bad_kv;
+            bad_kv.target_kv_mode = 2; // Q4
+            T_CHECK(hydrate_qwen4_mhsp(wire.data(), wire.size(), geom, bad_kv, 0, pol,
+                                       "mongrelkv:test", st, err) == Status::UnsupportedArchitecture);
+        }
+
+        // Valid FP16 hydration WITH strict verify_prefix_token_sha256 = true!
+        const std::string salt = compute_cache_salt("tenant-q4", 0, "", "", {sha256_hex_of(wire.data(), wire.size())});
+        Qwen4MhspOptions opts;
+        opts.has_ple = (geom.ple_ngram > 0);
+        opts.has_mtp = false;
+        opts.target_kv_mode = 0; // F16
+        opts.verify_prefix_token_sha256 = true;
+        T_CHECK_MSG(hydrate_qwen4_mhsp(wire.data(), wire.size(), geom, opts, 0, pol, salt, st, err) == Status::Ok,
+                    std::string(rel) + ": " + err);
+        T_CHECK(st.mongrel_kv_isolated);
+        T_CHECK(st.isolation_tag == isolation_tag(salt));
+        T_CHECK(st.gdn_layers.size() == geom.n_gdn);
+        T_CHECK(st.qsa_layers.size() == geom.n_qsa);
+
+        // Mismatched idx_kpool or ple_ngram MUST fail closed UnsupportedArchitecture!
+        {
+            Qwen4Geometry bad_g = geom;
+            bad_g.idx_kpool = geom.idx_kpool + 1u;
+            Qwen4MhspState ignored;
+            T_CHECK(hydrate_qwen4_mhsp(wire.data(), wire.size(), bad_g, opts, 0, pol, salt, ignored, err) ==
+                    Status::UnsupportedArchitecture);
+        }
+
+        // Pack into flat `qwen4::GpuModel::PrefixSnapshot` buffer & verify EXACT Tintero ring-buffer byte size!
+        std::vector<uint8_t> snap;
+        T_CHECK_MSG(pack_qwen4_gpu_snapshot(st, geom, opts, snap, err) == Status::Ok, err);
+        const size_t exp_ple_prev = opts.has_ple ? std::max<size_t>(1u, geom.ple_ngram - 1u) * sizeof(int64_t) : 0u;
+        const size_t exp_ple_ring = opts.has_ple
+            ? (static_cast<size_t>((geom.ple_conv_k - 1u) * geom.ple_ngram + 1u) * geom.hc * geom.hidden * sizeof(float))
+            : 0u;
+        const size_t channels = 2u * geom.gdn_nk * geom.gdn_dk + geom.gdn_nv * geom.gdn_dv;
+        const size_t exp_gdn = geom.n_gdn * (static_cast<size_t>(geom.gdn_dconv) * channels +
+                                             static_cast<size_t>(geom.gdn_nv) * geom.gdn_dv * geom.gdn_dk) * sizeof(float);
+        const size_t exp_qsa_state = geom.n_qsa * geom.idx_hd * sizeof(float);
+        const size_t exp_kv = geom.n_qsa * (2u * static_cast<size_t>(st.n_pos) * geom.n_kv_heads * geom.head_dim * 2u +
+                                            static_cast<size_t>(st.n_pos / geom.idx_kpool) * geom.idx_hd * 2u);
+        T_CHECK(snap.size() == exp_ple_prev + exp_ple_ring + exp_gdn + exp_qsa_state + exp_kv);
+
+        // Test Tintero KvMode::Q8 (32-element groups) hydration + GPU snapshot packing when head_dim % 32 == 0!
+        if ((geom.head_dim % 32u) == 0u) {
+            Qwen4MhspOptions q8_opts = opts;
+            q8_opts.target_kv_mode = 1;
+            Qwen4MhspState st_q8;
+            T_CHECK_MSG(hydrate_qwen4_mhsp(wire.data(), wire.size(), geom, q8_opts, 0, pol, salt, st_q8, err) == Status::Ok,
+                        err);
+            T_CHECK(st_q8.qsa_layers[0].kv_mode == 1);
+            T_CHECK(st_q8.qsa_layers[0].k_scales.size() ==
+                    static_cast<size_t>(st_q8.n_pos) * geom.n_kv_heads * (geom.head_dim / 32u));
+            std::vector<uint8_t> snap_q8;
+            T_CHECK_MSG(pack_qwen4_gpu_snapshot(st_q8, geom, q8_opts, snap_q8, err) == Status::Ok, err);
+            T_CHECK(!snap_q8.empty());
+        }
+
+        // Round-trip -> MHSP v1 (FP32) & MHSP v2 (Int8Group32) -> hydrate WITH strict verify_prefix_token_sha256 = true!
+        std::vector<uint8_t> rt_v1, rt_v2;
+        T_CHECK_MSG(export_qwen4_mhsp(st, geom, orig_kv_type, 0, mfp, tfp, afp, rt_v1, err) == Status::Ok, err);
+        T_CHECK_MSG(export_qwen4_mhsp(st, geom, orig_kv_type, 1, mfp, tfp, afp, rt_v2, err) == Status::Ok, err);
+        T_CHECK(rt_v2.size() < rt_v1.size());
+
+        Qwen4MhspOptions strict_opts = opts;
+        strict_opts.verify_prefix_token_sha256 = true;
+        Qwen4MhspState st_rt;
+        T_CHECK_MSG(hydrate_qwen4_mhsp(rt_v1.data(), rt_v1.size(), geom, strict_opts, 0, pol, salt, st_rt, err) == Status::Ok,
+                    err);
+        T_CHECK(st_rt.tok_hist == st.tok_hist);
+        T_CHECK(st_rt.gdn_layers[0].ssm_state == st.gdn_layers[0].ssm_state);
+        T_CHECK(st_rt.ple_hist == st.ple_hist);
+
+        // Tampering prefix_token_sha256 byte MUST fail closed with SecurityViolation!
+        std::vector<uint8_t> tampered = rt_v1;
+        tampered[120] ^= 0xFFu;
+        T_CHECK(hydrate_qwen4_mhsp(tampered.data(), tampered.size(), geom, strict_opts, 0, pol, salt, st_rt, err) ==
+                Status::SecurityViolation);
+
+        // Single-fingerprint policy (model_fingerprint alone) MUST pass exact match and reject mismatch!
+        {
+            Policy m_only;
+            m_only.expected_model_fingerprint = mhex;
+            Qwen4MhspState st_fp;
+            T_CHECK_MSG(hydrate_qwen4_mhsp(wire.data(), wire.size(), geom, opts, 0, m_only, salt, st_fp, err) == Status::Ok,
+                        err);
+            Policy t_only;
+            t_only.expected_tokenizer_fingerprint = thex;
+            T_CHECK_MSG(hydrate_qwen4_mhsp(wire.data(), wire.size(), geom, opts, 0, t_only, salt, st_fp, err) == Status::Ok,
+                        err);
+        }
+
+        // Non-ascending MHSP layer table order MUST canonicalize cleanly to identical GPU snapshot bytes!
+        {
+            Qwen4MhspState rev_st = st;
+            std::reverse(rev_st.gdn_layers.begin(), rev_st.gdn_layers.end());
+            std::reverse(rev_st.qsa_layers.begin(), rev_st.qsa_layers.end());
+            std::vector<uint8_t> rev_wire;
+            T_CHECK_MSG(export_qwen4_mhsp(rev_st, geom, orig_kv_type, 0, mfp, tfp, afp, rev_wire, err) == Status::Ok, err);
+            Qwen4MhspState hydrated_rev;
+            T_CHECK_MSG(hydrate_qwen4_mhsp(rev_wire.data(), rev_wire.size(), geom, strict_opts, 0, pol, salt,
+                                           hydrated_rev, err) == Status::Ok,
+                        err);
+            std::vector<uint8_t> snap_rev;
+            T_CHECK_MSG(pack_qwen4_gpu_snapshot(hydrated_rev, geom, opts, snap_rev, err) == Status::Ok, err);
+            T_CHECK(snap_rev == snap);
+        }
+
+        // Out-of-vocab tok_hist MUST fail closed InvalidRequest!
+        {
+            Qwen4Geometry small_v = geom;
+            small_v.vocab = 1u;
+            bool any_oob = false;
+            for (int32_t t : st.tok_hist) {
+                if (t >= 1) any_oob = true;
+            }
+            if (any_oob) {
+                Qwen4MhspState st_oob;
+                T_CHECK(hydrate_qwen4_mhsp(wire.data(), wire.size(), small_v, opts, 0, pol, salt, st_oob, err) ==
+                        Status::InvalidRequest);
+            }
+        }
+
+        // opts.has_mtp MUST fail closed UnsupportedArchitecture in pack_qwen4_gpu_snapshot!
+        {
+            Qwen4MhspOptions mtp_opts = opts;
+            mtp_opts.has_mtp = true;
+            std::vector<uint8_t> mtp_snap;
+            T_CHECK(pack_qwen4_gpu_snapshot(st, geom, mtp_opts, mtp_snap, err) == Status::UnsupportedArchitecture);
+        }
+    }
+    ++g_passed;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const std::string conf_s = resolve_conformance_dir(argc, argv);
+    if (conf_s.empty()) {
+        std::fprintf(stderr, "SKIP: MongrelKV conformance directory not found (pass --conformance or MONGRELKV_CONFORMANCE_DIR)\n");
+        return 77;
+    }
+    const fs::path conf(conf_s);
+    std::printf("Running Tintero MongrelKV tests (conformance=%s)...\n", conf_s.c_str());
+
+    test_conformance_positive(conf);
+    test_conformance_negative(conf);
+    test_conformance_rope(conf);
+    test_security_and_filesystem(conf);
+    test_sparse_mkkv_empty_swa_and_glimmer_isolation(conf);
+    test_mhsp_qwen4_and_gpu_snapshot(conf);
+
+    std::printf("Tintero MongrelKV tests: %s (%d groups passed, %d failed)\n",
+                g_failed == 0 ? "PASS" : "FAIL", g_passed, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}

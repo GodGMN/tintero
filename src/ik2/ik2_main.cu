@@ -30,7 +30,11 @@
 #include "../hip_wmma_probe.cuh"
 #include "../persistent_prefix.hpp"
 #include "../utf8_path.hpp"
+#ifdef TINTERO_HAVE_MONGRELKV
+#include "../mongrelkv.hpp"
+#endif
 #include <cerrno>
+#include <filesystem>
 #include <list>
 #ifdef TINTERO_QWEN4_CUDA
 #include "../qwen4/protocol.hpp"
@@ -1710,6 +1714,10 @@ int main(int argc, char** argv) {
 
     std::string model, toks, dump, draft_path;
     std::vector<std::string> lora_args;
+#ifdef TINTERO_HAVE_MONGRELKV
+    tintero::mongrelkv::Policy mk_policy;
+    std::string mk_hmac_key_file;
+#endif
     bool explicit_ctx = false, explicit_chunk = false, wmma_probe_only = false;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     int cache_slots = getenv("IK2_CACHE_SLOTS") ? std::atoi(getenv("IK2_CACHE_SLOTS")) : 1;
@@ -1778,9 +1786,50 @@ int main(int argc, char** argv) {
         else if (a == "--image-token") image_token = std::atoi(next().c_str());
         else if (a == "--dump") dump = next();
         else if (a == "--wmma-probe") wmma_probe_only = true;
+#ifdef TINTERO_HAVE_MONGRELKV
+        else if (a == "--enable-mongrel-kv-dir") mk_policy.allowed_dirs.push_back(next());
+        else if (a == "--mongrel-kv-allow-inline") mk_policy.allow_inline_pages = true;
+        else if (a == "--mongrel-kv-max-inline-bytes") mk_policy.max_inline_bytes = static_cast<size_t>(std::stoull(next()));
+        else if (a == "--mongrel-kv-max-page-bytes") mk_policy.max_page_bytes = static_cast<size_t>(std::stoull(next()));
+        else if (a == "--mongrel-kv-hmac-key-file") {
+            mk_hmac_key_file = next();
+            mk_policy.require_hmac = true;
+        }
+        else if (a == "--mongrel-kv-require-hmac") mk_policy.require_hmac = true;
+        else if (a == "--mongrel-kv-require-system-prompt-sha256") mk_policy.require_system_prompt_sha256 = true;
+        else if (a == "--mongrel-kv-system-prompt-sha256") mk_policy.expected_system_prompt_sha256 = next();
+        else if (a == "--mongrel-kv-require-base-fingerprint") mk_policy.require_base_fingerprint = true;
+        else if (a == "--mongrel-kv-base-fingerprint") mk_policy.expected_base_fingerprint = next();
+        else if (a == "--mongrel-kv-expect-oscar-rv-folded") {
+            const std::string v = next();
+            if (v != "0" && v != "1" && v != "false" && v != "true")
+                die("invalid --mongrel-kv-expect-oscar-rv-folded: " + v);
+            mk_policy.check_is_oscar_rv_folded = true;
+            mk_policy.expected_is_oscar_rv_folded = (v == "1" || v == "true");
+        }
+        else if (a == "--mongrel-kv-model-fingerprint") mk_policy.expected_model_fingerprint = next();
+        else if (a == "--mongrel-kv-tokenizer-fingerprint") mk_policy.expected_tokenizer_fingerprint = next();
+        else if (a == "--mongrel-kv-adapter-fingerprint") mk_policy.expected_adapter_fingerprint = next();
+#endif
         else die("unknown argument " + a);
     }
     if (wmma_probe_only) return tintero::hip_wmma::run_cli_probe(0);
+#ifdef TINTERO_HAVE_MONGRELKV
+    if (!mk_hmac_key_file.empty()) {
+        std::string err;
+        if (!tintero::mongrelkv::load_hmac_key_file(mk_hmac_key_file, mk_policy.hmac_key, err))
+            die("MongrelKV HMAC key load failed: " + err);
+    }
+    if (mk_policy.enabled() && !model.empty()) {
+        std::string err;
+        const std::filesystem::path model_parent = std::filesystem::path(model).parent_path();
+        if (!model_parent.empty() &&
+            tintero::mongrelkv::apply_model_dir_base_fingerprint(model_parent.string(), mk_policy, err) !=
+                tintero::mongrelkv::Status::Ok) {
+            die("MongrelKV model-dir base_fingerprint error: " + err);
+        }
+    }
+#endif
     if (vram_limit != SIZE_MAX && n_gpu != 1) die("--vram-gb requires one GPU");
     g_prof = getenv("IK2_PROF") && std::atoi(getenv("IK2_PROF"));
 #ifdef STRATA_USE_HIP
@@ -1917,7 +1966,11 @@ int main(int argc, char** argv) {
             die("native Qwen4 does not support IK2 serving options or layer dumps");
         if (n_gpu != 1 && !(n_gpu == 2 && arch->s == "qwen4exp"))
             die("only Qwen4 MoE supports --gpus 2, other Qwen models require --gpus 1");
-        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args, n_gpu);
+        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args, n_gpu
+#ifdef TINTERO_HAVE_MONGRELKV
+                          , &mk_policy
+#endif
+        );
 #else
         die("native Qwen4 requires a CUDA build");
 #endif
@@ -5213,6 +5266,10 @@ int main(int argc, char** argv) {
                         } catch (const std::exception& e) {
                             lora_parse_err = e.what();
                         }
+                    } else if (k == "cache_salt") {
+                        if (!v.empty()) ablate_err = "cache_salt is not supported by Inkling 2";
+                    } else if (k.starts_with("mongrel_kv_")) {
+                        ablate_err = "mongrel_kv:unsupported_architecture: Inkling 2 does not support MongrelKV";
                     } else sc.read_key(k, v.c_str());
                 }
                 if (ablate_err.empty() && req_ablate && g_abl_r.empty())

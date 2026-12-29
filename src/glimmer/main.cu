@@ -5,10 +5,14 @@
 #include "prefix.hpp"
 #include "rdna4_attention.cuh"
 #include "../hip_wmma_probe.cuh"
+#ifdef TINTERO_HAVE_MONGRELKV
+#include "../mongrelkv.hpp"
+#endif
 
 #include <charconv>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -431,7 +435,7 @@ struct Engine {
                                                                         proposing, nullptr, 0, nullptr, tree, position);
         }
 #ifdef STRATA_USE_HIP
-        if (rdna2_flash && partial) {
+        if (rdna2_flash && partial && !(l.local && swa_min_pos > 0)) {
             const bool prompt = n >= 16 && !tree && !proposing;
             // Every local history fits in the window, whatever its position.
             const int splits = prompt ? prompt_splits(n, l.local) : decode_splits(l.local ? 0 : pos);
@@ -451,7 +455,7 @@ struct Engine {
         }
         // The local ring has at most 2048 entries. Its split count stays
         // independent of the total context and the global graph buckets.
-        const int splits = l.local ? (local_flash && !proposing && n > batch ? 16 : 0) : global_splits(pos, n);
+        const int splits = l.local ? ((local_flash && !proposing && n > batch && swa_min_pos == 0) ? 16 : 0) : global_splits(pos, n);
         if (partial && splits) {
             auto launch = [&]<bool Local, bool StageKeys = false>() {
                 attention_tiles<Local, StageKeys><<<dim3(2, n, splits), 32, 0, stream>>>(
@@ -474,16 +478,16 @@ struct Engine {
             // Before the first WMMA split, keep the short-context FP32 algorithm.
             attend<1, true><<<dim3(queries / head, n), dim3(32, 8), 0, stream>>>(
                 q.p + offset, cache + l.cache, gate.p + offset, attention.p + offset, pos, l.capacity, l.k.rows,
-                false, false, tree, position);
+                false, false, tree, position, 0);
         } else if (rdna4 && l.local && n > 1 && n <= batch) {
             attend<2><<<dim3(queries / head / 2, n), dim3(32, 8), 0, stream>>>(
                 q.p + offset, cache + l.cache, proposing ? nullptr : gate.p + offset, attention.p + offset, pos, l.capacity, l.k.rows,
-                true, proposing, tree, position);
+                true, proposing, tree, position, swa_min_pos);
         } else
 #endif
             attend<<<dim3(queries / head, n), dim3(32, 8), 0, stream>>>(
                 q.p + offset, cache + l.cache, proposing ? nullptr : gate.p + offset, attention.p + offset, pos, l.capacity, l.k.rows,
-                l.local, proposing, tree, position);
+                l.local, proposing, tree, position, l.local ? swa_min_pos : 0);
     }
 
     void inject(int pos, int n, int first = 0, half* cache = nullptr) {
@@ -914,14 +918,14 @@ struct Engine {
         keep(prompt, Store::end(prompt.size()), saved.earliest, Store::Kind::End);
     }
 
-    Reuse select_prompt(const std::vector<int>& prompt, int chunk) {
+    Reuse select_prompt(const std::vector<int>& prompt, int chunk, bool use_store = true) {
         Reuse reuse;
         reuse.tokens = saved.match(prompt, chunk);
         if (reuse.tokens) reuse.tier = "gpu";
-        auto match = store ? store->find(prompt) : Store::Match{};
+        auto match = (use_store && store) ? store->find(prompt) : Store::Match{};
         const auto too_long = [&](int n) { return max_prefill && prompt.size() - n > max_prefill; };
         if (too_long(std::max(reuse.tokens, match.length))) return {};
-        while (match.length > reuse.tokens) {
+        while (use_store && store && match.length > reuse.tokens) {
             // Global rows this slot already holds stay in place. In Q8 only the compressed ones do.
             const int live = q8_kv ? std::min(saved.common(prompt), cold_rows(int(saved.ids.size()))) : saved.common(prompt);
             // Nothing in this slot is valid until the whole checkpoint is in.
@@ -940,7 +944,7 @@ struct Engine {
             match = store->find(prompt);
         }
         if (too_long(reuse.tokens)) return {};
-        if (store) {
+        if (use_store && store) {
             reuse.fork = match.shared;
             reuse.stops = store->plan(prompt, reuse.tokens, match.shared);
         }
@@ -948,6 +952,12 @@ struct Engine {
     }
 
     bool serving = false;
+    int swa_min_pos = 0;
+    bool live_mongrel_kv_isolated = false;
+    std::string active_cache_salt;
+#ifdef TINTERO_HAVE_MONGRELKV
+    tintero::mongrelkv::Policy mk_policy;
+#endif
     // Verified on HIP and CUDA (L4, sm_89); TINTERO_GLIMMER_NO_REUSE=1 opts out.
     static bool reuse_enabled() {
         const auto set = [](const char* key) {
@@ -1086,7 +1096,7 @@ struct Engine {
             rows += n;
         }
         check(cudaMemcpy(ids.p, block, rows * sizeof(int), cudaMemcpyHostToDevice));
-        if (count == 1 && !active.front()->rid)
+        if (count == 1 && !active.front()->rid && swa_min_pos == 0)
             run_target(groups[0].pos, rows, rows, groups[0].tree, rows == 1 + proposals);
         else
             forward_groups(target, rows, rows, {groups, active.size()});
@@ -1120,8 +1130,22 @@ struct Engine {
     }
 
     void request(const std::vector<int>& prompt, int limit, bool benchmark, int proposals, std::ostream* dump,
-                 int prefix, const ImageRows& images) {
+                 int prefix, const ImageRows& images, const std::string& cache_salt = {}) {
         using Clock = std::chrono::steady_clock;
+        // If a prior request used isolated MongrelKV pages or a different cache_salt, scrub live GPU KV
+        // and reset PromptCache before any standard text prefix lookup or execution.
+        if (live_mongrel_kv_isolated || cache_salt != active_cache_salt) {
+            check(cudaMemset(target.cache.p, 0, target.layout.cache_size * sizeof(half)));
+            if (draft) check(cudaMemset(draft->cache.p, 0, draft->layout.cache_size * sizeof(half)));
+            check(cudaDeviceSynchronize());
+            saved.ids.clear();
+            saved.first = -1;
+            saved.mongrel_kv_isolated = false;
+            saved.isolation_tag = 0;
+            live_mongrel_kv_isolated = false;
+            swa_min_pos = 0;
+            active_cache_salt = cache_salt;
+        }
         // Benchmark mode only. Measure a tail at a given position without
         // counting initialization or pretending the prefix was inferred.
         if (prefix) {
@@ -1131,9 +1155,11 @@ struct Engine {
         }
         const auto begin = Clock::now();
         const bool cache = serving && !dump && reuse_enabled() && saved.prepare(target, draft.get());
+        // Unsalted RAM/disk CheckpointStore is never shared with salted requests.
+        const bool use_store = cache && cache_salt.empty();
         const int chunk = rdna2 ? prefill_chunk : (tensor_cores ? prefill : batch);
         const auto key = images.key(prompt);
-        const Reuse reuse = cache ? select_prompt(key, prefill) : Reuse{};
+        const Reuse reuse = cache ? select_prompt(key, prefill, use_store) : Reuse{};
         const int reused = reuse.tokens;
         const char* tier = reuse.tier;
         if (serving && max_prefill && prompt.size() - reused > max_prefill) {
@@ -1153,7 +1179,7 @@ struct Engine {
                 // Save them before the next request can overwrite global KV.
                 if (cache && pos > reused) {
                     checkpoint(key, pos, reused);
-                    keep(key, pos / prefill * prefill, saved.earliest, Store::Kind::End);
+                    if (use_store) keep(key, pos / prefill * prefill, saved.earliest, Store::Kind::End);
                 }
                 std::cout << "DONE 0 " << prompt.size() << " 0 0 cancel 0 0 " << reused << " tier=" << tier << std::endl;
                 return;
@@ -1166,7 +1192,7 @@ struct Engine {
             advance_kv(target.cache.p, pos, n);
             if (draft) inject(pos, n);
             pos += n;
-            if (cache) keep_stop(key, pos, reuse);
+            if (use_store) keep_stop(key, pos, reuse);
         }
         if (cache && !repeat) checkpoint(key, pos, reused);
         Decode state;
@@ -1174,7 +1200,7 @@ struct Engine {
         tokens = repeat ? std::vector<int>{saved.first} : predict(1);
         if (cache && !repeat) saved.first = tokens.front();
         if (serving) std::cout << "T " << tokens.front() << std::endl;
-        if (cache && !repeat) keep_end(key);
+        if (use_store && !repeat) keep_end(key);
         if (dump) {
             std::vector<float> values(vocab);
             check(cudaMemcpy(values.data(), logits.p, vocab * sizeof(float), cudaMemcpyDeviceToHost));
@@ -1211,6 +1237,161 @@ struct Engine {
                   << ",\"decode_tokens\":" << tokens.size() - 1 << ",\"accepted\":" << accepted
                   << ",\"offered\":" << offered << "}" << std::endl;
     }
+
+#ifdef TINTERO_HAVE_MONGRELKV
+    void request_mongrel_kv(const tintero::mongrelkv::LoadRequest& mk_req, const std::vector<int>& suffix_prompt,
+                            int limit, int proposals, std::ostream* dump) {
+        using Clock = std::chrono::steady_clock;
+        namespace mk = tintero::mongrelkv;
+        auto fail = [&](mk::Status st, const std::string& msg) {
+            std::cout << "ERR mongrel_kv:" << mk::status_name(st) << ": " << msg << std::endl;
+            std::cout << "DONE 0 " << suffix_prompt.size() << " 0 0 cancel 0 0 0 tier=mongrelkv" << std::endl;
+        };
+        if (!mk_policy.enabled()) {
+            fail(mk::Status::Disabled, "MongrelKV is disabled (pass --enable-mongrel-kv-dir)");
+            return;
+        }
+        if (draft || proposals > 0) {
+            fail(mk::Status::UnsupportedArchitecture, "MongrelKV requires Glimmer without speculative draft");
+            return;
+        }
+        if (tiled_kv || q8_kv || dump != nullptr) {
+            fail(mk::Status::UnsupportedArchitecture,
+                 "MongrelKV requires Glimmer linear FP16 KV without logit dump");
+            return;
+        }
+        if (suffix_prompt.empty() || limit < 1 || limit >= capacity) {
+            fail(mk::Status::InvalidRequest, "invalid suffix prompt or generation limit");
+            return;
+        }
+        if (mk_req.pos_offset != 0) {
+            fail(mk::Status::InvalidRequest,
+                 "tintero-glimmer requires mongrel_kv_pos_offset == 0 (global attention begins at position 0)");
+            return;
+        }
+
+        // Phase 1: load, verify security/provenance, and decode/stage all global layers on host
+        // BEFORE mutating any GPU buffer or PromptCache state.
+        mk::LoadedPage loaded;
+        std::string err;
+        const mk::Status lst = mk::load_and_verify(mk_policy, mk_req, loaded, err);
+        if (lst != mk::Status::Ok) {
+            fail(lst, err);
+            return;
+        }
+        if (loaded.format == mk::Format::Mhsp) {
+            const mk::Status mst = mk::validate_mhsp_fail_closed(
+                loaded.wire_bytes.data(), loaded.wire_bytes.size(), mk_policy, err);
+            fail(mst, err);
+            return;
+        }
+        if (loaded.format == mk::Format::Chsp) {
+            const mk::Status cst = mk::validate_chsp_fail_closed(
+                loaded.wire_bytes.data(), loaded.wire_bytes.size(), mk_policy, err);
+            fail(cst, err);
+            return;
+        }
+        mk::GlimmerMkkvHydration hyd;
+        const mk::Status hst = mk::hydrate_glimmer_mkkv_fp16(
+            loaded.wire_bytes.data(), loaded.wire_bytes.size(),
+            mk_req.pos_offset, static_cast<uint32_t>(layers), 2u, static_cast<uint32_t>(head),
+            loaded.isolation_salt, hyd, err, static_cast<int64_t>(loaded.captured_token_origin));
+        if (hst != mk::Status::Ok) {
+            fail(hst, err);
+            return;
+        }
+        if (hyd.swa_min_pos < 0 || hyd.swa_min_pos > static_cast<int64_t>(capacity) ||
+            suffix_prompt.size() > static_cast<size_t>(capacity) - static_cast<size_t>(hyd.swa_min_pos) ||
+            static_cast<size_t>(limit) >
+                static_cast<size_t>(capacity) - static_cast<size_t>(hyd.swa_min_pos) - suffix_prompt.size()) {
+            fail(mk::Status::CapacityExceeded, "hydrated MKKV span + suffix + limit exceeds Glimmer context");
+            return;
+        }
+        if (serving && max_prefill && suffix_prompt.size() > max_prefill) {
+            fail(mk::Status::CapacityExceeded, "Glimmer suffix prefill limit exceeded");
+            return;
+        }
+        for (const auto& hl : hyd.global_layers) {
+            if (hl.layer_id >= static_cast<uint16_t>(layers)) {
+                fail(mk::Status::UnsupportedArchitecture, "hydrated MKKV layer_id out of Glimmer range");
+                return;
+            }
+            const auto& blk = target.layout.blocks[hl.layer_id];
+            if (blk.local || blk.k.rows != int(2 * head) ||
+                mk_req.pos_offset + int64_t(hyd.n_tokens) > int64_t(blk.capacity)) {
+                fail(mk::Status::UnsupportedArchitecture, "hydrated MKKV layer conflicts with Glimmer layout");
+                return;
+            }
+        }
+
+        // Phase 2: atomic GPU cache commit with full prior-tenant scrub + strict cache isolation.
+        const auto begin = Clock::now();
+        saved.ids.clear();
+        saved.first = -1;
+        saved.mongrel_kv_isolated = true;
+        saved.isolation_tag = loaded.isolation_tag;
+        live_mongrel_kv_isolated = true;
+        active_cache_salt.clear();
+
+        check(cudaMemset(target.cache.p, 0, target.layout.cache_size * sizeof(half)));
+        for (const auto& hl : hyd.global_layers) {
+            const auto& blk = target.layout.blocks[hl.layer_id];
+            const size_t row_elems = static_cast<size_t>(blk.k.rows);
+            const size_t base_off = static_cast<size_t>(mk_req.pos_offset) * row_elems;
+            const size_t v_plane = static_cast<size_t>(blk.capacity) * row_elems;
+            check(cudaMemcpy(target.cache.p + blk.cache + base_off,
+                             hl.k_f16.data(), hl.k_f16.size() * sizeof(uint16_t),
+                             cudaMemcpyHostToDevice));
+            check(cudaMemcpy(target.cache.p + blk.cache + v_plane + base_off,
+                             hl.v_f16.data(), hl.v_f16.size() * sizeof(uint16_t),
+                             cudaMemcpyHostToDevice));
+        }
+
+        struct SwaGuard {
+            int& ref;
+            ~SwaGuard() { ref = 0; }
+        } swa_guard{swa_min_pos};
+        swa_min_pos = static_cast<int>(hyd.swa_min_pos);
+
+        const int chunk = rdna2 ? prefill_chunk : (tensor_cores ? prefill : batch);
+        int pos = swa_min_pos;
+        const int end_prompt = swa_min_pos + static_cast<int>(suffix_prompt.size());
+        const size_t total_prompt = static_cast<size_t>(hyd.n_tokens) + suffix_prompt.size();
+        while (pos < end_prompt) {
+            if (stopped()) {
+                std::cout << "DONE 0 " << total_prompt << " 0 0 cancel 0 0 " << hyd.n_tokens
+                          << " tier=mongrelkv" << std::endl;
+                return;
+            }
+            const int n = std::min(chunk, end_prompt - pos);
+            check(cudaMemcpy(ids.p, suffix_prompt.data() + (pos - swa_min_pos),
+                             size_t(n) * sizeof(int), cudaMemcpyHostToDevice));
+            const bool last = pos + n == end_prompt;
+            forward(target, pos, n, last, nullptr, nullptr, nullptr);
+            advance_kv(target.cache.p, pos, n);
+            pos += n;
+        }
+        Decode state;
+        auto& tokens = state.tokens;
+        tokens = predict(1);
+        if (serving) std::cout << "T " << tokens.front() << std::endl;
+        const auto ready = Clock::now();
+        state.pos = pos;
+        state.limit = limit;
+        state.cache = target.cache.p;
+        state.draft_cache = nullptr;
+        Decode* one = &state;
+        while (!state.done(false) && !stopped()) decode({&one, 1}, 0, false);
+        const auto end = Clock::now();
+        const double prompt_ms = std::chrono::duration<double, std::milli>(ready - begin).count();
+        const double decode_ms = std::chrono::duration<double, std::milli>(end - ready).count();
+        std::cout << "DONE " << tokens.size() << ' ' << total_prompt << ' ' << prompt_ms << ' ' << decode_ms << ' '
+                  << (!state.done()                                  ? "cancel"
+                      : tokens.back() == eos || tokens.back() == eot ? "stop"
+                                                                     : "length")
+                  << " 0 0 " << hyd.n_tokens << " tier=mongrelkv" << std::endl;
+    }
+#endif
 };
 
 } // namespace glimmer
@@ -1222,15 +1403,82 @@ int main(int argc, char** argv) try {
     if (argc == 2 && std::string(argv[1]) == "--wmma-probe") {
         return tintero::hip_wmma::run_cli_probe(0);
     }
-    const bool serving = argc > 1 && std::string(argv[1]) == "--serve";
-    if (serving) {
-        --argc;
-        ++argv;
+    bool serving = false;
+#ifdef TINTERO_HAVE_MONGRELKV
+    tintero::mongrelkv::Policy mk_policy;
+    std::string mk_hmac_key_file;
+#endif
+    std::vector<std::string> positional;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error("missing value for " + a);
+            return argv[++i];
+        };
+        if (a == "--serve") {
+            serving = true;
+#ifdef TINTERO_HAVE_MONGRELKV
+        } else if (a == "--enable-mongrel-kv-dir") {
+            mk_policy.allowed_dirs.push_back(next());
+        } else if (a == "--mongrel-kv-allow-inline") {
+            mk_policy.allow_inline_pages = true;
+        } else if (a == "--mongrel-kv-max-inline-bytes") {
+            mk_policy.max_inline_bytes = static_cast<size_t>(std::stoull(next()));
+        } else if (a == "--mongrel-kv-max-page-bytes") {
+            mk_policy.max_page_bytes = static_cast<size_t>(std::stoull(next()));
+        } else if (a == "--mongrel-kv-hmac-key-file") {
+            mk_hmac_key_file = next();
+            mk_policy.require_hmac = true;
+        } else if (a == "--mongrel-kv-require-hmac") {
+            mk_policy.require_hmac = true;
+        } else if (a == "--mongrel-kv-require-system-prompt-sha256") {
+            mk_policy.require_system_prompt_sha256 = true;
+        } else if (a == "--mongrel-kv-system-prompt-sha256") {
+            mk_policy.expected_system_prompt_sha256 = next();
+        } else if (a == "--mongrel-kv-require-base-fingerprint") {
+            mk_policy.require_base_fingerprint = true;
+        } else if (a == "--mongrel-kv-base-fingerprint") {
+            mk_policy.expected_base_fingerprint = next();
+        } else if (a == "--mongrel-kv-expect-oscar-rv-folded") {
+            const std::string v = next();
+            if (v != "0" && v != "1" && v != "false" && v != "true")
+                throw std::runtime_error("invalid --mongrel-kv-expect-oscar-rv-folded");
+            mk_policy.check_is_oscar_rv_folded = true;
+            mk_policy.expected_is_oscar_rv_folded = (v == "1" || v == "true");
+        } else if (a == "--mongrel-kv-model-fingerprint") {
+            mk_policy.expected_model_fingerprint = next();
+        } else if (a == "--mongrel-kv-tokenizer-fingerprint") {
+            mk_policy.expected_tokenizer_fingerprint = next();
+        } else if (a == "--mongrel-kv-adapter-fingerprint") {
+            mk_policy.expected_adapter_fingerprint = next();
+#endif
+        } else if (a.starts_with("--")) {
+            throw std::runtime_error("unknown option: " + a);
+        } else {
+            positional.push_back(a);
+        }
     }
-    if (argc != 3 && argc != 5) throw std::runtime_error("usage: tintero-glimmer MODEL CONTEXT [DRAFT WIDTH]");
-    const int context = std::stoi(argv[2]), proposals = argc == 5 ? std::stoi(argv[4]) : 0;
-    if (context < 1 || context > 1048576 || (argc == 5 && proposals < 1) || proposals >= batch)
+    if (positional.size() != 2 && positional.size() != 4)
+        throw std::runtime_error("usage: tintero-glimmer [--serve] [--enable-mongrel-kv-dir DIR ...] MODEL CONTEXT [DRAFT WIDTH]");
+    const int context = std::stoi(positional[1]), proposals = positional.size() == 4 ? std::stoi(positional[3]) : 0;
+    if (context < 1 || context > 1048576 || (positional.size() == 4 && proposals < 1) || proposals >= batch)
         throw std::runtime_error("invalid context or draft width");
+#ifdef TINTERO_HAVE_MONGRELKV
+    if (!mk_hmac_key_file.empty()) {
+        std::string err;
+        if (!tintero::mongrelkv::load_hmac_key_file(mk_hmac_key_file, mk_policy.hmac_key, err))
+            throw std::runtime_error("MongrelKV HMAC key load failed: " + err);
+    }
+    if (mk_policy.enabled()) {
+        std::string err;
+        const std::filesystem::path model_parent = std::filesystem::path(positional[0]).parent_path();
+        if (!model_parent.empty() &&
+            tintero::mongrelkv::apply_model_dir_base_fingerprint(model_parent.string(), mk_policy, err) !=
+                tintero::mongrelkv::Status::Ok) {
+            throw std::runtime_error("MongrelKV model-dir base_fingerprint error: " + err);
+        }
+    }
+#endif
 #ifdef STRATA_USE_HIP
     {
         int dev = 0;
@@ -1249,8 +1497,11 @@ int main(int argc, char** argv) try {
         }
     }
 #endif
-    Engine engine(argv[1], context, argc == 5 ? argv[3] : nullptr);
+    Engine engine(positional[0].c_str(), context, positional.size() == 4 ? positional[2].c_str() : nullptr);
     engine.serving = serving;
+#ifdef TINTERO_HAVE_MONGRELKV
+    engine.mk_policy = mk_policy;
+#endif
     if (serving) {
         auto setting = [](const char* name, size_t limit, size_t fallback = 0) -> size_t {
             const char* value = std::getenv(name);
@@ -1265,7 +1516,7 @@ int main(int argc, char** argv) try {
         const size_t ram = setting("TINTERO_GLIMMER_ARCHIVE_MIB", SIZE_MAX >> 20) << 20;
         const size_t interval = setting("TINTERO_GLIMMER_CHECKPOINT_STEP", 1048576, 16384);
         if (interval % prefill) throw std::runtime_error("TINTERO_GLIMMER_CHECKPOINT_STEP must be a multiple of 128");
-        engine.open_store(argv[1], argc == 5 ? argv[3] : nullptr, ram, int(interval));
+        engine.open_store(positional[0].c_str(), positional.size() == 4 ? positional[2].c_str() : nullptr, ram, int(interval));
         engine.max_prefill = setting("TINTERO_GLIMMER_MAX_PREFILL", 1048576);
         if (engine.max_prefill) std::cout << "INFO max_prefill=" << engine.max_prefill << '\n';
         const size_t slots = setting("TINTERO_GLIMMER_PARALLEL", Engine::max_slots);
@@ -1282,6 +1533,11 @@ int main(int argc, char** argv) try {
 #ifndef _WIN32
         std::cout << " stop";
 #endif
+#ifdef TINTERO_HAVE_MONGRELKV
+        if (engine.mk_policy.enabled() && !engine.draft && !engine.tiled_kv && !engine.q8_kv) {
+            std::cout << " mongrel_kv";
+        }
+#endif
         std::cout << std::endl;
     }
     std::ofstream dump;
@@ -1291,6 +1547,13 @@ int main(int argc, char** argv) try {
     }
     for (std::string line; std::getline(std::cin, line);) {
         std::string image_path;
+        std::string cache_salt;
+#ifdef TINTERO_HAVE_MONGRELKV
+        bool has_mongrel_kv = false;
+        tintero::mongrelkv::LoadRequest mk_req;
+        std::string mk_inline_b64;
+        std::string mk_parse_err;
+#endif
         if (serving) {
             if (line == "QUIT") break;
             if (line == "STOP") continue;
@@ -1301,13 +1564,84 @@ int main(int argc, char** argv) try {
                 throw std::runtime_error("expected GEN or GENI");
             while (request >> field) {
                 if (field == "temperature=0") continue;
-                if (field.find('=') != std::string::npos) {
+                const size_t eq = field.find('=');
+                if (eq != std::string::npos) {
+                    const std::string key = field.substr(0, eq);
+                    const std::string val = field.substr(eq + 1);
+                    if (key == "cache_salt") {
+                        cache_salt = val;
+                        continue;
+                    }
+#ifdef TINTERO_HAVE_MONGRELKV
+                    if (key.starts_with("mongrel_kv_")) {
+                        has_mongrel_kv = true;
+                        if (key == "mongrel_kv_path") mk_req.page_path = val;
+                        else if (key == "mongrel_kv_b64") {
+                            mk_req.is_inline = true;
+                            mk_inline_b64 = val;
+                        }
+                        else if (key == "mongrel_kv_tenant") mk_req.tenant_id = val;
+                        else if (key == "mongrel_kv_sha256") mk_req.expected_sha256 = val;
+                        else if (key == "mongrel_kv_pos_offset") {
+                            int64_t po = 0;
+                            const auto res = std::from_chars(val.data(), val.data() + val.size(), po);
+                            if (res.ec != std::errc{} || res.ptr != val.data() + val.size() || po < 0) {
+                                mk_parse_err = "invalid mongrel_kv_pos_offset";
+                            } else {
+                                mk_req.pos_offset = po;
+                            }
+                        } else if (key == "mongrel_kv_crc32") {
+                            uint32_t crc = 0;
+                            const auto res = std::from_chars(val.data(), val.data() + val.size(), crc, 16);
+                            if (res.ec != std::errc{} || res.ptr != val.data() + val.size()) {
+                                mk_parse_err = "invalid mongrel_kv_crc32";
+                            } else {
+                                mk_req.check_crc32 = true;
+                                mk_req.expected_crc32 = crc;
+                            }
+                        } else {
+                            mk_parse_err = "unknown MongrelKV option: " + key;
+                        }
+                        continue;
+                    }
+#endif
                     tokens.clear();
                     break;
                 }
                 if (op == "GENI" && image_path.empty()) image_path = field;
                 else tokens = field;
             }
+#ifdef TINTERO_HAVE_MONGRELKV
+            if (has_mongrel_kv) {
+                if (op == "GENI" || !image_path.empty()) {
+                    std::cout << "ERR mongrel_kv:invalid_request: multimodal GENI cannot be combined with MongrelKV"
+                              << std::endl;
+                    std::cout << "DONE 0 0 0 0 cancel 0 0 0 tier=mongrelkv" << std::endl;
+                    continue;
+                }
+                if (!mk_parse_err.empty() || tokens.empty()) {
+                    std::cout << "ERR mongrel_kv:invalid_request: "
+                              << (mk_parse_err.empty() ? "missing suffix tokens" : mk_parse_err) << std::endl;
+                    std::cout << "DONE 0 0 0 0 cancel 0 0 0 tier=mongrelkv" << std::endl;
+                    continue;
+                }
+                if (mk_req.is_inline) {
+                    if (!mk_req.page_path.empty()) {
+                        std::cout << "ERR mongrel_kv:invalid_request: specify only one of mongrel_kv_path or mongrel_kv_b64"
+                                  << std::endl;
+                        std::cout << "DONE 0 0 0 0 cancel 0 0 0 tier=mongrelkv" << std::endl;
+                        continue;
+                    }
+                    std::string b64_err;
+                    if (!tintero::mongrelkv::base64_decode(
+                            mk_inline_b64, engine.mk_policy.max_inline_bytes, mk_req.inline_bytes, b64_err)) {
+                        std::cout << "ERR mongrel_kv:invalid_request: " << b64_err << std::endl;
+                        std::cout << "DONE 0 0 0 0 cancel 0 0 0 tier=mongrelkv" << std::endl;
+                        continue;
+                    }
+                }
+            }
+#endif
             if (tokens.empty()) {
                 std::cout << "ERR unsupported Glimmer generation options" << std::endl;
                 continue;
@@ -1331,12 +1665,23 @@ int main(int argc, char** argv) try {
             ids.push_back(id);
         }
         if (!input.eof() || ids.empty()) throw std::runtime_error("expected token IDs");
+#ifdef TINTERO_HAVE_MONGRELKV
+        if (has_mongrel_kv) {
+            engine.request_mongrel_kv(mk_req, ids, limit, proposals, dump.is_open() ? &dump : nullptr);
+            continue;
+        }
+#endif
         ImageRows images;
         if (!image_path.empty() && !images.read(image_path, ids)) {
             std::cout << "ERR invalid Glimmer image embeddings" << std::endl;
             continue;
         }
-        engine.request(ids, limit, benchmark, proposals, dump.is_open() ? &dump : nullptr, prefix, images);
+#ifdef TINTERO_HAVE_MONGRELKV
+        if (!cache_salt.empty()) cache_salt = tintero::mongrelkv::escape_standard_salt(cache_salt);
+#else
+        if (cache_salt.starts_with("mongrelkv:")) cache_salt = "standard:" + cache_salt;
+#endif
+        engine.request(ids, limit, benchmark, proposals, dump.is_open() ? &dump : nullptr, prefix, images, cache_salt);
     }
     return 0;
 } catch (const std::exception& e) {
