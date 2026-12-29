@@ -1044,8 +1044,11 @@ def validate_and_prepare_request(
                 raise last_err
             raise MongrelKVRequestError("io_error", f"MongrelKV page not found in allowed directories: {page_path}")
         page_path_out = page_path
-        manifest_rel = _strip_ext(page_path) + ".manifest.json"
-        manifest_bytes = read_confined_file(matched_dir, manifest_rel, MAX_MANIFEST_BYTES, missing_ok=True)
+        manifest_bytes = None
+        for manifest_rel in (_strip_ext(page_path) + ".manifest.json", page_path + ".manifest.json"):
+            manifest_bytes = read_confined_file(matched_dir, manifest_rel, MAX_MANIFEST_BYTES, missing_ok=True)
+            if manifest_bytes is not None:
+                break
         if policy.manifest_required and manifest_bytes is None:
             raise MongrelKVRequestError(
                 "security_violation",

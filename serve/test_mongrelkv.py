@@ -180,7 +180,7 @@ class TestTinteroMongrelKV(unittest.TestCase):
                 mk_srv.validate_and_prepare_request({"mongrel_kv_page_path": "q.mhsp"}, policy=pol, store=None)
             self.assertEqual(cm.exception.code, "security_violation")
 
-            # Non-empty content_hash without .raw MUST fail closed even WITHOUT HMAC (#1335 P0-1)
+            # Non-empty content_hash without .raw MUST fail closed even WITHOUT HMAC
             (pages / "q.manifest.json").write_text(json.dumps({"content_hash": "b" * 64}), encoding="utf-8")
             with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
                 mk_srv.validate_and_prepare_request({"mongrel_kv_page_path": "q.mhsp"}, policy=pol, store=None)
@@ -288,7 +288,7 @@ class TestTinteroMongrelKV(unittest.TestCase):
                     mk_srv.validate_and_prepare_request({"mongrel_kv_page_path": "q.mhsp", **bypass}, policy=pol, store=None)
                 self.assertEqual(cm.exception.code, "security_violation", f"wrong code for {bypass}")
 
-            # Multimodal part without "type" key also rejected (#1346 P1-1)
+            # Multimodal part without "type" key also rejected
             with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
                 mk_srv.validate_and_prepare_request(
                     {
@@ -718,6 +718,13 @@ class TestTinteroMongrelKV(unittest.TestCase):
 
                 svc.live_lora = _DummyLoraRegistry()
                 try:
+                    self.assertEqual(_mongrel_kv_supported_formats(svc), [])
+                    st, st_body = _http_req(port, "GET", "/v1/status")
+                    self.assertEqual(st, 200)
+                    self.assertNotIn("supports_mongrel_kv_v2", st_body)
+                    st, pr_body = _http_req(port, "GET", "/props")
+                    self.assertEqual(st, 200)
+                    self.assertNotIn("supports_mongrel_kv_v2", pr_body)
                     for ep, base_req in (
                         ("/v1/chat/completions", {"model": "qwen4-test", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}),
                         ("/v1/responses", {"model": "qwen4-test", "input": "hi", "max_output_tokens": 8}),
@@ -728,6 +735,45 @@ class TestTinteroMongrelKV(unittest.TestCase):
                         self.assertEqual(err["error"]["code"], "unsupported_architecture")
                 finally:
                     svc.live_lora = None
+
+                # 4b. Sidecar manifest fallback `<page>.manifest.json` matches C++ loader
+                fallback_page = Path(td) / "fallback.mhsp"
+                fallback_page.write_bytes(mhsp_bytes)
+                fallback_raw = b"fallback raw doc"
+                fallback_sys = mk_srv.compute_sha256_hex(b"sys-fb")
+                (Path(td) / "fallback.raw").write_bytes(fallback_raw)
+                (Path(td) / "fallback.mhsp.manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "memory_id": 1,
+                            "revision_id": 1,
+                            "lineage_id": 1,
+                            "content_hash": mk_srv.compute_sha256_hex(fallback_raw),
+                            "checksum": mk_srv.compute_combined_page_checksum(fallback_raw, mhsp_bytes),
+                            "system_prompt_sha256": fallback_sys,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                fallback_pol = mk_srv.MongrelKVPolicy(
+                    allowed_dirs=[str(td)],
+                    require_system_prompt_sha256=True,
+                    expected_system_prompt_sha256=fallback_sys,
+                )
+                res_fb = mk_srv.validate_and_prepare_request(
+                    {
+                        "messages": [
+                            {"role": "system", "content": "sys-fb"},
+                            {"role": "user", "content": "hi"},
+                        ],
+                        "mongrel_kv_page_path": "fallback.mhsp",
+                    },
+                    policy=fallback_pol,
+                    store=None,
+                    model_arch="qwen4",
+                )
+                self.assertIsNotNone(res_fb)
+                self.assertEqual(res_fb.page_path, "fallback.mhsp")
 
                 # 5. cache_salt validation: rejects non-string, whitespace/control chars, multi-slot, and unsupported engines
                 for bad_salt in (123, "has space", "line\nbreak"):
@@ -790,8 +836,14 @@ class TestTinteroMongrelKV(unittest.TestCase):
                     self.assertEqual(_mongrel_kv_supported_formats(svc), [])
                     svc.engine = _FakeNativeEngine("qwen4")
                     self.assertEqual(_mongrel_kv_supported_formats(svc), ["mhsp"])
+                    svc.engine.can_mongrel_kv = False
+                    self.assertEqual(_mongrel_kv_supported_formats(svc), [])
+                    svc.engine.can_mongrel_kv = True
+                    self.assertEqual(_mongrel_kv_supported_formats(svc), ["mhsp"])
                     svc.engine = _FakeNativeEngine("glimmer")
                     self.assertEqual(_mongrel_kv_supported_formats(svc), ["mkkv"])
+                    svc.engine.can_mongrel_kv = False
+                    self.assertEqual(_mongrel_kv_supported_formats(svc), [])
                 finally:
                     svc.engine = orig_engine
             finally:

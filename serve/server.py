@@ -933,6 +933,7 @@ class StrataEngine:
         self.max_context = self.__dict__.get("max_context", 0)
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_wrap = False            # ... and WRAP: a request still thinking closes it and answers (shutdown)
+        self.can_mongrel_kv = None       # READY ... mongrel_kv (True/False once READY parsed, None before start)
         self.multi = 0                   # READY ... multi=<n>: n conversations at once (requests tagged rid=<id>)
         self._routes: dict[int, queue.Queue] = {}       # rid -> its lines (multi)
         self._routes_lock = threading.Lock()
@@ -969,6 +970,7 @@ class StrataEngine:
                 ready_ctx = int(f[1])
                 self.can_stop = "stop" in f[2:]
                 self.can_wrap = "wrap" in f[2:]
+                self.can_mongrel_kv = "mongrel_kv" in f[2:]
                 self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
                 break
         loading.set()
@@ -2775,6 +2777,10 @@ class InklingThinkingBudget:
 def _mongrel_kv_supported_formats(svc) -> list[str]:
     """Return MongrelKV wire formats natively supported by the active single-slot engine."""
     if int(getattr(svc.engine, "multi", 0) or 0) > 1:
+        return []
+    if svc.live_lora is not None:
+        return []
+    if getattr(svc.engine, "can_mongrel_kv", None) is False:
         return []
     arch = str(svc.mongrel_kv_model_arch() or "").strip().lower()
     if arch in ("qwen4", "qwen4exp"):

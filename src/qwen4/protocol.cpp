@@ -406,9 +406,13 @@ struct Session {
         std::printf("READY %d stop", context);
         if (multi) std::printf(" multi=%d", active);
 #ifdef TINTERO_HAVE_MONGRELKV
-        if (mk_policy.enabled() && !multi && gpu_model && weights.arch().name == "qwen4exp" &&
-            !gpu_model->has_dflash() && !gpu_model->has_draft()) {
-            std::printf(" mongrel_kv");
+        if (mk_policy.enabled() && !multi && gpu_model && gpu_count == 1 && !live_lora &&
+            weights.arch().name == "qwen4exp" && !gpu_model->has_dflash() && !gpu_model->has_draft()) {
+            const auto layout = gpu_model->mongrel_kv_layout();
+            if (!layout.has_mtp && !layout.has_dflash && !layout.recent_kv &&
+                (layout.kv_mode == 0 || layout.kv_mode == 1) && layout.ple_layer_count <= 1) {
+                std::printf(" mongrel_kv");
+            }
         }
 #endif
         std::putchar('\n');
