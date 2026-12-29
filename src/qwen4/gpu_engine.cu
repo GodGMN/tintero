@@ -28569,6 +28569,8 @@ void GpuModel::forget_prefix() { impl_->forget_prefix(); }
 GpuModel::~GpuModel() = default;
 void GpuModel::reset() { impl_->reset(); }
 bool GpuModel::supports_ablate() const { return impl_->d_ablate_directions.ptr != nullptr; }
+bool GpuModel::ablate_enabled() const { return impl_->ablate; }
+uint64_t GpuModel::active_lora_generation() const { return impl_->active_lora_generation; }
 void GpuModel::set_ablate(bool enabled) { impl_->set_ablate(enabled); }
 size_t GpuModel::save_prefix(PrefixPoint point) { return impl_->save_prefix(point); }
 int GpuModel::restore_prefix(PrefixPoint point) { return impl_->restore_prefix(point); }
