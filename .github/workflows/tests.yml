@@ -133,6 +133,7 @@ jobs:
             tools.test_maya_names tools.test_qwen4_native_check tools.test_spec_metrics tools.test_strata_tokenizer tools.test_tintero_settings \
             tools.test_tokenizer_inkling tools.test_prefix_disk_bench
           "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests -p test_ik2_checkpoint_resume.py
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests -p test_ik2_batch_sharing.py
       - name: Docker startup and Compose profiles
         run: |
           "$RUNNER_TEMP/venv/bin/python" tests/docker_startup_test.py

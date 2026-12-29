@@ -202,8 +202,54 @@ They exercise allocation failure, partial copies, reuse after cancellation
 and release. On a HIP test machine,
 `ctest -R '^ik2_batch_slabs$'` in the build directory checks both KV writes
 and reads after a captured graph is replayed with different page addresses.
-Before enabling this path, compare complete token streams with the
-unmodified build and check re-entry after STOP on the target device.
+
+Run the [manual device regression](../tests/ik2_batch_sharing.py) from the
+repository root on an isolated gfx1201 worker. Build both binaries with
+the same HIP toolchain and flags. Use a baseline from just before batch
+page sharing landed (for example `8fb19f3f`, the first parent of #337).
+
+```sh
+python3 -B tests/ik2_batch_sharing.py \
+    --engine build-ik2/tintero --baseline /path/to/unmodified/tintero \
+    --model models/Inkling-2-Mini-IQ4_NL.gguf --tokenizer ik2/tokenizer
+```
+
+Override the shipped prefill preset with `--preset` if needed. Leave batch
+prefix settings out of the preset. The script creates a temporary allowlist
+from a synthetic tokenized fixture. It runs three batches of four requests
+and five single requests in each of four fresh processes. It compares the
+baseline's completed greedy token streams with the candidate under the
+default (off), `copy` and `share` settings. One single request is cancelled
+after prefill starts and excluded from the token comparison.
+
+The two reuse modes also exercise image rejection, duplicate request IDs,
+in-flight STOP accounting and sequential ID reuse. The trace ties admission,
+binding, saves and release to one request ID, slot and serial. It checks
+fences, page counts, copy-on-write transfers, full-page aliases and private
+tails. A final group of four readers must hold their pages concurrently.
+After each has emitted a token, the script sends `QUIT` and drains stdout
+through EOF. A completion from any of those readers fails the check.
+These four interruptions check lifetime and cleanup only.
+Token identity for completed runs does not establish logit identity.
+
+The separate CPU queue test covers cancelling a deferred ticket, eviction
+at a tight host limit, expiry while pinned and reclamation on last release.
+Run it from the repository root with a C++20 compiler.
+
+```sh
+mkdir -p build-check
+c++ -std=c++20 -O2 tests/ik2_batch_queue_test.cpp -o build-check/ik2_batch_queue_test
+build-check/ik2_batch_queue_test
+```
+
+This regression does not measure latency or peak memory and
+cannot establish stream ordering on other hardware. Keep traces and the
+allowlist private. CI runs only the host checks. To replay the offline
+protocol and trace tests locally, run
+
+```sh
+python3 -B -m unittest discover -s tests -p 'test_ik2_batch_sharing.py'
+```
 
 To roll back, drain the worker and restart with the original profile. Remove
 the `IK2_BATCH_PREFIX*` settings and restore the old host parking budget
