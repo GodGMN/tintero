@@ -919,9 +919,10 @@ class StrataEngine:
     multi = 0         # READY ... multi=<n> (set per start; the class default for engines built without __init__)
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
-                 env: dict | None = None, start: bool = True):
+                 env: dict | None = None, start: bool = True, *, memory=None):
         """start=False (start_unloaded): everything but the process; restart() starts it, as after an idle unload."""
         self.protocol_ready = False
+        self._memory = memory
         self._loaded_loras = set()
         self._lora_lock = threading.Lock()
         self._lora_replies: queue.Queue = queue.Queue()
@@ -954,6 +955,15 @@ class StrataEngine:
         if not start:
             self.proc, self.ended, self.lines = NoProcess(), True, queue.Queue()
             return
+        if memory is not None:
+            # A forecast gets a snapshot. Ignore any return value and keep
+            # both the current launch and the restart tuple under engine control.
+            try:
+                memory.observe((exe, list(args), cwd, log, None if env is None else dict(env)))
+            except (OSError, ValueError, TypeError, RuntimeError, ArithmeticError, LookupError, AttributeError):
+                # An observation or its sink can fail independently of a valid launch.
+                # Never catch an authorization or engine error in this block.
+                pass
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
         loading = threading.Event()                     # set once READY: the narrator below stops
         if log:
@@ -1194,7 +1204,7 @@ class StrataEngine:
         ctx = self.max_context
         self.ended, self.end_reason = False, ""
         try:
-            self.__init__(*self.spawn)
+            self.__init__(*self.spawn, memory=self._memory)
         except Exception:
             if getattr(self, "_worker_env", None) is not None:
                 self.ended = True
@@ -6939,6 +6949,8 @@ def main(argv=None) -> int:
                     help='unload the model after this many seconds without requests, so other programs can use the GPU '
                          'memory and the RAM; the next request loads it again (also "idle_unload_s" in the config; '
                          '0: never)')
+    ap.add_argument("--experimental-memory", choices=("off", "shadow"), default="off",
+                    help="log the configured memory_policy forecast at worker startup")
     ap.add_argument("--start-unloaded", action="store_true", default=None,
                     help="start listening with the model not loaded: the first request that needs it loads it, as "
                          "after an idle unload; health, metrics and the web app never load it (also "
@@ -7118,8 +7130,19 @@ def main(argv=None) -> int:
                 path = path.with_suffix(".exe")
             if path.is_file():
                 exe = str(path.resolve())
+        memory = None
+        if a.experimental_memory == "shadow":
+            from serve.memory.observation import Observer
+            # Pass the bound scope, never the frontend's credential or raw label.
+            worker = WorkerEnvironment.bound(env, None)
+            scope = worker.scope if worker is not None else None
+            inputs = {k: cfg[k] for k in ("backend", "model_name", "vision", "sampling",
+                                          "tool_sampling", "ablate", "memory_policy") if k in cfg}
+            inputs["env"] = {SCOPE: scope}
+            authenticated = worker is not None and worker.accepts(single_key(api_key))
+            memory = Observer(inputs, authenticated=authenticated, worker_scope=scope)
         engine = StrataEngine(exe, engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env,
-                              start=not start_unloaded)
+                              start=not start_unloaded, **({"memory": memory} if memory else {}))
         load_checks = engine_load_checks(vision, template, lora_directory)
         if not start_unloaded:
             why = next((w for w in (check(engine) for check in load_checks) if w), None)
