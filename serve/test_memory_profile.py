@@ -321,6 +321,50 @@ class ProfileTest(unittest.TestCase):
         self.assertFalse(decide(policy.prepare(self.spawn)).admitted)
 
 
+    def test_batch_plan_alone_cannot_confirm_prefix_reuse(self):
+        for mode in ("copy", "share"):
+            cfg, spawn = fixture(self.root, replace(TEAM, share_pages=mode == "share"))
+            plan = load(cfg).snapshot(spawn)
+            choice = decide(plan.request)
+            self.assertEqual(choice.selected, mode)
+            env = spawn[4] | plan.change(choice, 17)
+            # A worker predating batch grants still reports the requested memory plan.
+            legacy = dict(engine_kind="ik2", kv="fp8", gpus=1, ctx=10240, chunk=1024, cache_slots=4,
+                          dflash=0, mtp=0, live_lora=0, ablate=0, experts_disk=0, experts_ram=0,
+                          experts_total=3072, experts_vram=3072, plan_pci=CARD.pci, plan_hip=LINK["runtime"],
+                          prefix_step=0, slot_park_mib=int(env["IK2_SLOT_PARK_MIB"]),
+                          plan_ram_bytes=100, plan_vram_bytes=123)
+            grant = dict(batch_prefix=mode, prefix_policy="lru", prefix_ttl=64, prefix_device_mib=0)
+
+            def confirm(info):
+                plan.confirm(choice, spawn, (info, 10240, 4, True, None), env)
+
+            confirm(legacy | grant)
+            with self.assertRaisesRegex(Unavailable, "engine_receipt"):
+                confirm(legacy)
+            for name in (*grant, "plan_pci", "plan_hip"):
+                incomplete = legacy | grant
+                del incomplete[name]
+                with self.subTest(mode=mode, missing=name), self.assertRaisesRegex(Unavailable, "engine_receipt"):
+                    confirm(incomplete)
+
+    def test_only_approved_changes_and_expired_facts(self):
+        for work, name in ((TEAM, "share"), (replace(TEAM, share_pages=False), "copy"), (EDIT, "points")):
+            cfg, spawn = fixture(self.root, work)
+            plan = load(cfg).snapshot(spawn)
+            choice = decide(plan.request)
+            edits = plan.change(choice, 17 if name != "points" else None)
+            self.assertFalse(edits.keys() & spawn[4].keys())
+            self.assertEqual(choice.selected, name)
+            if name == "points":
+                self.assertEqual(edits, {"IK2_PREFIX_STEP": "4096", "IK2_REPORT_PLAN": "1"})
+            else:
+                self.assertEqual(edits["IK2_BATCH_PREFIX_FILE"], "/proc/self/fd/17")
+                self.assertEqual(edits["IK2_SLOT_PARK_MIB"], "212")
+            with self.assertRaisesRegex(Unavailable, "stale"):
+                replace(plan, sampled_ns=plan.sampled_ns - MAX_AGE_NS).change(choice, None if name == "points" else 17)
+
+
 @unittest.skipUnless(sys.platform == "linux", "Mini HIP forecast needs Linux")
 class CalibrationBindingTest(unittest.TestCase):
     def setUp(self):

@@ -2,7 +2,8 @@
 
 The server defaults to `--experimental-memory off`. This leaves the observer
 unloaded. With `--experimental-memory shadow`, the server estimates costs at
-startup and restart. There is no apply mode in this change. The server still starts the configured command, passes
+startup and restart. There is no apply mode in this change. The server
+still starts the configured command, passes
 the same environment and leaves cache ownership, admission and eviction to
 the original engine. A deferred worker waits until its first real launch.
 
@@ -45,8 +46,22 @@ setting. Leave the feature off outside this specific test profile.
 First [measure the link](DOCTOR.md#optional-mini-link-calibration) with the
 same device visibility, exact binary and model you will serve. Use a private
 copy of the [prefill preset](inkling2-mini/ik2-mini-gfx1201-prefill.json).
-Configure its paths, top-level `api_key` and `env.TINTERO_WORKER_DOMAIN`,
-then add the [profile controls](DOCTOR.md#check-a-proposed-mini-launch-offline).
+Configure its paths, top-level `api_key` and `env.TINTERO_WORKER_DOMAIN`.
+For one editor, add these [profile controls](DOCTOR.md#check-a-proposed-mini-launch-offline)
+to the existing `env` object, keeping the preset values. Set `IK2_WARM`
+to an empty string explicitly. Omitting it allows a mutable warm profile.
+
+```json
+{
+  "IK2_KV_SLABS": "0", "IK2_PAGED_KV": "0", "IK2_RELB": "1",
+  "IK2_SUFFIX": "0", "IK2_SPEC_SUFFIX": "0", "IK2_SPARSE_DECODE": "0",
+  "IK2_ABLATE_MODE": "off", "IK2_GRAPH": "1", "ROCBLAS_USE_HIPBLASLT": "0",
+  "IK2_BATCH": "1", "IK2_CACHE_SLOTS": "1", "IK2_WARM": ""
+}
+```
+
+For four readers set both `IK2_BATCH` and `IK2_CACHE_SLOTS` to `"4"`
+and use `--max-context 40960 --chunk 1024` in the worker arguments.
 Leave both `TINTERO_PREFIX_SCOPE` and `TINTERO_PREFIX_PERSIST_DIR` unset,
 including in the server's environment. The server derives the scope.
 Neither forecast profile supports disk prefix persistence. The optional
@@ -78,7 +93,9 @@ The default quality policy retains the original plan. Only use `evaluated`
 for a workload and profile you have validated. An optional four-reader
 catalog must be inside the dedicated operator's `scope-<worker digest>`
 directory (owned by the worker account, mode `0700`, stable trusted
-ancestors). Leave the catalog out to observe a worker without prefix grants.
+ancestors). The [catalog file](BATCH-PREFIX.md) must belong to that same
+account, have one link and use mode `0400` or `0600`. Leave the catalog
+out to observe a worker without prefix grants.
 Do not place keys, the worker digest or catalog contents in a replay file.
 
 ## Offline verification
@@ -103,3 +120,41 @@ python3 -m serve.memory.replay check trace.json --limit-mib ram 4096
 The second command simulates a smaller budget and leaves the original
 record unchanged. The reader verifies the saved decision before simulation.
 Remove the optional flag and restart to stop observation.
+
+## Candidate admission boundary
+
+The [startup transaction](../serve/memory/launch.py) is a separate internal
+component. Neither the default server nor the observer calls it. Its host
+tests use synthetic workers and launch receipts.
+
+For cooperating Linux HIP Mini workers the transaction takes an exclusive
+per-account lease before sampling free capacity. It holds that lease through
+the child's inherited descriptor. A page grant travels in a sealed read-only
+snapshot. A checkpoint candidate needs no catalog. Before a candidate can
+enter service it must match the calibrated executable, runtime, device,
+geometry, placement and memory envelope.
+
+The [native HIP fields](SETTINGS.md#inkling-plan-fields) `plan_pci` and
+`plan_hip` are optional for ordinary startup. If either is missing, the
+transaction cannot verify the candidate and must decline it. The original
+worker can still start without these fields after successful cleanup.
+
+For four readers, a worker must report `batch_prefix`, `prefix_policy`,
+`prefix_ttl` and `prefix_device_mib` after loading the approved catalog.
+A worker that reports only the memory plan cannot confirm either `copy`
+or `share`. The transaction rejects the candidate before serving a request.
+The single-editor checkpoint path does not require batch support.
+
+Cancellation and uncertain cleanup stop the transaction. A rejected
+candidate permits at most one original start after reaping the child,
+closing its pipes, reacquiring the lease and checking for reclaimed memory.
+The 180-second deadline applies to a managed child while waiting for
+readiness and checking its receipt. It cannot interrupt filesystem reads
+in the parent or bound the time needed to finish cleanup. No application
+request enters this boundary. It cannot retry a generation.
+
+Run the boundary tests without a GPU.
+
+```sh
+python3 -B -m unittest serve.test_memory_lease serve.test_memory_attempt serve.test_memory_profile
+```
