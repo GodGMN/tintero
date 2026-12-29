@@ -28,6 +28,7 @@ template<class Chunk>
 class Directory {
 public:
     using Page = std::array<Chunk, 2>;
+    class Store;
 
 private:
     struct Node {
