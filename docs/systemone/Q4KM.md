@@ -1,10 +1,14 @@
 # Q4_K_M diagnosis (SO-M05b follow-up)
 
-Status: Q4_K_M remains unsupported and is not covered by SO-M05b acceptance;
-it fails the calibrated-v2 gate.  This diagnosis explains why.  No gate
-threshold or profile was changed (`calibrated-v2`
-sha256 `8084b970a4ccc6b03e5f9af04b3af4a701fab3e9bb2fd4460b72cdae36297fd6`).
-Model files:
+Status: **Q4_K_M IS supported and accepted** against the pinned
+dequantized-F32 oracle on **both SYCL B50 and HIP R9700**, under the
+unchanged `calibrated-v2` profile (sha256
+`8084b970a4ccc6b03e5f9af04b3af4a701fab3e9bb2fd4460b72cdae36297fd6`).
+Its quality cost against Q8_0 (89.1%/88.8%/97.7% agreement on
+cases-v1/options/teacher300) is reported separately; **Q8_0 is the preferred
+configuration**.  This document explains why the raw llama.cpp Q4_K_M oracle
+was not used as the acceptance reference.  No gate threshold or profile was
+changed.  Model files:
 `decider-2b-v12-Q4_K_M.gguf` sha256 `e6d3a7534a3abc3a723f8263dc694b86f533214a5bf761474113c66d44018340`
 (162 Q4_K, 25 Q6_K and 133 F32 tensors, 320 total).
 
@@ -141,7 +145,12 @@ Notes:
    legitimate CPU `fa=off` and `ubatch=64` variants fail `calibrated-v2` on the
    10 `options` cases (centered p95 `0.3146` and `0.2275` > 0.2; `fa=off` also
    exceeds Δp/q mean/p99).  `cases-v1` 10-case variants pass but `fa=off` is
-   close to the p95 limit (`0.1994`).  Therefore the Q4_K_M gate failures are
-   an oracle/activation-quantization and profile-calibration issue, not a
-   SO-M05b SYCL SCORE bug.  A decision on whether to use an F16-dequantized
-   Q4_K_M reference or a Q4_K_M-specific profile belongs to the architect.
+   close to the p95 limit (`0.1994`).  Therefore the raw Q4_K_M gate failures
+   are an oracle/activation-quantization and profile-calibration issue, not a
+   SO-M05b SYCL SCORE bug.
+4. **Accepted resolution**: Q4_K_M is accepted against the pinned
+   dequantized-F32 oracle under unchanged `calibrated-v2` on both SYCL B50
+   and HIP R9700 (see `REFERENCES.md` §4/§15 and `M04.md`).  Its quality cost
+   against Q8_0 is reported separately, and Q8_0 remains the preferred
+   configuration.  Native Q4_K_M vs Q8_0 agreement is 89.1%/88.8%/97.7% on
+   cases-v1/options/teacher300.

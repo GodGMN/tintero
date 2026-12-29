@@ -7,8 +7,12 @@ tokenizer adapter (no tokenizers/decider-ai/pinned model dependency).
 from __future__ import annotations
 
 import copy
+import os
+import tempfile
 import time
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from serve.systemone.adapter import DecisionAdapter
 from serve.systemone.api import handle_systemone
@@ -654,6 +658,34 @@ class CoreValidationTest(unittest.TestCase):
         )
         status, payload = handle_systemone(body, reg_b, self.backend)
         self.assertError(status, payload, 413, "request_too_large", "max_request_bytes")
+
+    def test_decider_model_env_fallback_is_in_adapter_not_registry(self):
+        import serve.systemone.adapters.decider as decider_mod
+        import serve.systemone.registry as registry_mod
+
+        original = dict(registry_mod.MODEL_ADAPTERS)
+        try:
+            registry_mod.MODEL_ADAPTERS = {
+                "probe": ("serve.test_systemone_validation", "_RegistryProbeAdapter")
+            }
+            with mock.patch.dict(os.environ, {"DECIDER_MODEL": "/decider-family"}, clear=True):
+                adapter = default_registry().get("probe")
+                self.assertIsNone(adapter.model_dir)
+            with mock.patch.dict(os.environ, {"TINTERO_SYSTEMONE_MODEL_DIR": "/generic",
+                                              "DECIDER_MODEL": "/decider-family"}, clear=True):
+                adapter = default_registry().get("probe")
+                self.assertEqual(adapter.model_dir, "/generic")
+        finally:
+            registry_mod.MODEL_ADAPTERS = original
+
+        with tempfile.TemporaryDirectory(prefix="decider-env-fallback-") as tmp:
+            (Path(tmp) / "tokenizer.json").write_text("{}", encoding="utf-8")
+            (Path(tmp) / "decider_config.json").write_text("{}", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"DECIDER_MODEL": tmp}, clear=True), \
+                    mock.patch.object(decider_mod.DeciderAdapter, "_load_tokenizer",
+                                      staticmethod(lambda _path: object())):
+                adapter = decider_mod.DeciderAdapter()
+            self.assertEqual(adapter.model_dir, tmp)
 
     def test_limits_configurable_via_registry(self):
         import serve.systemone.registry as registry_mod

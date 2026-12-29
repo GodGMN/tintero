@@ -18,7 +18,7 @@ v2 (after SENTINEL's contract review) replaces v1, which no engine or client eve
 | Native backend client | `serve/systemone/native_backend.py` (+ its tests) | SO-M02b |
 | Engine side, CUDA/HIP | `src/systemone/*`, the `--decision`/`SCORE` branch in `src/qwen4/protocol.cpp`, CMake wiring | SO-M02b |
 | Engine side, SYCL | the `SCORE` branch in `src/sycl/main.cpp` reusing `src/systemone/*` | SO-M05b |
-| HTTP endpoint and server integration | `serve/server.py`, `serve/systemone/http.py`, docs `docs/systemone/API.md` | SO-M03 |
+| HTTP endpoint and server integration | `serve/server.py`, `serve/systemone/http.py`, endpoint docs | SO-M03 |
 
 Nobody edits a file owned by another line. The generic core (`api.py`, `types.py`, `backend.py`, `wire.py`) never
 names Decider, prompts, letters, temperatures or a model family.

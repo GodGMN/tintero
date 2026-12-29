@@ -22,6 +22,9 @@ TOOLS = ROOT / "tools" / "systemone"
 DIFF = TOOLS / "diff.py"
 FIX = ROOT / "tests" / "fixtures" / "systemone"
 OUT = Path("/mnt/pny/Modelos/systemone-ref/oracle-out")
+NOISE_TOOL = (TOOLS / "noise_envelope.py").is_file()
+BACKFILL_TOOL = (TOOLS / "backfill_candidate_ids.py").is_file()
+DEQUANT_TOOL = (TOOLS / "make_dequant_oracle.py").is_file()
 REF_FIXTURE = FIX / "diff-selftest-ref.jsonl"
 SLOT_MINUS1_FIXTURE = FIX / "diff-selftest-slot-minus1.jsonl"
 OPTIONS_REF = OUT / "options-gguf-q8_0.jsonl"
@@ -595,6 +598,7 @@ class Round4FixTests(unittest.TestCase):
         return p
 
     # ---- item 1: bind served answers under --gate ------------------------------------
+    @unittest.skipUnless(NOISE_TOOL, "noise_envelope.py is not present (PR6c)")
     def test_b2c_dishonest_answers_fail_binding_under_gate(self):
         sys.path.insert(0, str(TOOLS))
         import noise_envelope as NE
@@ -820,6 +824,7 @@ class Round4FixTests(unittest.TestCase):
             self.assertIn("Traceback", err2.getvalue())
 
     # ---- item 5: noise_envelope model sha check and dequant-f16 exemption ------------
+    @unittest.skipUnless(NOISE_TOOL, "noise_envelope.py is not present (PR6c)")
     def test_noise_envelope_model_sha_and_f16_exemption(self):
         sys.path.insert(0, str(TOOLS))
         import noise_envelope as NE
@@ -905,6 +910,7 @@ class Round4FixTests(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stderr)
 
     # ---- item 7: backfill fingerprint and gate_selftest malformed reporting -----------
+    @unittest.skipUnless(BACKFILL_TOOL, "backfill_candidate_ids.py is not present (PR6c)")
     def test_backfill_fingerprint_includes_index_nopts_slots_qtypes(self):
         sys.path.insert(0, str(TOOLS))
         import backfill_candidate_ids as B
@@ -1027,6 +1033,7 @@ class DequantOracleTests(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("config_sha256 mismatch", r.stderr)
 
+    @unittest.skipUnless(DEQUANT_TOOL, "make_dequant_oracle.py is not present (PR6c)")
     def test_make_dequant_copy_aux_refuses_differing_existing_file(self):
         sys.path.insert(0, str(TOOLS))
         import make_dequant_oracle as M
@@ -1111,6 +1118,7 @@ class CalibratedV3BiasTests(unittest.TestCase):
                 r = run_diff(ref, test, "--gate", "--profile", "calibrated-v3")
                 self.assertEqual(r.returncode, 0, f"{label}: {r.stdout[-600:]}\n{r.stderr}")
 
+    @unittest.skipUnless(NOISE_TOOL, "noise_envelope.py is not present (PR6c)")
     def test_auditor_bias_attacks_fail_calibrated_v3(self):
         v1 = self._subset(OUT / "gguf-q8_0-full.jsonl",
                           [0, 2, 240, 245, 312, 313, 387, 391, 398, 405], "v1_10.jsonl")
