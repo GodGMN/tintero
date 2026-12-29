@@ -42,6 +42,10 @@ struct Fixture {
 };
 
 int main() {
+    using tintero::prefix_identity::cuda_device;
+    CHECK(cuda_device("test", 8, 0) != cuda_device("test", 8, 9));
+    CHECK(cuda_device("test", 8, 0) != cuda_device("other", 8, 0));
+    CHECK(cuda_device("", 8, 0).empty() && cuda_device("test", 0, 0).empty());
     CHECK(!prefix_replay_compatible("gfx1201", nullptr));
     CHECK(!prefix_replay_compatible("gfx1201:xnack-", "1"));
     CHECK(!prefix_replay_compatible("gfx1201", "00"));
@@ -89,6 +93,7 @@ int main() {
         else setenv(name, value.c_str(), 1);
 #endif
     };
+    env("TINTERO_PREFIX_SCOPE", "");
     env("TINTERO_PREFIX_PERSIST_DIR", dir.string());
     env("TINTERO_PREFIX_PERSIST_MIB", "1");
     env("TINTERO_PREFIX_PERSIST_STEP", "");
@@ -127,6 +132,9 @@ int main() {
     expect_miss(ik2::coda::kTypeIQ4_NL, true);
     expect_miss(ik2::coda::kTypeNVFP4, true);
     expect_miss(0, false);
+    env("TINTERO_PREFIX_SCOPE", "one");
+    expect_miss(0, true);
+    env("TINTERO_PREFIX_SCOPE", "");
     {
         Archive store;
         open(store);

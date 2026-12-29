@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../prefix_archive.hpp"
+#include "../prefix_identity.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -15,24 +16,18 @@ inline bool prefix_replay_compatible(std::string_view arch, const char* blas) {
     return (arch != "gfx1201" && !arch.starts_with("gfx1201:")) || (blas && std::string_view(blas) == "0");
 }
 
-// The common fingerprint already covers the binary, shards and IK2 settings.
-// Keep this extra arithmetic identity local to Mini's segmented archive.
+// These are final loader decisions. The environment alone cannot describe
+// what fits in VRAM. A zero coda type means original on-disk weights.
+inline std::string prefix_weight_layout(const std::string& layout, int coda_type, bool dense_q8) {
+    return layout + "/coda=" + std::to_string(coda_type) + "/dense-q8=" + std::to_string(dense_q8);
+}
+
 inline std::string prefix_archive_layout(const std::string& layout, const std::string& device,
                                         int coda_type, bool dense_q8) {
-    std::string identity = layout + "/points-v1/" + device;
-    // The same settings can resolve to different weights as free VRAM changes.
-    // Zero means the coda was left in its original on-disk format.
-    identity += "/coda=" + std::to_string(coda_type) + "/dense-q8=" + std::to_string(dense_q8);
-    for (const char* key : {"ROCBLAS_USE_HIPBLASLT", "ROCBLAS_USE_HIPBLASLT_BATCHED",
-                            "ROCBLAS_DEFAULT_ATOMICS_MODE", "HIPBLASLT_TUNING_OVERRIDE_FILE",
-                            "CUBLAS_WORKSPACE_CONFIG", "NVIDIA_TF32_OVERRIDE"}) {
-        if (const char* value = std::getenv(key)) {
-            identity += '\0';
-            identity += key;
-            identity += '=';
-            identity += value;
-        }
-    }
+    std::string identity = prefix_weight_layout(layout + "/points-v1/" + device, coda_type, dense_q8);
+    // Keep the original key byte-for-byte without a scope. Scoped archives
+    // include the same math settings once in the common fingerprint.
+    if (tintero::prefix_identity::scope().empty()) tintero::prefix_identity::append_math(identity);
     identity += '\0';
     return identity;
 }

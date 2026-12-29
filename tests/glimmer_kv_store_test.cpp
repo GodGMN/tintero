@@ -305,11 +305,19 @@ void recent_disk() {
     Directory d;
     const auto a = tokens(20000, 99);
     Gpu gpu{q8};
+    set_env("TINTERO_PREFIX_SCOPE", "first");
     {
         Store store(q8, {0, 8192});
         CHECK(store.open_disk({d.model.string()}, "test", 65536));
         CHECK(!run(store, gpu, a).reused);
     }
+    set_env("TINTERO_PREFIX_SCOPE", "second");
+    {
+        Store store(q8, {0, 8192});
+        CHECK(store.open_disk({d.model.string()}, "test", 65536));
+        CHECK(!store.find(a).length);
+    }
+    set_env("TINTERO_PREFIX_SCOPE", "first");
     {
         Store store(q8, {0, 8192});
         CHECK(store.open_disk({d.model.string()}, "test", 65536));
@@ -334,6 +342,7 @@ void recent_disk() {
         CHECK(run(store, gpu, a).reused == 16384);
         CHECK(run(store, gpu, a).reused == end);
     }
+    set_env("TINTERO_PREFIX_SCOPE", "");
 }
 
 void write_failure() {
@@ -442,7 +451,7 @@ int main() {
             std::puts("PASS eviction to disk, restart, damaged files and disk budget");
         }
         recent_disk();
-        std::puts("PASS recovery from damaged Q8 recent KV");
+        std::puts("PASS scope isolation and recovery from damaged Q8 recent KV");
         write_failure();
         write_failure_before_restore();
         std::puts("PASS failed writes leave the RAM tier working and drop what only the disk had");

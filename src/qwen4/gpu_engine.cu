@@ -17,6 +17,7 @@
 #include "prefill_fp16.cuh"
 #include "head_proxy.cuh"
 #include "../head_bitplane.cuh"
+#include "../prefix_identity.hpp"
 #include "../q4k.cuh"
 #include "iq_lowbit.cuh"
 #include "lora.hpp"
@@ -28581,6 +28582,16 @@ int GpuModel::restore_window_state(int position, const std::vector<uint8_t>& dat
 }
 size_t GpuModel::snapshot_bytes(int boundary) { return impl_->snapshot_bytes(boundary); }
 size_t GpuModel::checkpoint_bytes(int position) { return impl_->checkpoint_bytes(position); }
+std::string GpuModel::prefix_device_key() const {
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, impl_->device_id) != cudaSuccess) return {};
+#ifdef STRATA_USE_HIP
+    if (!*prop.gcnArchName) return {};
+    return std::string("hip/") + prop.gcnArchName;
+#else
+    return tintero::prefix_identity::cuda_device(prop.name, prop.major, prop.minor);
+#endif
+}
 GpuModel::PrefixSnapshot GpuModel::snapshot_prefix(int boundary) { return impl_->snapshot_prefix(boundary); }
 void GpuModel::import_prefix(const PrefixSnapshot& snapshot) { impl_->import_prefix(snapshot); }
 std::vector<size_t> GpuModel::kv_pieces(int position) { return impl_->kv_pieces(position); }

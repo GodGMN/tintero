@@ -400,6 +400,27 @@ All four engines share these rules.
   engine lower its prefill chunk (logged as `Qwen4 low VRAM`) and turning slot parking on or off. After any
   other `TINTERO_QWEN4_*` change the entries do not match. They stay on disk until evicted.
 
+**Optional disk compatibility label.** Set `TINTERO_PREFIX_SCOPE=profile-v1` in the native
+worker environment to distinguish runs that use the same private cache directory. An unset
+or empty value keeps the original matching rules. The label alone enables neither disk
+persistence nor sharing. Changing or removing it gives a cold start unless a matching
+entry for that profile is still on disk.
+
+The label applies to the whole process. Use a nonsecret value and a separate private
+directory per trusted user and engine. Labels provide no authorization or per-request
+isolation. They share the directory lock, eviction policy and budget.
+
+Scoped entries also check `ROCBLAS_USE_HIPBLASLT`, `ROCBLAS_USE_HIPBLASLT_BATCHED`,
+`ROCBLAS_DEFAULT_ATOMICS_MODE`, `HIPBLASLT_TUNING_OVERRIDE_FILE`, `CUBLAS_WORKSPACE_CONFIG`
+and `NVIDIA_TF32_OVERRIDE`. Qwen4 and Inkling include the GPU profile. Inkling checks the
+weight formats chosen at load time. Device checks are unchanged for Glimmer and NemoChonk.
+Use a fresh label or directory after changing hardware, drivers,
+libraries or tuning files. A path in the environment does not track file contents.
+
+For looped Mini on gfx1201, use `ROCBLAS_USE_HIPBLASLT=0` for scoped whole prompts and for
+[interior checkpoints](PREFIX-REPLAY.md#restarting-after-an-edit). Otherwise the worker
+skips disk reuse for these cases.
+
 To test with synthetic prompts, add `--restart` to the benchmark. It uses a private temporary directory,
 starts a new engine for each request and checks greedy output for the original prompt and a four-token
 extension against cold runs. It reports engine startup separately from time to first token. For Qwen4 the benchmark
