@@ -19,13 +19,15 @@ inline bool supports_subgroup32(const sycl::device& device) {
     return std::find(sizes.begin(), sizes.end(), 32) != sizes.end();
 }
 
+inline void rethrow_async(sycl::exception_list errors) {
+    for (auto e : errors) std::rethrow_exception(e);
+}
+
 inline sycl::queue make_queue(bool cpu) {
     const auto device = select_device(cpu);
     if (!device.has(sycl::aspect::usm_device_allocations))
         throw std::runtime_error("SYCL device lacks device USM allocations");
-    return sycl::queue(device, [](sycl::exception_list errors) {
-        for (auto e : errors) std::rethrow_exception(e);
-    }, sycl::property::queue::in_order{});
+    return sycl::queue(device, rethrow_async, sycl::property::queue::in_order{});
 }
 
 } // namespace tintero::intel

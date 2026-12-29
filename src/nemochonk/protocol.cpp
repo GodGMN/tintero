@@ -1,5 +1,6 @@
 #include "protocol.hpp"
 #include "engine.hpp"
+#include "vision.hpp"
 #include "model.hpp"
 #include "prefix_cache.hpp"
 #include "suffix_draft.hpp"
@@ -70,6 +71,7 @@ PrefixOptions prefix_options() {
 struct Request {
     int limit;
     std::vector<int> prompt, stops;
+    std::string image_path;
     SampleCfg sampling{};
     int64_t seed = -1;
     int think_budget = 0, think_end = 35;
@@ -100,7 +102,7 @@ struct Session {
     void ready() {
         const int lookup = gpu.verify_supported() && spec.config().enabled ? 1 : 0;
         std::printf("INFO engine=nemochonk-native engine_kind=nemochonk model=NemoChonk gpus=1 "
-                    "cache_slots=1 active_slots=1 image_input=off dflash=0 mtp=0 lookup=%d logit_bias=1 "
+                    "cache_slots=1 active_slots=1 image_input=sve1 dflash=0 mtp=0 lookup=%d logit_bias=1 "
                     "experts_total=14336 expert_cache_mib=%zu prefix_ram_mib=%zu ctx=%d\n"
                     "READY %d stop\n", lookup, gpu.cache_bytes() >> 20,
                     prefix.budget() >> 20, gpu.capacity(), gpu.capacity());
@@ -110,6 +112,12 @@ struct Session {
     void generate(Request req, const std::atomic_bool& stop, bool stream) {
         if (req.limit < 0 || req.prompt.empty() || req.prompt.size() + req.limit > size_t(gpu.capacity()))
             throw std::invalid_argument("invalid NemoChonk prompt or generation length");
+        const auto images = load_images(req.image_path, req.prompt);
+        // Identical placeholder IDs can describe different pixels. Never publish
+        // image states to the text prefix cache or its persistent archive.
+        PrefixCache transient({}, gpu.batch_size());
+        if (!images.empty()) this->prefix.invalidate();
+        auto& prefix = images.empty() ? this->prefix : transient;
         const auto start = Clock::now();
         auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b-a).count(); };
         const auto before = gpu.traffic();
@@ -121,7 +129,8 @@ struct Session {
         if (pos == req.prompt.size()) logits = prefix.logits();
         while (pos < req.prompt.size() && !stop) {
             const auto ids = std::span<const int>(req.prompt).subspan(pos, prefix.next(req.prompt.size()));
-            logits = gpu.forward(ids, pos+ids.size() == req.prompt.size());
+            const bool last = pos+ids.size() == req.prompt.size();
+            logits = images.empty() ? gpu.forward(ids, last) : gpu.prefill_images(ids, last, images);
             prefix.advance(gpu, ids, req.prompt);
             pos += ids.size();
             if (stream) {
@@ -276,11 +285,14 @@ struct Session {
             std::istringstream in(line);
             std::string word;
             Request req{};
-            if (!(in >> word >> req.limit) || word != "GEN") throw std::invalid_argument("expected GEN and limit");
+            if (!(in >> word >> req.limit) || (word != "GEN" && word != "GENI"))
+                throw std::invalid_argument("expected GEN or GENI and limit");
+            const bool image = word == "GENI";
             req.stops = eos;
             while (in >> word) {
                 auto eq = word.find('=');
-                if (eq == std::string::npos) {
+                if (eq == std::string::npos || (image && word.find_first_of("/\\") < eq)) {
+                    if (image) req.image_path = image_path(in, word);
                     req.prompt = parse_ids(word);
                     if (in >> word) throw std::invalid_argument("unexpected data after prompt");
                     break;

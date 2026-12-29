@@ -16,7 +16,7 @@
 // The MoE tiles stage one 16-value row of weights per shared-memory line and one 16-value row of tokens per
 // line, so lane p reads A row p and B column p straight out of those lines: one 32-byte load per operand, no
 // cross-lane repack, and D element i is the weight row 2 i + (lane >> 4) of token p as the hardware returns
-// it. Verified on gfx1100 against a dense reference by tests/qwen4_mma_wmma_parity_test.cu.
+// it. Verified on gfx1100 and gfx1151 against a dense reference by tests/qwen4_mma_wmma_parity_test.cu.
 //
 // A variant that instead translated the PTX mma16816 fragments into these fragments is gone: on hardware its
 // accumulator repack was wrong (45.2 relative worst case, see that test's history for the review) and by then
@@ -24,9 +24,8 @@
 //
 // IQ INT8 expert tiles use the signed integer products in mma_emulation.cuh.
 
-// Only gfx1100 is validated on hardware (see the parity test's results in the commit that enabled this by
-// default); gfx1101 and gfx1102 keep the emulation until someone runs the unit on them.
-#if defined(__gfx1100__)
+// Keep the device target list in sync with dense_wmma::supported_arch.
+#if defined(__gfx1100__) || defined(__gfx1151__)
 #define QWEN4_HAS_RDNA3_WMMA 1
 #else
 #define QWEN4_HAS_RDNA3_WMMA 0
@@ -36,8 +35,7 @@
 
 namespace qwen4::mma_emu {
 
-// Declared in every pass so callers and tests can name them; only the body is gfx110x, and off that target
-// the product is a no-op that no device path reaches (the MoE tiles keep the emulation there).
+// Only validated targets compile the product. Other targets keep the emulated tiles.
 using WmmaHalf16 = _Float16 __attribute__((ext_vector_type(16)));
 using WmmaFloat8 = float __attribute__((ext_vector_type(8)));
 

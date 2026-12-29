@@ -365,6 +365,7 @@ __global__ void dflash2_attn_kernel(const float* __restrict__ q,
 
 struct SelectorStepOut {
     int token;
+    float confidence;
     int cand_ids[16];
     double cand_probs[16];
 };
@@ -379,7 +380,7 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
                                      int anchor_token, int n_draft, int top_k, int rank,
                                      float logit_scale, float softcap, bool softcap_post,
                                      double temperature, const double* __restrict__ uniforms,
-                                     SelectorStepOut* __restrict__ out,
+                                     bool confidence, SelectorStepOut* __restrict__ out,
                                      const int* __restrict__ anchor_token_ptr = nullptr,
                                      const double* __restrict__ temperature_ptr = nullptr) {
     const int k = threadIdx.x >> 5;   // 0..15
@@ -469,6 +470,11 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
                 }
             } else {
                 res.token = s_ids[best];
+                if (confidence) {
+                    float sum = 0.0f;
+                    for (int i = 0; i < top_k; ++i) sum += expf(s_scores[i] - s_scores[best]);
+                    res.confidence = 1.0f / sum;
+                }
                 for (int i = 0; i < top_k; ++i) {
                     res.cand_ids[i] = s_ids[i];
                     res.cand_probs[i] = (i == best) ? 1.0 : 0.0;

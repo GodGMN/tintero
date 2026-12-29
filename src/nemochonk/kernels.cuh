@@ -1,6 +1,7 @@
 #pragma once
 
 #include "projections.cuh"
+#include "vision.hpp"
 #include <cmath>
 #ifndef STRATA_USE_HIP
 #include "sparse_w2.cuh"
@@ -27,6 +28,28 @@ __global__ void embed(const uint8_t* rows, float3* streams) {
         const auto* p = rows + ((t * width + j) / 32) * 34;
         float x = iq::ld_half_aligned2(p) * int8_t(p[2 + j % 32]);
         streams[t * width + j] = make_float3(x, x, x);
+    }
+}
+
+__global__ void embed_image(const float* rows, float3* streams) {
+    for (int j = threadIdx.x; j < width; j += blockDim.x) {
+        const int i = blockIdx.x * width + j;
+        const float x = rows[i];
+        streams[i] = make_float3(x, x, x);
+    }
+}
+
+// Reuse the activation workspace before layer zero. A picture may cross chunks.
+inline void overlay_images(std::span<const ImageRows> images, size_t pos, size_t n,
+                           float* scratch, float3* streams, cudaStream_t stream) {
+    for (const auto& image : images) {
+        const size_t first = std::max(pos, image.first);
+        const size_t end = std::min(pos+n, image.first + image.values.size()/width);
+        if (first >= end) continue;
+        const auto src = image.values.data() + (first-image.first)*width;
+        if (cudaMemcpyAsync(scratch, src, (end-first)*width*sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess)
+            throw std::runtime_error("Pixtral embedding upload failed");
+        embed_image<<<end-first,256,0,stream>>>(scratch, streams + (first-pos)*width);
     }
 }
 

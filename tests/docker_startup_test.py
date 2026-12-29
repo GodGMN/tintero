@@ -224,6 +224,31 @@ class DockerStartupTests(unittest.TestCase):
         self.assertEqual(failure.exception.code, 503)
         self.assertEqual(self.probe(), 1)
 
+    def test_start_unloaded_container_stays_healthy_until_a_load_fails(self):
+        self.env.update(TINTERO_START_UNLOADED="1", TINTERO_IDLE_UNLOAD_S="600")
+        self.start()
+        self.eventually(lambda: self.probe() == 0)   # (listening: no engine, no gate)
+        health = self.request("/health")
+        self.assertEqual((health["ready"], health["unloaded"], health["load_error"]), (False, True, None))
+        self.assertFalse(self.pid_file.exists())
+        self.assertEqual(self.probe(), 0)
+
+        self.gate.touch()
+        self.assertEqual(self.request("/models/load", post=True)["status"]["value"], "loaded")
+        self.assertTrue(self.request("/health")["ready"])
+        self.assertEqual(self.probe(), 0)
+
+        self.assertEqual(self.request("/models/unload", post=True)["status"]["value"], "unloaded")
+        self.assertEqual(self.probe(), 0)
+
+        self.pid_file.unlink()
+        self.gate.unlink()
+        (self.root / "engine-fail").touch()
+        with self.assertRaises(HTTPError):
+            self.request("/models/load", post=True)
+        self.assertIsNotNone(self.request("/health")["load_error"])
+        self.assertEqual(self.probe(), 1)
+
     def test_failure_before_ready_exits_nonzero(self):
         (self.root / "engine-fail").touch()
         process = self.start()

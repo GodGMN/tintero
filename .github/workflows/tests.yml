@@ -69,6 +69,12 @@ jobs:
         run: |
           c++ -std=c++20 -pthread -Isrc/ik2 tests/ik2_memory_plan_test.cpp -o build-check/ik2_memory_plan_test
           build-check/ik2_memory_plan_test
+      - name: Mini prefix grants and private tails (host only)
+        run: |
+          c++ -std=c++20 -O2 tests/ik2_batch_prefix_test.cpp -o build-check/ik2_batch_prefix_test
+          build-check/ik2_batch_prefix_test
+          c++ -std=c++20 -O2 tests/ik2_batch_checkpoints_test.cpp -o build-check/ik2_batch_checkpoints_test
+          build-check/ik2_batch_checkpoints_test
       - name: Coda 4-bit transcoding (Q8_0 to NVFP4 / IQ4_NL) and 16 GB resident plan
         run: |
           c++ -std=c++20 -O2 -Isrc/ik2 tests/ik2_coda_transcode_test.cpp -o build-check/ik2_coda_transcode_test
@@ -83,6 +89,10 @@ jobs:
           build-check/persistent_prefix_test
           c++ -std=c++20 -O2 -pthread tests/prefix_archive_test.cpp src/prefix_archive.cpp -o build-check/prefix_archive_test
           build-check/prefix_archive_test
+          c++ -std=c++20 -O2 tests/ik2_prefix_points_test.cpp -o build-check/ik2_prefix_points_test
+          build-check/ik2_prefix_points_test
+          c++ -std=c++20 -O2 -pthread tests/ik2_prefix_archive_test.cpp src/prefix_archive.cpp -o build-check/ik2_prefix_archive_test
+          build-check/ik2_prefix_archive_test
           c++ -std=c++20 -O2 -pthread tests/glimmer_kv_store_test.cpp src/glimmer/kv_store.cpp -o build-check/glimmer_kv_store_test
           build-check/glimmer_kv_store_test
           c++ -std=c++20 -O2 tests/utf8_path_test.cpp -o build-check/utf8_path_test
@@ -115,13 +125,16 @@ jobs:
         run: '"$RUNNER_TEMP/venv/bin/python" -m unittest discover -s serve -p "test_*.py" -t .'
       - name: Tools tests
         run: |
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests -p test_ik2_prefix_cache.py
           "$RUNNER_TEMP/venv/bin/python" -m unittest \
             tools.test_ablate_fit tools.test_hip_compat tools.test_ik2_ablate_packaging \
             tools.test_maya_names tools.test_qwen4_native_check tools.test_spec_metrics tools.test_strata_tokenizer tools.test_tintero_settings \
             tools.test_tokenizer_inkling tools.test_prefix_disk_bench
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests -p test_ik2_checkpoint_resume.py
       - name: Docker startup and Compose profiles
         run: |
           "$RUNNER_TEMP/venv/bin/python" tests/docker_startup_test.py
+          "$RUNNER_TEMP/venv/bin/python" tests/docker_service_test.py
           docker compose --profile cuda config --quiet
           docker compose --profile hip config --quiet
       - name: Decode comparison
@@ -203,6 +216,10 @@ jobs:
           prefix_store_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\prefix_archive_test.cpp src\prefix_archive.cpp /Fe:prefix_archive_test.exe || exit /b 1
           prefix_archive_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\ik2_prefix_points_test.cpp /Fe:ik2_prefix_points_test.exe || exit /b 1
+          ik2_prefix_points_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\ik2_prefix_archive_test.cpp src\prefix_archive.cpp /Fe:ik2_prefix_archive_test.exe || exit /b 1
+          ik2_prefix_archive_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\glimmer_kv_store_test.cpp src\glimmer\kv_store.cpp /Fe:glimmer_kv_store_test.exe || exit /b 1
           glimmer_kv_store_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\utf8_path_test.cpp /Fe:utf8_path_test.exe || exit /b 1

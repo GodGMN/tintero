@@ -12,6 +12,7 @@
 #include "../spec_metrics.hpp"
 #include "../prefix_store.hpp"
 #include "../prefix_archive.hpp"
+#include "../prefix_identity.hpp"
 #include "../utf8_path.hpp"
 
 #include <algorithm>
@@ -1019,6 +1020,9 @@ struct Session {
                                   (env_flag("TINTERO_QWEN4_SUFFIX_FIRST") || dflash_look_on);
         const bool deep_spec_on = dflash_drafting && (req.sampling.temp <= 0.0 || coupled) &&
                                   env_flag("TINTERO_QWEN4_DEEP_SPEC");
+        const bool adaptive_dflash = dflash_drafting && req.sampling.temp <= 0.0 && !deep_spec_on &&
+                                     env_flag("TINTERO_QWEN4_DFLASH_ADAPTIVE");
+        const double confidence = adaptive_dflash ? dflash_min_p() : 0.0;
         DeepSpec deep_spec;
         SuffixDraft suffix;
         int suffix_confirm_wins = 0, suffix_direct_wins = 0, suffix_extra_proposed = 0, suffix_extra_accepted = 0;
@@ -1029,6 +1033,7 @@ struct Session {
                 suffix.enable_edit_tracking();
         }
         int drafted = 0, accepted = 0;
+        int mtp_chains = 0, mtp_short = 0;
         int spec_rounds = 0;
         const bool draft_trace = env_flag("TINTERO_QWEN4_DRAFT_TRACE");
         constexpr int kMaxDflashVerify = 16;
@@ -1252,7 +1257,8 @@ struct Session {
                     }
                     batch = gpu_model->draft_block(
                         id, n_draft, sample_draft ? req.sampling.temp : 0.0, sample_draft ? uniforms : nullptr);
-                    got = batch.verify_count(draft_cutoff);
+                    got = adaptive_dflash ? batch.confident_prefix(confidence > 0.0 ? confidence : 0.35)
+                                          : batch.verify_count(draft_cutoff);
                     df2_n = got;
                     for (int k = 0; k < got; ++k) seq[k + 1] = batch.steps[k].token;
                     if (dflash_look_on && use_suffix && got > 0 && got < look_cap) {
@@ -1447,6 +1453,10 @@ struct Session {
                 } else {
                     proposed = gpu_model->draft_multi(id, count, limit_vocab, direct && fast_verify && rid.empty(), &out);
                 }
+                if (spec_metrics_on && count > 1) {
+                    ++mtp_chains;
+                    if (int(proposed.size()) < count) ++mtp_short;
+                }
             }
             const auto t_d1 = Clock::now();
             if (!suffix_only) usable_drafts = direct;
@@ -1570,6 +1580,8 @@ struct Session {
         }
         const double prompt_ms = std::chrono::duration<double, std::milli>(prefilled - start).count();
         const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - prefilled).count();
+        if (mtp_chains)
+            std::fprintf(stderr, "qwen4 MTP chains: requested=%d shortened=%d\n", mtp_chains, mtp_short);
         if (spec_metrics_on)
             tintero::write_spec_metrics(stderr, "qwen4", stream ? "serve" : "cli", out.size(),
                                        {{dflash_drafting ? "dflash2" : suffix_only ? "suffix" : "mtp", &metrics}});
@@ -2126,9 +2138,15 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
                 layout += prefix_turn_enabled(*gpu_model) ? "/split1024" : "/split1024-replay";
             // The slot sizes are not in the fingerprint, but they choose between the two serving paths.
             if (batch_enabled) layout += "/batch";
-            persistent.open(weights.shard_paths(), layout, context, gpu_model->checkpoint_bytes(0),
-                            env_flag("TINTERO_QWEN4_PREFIX") && !live_lora && lora_args.empty() &&
-                            !gpu_model->has_dflash());   // (ablated requests are left out one by one)
+            // Ablated requests are left out one by one.
+            bool supported = env_flag("TINTERO_QWEN4_PREFIX") && !live_lora && lora_args.empty() &&
+                             !gpu_model->has_dflash();
+            if (supported && tintero::prefix_identity::scoped_disk()) {
+                const auto device = gpu_model->prefix_device_key();
+                if (device.empty()) supported = false;
+                else layout += "/" + device;
+            }
+            persistent.open(weights.shard_paths(), layout, context, gpu_model->checkpoint_bytes(0), supported);
             if (persistent) session.persistent = &persistent;
         }
         session.live_lora = live_lora;

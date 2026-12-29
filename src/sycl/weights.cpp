@@ -1,7 +1,9 @@
 #include "attention_block.hpp"
 #include "intel_device.hpp"
+#include "host_vocabulary.hpp"
 #include "projection.hpp"
 #include "recurrent.hpp"
+#include "qwen4/recurrent.hpp"
 #include "qwen4/weight_file.hpp"
 
 #include <cmath>
@@ -14,6 +16,7 @@
 #include <optional>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace qwen4 {
 
@@ -23,11 +26,25 @@ struct Weights::Impl {
     Arch arch;
     std::vector<std::unique_ptr<strata::GgufFile>> files;
     std::unordered_map<std::string, Tensor> tensors;
-    std::optional<sycl::queue> queue;
-    bool subgroup32 = false;
+#ifdef __linux__
+    const Tensor* ple_table = nullptr;
+    size_t page_size = 0;
+#endif
+    std::optional<sycl::queue> queue, shared_queue;
+    std::optional<sycl::event> shared_done;
+    using HostAllocator = sycl::usm_allocator<float, sycl::usm::alloc::host>;
+    std::optional<std::vector<float, HostAllocator>> mixer_input;
+    Vec mixer_fallback;
+    std::optional<std::vector<float, HostAllocator>> decode_output;
+    std::optional<DeviceBuffer<float>> shared_logit, shared_hidden, shared_output;
+    bool subgroup32 = false, bmg_tiles = false;
+    bool host_usm = false;
     bool half_attention = false;
+    bool mtp = false, resident_projections = false;
+    std::optional<DeviceBuffer<float>> mix_factors;
     bool xmx = false, xmx8 = false;
     std::optional<DeviceBuffer<sycl::half>> split_scores, sparse_values;
+    std::optional<DeviceBuffer<int>> host_positions;
     size_t xmx_calls = 0, xmx_launches = 0;
 
     // Cache one matrix per entry, including only the selected slices of routed experts.
@@ -39,10 +56,21 @@ struct Weights::Impl {
     std::optional<DeviceBuffer<tintero::intel::ExpertGroup>> expert_groups;
     std::optional<DeviceBuffer<float>> expert_scales;
     std::optional<DeviceBuffer<float>> input, output, gate, up, activated;
-    struct Candidate { float score; int id; };
+    using Candidate = TargetTiles::Winner;
+    std::optional<tintero::intel::HostVocabulary> host_vocab;
     std::optional<DeviceBuffer<Candidate>> maxima;
+    std::optional<DeviceBuffer<const uint8_t*>> draft_pages;
     std::optional<DeviceBuffer<uint8_t>> transient;
-    std::unordered_map<const uint8_t*, DeviceBuffer<uint8_t>> resident;
+    struct Resident {
+        DeviceBuffer<uint8_t> buffer;
+        bool interleaved_iq = false;
+        Resident(sycl::queue& queue, size_t bytes) : buffer(queue, bytes) {}
+    };
+    std::unordered_map<const uint8_t*, Resident> resident;
+    std::unordered_map<const uint8_t*, DeviceBuffer<uint8_t>> pinned;
+    // Some converters store BF16 router values in FP32 containers.
+    // The file view stays untouched. Only omit low words proven to be zero.
+    std::unordered_set<const uint8_t*> compact_routers;
     std::list<Entry> cache;
     std::unordered_map<const uint8_t*, std::list<Entry>::iterator> index;
     size_t budget = 0, cached = 0, chunk = 0;
@@ -92,6 +120,11 @@ struct Weights::Impl {
                     throw std::runtime_error("Duplicate tensor: " + t.name);
             }
         }
+        if (options.preload_projections) options.preload_experts = true;
+        if (options.mtp && (options.scalar_reference || options.cpu || !options.preload_experts))
+            throw std::invalid_argument("SYCL MTP requires an Intel GPU and --preload-experts");
+        if (options.host_vocab && (options.cpu || options.scalar_reference || !options.preload_experts))
+            throw std::invalid_argument("--host-vocab requires an Intel GPU and --preload-experts");
         if (options.scalar_reference) return;
 #ifdef __linux__
         // PLE probes unrelated rows of a large, file-backed hash table.
@@ -100,6 +133,8 @@ struct Weights::Impl {
             const auto& table = it->second;
             const auto page = ::sysconf(_SC_PAGESIZE);
             if (page > 0) {
+                ple_table = &table;
+                page_size = size_t(page);
                 const auto offset = reinterpret_cast<uintptr_t>(table.data) % size_t(page);
                 ::madvise(const_cast<uint8_t*>(table.data) - offset, table.total_bytes + offset, MADV_RANDOM);
             }
@@ -108,8 +143,22 @@ struct Weights::Impl {
         queue.emplace(tintero::intel::make_queue(options.cpu));
         const auto device = queue->get_device();
         subgroup32 = tintero::intel::supports_subgroup32(device);
+        host_usm = device.has(sycl::aspect::usm_host_allocations);
+        if (subgroup32 && host_usm)
+            decode_output.emplace(HostAllocator(*queue));
         half_attention = device.has(sycl::aspect::fp16) &&
             device.get_info<sycl::info::device::max_work_group_size>() >= SyclAttentionState::dim;
+        bmg_tiles = options.preload_experts && subgroup32 && half_attention &&
+                    tintero::intel::supports_bmg_tiles(device);
+        if (options.host_vocab) {
+#ifdef TINTERO_SYCL_TBB
+            if (!bmg_tiles || !tintero::intel::HostVocabulary::supported())
+                throw std::invalid_argument("--host-vocab requires BMG G21 and an AVX-512 host");
+            host_vocab.emplace();
+#else
+            throw std::invalid_argument("--host-vocab requires a SYCL build with TBB");
+#endif
+        }
         if (options.xmx) {
             if (!half_attention || !tintero::intel::supports_xmx_attention(device))
                 throw std::runtime_error("--xmx requires Intel GPU FP16 joint_matrix support for 4x16x16");
@@ -124,27 +173,102 @@ struct Weights::Impl {
         chunk = std::min(64 * mib, max_alloc);
         std::cerr << "SYCL " << (options.cpu ? "CPU " : "Intel GPU ")
                   << device.get_info<sycl::info::device::name>() << " cache_mib=" << budget / mib << '\n';
-        if (options.preload_experts) preload(max_alloc);
+        mtp = options.mtp;
+        if (mtp && !(subgroup32 && half_attention))
+            throw std::runtime_error("SYCL MTP requires 32-lane subgroups and device FP16 attention");
+        if (options.preload_experts) preload(max_alloc, options.max_context, options.preload_projections);
+    }
+
+    bool compact(const Tensor& t) const {
+        return t.info->type == QUANT_F32 && compact_routers.contains(t.data);
+    }
+
+    uint32_t device_type(const Tensor& t) const {
+        return compact(t) ? QUANT_BF16 : t.info->type;
+    }
+
+    size_t device_size(const Tensor& t) const {
+        return compact(t) ? t.total_bytes / 2 : t.total_bytes;
+    }
+
+    // Scan each eligible router once. A nonzero low word anywhere in a
+    // matrix keeps that entire router on the ordinary FP32 path.
+    void plan_routers() {
+        if (!bmg_tiles) return;
+        for (const auto& [name, t] : tensors) {
+            if (name.ends_with(".ffn_gate_inp.weight") && t.info->type == QUANT_F32 &&
+                t.info->shape.size() == 2 && t.width == 2048 && t.rows == 256 &&
+                t.total_bytes <= std::min(budget, chunk) && tintero::intel::router_words({t.data, t.total_bytes}))
+                compact_routers.insert(t.data);
+        }
+        if (!compact_routers.empty()) std::cerr << "SYCL compact_routers=" << compact_routers.size() << '\n';
+    }
+
+    // Include every projection that can enter the cache. Counting
+    // unused draft weights without MTP gives a conservative upper bound.
+    size_t projection_bytes(int context, std::vector<const Tensor*>* plan) const {
+        const auto* top = files.front()->get("qwen4exp.attention.indexer.top_k");
+        const bool dense = context > 0 && top && context <= as_integer(*top, "attention.indexer.top_k");
+        size_t required = 0;
+        for (const auto& [name, t] : tensors) {
+            if (t.info->shape.size() != 2 && !name.ends_with("ffn_gate_inp_shexp.weight")) continue;
+            if (name == "per_layer_token_embd.weight" || name.ends_with("_conv1d.weight") ||
+                (name == "token_embd.weight" && tensors.contains("output.weight")) ||
+                (dense && name.ends_with("indexer.q_proj.weight"))) continue;
+            const auto bytes = device_size(t);
+            if (bytes > SIZE_MAX - required) throw std::runtime_error("SYCL projection size overflow");
+            required += bytes;
+            if (plan) plan->push_back(&t);
+        }
+        return required;
+    }
+
+    // Only the optional prediction layer can spill to pinned USM.
+    // Its matrices retain their original precision.
+    void plan_draft(int layer, size_t required) {
+        if (required <= budget) return;
+        const auto prefix = "blk." + std::to_string(layer) + ".";
+        const auto excess = required - budget;
+        size_t placed = 0;
+        if (host_usm) {
+            for (const char* suffix : {"nextn.eh_proj.weight", "nextn.hc_head_up.weight",
+                                       "nextn.hc_head_down.weight", "indexer.k_proj.weight"}) {
+                if (!tensors.contains(prefix + suffix)) continue;
+                const auto& t = get(prefix + suffix);
+                if (t.info->shape.size() != 2 || t.total_bytes > chunk) continue;
+                auto& w = pinned.try_emplace(t.data, *queue, t.total_bytes, sycl::usm::alloc::host).first->second;
+                std::memcpy(w.data(), t.data, t.total_bytes);
+                if (pack_dense(t)) tintero::intel::pack_dense(*queue, w, t.info->type);
+                placed += t.total_bytes;
+                if (placed >= excess) break;
+            }
+        }
+        if (placed < excess)
+            throw std::runtime_error("Insufficient SYCL cache for MTP and resident target projections");
+        std::cerr << "SYCL mtp_pinned_bytes=" << placed << '\n';
     }
 
     // Read expert tensors in physical file order. A single device allocation per
     // tensor avoids thousands of small allocations and unaligned disk accesses.
-    void preload(size_t max_alloc) {
+    void preload(size_t max_alloc, int context, bool eager) {
         const auto blocks = as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count");
         const auto* auxiliary = files.front()->get("qwen4exp.nextn_predict_layers");
         const auto drafts = auxiliary ? as_integer(*auxiliary, "qwen4exp.nextn_predict_layers") : 0;
         if (blocks < 1 || blocks > INT32_MAX || drafts < 0 || drafts >= blocks)
             throw std::runtime_error("Invalid Qwen4 block count");
+        if (mtp && drafts != 1) throw std::runtime_error("SYCL MTP requires one embedded prediction layer");
+        auto unused_draft = [&](const std::string& name) {
+            if (!drafts || mtp || !name.starts_with("blk.")) return false;
+            const auto end = name.find('.', 4);
+            return std::stoi(name.substr(4, end - 4)) >= blocks - drafts;
+        };
         size_t required = 0;
         std::vector<const Tensor*> selected;
         for (const auto& file : files) {
             const size_t first = selected.size();
             for (const auto& info : file->tensors()) {
                 if (info.shape.size() != 3 || !info.name.ends_with("_exps.weight")) continue;
-                if (drafts && info.name.starts_with("blk.")) {
-                    const auto end = info.name.find('.', 4);
-                    if (std::stoi(info.name.substr(4, end - 4)) >= blocks - drafts) continue;
-                }
+                if (unused_draft(info.name)) continue;
                 const auto& t = get(info.name);
                 if (t.total_bytes > max_alloc || t.total_bytes > budget - required)
                     throw std::runtime_error("Experts exceed SYCL allocation or --cache-mib limit");
@@ -156,25 +280,121 @@ struct Weights::Impl {
             });
         }
         if (selected.empty()) throw std::runtime_error("No routed expert tensors found");
+        budget -= required;
+        plan_routers();
+        std::vector<const Tensor*> projections;
+        if (mtp || bmg_tiles || eager) {
+            const size_t bytes = projection_bytes(context, eager ? &projections : nullptr);
+            if (mtp) plan_draft(int(blocks - drafts), bytes);
+            resident_projections = mtp || bytes <= budget;
+            if (eager && !resident_projections)
+                throw std::runtime_error("Projections exceed remaining SYCL --cache-mib limit");
+        }
+        const auto max_group = queue->get_device().get_info<sycl::info::device::max_work_group_size>();
         for (const auto* t : selected) {
-            auto& dst = resident.try_emplace(t->data, *queue, t->total_bytes).first->second;
+            auto& entry = resident.try_emplace(t->data, *queue, t->total_bytes).first->second;
+            auto& dst = entry.buffer;
             if (dst.size() != t->total_bytes) throw std::runtime_error("Conflicting expert lengths");
             for (size_t offset = 0; offset < t->total_bytes; offset += chunk) {
                 queue->memcpy(dst.data() + offset, t->data + offset,
                               std::min(chunk, t->total_bytes - offset)).wait_and_throw();
             }
+            // Keep each expert intact even when mul() selects just one of
+            // them. Other shapes retain their original GGUF layout.
+            const auto rows = t->info->shape[1];
+            const auto tile = tintero::intel::iq_tile_rows(t->info->type);
+            entry.interleaved_iq = subgroup32 && max_group >= 256 && tile && rows % tile == 0 &&
+                (t->width == 512 || t->width == 2048) &&
+                rows * t->row_bytes <= chunk && t->total_bytes <= UINT32_MAX;
+            if (entry.interleaved_iq) tintero::intel::interleave_iq(*queue, dst, t->width, t->info->type);
         }
-        budget -= required;
+        if (eager) {
+            // Populate the same entries as mul(), including row-aligned
+            // vocabulary slices. The first request can use the warm path.
+            std::sort(projections.begin(), projections.end(), [](const Tensor* a, const Tensor* b) {
+                return a->info->offset < b->info->offset;
+            });
+            for (const auto* t : projections) {
+                if (unused_draft(t->info->name)) continue;
+                const size_t bytes = (chunk / t->row_bytes) * t->row_bytes;
+                if (!bytes) throw std::runtime_error("Row exceeds SYCL chunk size: " + t->info->name);
+                for (size_t pos = 0; pos < t->total_bytes; pos += bytes)
+                    matrix(*t, t->data + pos, std::min(bytes, t->total_bytes - pos));
+            }
+            queue->wait_and_throw();
+            std::cerr << "SYCL preloaded_projection_bytes=" << cached << '\n';
+        }
         std::cerr << "SYCL resident_expert_bytes=" << required << " remaining_cache_bytes=" << budget << '\n';
     }
 
-    const DeviceBuffer<uint8_t>& matrix(const uint8_t* data, size_t bytes) {
+    // Only reformat a complete, cacheable dense matrix. Resident experts
+    // and streamed chunks always keep their own layout.
+    bool packed_mixer(const Tensor& t) const {
+        if (!bmg_tiles || t.info->type != QUANT_Q8_0 || t.info->shape.size() != 2 ||
+            t.total_bytes > std::min(budget, chunk)) return false;
+        const auto& name = t.info->name;
+        const bool down = t.width == 8192 && t.rows == 260 &&
+            (name.ends_with("hc_attn_down_inject.weight") || name.ends_with("hc_ffn_down_inject.weight"));
+        const bool up = t.width == 256 && t.rows == 8192 &&
+            (name.ends_with("hc_attn_up.weight") || name.ends_with("hc_ffn_up.weight"));
+        return (down || up) && !pinned.contains(t.data);
+    }
+
+    bool packed_shared(const Tensor& t) const {
+        if (!bmg_tiles || t.info->type != QUANT_Q8_0 || t.info->shape.size() != 2 ||
+            t.total_bytes > std::min(budget, chunk)) return false;
+        const auto& name = t.info->name;
+        const bool down = t.width == 512 && t.rows == 2048 && name.ends_with("down_shexp.weight");
+        const bool up = t.width == 2048 && t.rows == 512 &&
+            (name.ends_with("gate_shexp.weight") || name.ends_with("up_shexp.weight"));
+        return (down || up) && !pinned.contains(t.data);
+    }
+
+    bool packed_output(const Tensor& t) const {
+        // Each 64 MiB slice packs independently. Avoid repacking on each
+        // token when the projection cache has to stream the vocabulary.
+        return resident_projections && bmg_tiles && subgroup32 && t.width == 2048 &&
+               t.info->type == QUANT_Q6_K && t.info->shape.size() == 2 &&
+               t.info->name == "output.weight" && t.total_bytes > chunk;
+    }
+
+    bool packed_block_output(const Tensor& t) const {
+        if (!resident_projections || !bmg_tiles || !subgroup32 || t.width != 4096 || t.rows != 2048 ||
+            t.info->type != QUANT_Q6_K || t.info->shape.size() != 2 || t.total_bytes > chunk) return false;
+        const auto& name = t.info->name;
+        return name.ends_with(".ssm_out.weight") || name.ends_with(".attn_output.weight");
+    }
+
+    bool pack_dense(const Tensor& t) const {
+        const auto type = t.info->type;
+        const bool tiled = bmg_tiles && (type == QUANT_Q5_K || type == QUANT_Q4_K);
+        return subgroup32 && (tiled || type == QUANT_IQ4_XS) && t.info->shape.size() == 2 &&
+               t.rows % 4 == 0 && t.total_bytes <= std::min(budget, chunk);
+    }
+
+    const DeviceBuffer<uint8_t>& matrix(const Tensor& t) {
+        return matrix(t, t.data, t.total_bytes);
+    }
+
+    const DeviceBuffer<uint8_t>& matrix(const Tensor& t, const uint8_t* data, size_t bytes) {
+        const bool pack_router = compact(t);
+        if (pack_router) {
+            if (data != t.data || bytes != t.total_bytes)
+                throw std::logic_error("Expected a complete SYCL router");
+            bytes /= 2;
+        }
         if (auto hit = index.find(data); hit != index.end()) {
             if (hit->second->buffer.size() != bytes)
                 throw std::runtime_error("Conflicting GGUF matrix lengths");
             ++hits;
             cache.splice(cache.begin(), cache, hit->second);
             return hit->second->buffer;
+        }
+        if (!pinned.empty()) {
+            if (const auto it = pinned.find(data); it != pinned.end()) {
+                if (it->second.size() != bytes) throw std::runtime_error("Conflicting pinned matrix lengths");
+                return it->second;
+            }
         }
         ++misses;
         staged_bytes += bytes;
@@ -183,13 +403,28 @@ struct Weights::Impl {
             queue->memcpy(transient->data(), data, bytes).wait_and_throw();
             return *transient;
         }
+        // A resident mixer can still be reading its two cached matrices.
+        if (cached > budget - bytes) queue->wait_and_throw();
         while (cached > budget - bytes) {
             cached -= cache.back().buffer.size();
             index.erase(cache.back().key);
             cache.pop_back();
         }
         DeviceBuffer<uint8_t> buffer(*queue, bytes);
-        queue->memcpy(buffer.data(), data, bytes).wait_and_throw();
+        if (pack_router) {
+            std::vector<uint16_t> high(bytes / 2);
+            if (!tintero::intel::router_words({data, t.total_bytes}, high))
+                throw std::runtime_error("SYCL router storage is no longer exact");
+            queue->memcpy(buffer.data(), high.data(), bytes).wait_and_throw();
+        } else if (packed_mixer(t) || packed_shared(t)) {
+            if (!transient || transient->size() < bytes) transient.emplace(*queue, bytes);
+            queue->memcpy(transient->data(), data, bytes).wait_and_throw();
+            if (packed_shared(t)) tintero::intel::pack_q8_shared(*queue, *transient, buffer, t.width);
+            else tintero::intel::pack_q8_mixer(*queue, *transient, buffer, t.width);
+        } else queue->memcpy(buffer.data(), data, bytes).wait_and_throw();
+        if (packed_output(t) || packed_block_output(t))
+            tintero::intel::pack_q6_tiles(*queue, buffer, t.width);
+        if (pack_dense(t)) tintero::intel::pack_dense(*queue, buffer, t.info->type);
         cache.push_front({data, std::move(buffer)});
         index.emplace(data, cache.begin());
         cached += bytes;
@@ -197,7 +432,33 @@ struct Weights::Impl {
     }
 
     void reserve(std::optional<DeviceBuffer<float>>& buffer, size_t count) {
-        if (!buffer || buffer->size() < count) buffer.emplace(*queue, count);
+        if (buffer && buffer->size() >= count) return;
+        // A subsequent projection can grow scratch borrowed by the mixer.
+        if (buffer) queue->wait_and_throw();
+        buffer.emplace(*queue, count);
+    }
+
+    // Small decode results can be written straight to host USM.
+    // Wait for their producer before the host reads or reuses them.
+    float* decode_target(size_t batch, size_t count, size_t max_batch = 1) {
+        if (batch > max_batch || !decode_output) return nullptr;
+        if (decode_output->size() < count) decode_output->resize(count);
+        return decode_output->data();
+    }
+
+    void read_result(Vec& result, const float* src, bool on_host) {
+        if (on_host) {
+            queue->wait_and_throw();
+            std::copy_n(src, result.size(), result.data());
+        } else {
+            queue->copy(src, result.data(), result.size()).wait_and_throw();
+        }
+    }
+
+    void prepare_input(PromptInput x) {
+        if (!x.resident) reserve(input, x.size());
+        else if (!input || input->size() < x.size())
+            throw std::logic_error("Invalid resident mixer input size");
     }
 
     // A chain must fit even on a cold cache. Touch every matrix in order
@@ -205,8 +466,9 @@ struct Weights::Impl {
     bool fits(std::initializer_list<const Tensor*> chain) const {
         size_t available = budget;
         for (auto* t : chain) {
-            if (t->total_bytes > std::min(available, chunk)) return false;
-            available -= t->total_bytes;
+            const size_t bytes = device_size(*t);
+            if (bytes > std::min(available, chunk)) return false;
+            available -= bytes;
         }
         return true;
     }
@@ -216,26 +478,190 @@ struct Weights::Impl {
             throw std::runtime_error("Invalid SYCL projection: " + t.info->name);
     }
 
+    bool bf16_attention(const Tensor& t) const {
+        return bmg_tiles && subgroup32 && t.info->type == QUANT_BF16 && t.info->shape.size() == 2 &&
+               t.width == 2048 && t.rows == 512;
+    }
+
+    sycl::event project_to(const Tensor& t, const DeviceBuffer<uint8_t>& w,
+                           const DeviceBuffer<float>& src, std::span<float> dst, size_t batch = 1) {
+        if (packed_block_output(t)) {
+            if (!(batch == 1 || Weights::is_prompt_batch(batch)) || src.size() < batch * 4096 ||
+                dst.size() < batch * 2048 || w.size() != t.total_bytes)
+                throw std::invalid_argument("Invalid Q6_K block projection buffers");
+            return tintero::intel::project_q6_tiles(*queue, t.width, w.data(), src.data(), dst.data(),
+                                                     t.rows, t.rows, batch);
+        }
+        if (bf16_attention(t) && (batch == 1 || Weights::is_prompt_batch(batch)) &&
+            src.size() >= batch * 2048 && dst.size() >= batch * 512 && w.size() == t.total_bytes)
+            return tintero::intel::project_bf16_rows(*queue, batch, src.data(), w.data(), dst.data());
+        return tintero::intel::project(*queue, device_type(t), t.width, {w.data(), w.size()}, src, dst, t.rows,
+                                        {.count = batch, .separate_inputs = batch > 1,
+                                         .subgroup32 = subgroup32, .tokens = batch,
+                                         .prompt = batch > 1, .packed_dense = pack_dense(t),
+                                         .packed_q8 = packed_mixer(t), .shared_q8 = packed_shared(t)});
+    }
+
     void project(const Tensor& t, const DeviceBuffer<uint8_t>& w,
                  const DeviceBuffer<float>& src, DeviceBuffer<float>& dst, size_t batch = 1) {
-        tintero::intel::project(*queue, t.info->type, t.width, {w.data(), w.size()},
-                                src, dst, t.rows, {.count = batch, .separate_inputs = batch > 1,
-                                                   .subgroup32 = subgroup32, .tokens = batch,
-                                                   .prompt = batch > 1});
+        project_to(t, w, src, {dst.data(), dst.size()}, batch);
+    }
+
+    // Both attention paths have already checked the matrix dimensions
+    // and reserved the same input and two independent scratch buffers.
+    void project_kv(const Tensor& key, const DeviceBuffer<uint8_t>& wk,
+                    const Tensor& value, const DeviceBuffer<uint8_t>& wv, size_t batch) {
+        if (bf16_attention(key) && bf16_attention(value)) {
+            tintero::intel::project_bf16_rows(*queue, batch, input->data(), wk.data(), up->data(),
+                                              wv.data(), activated->data());
+        } else {
+            project(key, wk, *input, *up, batch);
+            project(value, wv, *input, *activated, batch);
+        }
+    }
+
+    void project_result(const Tensor& t, const DeviceBuffer<uint8_t>& w,
+                        const DeviceBuffer<float>& src, Vec& result, size_t batch) {
+        if (auto* host = decode_target(batch, result.size())) {
+            project_to(t, w, src, {host, result.size()});
+            read_result(result, host, true);
+        } else {
+            project(t, w, src, *output, batch);
+            read_result(result, output->data(), false);
+        }
     }
 
     bool cached_matrix(const Tensor& t) const {
         auto hit = index.find(t.data);
-        return hit != index.end() && hit->second->buffer.size() == t.total_bytes;
+        return hit != index.end() && hit->second->buffer.size() == device_size(t);
     }
 
     // Only use after checking every matrix in the chain. A miss could evict
     // a buffer still referenced by an earlier asynchronous projection.
-    void project_cached(const Tensor& t, const DeviceBuffer<float>& src, DeviceBuffer<float>& dst, size_t batch = 1) {
+    const DeviceBuffer<uint8_t>& cached_weights(const Tensor& t) {
         auto entry = index.at(t.data);
         ++hits;
         cache.splice(cache.begin(), cache, entry);
-        project(t, entry->buffer, src, dst, batch);
+        return entry->buffer;
+    }
+
+    void project_cached(const Tensor& t, const DeviceBuffer<float>& src, DeviceBuffer<float>& dst, size_t batch = 1) {
+        project(t, cached_weights(t), src, dst, batch);
+    }
+
+    // Append the shared expert gate to the router projection. Only the
+    // routed scores cross PCIe. The extra row stays on the device until
+    // the final mixture consumes it, with fixed_dot's exact reduction.
+    sycl::event project_router(const uint8_t* weights, const uint8_t* shared, const float* x, float* scores) {
+        auto* scalar = shared_logit->data();
+        return queue->parallel_for(sycl::nd_range<1>(257 * 256, 256),
+                            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const unsigned lane = it.get_local_id(0), row = it.get_group(0);
+            constexpr unsigned stride = 2048 * sizeof(float);
+            const auto* p = row == 256 ? shared : weights + row * stride;
+            float sum = 0;
+#pragma unroll 8
+            for (unsigned j = lane; j < 2048; j += 256) {
+                const float v = unpack<QUANT_F32>(p, j);
+                sum += v * x[j];
+            }
+            const float dot = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
+            if (!lane) {
+                if (row == 256) *scalar = dot;
+                else scores[row] = dot;
+            }
+        });
+    }
+
+    // One subgroup owns matching Q8 rows from both shared-expert matrices.
+    // Reuse each input and write only the activated product.
+    template<unsigned batch>
+    void shared_swiglu(const Tensor& gate_tensor, const Tensor& up_tensor, float* y) {
+        const auto* wg = cached_weights(gate_tensor).data();
+        const auto* wu = cached_weights(up_tensor).data();
+        const auto* x = input->data();
+        if (packed_shared(gate_tensor)) {
+            tintero::intel::shared_swiglu_q8(*queue, wg, wu, x, y, batch);
+            return;
+        }
+        queue->parallel_for(sycl::nd_range<1>(512 * 32, 32),
+                            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const unsigned lane = it.get_local_id(0), row = it.get_group(0);
+            const auto* g = wg + row * (2048 / 32 * 34);
+            const auto* u = wu + row * (2048 / 32 * 34);
+            float gate[batch]{}, up[batch]{};
+#pragma unroll 8
+            for (unsigned i = lane; i < 2048; i += 32) {
+                const float gv = unpack<QUANT_Q8_0>(g, i), uv = unpack<QUANT_Q8_0>(u, i);
+#pragma unroll
+                for (unsigned t = 0; t < batch; ++t) {
+                    const float v = x[t * 2048 + i];
+                    gate[t] += gv * v;
+                    up[t] += uv * v;
+                }
+            }
+#pragma unroll
+            for (unsigned t = 0; t < batch; ++t) {
+                const float a = sycl::reduce_over_group(it.get_sub_group(), gate[t], sycl::plus<float>());
+                const float b = sycl::reduce_over_group(it.get_sub_group(), up[t], sycl::plus<float>());
+                if (!lane) y[t * 512 + row] = (a / (1.0f + sycl::exp(-a))) * b;
+            }
+        });
+    }
+
+    // The router and the shared expert can read the mixed input
+    // independently. Capture the producer before submitting the router.
+    std::optional<sycl::event> shared_input() const {
+        if (!resident_projections || !bmg_tiles) return std::nullopt;
+        return queue->ext_oneapi_get_last_event();
+    }
+
+    // Only borrow cached weights. Private outputs remain valid even
+    // if the routed expert scratch must grow before the queue drains.
+    void start_shared(Router& router, size_t batch, const std::optional<sycl::event>& producer) {
+        if (batch > draft_batch || !subgroup32 || resident.empty()) return;
+        const auto& sg = get(router.prefix + "gate_shexp.weight");
+        const auto& su = get(router.prefix + "up_shexp.weight");
+        const auto& sd = get(router.prefix + "down_shexp.weight");
+        const auto& ss = get(router.prefix + "gate_inp_shexp.weight");
+        const auto ready = [&](const Tensor& t, size_t columns, size_t rows) {
+            return t.info->shape.size() <= 2 && size_t(t.width) == columns &&
+                   t.rows == rows && cached_matrix(t);
+        };
+        if (packed_shared(sg) != packed_shared(su) ||
+            sg.info->type != QUANT_Q8_0 || su.info->type != QUANT_Q8_0 ||
+            !ready(sg, 2048, 512) || !ready(su, 2048, 512) || !ready(sd, 512, 2048) ||
+            !ready(ss, 2048, 1)) return;
+        reserve(shared_hidden, draft_batch * 512);
+        reserve(shared_output, draft_batch * 2048);
+        if (producer && router.shared_logit && packed_shared(sg) && packed_shared(sd)) {
+            // Use the same context for the device USM pointers. Only the
+            // combined expert output needs the result of this queue.
+            if (!shared_queue)
+                shared_queue.emplace(queue->get_context(), queue->get_device(), tintero::intel::rethrow_async,
+                                     sycl::property::queue::in_order{});
+            router.pending = this;
+            shared_queue->ext_oneapi_submit_barrier({*producer});
+            tintero::intel::shared_swiglu_q8(*shared_queue, cached_weights(sg).data(), cached_weights(su).data(),
+                                             input->data(), shared_hidden->data(), batch);
+            shared_done = tintero::intel::shared_down_q8(*shared_queue, cached_weights(sd).data(),
+                                                         shared_hidden->data(), shared_output->data(), batch);
+            router.shared_output = shared_output->data();
+            return;
+        }
+        if (batch == 1) shared_swiglu<1>(sg, su, shared_hidden->data());
+        else if (batch == 2) shared_swiglu<2>(sg, su, shared_hidden->data());
+        else if (batch == 3) shared_swiglu<3>(sg, su, shared_hidden->data());
+        else if (batch == 4) shared_swiglu<4>(sg, su, shared_hidden->data());
+        else shared_swiglu<5>(sg, su, shared_hidden->data());
+        project_cached(sd, *shared_hidden, *shared_output, batch);
+        if (!router.shared_logit) {
+            reserve(shared_logit, draft_batch);
+            project_cached(ss, *input, *shared_logit, batch);
+            router.shared_logit = shared_logit->data();
+        }
+        router.shared_output = shared_output->data();
+        router.pending = this;
     }
 
     ~Impl() {
@@ -258,6 +684,16 @@ struct Weights::Impl {
     }
 };
 
+Weights::Router::~Router() {
+    // A fallback or an exception can skip the final output read. Finish
+    // use of the borrowed input before it can be resized or destroyed.
+    if (pending) {
+        if (pending->shared_queue) pending->shared_queue->wait();
+        pending->shared_done.reset();
+        pending->queue->wait();
+    }
+}
+
 Weights::Weights(const std::string& path, SyclOptions options)
     : impl_(std::make_unique<Impl>(path, options)) {}
 Weights::~Weights() = default;
@@ -268,9 +704,53 @@ bool Weights::can_batch() const {
     return impl_->subgroup32 && impl_->half_attention && !impl_->resident.empty();
 }
 
-bool Weights::attention_block(const std::string& prefix, const Vec& x,
-                              std::span<const std::vector<int>> selections, AttentionState& state, Vec& output,
-                              const std::function<void()>& prepare_selections) {
+bool Weights::mtp_enabled() const { return impl_->mtp; }
+
+void Weights::prefetch_ple_row(int64_t index) const {
+#ifdef __linux__
+    const auto* t = impl_->ple_table;
+    if (!t || index < 0 || size_t(index) >= t->rows) return;
+    const auto* row = t->data + size_t(index) * t->row_bytes;
+    const auto offset = reinterpret_cast<uintptr_t>(row) % impl_->page_size;
+    // Best effort only. The regular row lookup still validates and reads the data.
+    ::madvise(const_cast<uint8_t*>(row) - offset, offset + t->row_bytes, MADV_WILLNEED);
+#else
+    (void)index;
+#endif
+}
+
+void Weights::append_kv(const std::string& prefix, const Vec& x, AttentionState& state, size_t batch) {
+    constexpr size_t dim = SyclAttentionState::dim;
+    if (!impl_->mtp || state.head_dim != dim || (batch != 1 && !is_prompt_batch(batch)) || x.size() % batch)
+        throw std::logic_error("Invalid SYCL MTP attention inputs");
+    const auto& key = impl_->get(prefix + "attn_k.weight");
+    const auto& value = impl_->get(prefix + "attn_v.weight");
+    const size_t width = dim * state.kv_heads;
+    Impl::check_projection(key, x.size() / batch, width);
+    Impl::check_projection(value, x.size() / batch, width);
+    if (!impl_->fits({&key, &value})) throw std::runtime_error("SYCL MTP attention exceeds cache");
+    auto& q = *impl_->queue;
+    if (!state.device) state.device = std::make_shared<SyclAttentionState>(q, state);
+    state.device->reserve(q, state, 0, batch);
+    const auto& wk = impl_->matrix(key);
+    const auto& wv = impl_->matrix(value);
+    impl_->reserve(impl_->input, x.size());
+    impl_->reserve(impl_->up, batch * width);
+    impl_->reserve(impl_->activated, batch * width);
+    try {
+        q.copy(x.data(), impl_->input->data(), x.size());
+        impl_->project_kv(key, wk, value, wv, batch);
+        state.device->append(q, state, state.positions, batch, impl_->up->data(), impl_->activated->data());
+        q.wait_and_throw();
+    } catch (...) {
+        q.wait();
+        throw;
+    }
+}
+
+bool Weights::attention_block(const std::string& prefix, PromptInput x,
+                              std::span<std::vector<int>> selections, AttentionState& state, Vec& output,
+                              std::span<Vec> partial_pools) {
     constexpr size_t dim = SyclAttentionState::dim;
     if (!impl_->half_attention || state.head_dim != dim) return false;
     const size_t batch = selections.size();
@@ -286,13 +766,49 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
     Impl::check_projection(value, x.size() / batch, kv_width);
     Impl::check_projection(out, width, x.size() / batch);
 
+    const size_t index_dim = state.index_k_norm.size();
+    const auto* ik = state.pool_size ? &impl_->get(prefix + "indexer.k_proj.weight") : nullptr;
+    const auto* iq = ik && (state.positions + int(batch)) / state.pool_size > state.top_pools
+        ? &impl_->get(prefix + "indexer.q_proj.weight") : nullptr;
+    if (ik) Impl::check_projection(*ik, x.size() / batch, index_dim);
+    if (iq) Impl::check_projection(*iq, x.size() / batch, index_dim * state.index_heads);
+    const size_t nkeys = ik ? index_dim * batch : 0;
+    const size_t nqueries = iq ? nkeys * state.index_heads : 0;
+    const size_t count = nkeys + nqueries;
+    // A cold chain must fit before borrowing any cached buffers. Smaller
+    // caches retain the two independent indexer projections.
+    const bool paired = ik && (iq ? impl_->fits({ik, iq, &query, &key, &value, &out})
+                                  : impl_->fits({ik, &query, &key, &value, &out}));
+    if (x.resident && ((!paired && ik && batch == 1) || !impl_->input || impl_->input->size() < x.size()))
+        return false;
+    Vec index, single_keys, single_queries;
+    float* host = nullptr;
+    if (paired) {
+        if (batch <= draft_batch) host = impl_->decode_target(1, count);
+        if (!host) {
+            index.resize(count);
+            impl_->reserve(impl_->output, count);
+        }
+    } else if (ik) {
+        auto get = [&](const Tensor& t, Vec& y) {
+            if (batch == 1) {
+                y = mul(t.info->name, x.host);
+                return true;
+            }
+            return mul_batch(t.info->name, x, y);
+        };
+        if (!get(*ik, single_keys) || (iq && !get(*iq, single_queries))) return false;
+    }
+
     auto& q = *impl_->queue;
     if (!state.device) state.device = std::make_shared<SyclAttentionState>(q, state);
-    const auto& wq = impl_->matrix(query.data, query.total_bytes);
-    const auto& wk = impl_->matrix(key.data, key.total_bytes);
-    const auto& wv = impl_->matrix(value.data, value.total_bytes);
-    const auto& wo = impl_->matrix(out.data, out.total_bytes);
-    impl_->reserve(impl_->input, std::max(x.size(), width * batch));
+    const auto* wik = paired ? &impl_->matrix(*ik) : nullptr;
+    const auto* wiq = paired && iq ? &impl_->matrix(*iq) : nullptr;
+    const auto& wq = impl_->matrix(query);
+    const auto& wk = impl_->matrix(key);
+    const auto& wv = impl_->matrix(value);
+    const auto& wo = impl_->matrix(out);
+    if (!x.resident) impl_->reserve(impl_->input, std::max(x.size(), width * batch));
     impl_->reserve(impl_->gate, batch * 2 * width);
     impl_->reserve(impl_->up, batch * kv_width);
     impl_->reserve(impl_->activated, batch * kv_width);
@@ -300,24 +816,57 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
     std::vector<int> packed;
     output.resize(x.size());
     try {
-        q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
+        if (!x.resident) q.memcpy(impl_->input->data(), x.host.data(), x.size() * sizeof(float));
+        std::optional<sycl::event> ready;
+        if (paired) {
+            auto* dst = host ? host : impl_->output->data();
+            ready = impl_->project_to(*ik, *wik, *impl_->input, {dst, nkeys}, batch);
+            if (iq) ready = impl_->project_to(*iq, *wiq, *impl_->input, {dst + nkeys, nqueries}, batch);
+            if (!host) ready = q.copy(dst, index.data(), count);
+        }
         impl_->project(query, wq, *impl_->input, *impl_->gate, batch);
-        impl_->project(key, wk, *impl_->input, *impl_->up, batch);
-        impl_->project(value, wv, *impl_->input, *impl_->activated, batch);
+        impl_->project_kv(key, wk, value, wv, batch);
 
-        // The CPU indexer can run while the in-order queue projects Q, K and V.
-        if (prepare_selections) prepare_selections();
+        // Wait just for the indexer, then update the host pools while
+        // the in-order queue computes the full Q, K and V projections.
+        if (ready) {
+            ready->wait_and_throw();
+            auto* dst = host ? host : index.data();
+            index_positions(state, {dst, nkeys}, {dst + nkeys, nqueries}, selections, partial_pools);
+        } else if (ik) {
+            index_positions(state, single_keys, single_queries, selections, partial_pools);
+        }
+        // Attention can be wider than all residual streams together.
+        // Q, K and V are the last readers of the resident mixer output.
+        // Only now may reserve wait for them and replace that allocation.
+        if (x.resident) impl_->reserve(impl_->input, width * batch);
         size_t max_selected = 0, visible = 0;
         for (size_t t = 0; t < batch; ++t) {
             const size_t n = selections[t].size();
             max_selected = std::max(max_selected, n);
             visible = std::max(visible, n ? n : size_t(state.positions) + t + 1);
         }
-        // All dense rows in a run address the original KV cache directly.
-        if (max_selected && batch > 1) {
+        // A short sparse batch borrows host USM until project_result
+        // completes. Disjoint slices keep earlier runs valid on the queue.
+        constexpr size_t max_pitch = 2048 + 3;
+        const bool stage = max_selected && impl_->bmg_tiles && impl_->host_usm && impl_->xmx &&
+                           batch <= draft_batch && visible >= 2048 && visible <= max_pitch;
+        int* table = nullptr;
+        if (stage) {
+            if (!impl_->host_positions)
+                impl_->host_positions.emplace(q, draft_batch * max_pitch, sycl::usm::alloc::host);
+            table = impl_->host_positions->data();
+        } else if (max_selected && batch > 1) {
             packed.resize(batch * visible);
-            for (size_t t = 0; t < batch; ++t)
-                std::copy(selections[t].begin(), selections[t].end(), packed.data() + t * visible);
+            table = packed.data();
+        }
+        if (table) {
+            for (size_t t = 0; t < batch; ++t) {
+                const auto& row = selections[t];
+                auto* dst = table + t * visible;
+                std::copy(row.begin(), row.end(), dst);
+                if (stage) std::fill(dst + row.size(), dst + visible, 0);
+            }
         }
         state.device->reserve(q, state, max_selected ? batch * visible : 0, batch);
         size_t full = 0;
@@ -331,8 +880,10 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
             if (!impl_->split_scores || impl_->split_scores->size() < count)
                 impl_->split_scores.emplace(q, 2 * count);
             split = impl_->split_scores->data();
-            if (max_selected && batch == 1) {
-                const size_t elements = full * kv_width;
+            // One 2 MiB strip buffer per sparse query at the B50 preset.
+            // Longer prompt runs still load the selected rows by index.
+            if (max_selected && (batch == 1 || (batch <= draft_batch && impl_->subgroup32 && visible >= 256))) {
+                const size_t elements = batch * full * kv_width;
                 if (!impl_->sparse_values || impl_->sparse_values->size() < elements)
                     impl_->sparse_values.emplace(q, elements);
                 gathered = impl_->sparse_values->data();
@@ -352,21 +903,19 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
             size_t end = t + 1;
             while (end < batch && !selections[end].empty() == sparse &&
                    (!full || length(end) / tile * tile == tiled)) ++end;
-            const int* ids = sparse ? (batch == 1 ? selections[t].data() : packed.data() + t * visible)
-                                    : nullptr;
+            const int* ids = sparse ? (table ? table + t * visible : selections[t].data()) : nullptr;
             state.device->attend(q, state, state.positions + t, end - t, visible, ids,
                                  impl_->gate->data() + t * 2 * width, impl_->up->data() + t * kv_width,
                                  impl_->activated->data() + t * kv_width, impl_->input->data() + t * width,
                                  impl_->output->data(), split, tiled, sparse ? gathered : nullptr,
-                                 impl_->subgroup32, impl_->xmx8);
+                                 impl_->subgroup32, impl_->xmx8, stage);
             if (tiled) {
                 impl_->xmx_calls += end - t;
                 ++impl_->xmx_launches;
             }
             t = end;
         }
-        impl_->project(out, wo, *impl_->input, *impl_->output, batch);
-        q.memcpy(output.data(), impl_->output->data(), output.size() * sizeof(float)).wait_and_throw();
+        impl_->project_result(out, wo, *impl_->input, output, batch);
     } catch (...) {
         q.wait();
         throw;
@@ -374,9 +923,14 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
     return true;
 }
 
-bool Weights::recurrent_block(const std::string& prefix, const Vec& x,
+void commit_recurrent(RecurrentState& state, size_t keep) {
+    if (!state.device_memory) throw std::logic_error("No SYCL recurrent state to restore");
+    state.device_memory->select_prefix(keep);
+}
+
+bool Weights::recurrent_block(const std::string& prefix, PromptInput x,
                               size_t key_heads, size_t heads, float eps,
-                              std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch) {
+                              std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch, bool verify) {
     constexpr size_t dim = SyclDeltaState::dim;
     if (batch != 1 && (!is_prompt_batch(batch) || !can_batch() || x.size() % batch)) return false;
     if (!impl_->queue || !has(prefix + "attn_qkv_gate.weight") ||
@@ -408,27 +962,29 @@ bool Weights::recurrent_block(const std::string& prefix, const Vec& x,
     if (state->memory.size() != width * dim || state->channels != channels)
         throw std::runtime_error("Inconsistent SYCL recurrent state");
 
-    const auto& wq = impl_->matrix(qkv.data, qkv.total_bytes);
-    const auto& wb = impl_->matrix(ba.data, ba.total_bytes);
-    const auto& wo = impl_->matrix(out.data, out.total_bytes);
-    impl_->reserve(impl_->input, x.size());
+    const auto& wq = impl_->matrix(qkv);
+    const auto& wb = impl_->matrix(ba);
+    const auto& wo = impl_->matrix(out);
+    impl_->prepare_input(x);
     impl_->reserve(impl_->gate, batch * qkv.rows);
     impl_->reserve(impl_->up, batch * ba.rows);
     impl_->reserve(impl_->activated, batch * width);
     impl_->reserve(impl_->output, batch > 1 ? std::max(x.size(), batch * channels) : x.size());
     output.resize(x.size());
     try {
-        q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
+        if (!x.resident) q.copy(x.host.data(), impl_->input->data(), x.size());
         impl_->project(qkv, wq, *impl_->input, *impl_->gate, batch);
         impl_->project(ba, wb, *impl_->input, *impl_->up, batch);
-        if (batch > 1) {
+        if (verify) {
+            state->prefill<true>(q, key_heads, heads, eps, batch, impl_->gate->data(), impl_->up->data(),
+                                 impl_->output->data(), impl_->activated->data());
+        } else if (batch > 1) {
             state->prefill(q, key_heads, heads, eps, batch, impl_->gate->data(), impl_->up->data(),
                            impl_->output->data(), impl_->activated->data());
         } else {
             state->step(q, key_heads, heads, eps, impl_->gate->data(), impl_->up->data(), impl_->activated->data());
         }
-        impl_->project(out, wo, *impl_->activated, *impl_->output, batch);
-        q.memcpy(output.data(), impl_->output->data(), output.size() * sizeof(float)).wait_and_throw();
+        impl_->project_result(out, wo, *impl_->activated, output, batch);
     } catch (...) {
         q.wait();
         throw;
@@ -472,10 +1028,50 @@ bool Weights::delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
     return true;
 }
 
+// Host normalization writes directly into reusable transfer storage.
+// Both prompt and decode wait for the upload before returning.
+std::span<float> Weights::mixer_input(size_t count) {
+    auto& buffer = impl_->mixer_input;
+    if (impl_->host_usm) {
+        if (!buffer) buffer.emplace(Impl::HostAllocator(*impl_->queue));
+        buffer->resize(count);
+        return *buffer;
+    }
+    impl_->mixer_fallback.resize(count);
+    return impl_->mixer_fallback;
+}
+
+Weights::PendingMix::~PendingMix() {
+    // An early return or exception skipped the dependent readback.
+    if (owner) owner->impl_->queue->wait();
+}
+
+std::span<const float> Weights::PendingMix::after_projection(const Vec& fallback) {
+    if (!owner) return fallback;
+    auto* data = owner->impl_->mix_factors->data();
+    owner = nullptr;
+    return {data, fallback.size()};
+}
+
 // A cold or partially evicted mixer goes through mul(), which populates the
 // cache. Once both matrices are present the entire chain can run in order.
 bool Weights::mix_streams(const std::string& down, const std::string& up,
-                          const Vec& x, size_t width, size_t batch, Vec& result) {
+                          std::span<const float> x, size_t width, size_t batch, Vec& result, bool keep_hidden,
+                          PendingMix* pending) {
+    if (pending && keep_hidden && batch <= draft_batch && width == 2048 && x.size() == 4 * width * batch &&
+        impl_->bmg_tiles && impl_->host_usm) {
+        auto& buffer = impl_->mix_factors;
+        if (!buffer) buffer.emplace(*impl_->queue, 4 * draft_batch, sycl::usm::alloc::host);
+        if (!mix(down, up, x, width, batch, result, true, nullptr, buffer->data())) return false;
+        pending->owner = this;
+        return true;
+    }
+    return mix(down, up, x, width, batch, result, keep_hidden, nullptr);
+}
+
+bool Weights::mix(const std::string& down, const std::string& up, std::span<const float> x,
+                  size_t width, size_t batch, Vec& result, bool keep_hidden, Router* router,
+                  float* deferred_factors) {
     if (batch != 1 && (!is_prompt_batch(batch) || !can_batch() || x.size() % batch)) return false;
     if (!impl_->queue || !width || x.empty() || x.size() % width) return false;
     const auto& a = impl_->get(down);
@@ -489,43 +1085,106 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
         size_t(a.width) != channels || a.rows != rank + streams || b.rows != channels ||
         !impl_->cached_matrix(a) || !impl_->cached_matrix(b)) return false;
     auto& q = *impl_->queue;
-    auto& input = impl_->input;
+    const Tensor* gate = nullptr;
+    const Tensor* shared = nullptr;
+    if (router) {
+        gate = &impl_->get(router->prefix + "gate_inp.weight");
+        if (!keep_hidden || batch != 1 || !impl_->decode_output || !impl_->cached_matrix(*gate) ||
+            gate->info->shape.size() != 2 || size_t(gate->width) != width) return false;
+        router->logits.resize(gate->rows);
+        if (width == 2048 && gate->rows == 256 && gate->info->type == QUANT_F32 &&
+            impl_->half_attention && has(router->prefix + "gate_inp_shexp.weight")) {
+            const auto& t = impl_->get(router->prefix + "gate_inp_shexp.weight");
+            if (t.info->type == QUANT_F32 && t.info->shape.size() <= 2 && t.width == 2048 &&
+                t.rows == 1 && impl_->cached_matrix(t)) {
+                if (!impl_->shared_logit) impl_->shared_logit.emplace(q, 1);
+                shared = &t;
+            }
+        }
+    }
+    // Swap scratch roles for resident batches so the mixed hidden
+    // vectors land directly in the next projection's input buffer.
+    auto& input = keep_hidden ? impl_->output : impl_->input;
     auto& low = impl_->gate;
     auto& gates = impl_->up;
-    auto& output = impl_->output;
+    auto& output = keep_hidden ? impl_->input : impl_->output;
     impl_->reserve(input, x.size());
     impl_->reserve(low, batch * a.rows);
     impl_->reserve(impl_->activated, batch * rank);
     impl_->reserve(gates, x.size());
-    impl_->reserve(output, batch * stride);
-    result.resize(batch * stride);
+    // Attention also reuses this buffer for the unprojected head outputs.
+    impl_->reserve(output, batch * (keep_hidden ? std::max(channels, stride) : stride));
+    result.resize(batch * (keep_hidden ? streams : stride));
     const float mean = 1.0f / streams;
     const auto* src = input->data();
     auto* l = low->data();
     auto* active = impl_->activated->data();
     const auto* g = gates->data();
-    auto* dst = output->data();
+    auto* host = keep_hidden ? nullptr : impl_->decode_target(batch, batch * stride);
+    auto* dst = host ? host : output->data();
+    auto* host_factors = keep_hidden && !gate && !deferred_factors ? impl_->decode_target(batch, streams) : nullptr;
+    auto* logits = gate ? impl_->decode_target(1, gate->rows + streams) : nullptr;
+    auto* factors = host_factors ? host_factors : dst + batch * width;
+    if (deferred_factors) factors = deferred_factors;
+    else if (gate) factors = logits + gate->rows;
     try {
         q.memcpy(input->data(), x.data(), x.size() * sizeof(float));
-        impl_->project_cached(a, *input, *low, batch);
-        q.parallel_for(sycl::range<1>(batch * a.rows), [=](sycl::id<1> id) {
-            const size_t t = id[0] / (rank + streams), i = id[0] % (rank + streams);
-            const float v = l[id[0]] * mean;
-            const float s = 1.0f / (1.0f + sycl::exp(-v));
-            if (i < rank) active[t * rank + i] = v * s;
-            else dst[t * stride + width + i - rank] = 2.0f * s;
-        });
-        impl_->project_cached(b, *impl_->activated, *gates, batch);
-        q.parallel_for(sycl::range<1>(batch * width), [=](sycl::id<1> id) {
-            const size_t t = id[0] / width, col = id[0] % width;
-            float sum = 0;
-            for (size_t s = 0; s < streams; ++s) {
-                const size_t i = t * channels + s * width + col;
-                sum += src[i] * (1.0f / (1.0f + sycl::exp(-g[i])));
+        if (batch == 1 && impl_->subgroup32 && impl_->half_attention && streams == 4 && width == 2048 &&
+            rank == 256 && a.info->type == QUANT_Q8_0 && b.info->type == QUANT_Q8_0 &&
+            impl_->packed_mixer(a) == impl_->packed_mixer(b)) {
+            const auto* wa = impl_->cached_weights(a).data();
+            const auto* wb = impl_->cached_weights(b).data();
+            tintero::intel::mix_q8(q, wa, wb, src, active, factors, dst, impl_->packed_mixer(a));
+        } else if (batch >= 2 && batch <= draft_batch && width == 2048 && streams == 4 &&
+                   rank == 256 && impl_->packed_mixer(a) && impl_->packed_mixer(b)) {
+            const auto* wa = impl_->cached_weights(a).data();
+            tintero::intel::mix_q8_down(q, wa, src, active, factors, batch);
+            const auto* wb = impl_->cached_weights(b).data();
+            tintero::intel::mix_q8_up(q, wb, active, src, dst, batch);
+        } else {
+            impl_->project_cached(a, *input, *low, batch);
+            q.parallel_for(sycl::range<1>(batch * a.rows), [=](sycl::id<1> id) {
+                const size_t t = id[0] / (rank + streams), i = id[0] % (rank + streams);
+                const float v = l[id[0]] * mean;
+                const float s = 1.0f / (1.0f + sycl::exp(-v));
+                if (i < rank) active[t * rank + i] = v * s;
+                else factors[t * streams + i - rank] = 2.0f * s;
+            });
+            impl_->project_cached(b, *impl_->activated, *gates, batch);
+            q.parallel_for(sycl::range<1>(batch * width), [=](sycl::id<1> id) {
+                const size_t t = id[0] / width, col = id[0] % width;
+                float sum = 0;
+                for (size_t s = 0; s < streams; ++s) {
+                    const size_t i = t * channels + s * width + col;
+                    sum += src[i] * (1.0f / (1.0f + sycl::exp(-g[i])));
+                }
+                dst[t * width + col] = sum * mean;
+            });
+        }
+        if (deferred_factors) return true;
+        if (gate) {
+            const auto& w = impl_->cached_weights(*gate);
+            if (shared) {
+                const auto* scalar = impl_->cached_weights(*shared).data();
+                auto* shared_score = impl_->shared_logit->data();
+                const auto producer = impl_->shared_input();
+                auto ready = impl_->compact(*gate)
+                    ? tintero::intel::project_compact_router(q, w.data(), scalar, dst, logits, shared_score)
+                    : impl_->project_router(w.data(), scalar, dst, logits);
+                router->shared_logit = shared_score;
+                impl_->start_shared(*router, 1, producer);
+                ready.wait_and_throw();
+                std::copy_n(logits, router->logits.size(), router->logits.data());
+            } else {
+                tintero::intel::project(q, impl_->device_type(*gate), width, {w.data(), w.size()}, *output,
+                                        {logits, gate->rows}, gate->rows,
+                                        {.subgroup32 = true, .packed_dense = impl_->pack_dense(*gate)});
+                impl_->read_result(router->logits, logits, true);
             }
-            dst[t * stride + col] = sum * mean;
-        });
-        q.memcpy(result.data(), dst, result.size() * sizeof(float)).wait_and_throw();
+            std::copy_n(factors, streams, result.data());
+        } else {
+            impl_->read_result(result, keep_hidden ? factors : dst, host || host_factors);
+        }
     } catch (...) {
         q.wait();
         throw;
@@ -533,22 +1192,88 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
     return true;
 }
 
-bool Weights::mul_batch(const std::string& name, const Vec& x, Vec& result) {
+// Keep the mixed vector on the in-order queue. The recurrent output
+// occupies the first width host floats, followed by the injection factors.
+// The output readback synchronizes both writes.
+Vec Weights::mix_recurrent(int layer, const std::string& down, const std::string& up,
+                           std::span<const float> normalized, size_t width, RecurrentState& state, Vec& inject) {
+    if (!state.device_memory || !impl_->decode_output || !width || normalized.size() % width) return {};
+    const auto prefix = "blk." + std::to_string(layer) + ".";
+    if (!has(prefix + "attn_qkv_gate.weight") || !has(prefix + "ssm_beta_alpha.weight")) return {};
+    const auto& qkv = impl_->get(prefix + "attn_qkv_gate.weight");
+    const auto& ba = impl_->get(prefix + "ssm_beta_alpha.weight");
+    const auto& out = impl_->get(prefix + "ssm_out.weight");
+    if (!impl_->cached_matrix(qkv) || !impl_->cached_matrix(ba) || !impl_->cached_matrix(out)) return {};
+
+    // Size all shared scratch before the mixer borrows any of it.
+    impl_->reserve(impl_->gate, qkv.rows);
+    impl_->reserve(impl_->up, ba.rows);
+    impl_->reserve(impl_->activated, out.width);
+    const size_t streams = normalized.size() / width;
+    auto* factors = impl_->decode_target(1, width + streams) + width;
+    if (!mix(down, up, normalized, width, 1, inject, true, nullptr, factors)) return {};
+    try {
+        const Vec empty;
+        Vec output = recurrent_batch(*this, layer, PromptInput(empty, width), state, 1);
+        if (output.empty()) {
+            impl_->queue->wait_and_throw();
+            return {};
+        }
+        std::copy_n(factors, streams, inject.data());
+        return output;
+    } catch (...) {
+        impl_->queue->wait();
+        throw;
+    }
+}
+
+void Weights::download_mixer(Vec& hidden, size_t count) {
+    if (!impl_->input || count > impl_->input->size()) throw std::logic_error("Invalid mixer input size");
+    hidden.resize(count);
+    impl_->queue->copy(impl_->input->data(), hidden.data(), count).wait_and_throw();
+}
+
+bool Weights::mul_batch(const std::string& name, PromptInput x, Vec& result) {
+    return mul_batch(name, x, result, nullptr);
+}
+
+bool Weights::mul_batch(const std::string& name, PromptInput x, Vec& result, Router* router) {
     const auto& matrix = impl_->get(name);
     const size_t batch = x.size() / matrix.width;
     if (!is_prompt_batch(batch) || x.size() % matrix.width || !can_batch() || !impl_->fits({&matrix}))
         return false;
     // The indexer query is first needed at the dense-to-sparse boundary.
     // Stage it before submission so a cold miss does not serialize the chunk.
-    const auto& weights = impl_->matrix(matrix.data, matrix.total_bytes);
+    const auto& weights = impl_->matrix(matrix);
     auto& q = *impl_->queue;
     result.resize(batch * matrix.rows);
-    impl_->reserve(impl_->input, x.size());
+    impl_->prepare_input(x);
     impl_->reserve(impl_->output, result.size());
     try {
-        q.copy(x.data(), impl_->input->data(), x.size());
-        impl_->project(matrix, weights, *impl_->input, *impl_->output, batch);
-        q.copy(impl_->output->data(), result.data(), result.size()).wait_and_throw();
+        if (!x.resident) q.copy(x.host.data(), impl_->input->data(), x.size());
+        auto* host = router ? impl_->decode_target(batch, result.size(), draft_batch) : nullptr;
+        const auto producer = router && x.resident && batch <= draft_batch ? impl_->shared_input() : std::nullopt;
+        auto ready = [&] {
+            // The compact router and the shared logit use the same
+            // inputs. Return the scores to the CPU while the expert runs.
+            if (host && impl_->compact(matrix) && has(router->prefix + "gate_inp_shexp.weight")) {
+                const auto& t = impl_->get(router->prefix + "gate_inp_shexp.weight");
+                if (t.info->type == QUANT_F32 && t.info->shape.size() <= 2 && t.width == 2048 &&
+                    t.rows == 1 && impl_->cached_matrix(t)) {
+                    impl_->reserve(impl_->shared_logit, draft_batch);
+                    auto* shared = impl_->shared_logit->data();
+                    router->shared_logit = shared;
+                    return tintero::intel::project_compact_router(
+                        q, weights.data(), impl_->cached_weights(t).data(), impl_->input->data(), host, shared, batch);
+                }
+            }
+            if (host) return impl_->project_to(matrix, weights, *impl_->input, {host, result.size()}, batch);
+            impl_->project(matrix, weights, *impl_->input, *impl_->output, batch);
+            return q.copy(impl_->output->data(), result.data(), result.size());
+        }();
+        if (router && matrix.width == 2048) impl_->start_shared(*router, batch, producer);
+        ready.wait_and_throw();
+        if (host) std::copy_n(host, result.size(), result.data());
     } catch (...) {
         q.wait();
         throw;
@@ -556,8 +1281,9 @@ bool Weights::mul_batch(const std::string& name, const Vec& x, Vec& result) {
     return true;
 }
 
-Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec& x,
-                                           const std::vector<int>& ids, const Vec& scales, Vec& output, size_t batch) {
+Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInput x,
+                                           const std::vector<int>& ids, const Vec& scales, Vec& output,
+                                           size_t batch, const Router* router) {
     using tintero::intel::Routes;
     Routes routes;
     if (impl_->resident.empty() || ids.size() > routes.ids.size() || ids.empty() ||
@@ -591,7 +1317,7 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
     if (scales.size() != ids.size()) throw std::runtime_error("Invalid routing scales");
     const size_t count = hidden * routes.count;
     output.resize(x.size());
-    impl_->reserve(impl_->input, x.size());
+    impl_->prepare_input(x);
     impl_->reserve(impl_->output, width * routes.count);
     impl_->reserve(impl_->gate, gate_rows * routes.count);
     if (!fused) impl_->reserve(impl_->up, count);
@@ -609,14 +1335,16 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
     const size_t shared_width = sd.width;
     const bool shared = ready(sg, width, shared_width) && ready(su, width, shared_width) &&
                         ready(sd, shared_width, width) && ready(ss, width, 1);
-    if (batch > 1 && !shared) return ExpertBatch::none;
+    if ((batch > 1 || x.resident) && !shared) return ExpertBatch::none;
     if (shared) {
         impl_->reserve(impl_->gate, batch * std::max(width, shared_width));
         impl_->reserve(impl_->up, batch * shared_width);
         impl_->reserve(impl_->activated, batch * shared_width);
     }
     auto project = [&](const Tensor& t, const auto& input, auto& output) {
-        const auto& w = impl_->resident.at(t.data);
+        const auto& entry = impl_->resident.at(t.data);
+        routes.interleaved_iq = entry.interleaved_iq;
+        const auto& w = entry.buffer;
         tintero::intel::project(q, t.info->type, t.width, {w.data(), w.size()},
                                 *input, *output, t.info->shape[1], routes);
     };
@@ -624,10 +1352,11 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
     tintero::intel::ExpertGroups groups;
     // The in-order queue keeps intermediate activations on device until down is done.
     try {
-        q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
+        if (batch == 1 && !x.resident) q.memcpy(impl_->input->data(), x.host.data(), x.size() * sizeof(float));
         // Large prompt route tables and mixture weights exceed the B50's
-        // kernel parameter limit. The queue orders both uploads before use.
-        if (batch > 1) {
+        // kernel parameter limit. Short batches of scales still fit
+        // in the kernel arguments, even at full fanout.
+        if (batch > draft_batch) {
             if (!impl_->expert_scales) impl_->expert_scales.emplace(q, Routes::capacity);
             q.copy(scales.data(), impl_->expert_scales->data(), scales.size());
         }
@@ -636,8 +1365,6 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
             if (!impl_->expert_groups) impl_->expert_groups.emplace(q, Routes::capacity);
             groups.upload(q, routes, *impl_->expert_groups);
         }
-        project(gate, impl_->input, impl_->gate);
-        if (!fused) project(up, impl_->input, impl_->up);
         auto* g = impl_->gate->data();
         auto* a = impl_->activated->data();
         auto activate = [&](size_t n, size_t stride, bool packed) {
@@ -648,27 +1375,66 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
                 a[i] = (g[j] / (1.0f + sycl::exp(-g[j]))) * u[j];
             });
         };
-        activate(count, hidden, fused);
+        const bool pair = !fused && batch <= draft_batch && width == 2048 && hidden == 512 &&
+            routes.count == batch * Routes::max_active && gate.info->type == up.info->type &&
+            impl_->resident.at(gate.data).interleaved_iq && impl_->resident.at(up.data).interleaved_iq;
+        if (pair && batch == 1) {
+            tintero::intel::expert_swiglu(q, gate.info->type, impl_->resident.at(gate.data).buffer.data(),
+                                          impl_->resident.at(up.data).buffer.data(), impl_->input->data(), a,
+                                          std::span(ids).first<Routes::max_active>());
+        } else if (pair && impl_->bmg_tiles && routes.four_slot_groups && !routes.grouped.empty()) {
+            tintero::intel::expert_gate_up(q, gate.info->type, impl_->resident.at(gate.data).buffer.data(),
+                                           impl_->resident.at(up.data).buffer.data(), impl_->input->data(),
+                                           g, impl_->up->data(), routes.grouped);
+            activate(count, hidden, false);
+        } else {
+            project(gate, impl_->input, impl_->gate);
+            if (!fused) project(up, impl_->input, impl_->up);
+            activate(count, hidden, fused);
+        }
         routes.separate_inputs = true;
         project(down, impl_->activated, impl_->output);
         const float* logit = nullptr;
-        if (shared) {
-            impl_->project_cached(sg, *impl_->input, *impl_->gate, batch);
-            impl_->project_cached(su, *impl_->input, *impl_->up, batch);
-            activate(batch * shared_width, shared_width, false);
+        const float* shared_values = g;
+        if (router && router->shared_output) {
+            if (impl_->shared_done) {
+                impl_->shared_done->wait_and_throw();
+                impl_->shared_done.reset();
+            }
+            shared_values = router->shared_output;
+            logit = router->shared_logit;
+        } else if (shared) {
+            if (batch <= draft_batch && impl_->subgroup32 && width == 2048 && shared_width == 512 &&
+                impl_->packed_shared(sg) == impl_->packed_shared(su) &&
+                sg.info->type == QUANT_Q8_0 && su.info->type == QUANT_Q8_0) {
+                if (batch == 1) impl_->shared_swiglu<1>(sg, su, a);
+                else if (batch == 2) impl_->shared_swiglu<2>(sg, su, a);
+                else if (batch == 3) impl_->shared_swiglu<3>(sg, su, a);
+                else if (batch == 4) impl_->shared_swiglu<4>(sg, su, a);
+                else impl_->shared_swiglu<5>(sg, su, a);
+            } else {
+                impl_->project_cached(sg, *impl_->input, *impl_->gate, batch);
+                impl_->project_cached(su, *impl_->input, *impl_->up, batch);
+                activate(batch * shared_width, shared_width, false);
+            }
             impl_->project_cached(sd, *impl_->activated, *impl_->gate, batch);
-            impl_->project_cached(ss, *impl_->input, *impl_->up, batch);
-            logit = impl_->up->data();
+            if (router && router->shared_logit) {
+                logit = router->shared_logit;
+            } else {
+                impl_->project_cached(ss, *impl_->input, *impl_->up, batch);
+                logit = impl_->up->data();
+            }
         }
-        // Reuse the now-dead input for the sum in router order.
+        // Short batches write to host USM. Larger ones reuse the now-dead input.
         const auto* routed = impl_->output->data();
-        auto* sum = impl_->input->data();
+        auto* host = impl_->decode_target(batch, x.size(), draft_batch);
+        auto* sum = host ? host : impl_->input->data();
         const size_t active = routes.count / batch;
         auto accumulate = [&](auto factors) {
             if constexpr (!std::is_pointer_v<decltype(factors)>)
                 std::copy(scales.begin(), scales.end(), factors.begin());
             q.parallel_for(sycl::range<1>(x.size()), [=](sycl::id<1> id) {
-                constexpr bool single = !std::is_pointer_v<decltype(factors)>;
+                constexpr bool single = std::is_same_v<decltype(factors), std::array<float, Routes::max_active>>;
                 const size_t token = single ? 0 : id[0] / width;
                 const size_t col = single ? id[0] : id[0] % width;
                 float value = 0;
@@ -676,13 +1442,16 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
                     const size_t slot = token * active + i;
                     value += routed[slot * width + col] * factors[slot];
                 }
-                if (logit) value += g[id[0]] * (1.0f / (1.0f + sycl::exp(-logit[token])));
+                if (logit) value += shared_values[id[0]] * (1.0f / (1.0f + sycl::exp(-logit[token])));
                 sum[id[0]] = value;
             });
         };
-        if (batch == 1) accumulate(std::array<float, Routes::max_active>{});
+        if (impl_->bmg_tiles && active == 8 && width == 2048 && batch <= draft_batch) {
+            tintero::intel::mix_experts(q, routed, scales, shared_values, logit, sum);
+        } else if (batch == 1) accumulate(std::array<float, Routes::max_active>{});
+        else if (batch <= draft_batch) accumulate(std::array<float, draft_batch * Routes::max_active>{});
         else accumulate(impl_->expert_scales->data());
-        q.memcpy(output.data(), sum, output.size() * sizeof(float)).wait_and_throw();
+        impl_->read_result(output, sum, host != nullptr);
     } catch (...) {
         q.wait();
         throw;
@@ -690,77 +1459,224 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
     return shared ? ExpertBatch::complete : ExpertBatch::routed;
 }
 
+// Host-side page IDs are valid for one speculative block. Resolve
+// device addresses separately each time, after checking the cache.
+Weights::DraftVocabulary Weights::draft_vocabulary(const std::string& name, size_t limit,
+                                                    std::span<const int> recent,
+                                                    const TargetTiles& previous) const {
+    DraftVocabulary result{limit, {}};
+    if (recent.empty()) return result;
+    const auto& t = impl_->get(name);
+    constexpr size_t prefix = 16384;
+    const auto chunk = impl_->chunk / t.row_bytes;
+    if (t.info->type != QUANT_Q6_K || t.width != 2048 || t.rows <= limit ||
+        !impl_->bmg_tiles || chunk < prefix || limit < prefix) return result;
+    return {prefix, tintero::intel::select_draft_pages(recent, prefix, t.rows, chunk, previous), true};
+}
+
 // A cached vocabulary projection can reduce each tile on the GPU and
 // return all partial maxima in one copy. Cold and streaming projections
 // retain the regular chunked path so no in-flight weights can be evicted.
-int Weights::greedy(const std::string& name, const Vec& x) {
+int Weights::greedy(const std::string& name, const Vec& x, const DraftVocabulary* draft,
+                    float* tile_gap, TargetTiles* target) {
+    int id;
+    project_greedy(name, x, {&id, 1}, draft, tile_gap, target);
+    return id;
+}
+
+void Weights::greedy_batch(const std::string& name, const Vec& x, std::span<int> ids,
+                           TargetTiles& target) {
+    // The target always checks the entire vocabulary, including rejected drafts.
+    project_greedy(name, x, ids, nullptr, nullptr, &target);
+}
+
+void Weights::project_greedy(const std::string& name, const Vec& x, std::span<int> ids, const DraftVocabulary* draft,
+                             float* tile_gap, TargetTiles* target) {
+    if (target) {
+        target->best.clear();
+        target->rows = ids.size();
+        target->last = 0;
+    }
+    if (tile_gap) *tile_gap = std::numeric_limits<float>::infinity();
     const auto& t = impl_->get(name);
-    if (t.info->shape.size() != 2 || x.size() != size_t(t.width) || t.rows > INT32_MAX)
+    const size_t tokens = ids.size();
+    if ((tokens != 1 && (!is_prompt_batch(tokens) || tokens > verification_limit)) ||
+        t.info->shape.size() != 2 || !t.rows || t.rows > INT32_MAX ||
+        x.size() != tokens * size_t(t.width))
         throw std::runtime_error("Invalid vocabulary projection: " + name);
+    const size_t draft_vocab = draft ? draft->rows : 0;
+    const size_t rows = draft_vocab ? std::min(t.rows, draft_vocab) : t.rows;
     const size_t batch = impl_->chunk / t.row_bytes;
     const auto cached = [&] {
-        if (!impl_->queue || !batch) return false;
-        for (size_t r = 0; r < t.rows; r += batch)
+        if (!impl_->queue || !batch || (tokens > 1 && !can_batch())) return false;
+        for (size_t r = 0; r < rows; r += batch)
             if (!impl_->index.contains(t.data + r * t.row_bytes)) return false;
         return true;
     };
     if (!cached()) {
-        const auto logits = mul(name, x);
-        if (logits.empty() || !std::all_of(logits.begin(), logits.end(), [](float v) { return std::isfinite(v); }))
-            throw std::runtime_error("Invalid Qwen4 logits");
-        return int(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        for (size_t i = 0; i < tokens; ++i) {
+            const auto first = x.begin() + i * t.width;
+            const auto logits = tokens == 1 ? mul(name, x) : mul(name, Vec(first, first + t.width));
+            const auto end = logits.begin() + rows;
+            if (!std::all_of(logits.begin(), end, [](float v) { return std::isfinite(v); }))
+                throw std::runtime_error("Invalid Qwen4 logits");
+            ids[i] = int(std::max_element(logits.begin(), end) - logits.begin());
+        }
+        return;
     }
 
-    constexpr size_t lanes = 128, tile = lanes * 8;
+    constexpr size_t page = tintero::intel::draft_page;
+    std::vector<const uint8_t*> pages;
+    if (draft && !draft->pages.empty()) {
+        if (tokens != 1 || rows > batch || t.info->type != QUANT_Q6_K || t.width != 2048 ||
+            draft->pages.size() > tintero::intel::max_draft_pages)
+            throw std::invalid_argument("Invalid SYCL draft vocabulary");
+        pages.reserve(draft->pages.size());
+        for (const int row : draft->pages) {
+            if (row < 0 || size_t(row) < rows || size_t(row) + page > t.rows)
+                throw std::invalid_argument("Invalid SYCL draft page");
+            const size_t start = size_t(row) / batch * batch;
+            if (impl_->packed_output(t) && (row - start) % 4)
+                throw std::invalid_argument("Misaligned packed Q6_K draft page");
+            const auto it = impl_->index.find(t.data + start * t.row_bytes);
+            if (it == impl_->index.end()) break;
+            const auto& buffer = it->second->buffer;
+            if ((row - start + page) * t.row_bytes > buffer.size())
+                throw std::invalid_argument("Split SYCL draft page");
+            pages.push_back(buffer.data() + (row - start) * t.row_bytes);
+        }
+        if (!pages.empty() && !impl_->draft_pages)
+            impl_->draft_pages.emplace(*impl_->queue, tintero::intel::max_draft_pages);
+    }
+    const size_t extra = pages.size() * page;
+    constexpr size_t tile = tintero::intel::vocabulary_tile;
+    const bool alternatives = tile_gap && draft && draft->adaptive;
     auto& q = *impl_->queue;
     impl_->reserve(impl_->input, x.size());
-    impl_->reserve(impl_->output, std::min(batch, t.rows));
-    const size_t capacity = t.rows / tile + t.rows / batch + 1;
+    const size_t available = std::min(batch, t.rows);
+    impl_->reserve(impl_->output, tokens * std::max(available, std::min(batch, rows) + extra));
+    const size_t capacity = (alternatives ? 2 : 1) * tokens * ((rows + extra) / tile + rows / batch + 1);
     if (!impl_->maxima || impl_->maxima->size() < capacity) impl_->maxima.emplace(q, capacity);
     auto* partial = impl_->maxima->data();
     const auto* logits = impl_->output->data();
-    std::vector<Impl::Candidate> best(capacity);
+    std::vector<Impl::Candidate> scratch;
+    auto& best = target ? target->best : scratch;
+    best.resize(capacity);
     size_t offset = 0;
+    using Host = tintero::intel::HostVocabulary;
+    auto* host = impl_->host_vocab && !draft && tokens <= Host::max_batch && rows == Host::rows &&
+                 batch == Host::chunk && t.row_bytes == Host::stride && impl_->packed_output(t)
+        ? &*impl_->host_vocab : nullptr;
+    // The first use of each width still runs the entire search on the
+    // device. Check every host score before enabling a shorter GPU prefix.
+    const size_t cut = host ? Host::prefix : rows;
+    const bool check = host && !host->checked[tokens];
+    const size_t gpu_rows = check ? rows : cut;
+    if (check) host->reference.resize((rows - cut) * tokens);
     try {
         q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
-        for (size_t start = 0; start < t.rows; start += batch) {
-            const size_t n = std::min(batch, t.rows - start);
-            const auto& w = impl_->matrix(t.data + start * t.row_bytes, n * t.row_bytes);
-            tintero::intel::project(q, t.info->type, x.size(), {w.data(), w.size()}, *impl_->input,
-                                    *impl_->output, n, {.subgroup32 = impl_->subgroup32});
-            const size_t groups = (n + tile - 1) / tile;
-            q.parallel_for(sycl::nd_range<1>(groups * lanes, lanes), [=](sycl::nd_item<1> it) {
-                const size_t group = it.get_group(0), lane = it.get_local_id(0);
-                const float inf = std::numeric_limits<float>::infinity();
-                float score = -inf;
-                int id = INT32_MAX;
-                for (size_t j = group * tile + lane; j < n && j < (group + 1) * tile; j += lanes) {
-                    // Propagate any non-finite value to the host, even a losing logit.
-                    const float value = sycl::isfinite(logits[j]) ? logits[j] : inf;
-                    if (value > score) {
-                        score = value;
-                        id = int(start + j);
-                    }
+        for (size_t start = 0; start < gpu_rows; start += batch) {
+            // Keep cache keys and allocation sizes identical to a full projection.
+            const size_t count = std::min(batch, t.rows - start);
+            const auto& w = impl_->matrix(t, t.data + start * t.row_bytes, count * t.row_bytes);
+            const size_t count_rows = std::min(batch, gpu_rows - start);
+            // Extra pages apply only to a single input and a single prefix
+            // chunk. The compact order is ascending, so ties still favor
+            // the lowest token ID. Convert the winning row back on the host.
+            const size_t n = count_rows + extra;
+            const bool packed = impl_->pack_dense(t);
+            const size_t pitch = packed ? (count_rows + 3) / 4 * 4 : count_rows;
+            const size_t stride = impl_->compact(t) ? t.row_bytes / 2 : t.row_bytes;
+            const bool interleaved = impl_->packed_output(t);
+            if (interleaved) {
+                tintero::intel::project_q6_tiles(q, t.width, w.data(), impl_->input->data(), impl_->output->data(),
+                                                  count_rows, count, tokens);
+            } else {
+                tintero::intel::project(q, impl_->device_type(t), t.width, {w.data(), pitch * stride}, *impl_->input,
+                                        *impl_->output, pitch, {.count = tokens, .separate_inputs = tokens > 1,
+                                                               .subgroup32 = impl_->subgroup32, .tokens = tokens,
+                                                               .prompt = tokens > 1, .packed_dense = packed});
+            }
+            if (extra) {
+                auto* ptrs = impl_->draft_pages->data();
+                q.copy(pages.data(), ptrs, pages.size());
+                if (interleaved) {
+                    tintero::intel::project_q6_tiles(q, t.width, nullptr, impl_->input->data(),
+                                                      impl_->output->data() + count_rows, extra, extra, 1, ptrs);
+                } else {
+                    tintero::intel::project_draft_pages(q, ptrs, pages.size(), impl_->input->data(),
+                                                         impl_->output->data() + count_rows);
                 }
-                const float peak = sycl::reduce_over_group(it.get_group(), score, sycl::maximum<float>());
-                const int winner = sycl::reduce_over_group(it.get_group(), score == peak ? id : INT32_MAX,
-                                                           sycl::minimum<int>());
-                if (!lane) partial[offset + group] = {peak, winner};
-            });
-            offset += groups;
+            }
+            if (check && start + n > cut) {
+                const size_t first = std::max(cut, start);
+                for (size_t i = 0; i < tokens; ++i)
+                    q.copy(logits + i * pitch + (first - start),
+                           host->reference.data() + i * (rows - cut) + (first - cut), start + n - first);
+            }
+            const size_t groups = (n + tile - 1) / tile;
+            tintero::intel::vocabulary_peaks(q, logits, pitch, tokens, start, n,
+                                              partial + offset * tokens, alternatives);
+            offset += alternatives ? 2 * groups : groups;
         }
-        q.memcpy(best.data(), partial, offset * sizeof(Impl::Candidate)).wait_and_throw();
+        // A copy to pageable memory can block. Submit it only after
+        // evaluating the tail concurrently with the queued device work.
+        const size_t device_peaks = offset * tokens;
+        if (host) {
+            host->project({t.data + cut * t.row_bytes, (rows - cut) * t.row_bytes}, x);
+            if (!check) offset += host->peaks(cut, tokens, std::span(best).subspan(device_peaks));
+        }
+        q.copy(partial, best.data(), device_peaks).wait_and_throw();
+        if (check) {
+            if (std::memcmp(host->scores.data(), host->reference.data(), host->reference.size() * sizeof(float))) {
+                std::cerr << "SYCL host vocabulary mismatch, reverting to full GPU projection\n";
+                impl_->host_vocab.reset();
+            } else {
+                host->checked[tokens] = true;
+                std::cerr << "SYCL host_vocab_verified=" << rows - cut << " batch=" << tokens << '\n';
+            }
+        }
     } catch (...) {
         q.wait();
         throw;
     }
+    best.resize(offset * tokens);
     // Tiles are ordered by token ID. Keep the first maximum across ties.
-    auto winner = best.front();
-    for (size_t i = 0; i < offset; ++i) {
-        if (!std::isfinite(best[i].score)) throw std::runtime_error("Invalid Qwen4 logits");
-        if (best[i].score > winner.score) winner = best[i];
+    for (size_t token = 0; token < tokens; ++token) {
+        auto winner = best[token];
+        for (size_t i = 0; i < offset; ++i) {
+            const auto candidate = best[i * tokens + token];
+            if (candidate.id < 0) continue; // Confidence only. A singleton has no runner-up.
+            if (!std::isfinite(candidate.score)) throw std::runtime_error("Invalid Qwen4 logits");
+            if (candidate.score > winner.score) winner = candidate;
+        }
+        ids[token] = winner.id;
+        if (extra && size_t(winner.id) >= rows) {
+            const size_t row = size_t(winner.id) - rows;
+            ids[token] = draft->pages[row / page] + int(row % page);
+        }
+        if (tile_gap) {
+            // Only draft scheduling uses this gap. A singleton tile
+            // adds zero probability mass for its missing runner-up.
+            float other = -std::numeric_limits<float>::infinity();
+            for (size_t i = 0; i < offset; ++i) {
+                const auto entry = best[i * tokens + token];
+                if (entry.id != winner.id) other = std::max(other, entry.score);
+            }
+            if (alternatives && std::isfinite(other)) {
+                // With a varying number of tiles, several close runners-up
+                // should lower confidence more than one isolated competitor.
+                constexpr float temperature = 1.5f;
+                float sum = 0;
+                for (size_t i = 0; i < offset; ++i) {
+                    const auto e = best[i * tokens + token];
+                    if (e.id != winner.id) sum += std::exp((e.score - other) / temperature);
+                }
+                other += temperature * std::log(sum);
+            }
+            *tile_gap = winner.score - other;
+        }
     }
-    return winner.id;
 }
 
 Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
@@ -792,6 +1708,9 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
     auto& output = impl_->output;
     if (!input || input->size() < x.size()) input.emplace(queue, x.size());
     if (!output || output->size() < std::min(batch, rows)) output.emplace(queue, std::min(batch, rows));
+    // Small single-chunk projections (including the sparse indexer)
+    // can use the same host USM readback as the fused blocks.
+    auto* host = rows <= 2048 && rows <= batch ? impl_->decode_target(1, rows) : nullptr;
     try {
         queue.memcpy(input->data(), x.data(), x.size() * sizeof(float));
         const auto fixed = impl_->resident.find(t.data);
@@ -800,11 +1719,22 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
             const auto bytes = n * t.row_bytes;
             const auto* src = data + start * t.row_bytes;
             const auto* device = fixed == impl_->resident.end()
-                ? impl_->matrix(src, bytes).data()
-                : fixed->second.data() + (src - t.data);
-            tintero::intel::project(queue, t.info->type, x.size(), {device, bytes}, *input, *output, n,
-                                     {.subgroup32 = impl_->subgroup32});
-            queue.memcpy(result.data() + start, output->data(), n * sizeof(float)).wait_and_throw();
+                ? impl_->matrix(t, src, bytes).data()
+                : fixed->second.buffer.data() + (src - t.data);
+            const bool interleaved = fixed != impl_->resident.end() && fixed->second.interleaved_iq;
+            const auto count = impl_->compact(t) ? bytes / 2 : bytes;
+            if (impl_->packed_output(t) || impl_->packed_block_output(t)) {
+                tintero::intel::project_q6_tiles(queue, t.width, device, input->data(), host ? host : output->data(),
+                                                  n, n, 1);
+            } else {
+                tintero::intel::project(queue, impl_->device_type(t), x.size(), {device, count}, *input,
+                                         {host ? host : output->data(), n}, n,
+                                         {.subgroup32 = impl_->subgroup32, .interleaved_iq = interleaved,
+                                          .packed_dense = impl_->pack_dense(t),
+                                          .packed_q8 = impl_->packed_mixer(t), .shared_q8 = impl_->packed_shared(t)});
+            }
+            if (host) impl_->read_result(result, host, true);
+            else queue.memcpy(result.data() + start, output->data(), n * sizeof(float)).wait_and_throw();
         }
     } catch (...) {
         // Drain pending copies before the caller can release x or result.

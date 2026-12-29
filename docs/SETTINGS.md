@@ -358,11 +358,24 @@ intervals inside it (`TINTERO_GLIMMER_CHECKPOINT_STEP`, default 16384) and where
 reuse must be enabled. The RAM tier (`TINTERO_GLIMMER_ARCHIVE_MIB`) is optional. The API reports the
 selected tier in `timings.cache_tier`.
 
-**Inkling** (Linux) saves each completed text prompt, including its KV, recurrent state and final logits,
+**Inkling** (Linux) with `IK2_PREFIX_STEP=0` saves each completed text prompt, including its KV, recurrent state and final logits,
 before generating the reply. An exact match can use the saved logits; for an extended prompt it resumes
 at the saved length. It requires a single GPU, `IK2_BATCH=1`, contiguous or VMM-backed KV and no drafter
 (select `IK2_KV_SLABS=0` for the contiguous layout on HIP if needed). Allow RAM for one additional packed
 snapshot and disk bandwidth for each new prompt.
+
+For Inkling-2-Mini through the HTTP server, set `IK2_ABLATE_MODE=off` in the engine environment
+before startup. The default `auto` can load a direction even when a request sets `ablate: false`.
+A loaded direction, startup `--lora` or live LoRA (`lora_directory`) disables persistence.
+If the startup log says `persistent prefix disabled`, check the reason it gives. To verify a disk hit,
+wait for `persistent prefix: saved_tokens`, restart with the same files, settings and cache directory,
+then repeat the prompt and check for `persistent prefix: loaded_tokens`.
+
+With a positive `IK2_PREFIX_STEP` and persistence configured, looped Inkling uses
+[interior checkpoints](PREFIX-REPLAY.md#restarting-after-an-edit) instead. A restart always
+replays a suffix. The disk interval defaults to the in-memory step. An explicit
+`TINTERO_PREFIX_PERSIST_STEP` can space the writes further apart. Use a fresh directory
+for this experiment. If the disk profile is unsupported, the worker keeps only RAM points.
 
 **NemoChonk** (Linux and Windows) uses the same files and checkpoint interval as Qwen4: rows and recurrent
 state at the last complete chunk before the prompt ends. It needs no other setting. See its
@@ -386,6 +399,27 @@ All four engines share these rules.
   `TINTERO_QWEN4_CACHE_SLOTS` or `TINTERO_QWEN4_BATCH_TRACE`. The exceptions are a reserve that makes the
   engine lower its prefill chunk (logged as `Qwen4 low VRAM`) and turning slot parking on or off. After any
   other `TINTERO_QWEN4_*` change the entries do not match. They stay on disk until evicted.
+
+**Optional disk compatibility label.** Set `TINTERO_PREFIX_SCOPE=profile-v1` in the native
+worker environment to distinguish runs that use the same private cache directory. An unset
+or empty value keeps the original matching rules. The label alone enables neither disk
+persistence nor sharing. Changing or removing it gives a cold start unless a matching
+entry for that profile is still on disk.
+
+The label applies to the whole process. Use a nonsecret value and a separate private
+directory per trusted user and engine. Labels provide no authorization or per-request
+isolation. They share the directory lock, eviction policy and budget.
+
+Scoped entries also check `ROCBLAS_USE_HIPBLASLT`, `ROCBLAS_USE_HIPBLASLT_BATCHED`,
+`ROCBLAS_DEFAULT_ATOMICS_MODE`, `HIPBLASLT_TUNING_OVERRIDE_FILE`, `CUBLAS_WORKSPACE_CONFIG`
+and `NVIDIA_TF32_OVERRIDE`. Qwen4 and Inkling include the GPU profile. Inkling checks the
+weight formats chosen at load time. Device checks are unchanged for Glimmer and NemoChonk.
+Use a fresh label or directory after changing hardware, drivers,
+libraries or tuning files. A path in the environment does not track file contents.
+
+For looped Mini on gfx1201, use `ROCBLAS_USE_HIPBLASLT=0` for scoped whole prompts and for
+[interior checkpoints](PREFIX-REPLAY.md#restarting-after-an-edit). Otherwise the worker
+skips disk reuse for these cases.
 
 To test with synthetic prompts, add `--restart` to the benchmark. It uses a private temporary directory,
 starts a new engine for each request and checks greedy output for the original prompt and a four-token
@@ -578,6 +612,7 @@ Engine flags: `--max-context N` (alias `--ctx`, default `262144`), `--chunk N` (
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `IK2_FUSED_ROUTER` | `0` | HIP only. Fuse FP16 router projection, biased sigmoid top-8 selection and weight normalization for 128 experts and 16–64 batched rows. Single-token decode keeps the wider `mv_f16` + `route_token` path. |
+| `IK2_PREFIX_STEP` | `0` | Experimental [interior checkpoints](PREFIX-REPLAY.md) for looped Inkling. Set a multiple of the prefill chunk in tokens, below the per-slot context. |
 | `IK2_KV` | `f16` | Accepted values: `f16` (alias `fp16`), `fp8` (alias `e4m3`), `fp8-global`, `fp4-global`, and `fp4` (HIP only). `fp8` stores all KV layers in FP8 E4M3 (half the bytes of FP16: 16 KB vs 32 KB per token for global layers; against the reference it changed 5 of 48 top-1 tokens where FP16 changed none, docs/INKLING2.md 6.1). `fp8-global` stores global layers in FP8 E4M3 and keeps sliding layers in FP16. On CUDA (SM 80+) and HIP (RDNA 3/3.5), `fp4-global` packs global K and V into E2M1 blocks (72 bytes per 128-channel head for K and 72 for V, including scales) and keeps sliding layers in FP8 E4M3. On HIP, `fp4` also packs the sliding-window ring in E2M1; CUDA rejects `fp4` at startup. Both FP4 modes require 128-wide heads. |
 | `IK2_PAGED_KV` | `0` | Set `1` to store global KV in 16-token pages on HIP or CUDA. CUDA sparse decode requires this option to stay off. Requires quantized global KV (`fp8`, `fp8-global`, `fp4-global` or HIP-only `fp4`) and 128-wide heads. |
 | `IK2_BATCH` | `1` | Maximum concurrent active requests in `--serve` mode (`1` to `32`; up to `8` when combined with `--draft`). When `> 1`, `--max-context` is divided across the batch slots and `--cache-slots` must be omitted or equal to `IK2_BATCH`. |
@@ -616,6 +651,7 @@ Engine flags: `--max-context N` (alias `--ctx`, default `262144`), `--chunk N` (
 | `IK2_SERVED_CORE` | off | `1`: under `IK2_GPU_SERVED`, keep every expert of the looped layers 6–17 in VRAM when they fit, and give the rest of the budget to the other 12 layers. Slower with a 10.5 GiB budget (26.0 vs 32.5 tok/s): the looped layers already reuse a copied expert on later passes. |
 | `IK2_RAM_GB` | auto | Host RAM ceiling in GiB for experts (`0` forces pure VRAM + disk staging). Same as `--ram-gb N`. |
 | `IK2_PRECHECK`, `IK2_VRAM_MARGIN_MIB`, `IK2_RAM_MARGIN_MIB` | `1`, auto, `2048` (pinned) / `512` | Pre-load VRAM and host RAM feasibility check before allocating weights or pinning experts (uses `cudaMemGetInfo` / `hipMemGetInfo` + NVML/DXGI on Windows, and `MemAvailable` / `GlobalMemoryStatusEx`). Fails immediately with shortfall and tuning hints (`--ctx`, `IK2_KV`, `--ram-gb`) if the plan does not fit. Set `IK2_PRECHECK=0` to bypass; the margin variables override the default VRAM or host RAM safety reserve in MiB. |
+| `IK2_REPORT_PLAN` | `0` | Set exactly `1` to append the single-GPU preflight to `--serve` startup `INFO` (including batch). Absent with `IK2_PRECHECK=0`, on multiple GPUs or with `--serve-ik2`. See [Plan fields](#inkling-plan-fields). |
 | `IK2_DIRECT_IO` | `1` | Bypass the OS page cache when reading experts from disk (`FILE_FLAG_NO_BUFFERING` on Windows, `O_DIRECT` on Linux). Set `0` to use buffered reads. |
 | `IK2_TIER_STORE` | `0` | Force the 3-tier `HostExpertStore` even when all experts fit in host RAM (for testing/statistics). |
 | `IK2_FAST` | on when every expert fits in VRAM | the resident token path (docs/INKLING2.md 8): every expert in VRAM, a token's launches with nothing from the host between its embedding and its logits. `0`: tokens take the cache path |
@@ -634,7 +670,7 @@ Engine flags: `--max-context N` (alias `--ctx`, default `262144`), `--chunk N` (
 | `IK2_DF2_SCREEN` | `1` (HIP) | HIP only. Pack a 130 MiB 2-bit symmetric Lloyd-Max proxy of the planar Q8_0 LM head at load time, screen all 200k vocab rows with WMMA FP16, and rescore the top-256 candidates with exact Q8_0 for `active == 1` DFlash2 proposals. Set `0` to use the full Q8_0 head GEMM. |
 | `IK2_DF2_MV8`, `IK2_NVFP4_SUB`, `IK2_Q8_FDOT2` | `1`, `1`, `0` (HIP) | HIP RDNA3 A/B switches: `IK2_DF2_MV8` (`0` falls back) uses coalesced 8-weight/lane `v_dot2_f32_f16` for 8-row DFlash2 backbone GEMMs; `IK2_NVFP4_SUB` (`0` falls back) uses sub-wave NVFP4 block-verify experts (8 lanes/row down, 16 lanes/row fused-`x` gate/up); `IK2_Q8_FDOT2` (opt-in `1`, off by default to preserve FP32 accumulation precision) uses 8-weight/lane `v_dot2_f32_f16` for small-T planar Q8 projections. |
 | `IK2_KV_SLABS` | `1` (HIP) | HIP only. Allocates fixed 32,768-token global KV slabs lazily as context grows when running single-GPU, single-slot (`IK2_BATCH=1`), quantized global KV (`fp8`, `fp8-global`, `fp4-global` or `fp4`), unmanaged KV and `--max-context > 32768`. Keeps device slab-table pointers stable for HIP graph replay, frees excess slabs on reset, and guards growth against Windows DXGI local VRAM availability (`IK2_DXGI_CLAMP`, default `1`). Provides the HIP counterpart to CUDA's `IK2_KV_VMM`. Set `IK2_KV_SLABS=0` to pre-allocate the full `--max-context` buffer upfront. |
-| `IK2_SPARSE_DECODE` | `0` | Opt-in (`0` or `1`) sparse global decode attention past 32,768 tokens (selects 224 pages of 64 tokens per global KV head; keeps dense prefill). Both CUDA and HIP run the same page-selection kernel (`select_sparse_pages`) and select identical pages. Requires resident decode (`g_fast`), `IK2_ATTN_MMA=3`, 128-wide heads, `IK2_BATCH=1`, no `IK2_SUFFIX`, and no tracing, profiling or dumps. Works with `--draft` (DFlash2 block verification) on both backends. On CUDA, requires token-major quantized global KV (`fp8`, `fp8-global` or `fp4-global`). On HIP, works with quantized global KV (`fp8`, `fp8-global`, `fp4-global` or `fp4`; if `IK2_PAGED_KV=1` is also set, global KV must be `fp4` or `fp4-global`). Off by default because it can change logits. |
+| `IK2_SPARSE_DECODE` | `0` | Opt-in (`0` or `1`) sparse global decode attention from position 32,768 (224 pages of 64 tokens per global KV head). Prefill stays dense. Requires resident decode (`g_fast`), `IK2_ATTN_MMA=3`, 128-wide heads, `IK2_BATCH=1`, no `IK2_SUFFIX`, and no tracing, profiling or dumps. CUDA and HIP both use `select_sparse_pages`. When DFlash2 verifies multiple tokens with `--draft`, all queries in the block share a page list per KV head. Even a rejected proposal can affect the first token chosen by the target, as observed with FP8 on the R9700. Leave sparse decode off when earlier predictions must be independent of later proposals. CUDA requires token-major global KV (`fp8`, `fp8-global` or `fp4-global`). HIP also supports `fp4`. On HIP with `IK2_PAGED_KV=1`, use `fp4` or `fp4-global`. Off by default because it can change logits. |
 | `IK2_ABLATE`, `IK2_ABLATE_SCALE`, `IK2_ABLATE_VISITS`, `IK2_ABLATE_VISIT_SCALES`, `IK2_ABLATE_KEEP_NORM`, `IK2_ABLATE_PREFILL_ONLY`, `IK2_ABLATE_DECODE_TOKENS`, `IK2_ABLATE_MEAN` | bundled (`v21-pc4.f32`, `1.6`, `22:48`, `keep_norm=1`) via server on single-GPU Inkling-2-Mini; unset when calling `tintero` directly | Runtime residual-stream abliteration (single GPU only, CUDA and HIP). `IK2_ABLATE` points to a raw little-endian float32 direction file (`C` floats, unit-normalized at load); each residual write projects out `s r (r . y)`. `IK2_ABLATE_SCALE` sets `s` (`>= 0`). `IK2_ABLATE_VISITS=LO:HI` limits projection to visits `LO..HI-1` (embedding included only when `LO=0`). `IK2_ABLATE_VISIT_SCALES=LO:HI:S[,...]` sets per-range scales. `IK2_ABLATE_KEEP_NORM=1` restores each state's L2 norm after projection. `IK2_ABLATE_PREFILL_ONLY=1` skips decode tokens. `IK2_ABLATE_DECODE_TOKENS=N` limits batched decode projection to the first `N` generated tokens. `IK2_ABLATE_MEAN` points to `1 + 2 * n_visit` float32 target means. Set `IK2_ABLATE=` (empty) or `IK2_ABLATE_MODE=off` to skip loading any direction. |
 | `IK2_ABLATE_MODE` | `auto` | Unified native and Docker switch for Inkling-2-Mini runtime abliteration (`serve/server.py`, `tintero.py`, `START-TINTERO.bat`, `docker/entrypoint.sh`, `docker/start-ik2-gfx1100.sh`). Unset / empty / `auto` loads the bundled `v21-pc4.f32` (`IK2_ABLATE_SCALE=1.6`, `IK2_ABLATE_VISITS=22:48`, `IK2_ABLATE_KEEP_NORM=1`) on single-GPU launches while leaving ablation **off by default** (stock output unless a request or preset sets `ablate: true`). `on` / `1` / `true` / `cyber` / `v21-pc4-kn` loads the bundled direction with those defaults (unless overridden) and sets the server's request default to `ablate: true` (still overridable per request with `"ablate": false`). `off` / `0` / `false` / `none` disables direction loading completely. |
 | `IK2_DRAFT_CTX` | the context | the positions the drafter's layer without a window sees (the last ones; its cache FP16, 4 KB a position): `65536` keeps 262144 resident on a 24 GB card |
@@ -650,3 +686,20 @@ Engine flags: `--max-context N` (alias `--ctx`, default `262144`), `--chunk N` (
 | `IK2_Q8_UNROLL` | `0` | Specializes single-token planar Q8 dense projections (`mv_q8p_conv`) at compile time for `K=2304` (Inkling-2-Mini) and `K=3072`. Bit-exact on all CUDA (`sm_75`+) and HIP targets, zero VRAM overhead. |
 | `IK2_PROF`, `IK2_STATS` | off | each request's time by phase; where its experts came from (cached, prefetched, copied on a miss, the CPU) |
 | `IK2_TRACE`, `IK2_FORCE`, `IK2_LOGITS_OUT`, `IK2_MARGIN`, `IK2_VERIFY_CHECK`, `IK2_UP_MS`, `IK2_ALLOC_THREADS` | off | measurement: every layer's picks to a file; fixed tokens fed (`--tokens` runs: two builds compared on the same text, and how often each one's pick agrees); every generated token's logits to a file (with `IK2_FORCE`: two builds' logits over the same tokens); the drafter's checks (`--draft`); the CPU lane's estimate of an expert's copy time; threads allocating host memory |
+
+### Inkling plan fields
+
+With `IK2_REPORT_PLAN=1`, a successful pre-check adds these optional fields to
+the native worker's `INFO` line. Unset the variable and restart to remove them.
+
+- `prefix_step` and `chunk` are the configured checkpoint interval (zero when
+  disabled) and prefill chunk size, in tokens. Reporting enables neither caching
+  nor sharing.
+- `plan_vram_bytes` and `plan_ram_bytes` are the pre-load device and host
+  requirements in bytes, including safety margins and the minimum expert cache
+  on the device. They are estimates. They exclude later prefix snapshots and do
+  not measure peak usage or reserve memory. If the OS cannot report available
+  RAM, the host estimate still exists but the RAM capacity check is skipped.
+- On HIP only, `plan_pci` (PCI bus ID) and `plan_hip` (integer HIP runtime
+  version) appear together when both queries succeed. Consumers must tolerate
+  missing fields. Reporting never overrides a failed admission check.

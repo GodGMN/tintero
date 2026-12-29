@@ -3059,7 +3059,8 @@ class Service:
                 req["_json_schema"] = schema_wire
 
     def supports_video(self):
-        return isinstance(self.vision, Vision) and not getattr(self.template, "qwen4", False)
+        return (isinstance(self.vision, Vision) and not getattr(self.template, "qwen4", False)
+                and not getattr(self.template, "nemochonk", False))
 
     def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
@@ -3747,7 +3748,8 @@ class Service:
                                  "entry in its config: tintero-vision and the model's mmproj file), so it cannot read "
                                  "images or videos: send the request without them (describe the picture in text "
                                  "instead)")
-            if (inkling or getattr(self.template, "qwen4", False)) and any(kind == "video" for kind, _ in media):
+            if (inkling or getattr(self.template, "qwen4", False) or getattr(self.template, "nemochonk", False)) and any(
+                    kind == "video" for kind, _ in media):
                 raise ValueError(f"{self.model} reads pictures, not videos")
             if self.vision is None:
                 raise ValueError("this server was started without a vision encoder, so it cannot read images or videos")
@@ -3886,6 +3888,9 @@ class Service:
                 del self.media_preparations[key]
 
     def _expand_media(self, ids, enc, inkling):
+        if getattr(self.template, "nemochonk", False):
+            from serve.nemochonk import expand_images
+            return expand_images(ids, enc)
         image_pad, image_start = IMAGE_PAD, VISION_START
         video_pad, video_start = "<|video_pad|>", VISION_START
         if inkling:
@@ -6994,8 +6999,60 @@ def wrap_up(svc, engine):
             pass
 
 
+QWEN4_PROJECTOR_DIMS = (
+    ("clip.vision.block_count", 27),
+    ("clip.vision.embedding_length", 1152),
+    ("clip.vision.feed_forward_length", 4304),
+    ("clip.vision.attention.head_count", 16),
+    ("clip.vision.patch_size", 16),
+    ("clip.vision.spatial_merge_size", 2),
+)
+QWEN4_35B_NAME = re.compile(r"qwen\s*4[\s._-]*35b[\s._-]*a3b", re.IGNORECASE)
+OTHER_PROJECTOR_MODEL = re.compile(
+    r"qwen\s*(?:2(?:\.5)?|3(?:\.5)?|3[\s._-]*vl)|inkling|glm|gemma|llama[\s._-]*[234]|minimax|mistral|internvl|pixtral",
+    re.IGNORECASE,
+)
+QWEN4_FAMILY = re.compile(r"qwen\s*4", re.IGNORECASE)
+PARAM_SIZE = re.compile(r"(?<![a-z0-9])(\d+(?:\.\d+)?)b(?![a-z0-9])", re.IGNORECASE)
+
+
+def validate_qwen4_projector(md: dict) -> tuple[str | None, str | None]:
+    """Validate Qwen4-35B-A3B mmproj metadata. Returns (error, warning)."""
+    if md.get("clip.projector_type") != "qwen3vl_merger":
+        return (f"Qwen4 vision requires clip.projector_type='qwen3vl_merger' "
+                f"(got {md.get('clip.projector_type')!r})"), None
+    if md.get("clip.vision.projection_dim") != 2048:
+        return (f"Qwen4 vision requires clip.vision.projection_dim=2048 "
+                f"(got {md.get('clip.vision.projection_dim')!r})"), None
+    deepstack = md.get("clip.vision.is_deepstack_layers") or []
+    if any(deepstack):
+        return "Qwen4 vision requires the Qwen4-35B-A3B projector without DeepStack", None
+    if deepstack and len(deepstack) != 27:
+        return f"Qwen4 vision requires 27 vision blocks (got {len(deepstack)} is_deepstack_layers entries)", None
+    for key, expected in QWEN4_PROJECTOR_DIMS:
+        value = md.get(key)
+        if value is not None and value != expected:
+            return f"Qwen4 vision requires {key}={expected} (got {value!r})", None
+    names = [v.strip() for k in ("general.name", "general.basename", "general.base_model.0.name")
+             if isinstance((v := md.get(k)), str) and v.strip()]
+    for name in names:
+        if OTHER_PROJECTOR_MODEL.search(name):
+            return f"Qwen4 vision projector metadata identifies {name!r}, not Qwen4-35B-A3B", None
+        if QWEN4_FAMILY.search(name):
+            sizes = {m.lower() for m in PARAM_SIZE.findall(name)}
+            if sizes and "35" not in sizes:
+                return f"Qwen4 vision projector metadata identifies {name!r}, not Qwen4-35B-A3B", None
+    if any(QWEN4_35B_NAME.search(name) for name in names):
+        return None, None
+    label = md.get("general.name")
+    return None, (f"Qwen4 vision projector general.name is {label!r} (expected Qwen4-35B-A3B); "
+                  "vision dimensions match, verify it came from Qwen4-35B-A3B")
+
+
 def vision_ready_check(vision, template) -> str | None:
     """Why a started encoder cannot serve this model, or None."""
+    if getattr(template, "nemochonk", False) and vision.ready_line.split() != ["READY", "3072"]:
+        return "the NemoChonk vision encoder must report READY 3072"
     if getattr(template, "qwen4", False) and vision.ready_line.split() != ["READY", "2048"]:
         return "the Qwen4 vision encoder must report READY 2048"
     return None
@@ -7007,6 +7064,9 @@ def engine_load_checks(vision, template, lora_directory) -> list:
     checks = []
     if vision is not None:
         checks.append(lambda engine: vision_ready_check(vision, template))
+    if vision is not None and getattr(template, "nemochonk", False):
+        checks.append(lambda engine: None if engine.info.get("image_input") == "sve1" else
+                      "NemoChonk image input requires an image-capable CUDA or HIP engine without MTP")
     if vision is not None and getattr(template, "qwen4", False):
         checks.append(lambda engine: None if engine.info.get("image_input") == "sve1" else
                       "Qwen4 image input requires an image-capable native CUDA engine without MTP")
@@ -7197,6 +7257,16 @@ def main(argv=None) -> int:
         venv = dict(env)
         if vcfg and vcfg.get("gpu") and gpu_list(cfg) and cfg.get("backend") not in ("hip", "metal"):
             venv["CUDA_VISIBLE_DEVICES"] = str(gpu_list(cfg)[0])   # the encoder on the first GPU only
+        if vcfg and template.nemochonk:
+            from gguf_reader import GGUFFile
+            from serve.nemochonk import validate_projector
+            if not embedded:
+                ap.error("NemoChonk vision requires tokenizer_from_model")
+            try:
+                validate_projector(GGUFFile(Path(vcfg["mmproj"])))
+            except (OSError, ValueError, KeyError, struct.error) as exc:
+                ap.error(f"NemoChonk vision projector: {exc}")
+            vcfg = {**vcfg, "model": str(model_path.resolve())}
         if vcfg and template.qwen4:
             from gguf_reader import GGUFFile
             if not embedded:
@@ -7205,9 +7275,11 @@ def main(argv=None) -> int:
                 md = GGUFFile(Path(vcfg["mmproj"])).metadata
             except (OSError, ValueError, KeyError, struct.error) as exc:
                 ap.error(f"Qwen4 vision projector: {exc}")
-            if (md.get("general.name") != "Qwen4-35B-A3B" or md.get("clip.projector_type") != "qwen3vl_merger"
-                    or md.get("clip.vision.projection_dim") != 2048 or any(md.get("clip.vision.is_deepstack_layers", []))):
-                ap.error("Qwen4 vision requires the Qwen4-35B-A3B projector without DeepStack")
+            err, warn = validate_qwen4_projector(md)
+            if err:
+                ap.error(err)
+            if warn:
+                print(f"[tintero] warning: {warn}", flush=True)
             vcfg = {**vcfg, "model": str(model_path.resolve())}
         if vcfg:
             print("loading the vision encoder ...", flush=True)

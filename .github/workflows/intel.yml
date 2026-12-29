@@ -42,7 +42,10 @@ jobs:
             | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi.gpg >/dev/null
           echo 'deb [signed-by=/usr/share/keyrings/oneapi.gpg] https://apt.repos.intel.com/oneapi all main' \
             | sudo tee /etc/apt/sources.list.d/oneAPI.list
-          sudo apt-get update
+          # Intel's index contains repeated blank lines that APT reads as empty packages.
+          # Collapse them after signature verification, before APT builds its cache.
+          sudo apt-get -o Acquire::GzipIndexes=false \
+            -o 'APT::Update::Post-Invoke-Success::=perl -00 -pi -e 1 /var/lib/apt/lists/apt.repos.intel.com_oneapi_*_Packages' update
           sudo apt-get install -y --no-install-recommends make intel-oneapi-compiler-dpcpp-cpp-2026.2
       - name: Install test dependencies
         run: python -m pip install -r docker/requirements.txt

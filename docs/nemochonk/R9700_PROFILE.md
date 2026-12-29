@@ -12,9 +12,11 @@ Both builds ran the same 16 greedy requests on the R9700 with DMix-Q2_K, 4,096 p
 
 All 19,646 input IDs, 1,078 emitted IDs and 16 stop reasons matched. Both runs reported zero expert uploads and zero prefix reuse during measurement. We summed tokens and engine times across one process per build, including the warm-up request. Decode counts 1,062 steps because the first output token of each request comes from prefill. Rates exclude loading and HTTP overhead.
 
-For reproduction, set `BASE_EXE` to a Release HIP build from `c8768716` and use the [boundary benchmark](../../tools/nemochonk/bench_splitkv.py) from the optimized checkout. Leave MTP and graph overrides unset.
+For reproduction, set `BASE_EXE` to a Release HIP build from `c8768716` and use the [boundary benchmark](../../tools/nemochonk/bench_splitkv.py) from the optimized checkout. Leave MTP and graph overrides unset. When testing a build with the [prompt cache](README.md#prompt-cache), use the settings below in the benchmark shell. The boundary prompts share filler and the second round repeats several requests. A cached hit breaks the timed suite's zero-reuse check. The last-prompt checkpoint remains available for the separate `--check-prefix` probe.
 
 ```bash
+unset NEMO_MTP_B50 NEMO_HIP_GRAPHS TINTERO_PREFIX_PERSIST_DIR
+export TINTERO_NANO_PREFIX_MIB=0 TINTERO_NANO_PREFIX_TURN=0
 python3 tools/nemochonk/bench_splitkv.py "$GGUF" --exe "$BASE_EXE" \
   --boundaries --out baseline.jsonl
 python3 tools/nemochonk/bench_splitkv.py "$GGUF" --exe build-hip/tintero \

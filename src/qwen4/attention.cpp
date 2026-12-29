@@ -147,10 +147,16 @@ void append_pool(int position, AttentionState& state, const float* keys) {
             constexpr size_t tile = tintero::intel::pool_tile;
             const size_t pool = pools - 1;
             const size_t required = (pool / tile + 1) * tile * dim;
-            if (state.tiled_keys.size() < required) state.tiled_keys.resize(required);
-            auto* keys = state.tiled_keys.data() + pool / tile * tile * dim;
-            for (size_t i = 0; i < dim; ++i)
-                keys[i * tile + pool % tile] = unpack_half(pack_half(state.pool_sum[i]));
+            const auto offset = pool / tile * tile * dim;
+            if (tintero::intel::compact_pools(dim, state.index_heads)) {
+                if (state.pooled_keys.size() < required) state.pooled_keys.resize(required);
+                for (size_t i = 0; i < dim; ++i)
+                    state.pooled_keys[offset + i * tile + pool % tile] = pack_half(state.pool_sum[i]);
+            } else {
+                if (state.tiled_keys.size() < required) state.tiled_keys.resize(required);
+                for (size_t i = 0; i < dim; ++i)
+                    state.tiled_keys[offset + i * tile + pool % tile] = unpack_half(pack_half(state.pool_sum[i]));
+            }
         } else
 #endif
         {
@@ -173,8 +179,8 @@ std::vector<int> rank_positions(int position, const AttentionState& state, float
     Vec scores(pools, 0.0f);
 #ifdef TINTERO_SYCL
     if (state.device) {
-        tintero::intel::score_pools(state.tiled_keys.data(), query, scores.data(),
-                                     scores.size(), dim, state.index_heads);
+        tintero::intel::score_pools(state.tiled_keys.data(), state.pooled_keys.data(), query,
+                                     scores.data(), scores.size(), dim, state.index_heads);
     } else
 #endif
     {
@@ -209,7 +215,6 @@ std::vector<int> rank_positions(int position, const AttentionState& state, float
     return positions;
 }
 
-#ifndef TINTERO_SYCL
 // Empty means every causal key is visible.
 std::vector<int> select_positions(Weights& weights, const std::string& prefix, const Vec& hidden,
                                   int position, AttentionState& state) {
@@ -223,44 +228,60 @@ std::vector<int> select_positions(Weights& weights, const std::string& prefix, c
     expect_size(query, dim * state.index_heads, prefix + "indexer.q_proj");
     return rank_positions(position, state, query.data());
 }
-#endif
 
 } // namespace
 
 #ifdef TINTERO_SYCL
-Vec attention_batch(Weights& weights, int layer, const Vec& hidden, int position, AttentionState& state, size_t n) {
+void prime_attention(Weights& weights, int layer, const Vec& hidden, AttentionState& state, size_t n) {
+    const std::string prefix = "blk." + std::to_string(layer) + ".";
+    if (!state.positions) configure(weights, prefix, layer, state);
+    if (n > size_t(std::numeric_limits<int>::max() - state.positions))
+        throw std::runtime_error("Qwen4: MTP attention position overflow");
+    weights.append_kv(prefix, hidden, state, n);
+    if (state.pool_size) {
+        const auto name = prefix + "indexer.k_proj.weight";
+        Vec keys;
+        if (n == 1) keys = weights.mul(name, hidden);
+        else if (!weights.mul_batch(name, hidden, keys)) throw std::runtime_error("SYCL MTP indexer projection");
+        const auto dim = state.index_k_norm.size();
+        expect_size(keys, n * dim, name);
+        for (size_t t = 0; t < n; ++t)
+            append_pool(state.positions + int(t), state, keys.data() + t * dim);
+    }
+    state.positions += int(n);
+}
+
+void index_positions(AttentionState& state, std::span<const float> keys, std::span<float> queries,
+                     std::span<std::vector<int>> selections, std::span<Vec> partial_pools) {
+    const size_t dim = state.index_k_norm.size();
+    // Complete pools have fixed indices and are overwritten on reuse.
+    // Save partial sums before independently ranking each causal query.
+    for (size_t t = 0; t < selections.size(); ++t) {
+        append_pool(state.positions + int(t), state, keys.data() + t * dim);
+        if (t < partial_pools.size()) partial_pools[t] = state.pool_sum;
+    }
+    if (queries.empty()) return;
+    auto rank = [&](size_t t) {
+        const int pos = state.positions + int(t);
+        if ((pos + 1) / state.pool_size > state.top_pools)
+            selections[t] = rank_positions(pos, state, queries.data() + t * dim * state.index_heads);
+    };
+    if (selections.size() == 1) rank(0);
+    else tintero::intel::for_prompt_tokens(selections.size(), rank);
+}
+
+Vec attention_batch(Weights& weights, int layer, Weights::PromptInput hidden, int position, AttentionState& state,
+                    size_t n, std::span<Vec> partial_pools) {
     if (!state.device) return {};
     if (position != state.positions || position > std::numeric_limits<int>::max() - int(n))
         throw std::runtime_error("Qwen4: nonsequential attention batch");
     const std::string prefix = "blk." + std::to_string(layer) + ".";
     std::vector<std::vector<int>> selections(n);
-    Vec keys, queries;
-    const size_t dim = state.index_k_norm.size();
-    if (state.pool_size) {
-        if (!weights.mul_batch(prefix + "indexer.k_proj.weight", hidden, keys)) return {};
-        expect_size(keys, n * dim, prefix + "indexer.k_proj");
-        if ((position + int(n)) / state.pool_size > state.top_pools) {
-            if (!weights.mul_batch(prefix + "indexer.q_proj.weight", hidden, queries)) return {};
-            expect_size(queries, n * dim * state.index_heads, prefix + "indexer.q_proj");
-        }
-    }
-    auto prepare_selections = [&] {
-        if (!state.pool_size) return;
-        // Update the partial pool in sequence, then freeze the key storage
-        // while each query writes its own selection and rotates its own heads.
-        for (size_t t = 0; t < n; ++t)
-            append_pool(position + int(t), state, keys.data() + t * dim);
-        if (!queries.empty()) {
-            tintero::intel::for_prompt_tokens(n, [&](size_t t) {
-                const int pos = position + int(t);
-                if ((pos + 1) / state.pool_size > state.top_pools)
-                    selections[t] = rank_positions(pos, state, queries.data() + t * dim * state.index_heads);
-            });
-        }
-    };
     Vec output;
-    if (!weights.attention_block(prefix, hidden, selections, state, output, prepare_selections))
+    if (!weights.attention_block(prefix, hidden, selections, state, output, partial_pools)) {
+        if (hidden.resident) return {};
         throw std::runtime_error("Qwen4: lost device attention state");
+    }
     state.positions += n;
     return output;
 }
@@ -274,34 +295,15 @@ Vec attention(Weights& weights, int layer, const Vec& hidden, int position, Atte
     if (position == 0) configure(weights, prefix, layer, state);
     const size_t d = state.head_dim;
     const size_t kv_stride = d * state.kv_heads;
-#ifdef TINTERO_SYCL
-    Vec idx_keys, idx_query;
-    if (state.pool_size) {
-        const size_t dim = state.index_k_norm.size();
-        idx_keys = weights.mul(prefix + "indexer.k_proj.weight", hidden);
-        expect_size(idx_keys, dim, prefix + "indexer.k_proj");
-        if ((position + 1) / state.pool_size > state.top_pools) {
-            idx_query = weights.mul(prefix + "indexer.q_proj.weight", hidden);
-            expect_size(idx_query, dim * state.index_heads, prefix + "indexer.q_proj");
-        }
-    }
     std::vector<int> selected;
-    // Update the pool and rank after attention_block() initializes state.device
-    // on position 0, so pool 0 uses tiled_keys even when pool_size == 1.
-    auto prepare_selections = [&] {
-        if (!state.pool_size) return;
-        append_pool(position, state, idx_keys.data());
-        if (!idx_query.empty()) selected = rank_positions(position, state, idx_query.data());
-    };
+#ifdef TINTERO_SYCL
     Vec projected;
-    if (weights.attention_block(prefix, hidden, {&selected, 1}, state, projected, prepare_selections)) {
+    if (weights.attention_block(prefix, hidden, {&selected, 1}, state, projected)) {
         ++state.positions;
         return projected;
     }
-    prepare_selections();
-#else
-    const auto selected = select_positions(weights, prefix, hidden, position, state);
 #endif
+    selected = select_positions(weights, prefix, hidden, position, state);
     Vec qg = weights.mul(prefix + "attn_q.weight", hidden);
     Vec k = weights.mul(prefix + "attn_k.weight", hidden);
     const Vec v = weights.mul(prefix + "attn_v.weight", hidden);

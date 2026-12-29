@@ -3,6 +3,7 @@
 // Private local files shared by the persistent prefix caches: checksums, file access that
 // refuses links and other users' files, the directory lock and the engine fingerprint.
 #if defined(_WIN32) || defined(__linux__)
+#include "prefix_identity.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -238,6 +239,7 @@ inline uint64_t fingerprint(const std::vector<std::string>& shards, std::string 
     };
     add_file(executable());
     for (const auto& path : shards) add_file(fs::path(path));
+    prefix_identity::append_scope(config);
 #ifdef _WIN32
     char** env = _environ;
 #else
