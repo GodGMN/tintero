@@ -1,0 +1,18 @@
+[
+ {
+  "quant_model_path": "/mnt/pny/Modelos/decider-2b-v12/decider-2b-v12-Q4_K_M.gguf",
+  "quant_model_sha256": "e6d3a7534a3abc3a723f8263dc694b86f533214a5bf761474113c66d44018340",
+  "oracle_model_path": "/mnt/pny/Modelos/systemone-ref/decider-2b-v12-Q4_K_M-dequant-f32.gguf",
+  "oracle_model_sha256": "ac54b7b01db97f5db8cc11a286e5da83b87fa991e60b304c8810e44e621f4857",
+  "oracle_dtype": "F32",
+  "command": "CUDA_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= /mnt/pny/Modelos/systemone-ref/venv-ref/bin/python tools/systemone/make_dequant_oracle.py --source /mnt/pny/Modelos/decider-2b-v12/decider-2b-v12-Q4_K_M.gguf --out /mnt/pny/Modelos/systemone-ref/decider-2b-v12-Q4_K_M-dequant-f32.gguf --dtype F32 --threads 16 --copy-aux",
+  "llama_cpp_revision": "0c1e57098bba43ac29e6e3b677cdceebdd22334f",
+  "llama_cpp_python_version": "0.3.36",
+  "verification": {
+   "tensors": 320,
+   "elements": 1881825088,
+   "max_abs_diff": 0.0,
+   "nonzero_diffs": 0
+  }
+ }
+]
