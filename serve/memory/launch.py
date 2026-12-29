@@ -15,6 +15,7 @@ from . import calibration, lease
 from .calibration import Unavailable, check
 from .observation import INVALID, Forecast, micros, reason
 from .policy import ORIGINAL, decide, trace
+from .profile import fallback_ready
 
 
 class Cancelled(RuntimeError):
@@ -122,6 +123,9 @@ class Controller(Forecast):
         # Popen from registering the child or race the publication of READY.
         self.lifecycle = threading.Lock()
         self.active = None
+        # A competing owner can postpone fallback until a later load.
+        # Retain only the original plan's byte counts, never catalog data.
+        self._pending_peak = None
         super().__init__(cfg, authenticated=authenticated, worker_scope=worker_scope)
         self.scope = worker_scope
 
@@ -168,16 +172,24 @@ class Controller(Forecast):
         # Inkling still interprets the argument as a total across the batch.
         # With batch > 1, native serve maps even an explicit slot count of
         # one to the batch width. This is independent of profile eligibility.
-        if self.exclusive:
-            _, args, _, _, env = spawn
-            if (len(args) == 6 and args[::2] == ["--model", "--max-context", "--chunk"]
-                    and env.get("IK2_BATCH") in ("1", "4")
-                    and env.get("IK2_CACHE_SLOTS", "1") in ("1", env["IK2_BATCH"])
-                    and str(args[3]).isdecimal() and len(str(args[3])) <= 10):
-                n = int(env["IK2_BATCH"])
-                if n <= int(args[3]) < (1 << 31):
-                    return int(args[3]) // n, n if n > 1 else 0
-        return None
+        if not self.exclusive:
+            return None
+        _, args, _, _, env = spawn
+        # Optional native flags (e.g. --gpus 1) can disqualify an override
+        # without changing the division of the total context across readers.
+        width = env.get("IK2_BATCH", "1")
+        totals = [str(v) for k, v in zip(args, args[1:]) if k in ("--max-context", "--ctx")]
+        slots = [str(v) for k, v in zip(args, args[1:]) if k == "--cache-slots"]
+        if "--model" not in args or len(totals) != 1 or len(slots) > 1:
+            return None
+        count = slots[0] if slots else env.get("IK2_CACHE_SLOTS", "1")
+        if (count not in ("1", width) or not re.fullmatch(r"[1-9][0-9]?", width)
+                or not re.fullmatch(r"[0-9]{1,10}", totals[0])):
+            return None
+        n, total = int(width), int(totals[0])
+        if n > 32 or not n <= total < (1 << 31):
+            return None
+        return total // n, n if n > 1 else 0
 
     def start(self, spawn, launch, release, publish_ready=None):
         if not self._transaction.acquire(blocking=False):
@@ -211,7 +223,10 @@ class Controller(Forecast):
                             publish_ready(ready)
                         if self.last["claimed"]:
                             self.active = attempt.process
+                        self._pending_peak = None
                 except BaseException:
+                    if self.last["applied"] != ORIGINAL:
+                        self.disabled = "previous_failure"
                     self.last.update(applied=None, reason="publication_failed")
                     attempt.drain()
                     raise
@@ -242,11 +257,12 @@ class Controller(Forecast):
         self.last["claimed"] = True
         return (fd,)
 
-    def _reclaim(self, prepared):
+    def _reclaim(self):
         deadline = time.monotonic() + self.reclaim_timeout
         while not self.cancel.is_set():
             with contextlib.suppress(*INVALID):
-                if prepared.fallback_ready():
+                if fallback_ready(self._pending_peak):
+                    self._pending_peak = None
                     return
             if time.monotonic() >= deadline:
                 raise DrainFailed("cannot confirm available memory for the original worker")
@@ -300,6 +316,7 @@ class Controller(Forecast):
 
             log["attempts"] += 1
             candidate = Attempt(self.cancel, self.timeout, release)
+            self._pending_peak = prepared.request.offers[0].peak
             try:
                 ready = candidate.run(launch, env, fds + (() if fd is None else (fd,)), confirm)
             except (Cancelled, DrainFailed):
@@ -309,16 +326,21 @@ class Controller(Forecast):
                 # closed, the PID reaped and the normal release check run.
                 log["reason"] = reason(exc) if isinstance(exc, Unavailable) else "start_failed"
                 self.disabled = "previous_failure"
+                if candidate.process is None:
+                    self._pending_peak = None
                 # Close both descriptors. Reacquire on a new open file
                 # description, so a descendant retaining the old lease (or a
                 # competing start) cannot silently overlap the second attempt.
                 stack.close()
                 fds = self._claim(stack)
-                if candidate.process is not None:
-                    self._reclaim(prepared)
             else:
                 log.update(applied=choice.selected, reason="confirmed")
                 return ready, candidate
+
+        # Reacquiring the lease alone does not establish that the driver
+        # released memory. This also covers a retry on a subsequent load.
+        if self._pending_peak is not None:
+            self._reclaim()
 
         # No recursion, no request retries. Preserve even explicitly empty
         # settings. The original child never inherits the catalog descriptor.
