@@ -111,12 +111,13 @@ def default_registry(
 ) -> ModelRegistry:
     """Build a registry with the built-in model ids.
 
-    ``model_dir`` defaults to ``TINTERO_SYSTEMONE_MODEL_DIR`` or
-    ``DECIDER_MODEL`` when not given.  ``limits`` is passed to every built-in
-    adapter factory (configurable limits via registry config).
+    ``model_dir`` defaults to the generic ``TINTERO_SYSTEMONE_MODEL_DIR`` when
+    not given; family-specific fallbacks (such as ``DECIDER_MODEL``) belong to
+    the adapter, not this generic registry.  ``limits`` is passed to every
+    built-in adapter factory (configurable limits via registry config).
     """
     if model_dir is None:
-        model_dir = os.environ.get("TINTERO_SYSTEMONE_MODEL_DIR") or os.environ.get("DECIDER_MODEL")
+        model_dir = os.environ.get("TINTERO_SYSTEMONE_MODEL_DIR")
     registry = ModelRegistry()
     for model_id, (module_name, class_name) in MODEL_ADAPTERS.items():
         registry.register(model_id, _make_factory(module_name, class_name, model_dir, limits))
