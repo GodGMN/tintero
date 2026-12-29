@@ -188,6 +188,16 @@ struct MemoryCheckResult {
     std::string error;
 };
 
+// Optional extension to the worker's INFO line. Report the exact preflight
+// totals, including margins, without estimating a second time after load.
+inline std::string plan_info_fields(const MemoryPlanInputs& in, const MemoryCheckResult& check,
+                                    int prefix_step, const char* report) {
+    if (!report || report[0] != '1' || report[1] != '\0' || in.n_gpu != 1 || !check.ok) return {};
+    return " prefix_step=" + std::to_string(prefix_step) + " chunk=" + std::to_string(in.chunk) +
+           " plan_vram_bytes=" + std::to_string(check.vram_required) +
+           " plan_ram_bytes=" + std::to_string(check.ram_required);
+}
+
 inline std::string format_gib(size_t bytes) {
     char buf[64];
     if (bytes >= kGiB / 10) {

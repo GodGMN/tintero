@@ -2849,6 +2849,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     }
 
+    std::string plan_info;
     // Pre-load VRAM and host RAM feasibility check (runs before pinning experts or uploading weights).
     {
         const bool precheck_enabled = !(getenv("IK2_PRECHECK") && !std::atoi(getenv("IK2_PRECHECK")));
@@ -2932,6 +2933,22 @@ int main(int argc, char** argv) {
             std::printf("%s\n", chk.summary.c_str());
             std::fflush(stdout);
             if (!chk.ok && precheck_enabled) die(chk.error);
+            if (serve && serve_maya && precheck_enabled) {
+                plan_info = ik2::memplan::plan_info_fields(pin_in, chk, point_step, getenv("IK2_REPORT_PLAN"));
+#ifdef STRATA_USE_HIP
+                // Optional identity must neither block startup nor consume a prior runtime error.
+                if (!plan_info.empty() && hipPeekAtLastError() == hipSuccess) {
+                    char pci[64]{};
+                    int runtime = 0;
+                    if (hipDeviceGetPCIBusId(pci, sizeof(pci), d) == hipSuccess &&
+                        hipRuntimeGetVersion(&runtime) == hipSuccess && pci[0] && runtime > 0) {
+                        plan_info += std::string(" plan_pci=") + pci + " plan_hip=" + std::to_string(runtime);
+                    } else {
+                        (void)hipGetLastError();
+                    }
+                }
+#endif
+            }
         }
     }
 
@@ -4489,6 +4506,7 @@ int main(int argc, char** argv) {
                       total, vram, ram, total - vram - ram, cache_bytes >> 20);
         g_expert_info = buf;
         if (pool_bytes) g_expert_info += " host_pool_mib=" + std::to_string(pool_bytes >> 20);
+        g_expert_info += plan_info;
     }
     if (serve) {
         if (eos_ids.empty()) {
