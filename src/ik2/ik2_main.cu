@@ -3587,23 +3587,33 @@ int main(int argc, char** argv) {
                                    "/" + std::to_string(paged_kv);
         const bool supported = n_gpu == 1 && batch_width == 1 && !use_kv_slabs && !drafter &&
                                !live_lora && lora_args.empty() && g_abl_r.empty();
-        if (!point_step) {
+        const bool scoped = tintero::prefix_identity::scoped_disk();
+        if (!point_step && !scoped) {
             persistent.open(S.paths, layout, ctx, c.n_vocab, supported);
         } else if (const char* path = getenv("TINTERO_PREFIX_PERSIST_DIR"); path && *path) {
 #ifdef STRATA_USE_HIP
             const std::string device = std::string("hip/") + hip_props.gcnArchName;
-            const bool compatible = prefix_replay_compatible(hip_props.gcnArchName, getenv("ROCBLAS_USE_HIPBLASLT"));
+            const bool identified = *hip_props.gcnArchName;
+            const bool compatible = (!point_step && c.n_pass == 1) ||
+                                    prefix_replay_compatible(hip_props.gcnArchName, getenv("ROCBLAS_USE_HIPBLASLT"));
 #else
             cudaDeviceProp prop{};
-            CU(cudaGetDeviceProperties(&prop, 0));
-            const std::string device = std::string("cuda/") + prop.name;
+            const auto status = cudaGetDeviceProperties(&prop, 0);
+            if (!scoped) CU(status);
+            const std::string device = scoped ? tintero::prefix_identity::cuda_device(prop.name, prop.major, prop.minor)
+                                              : std::string("cuda/") + prop.name;
+            const bool identified = status == cudaSuccess && !device.empty();
             const bool compatible = true;
 #endif
-            if (!supported) {
+            const int coda_type = transcode_active ? coda_plan.target_type : 0;
+            if (!supported || (scoped && !identified)) {
                 std::fprintf(stderr, "ik2 prefix: disk reuse disabled for this KV or model configuration\n");
             } else if (!compatible) {
                 std::fprintf(stderr, "ik2 prefix: disk reuse disabled on gfx1201. Set ROCBLAS_USE_HIPBLASLT=0 "
                                      "on both runs for reproducible prefill. RAM reuse is still available.\n");
+            } else if (!point_step) {
+                persistent.open(S.paths, prefix_weight_layout(layout + "/" + device, coda_type, g_dense_q8),
+                                ctx, c.n_vocab, true);
             } else if (point_step < c.window || (paged_kv && point_step % 16)) {
                 std::fprintf(stderr, "ik2 prefix: disk reuse needs a full sliding window and whole KV pages per step\n");
             } else {
@@ -3612,7 +3622,6 @@ int main(int argc, char** argv) {
                     prefix_rows.add_visit(v.kc8 ? (void*)v.kc8 : (void*)v.kc, v.vc8 ? (void*)v.vc8 : (void*)v.vc,
                                           kv_row_bytes(KD, local), local && v.kv_cap < ctx ? c.window : 0, KD, C);
                 }
-                const int coda_type = transcode_active ? coda_plan.target_type : 0;
                 archive.open(S.paths, prefix_archive_layout(layout, device, coda_type, g_dense_q8), ctx,
                              prefix_rows.state_bytes(), true, point_step);
             }

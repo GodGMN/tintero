@@ -12,6 +12,7 @@
 #include "../spec_metrics.hpp"
 #include "../prefix_store.hpp"
 #include "../prefix_archive.hpp"
+#include "../prefix_identity.hpp"
 #include "../utf8_path.hpp"
 
 #include <algorithm>
@@ -1910,9 +1911,15 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
                 layout += prefix_turn_enabled(*gpu_model) ? "/split1024" : "/split1024-replay";
             // The slot sizes are not in the fingerprint, but they choose between the two serving paths.
             if (batch_enabled) layout += "/batch";
-            persistent.open(weights.shard_paths(), layout, context, gpu_model->checkpoint_bytes(0),
-                            env_flag("TINTERO_QWEN4_PREFIX") && !live_lora && lora_args.empty() &&
-                            !gpu_model->has_dflash());   // (ablated requests are left out one by one)
+            // Ablated requests are left out one by one.
+            bool supported = env_flag("TINTERO_QWEN4_PREFIX") && !live_lora && lora_args.empty() &&
+                             !gpu_model->has_dflash();
+            if (supported && tintero::prefix_identity::scoped_disk()) {
+                const auto device = gpu_model->prefix_device_key();
+                if (device.empty()) supported = false;
+                else layout += "/" + device;
+            }
+            persistent.open(weights.shard_paths(), layout, context, gpu_model->checkpoint_bytes(0), supported);
             if (persistent) session.persistent = &persistent;
         }
         session.live_lora = live_lora;

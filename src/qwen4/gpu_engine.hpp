@@ -133,6 +133,7 @@ public:
     };
     size_t snapshot_bytes(int boundary);
     size_t checkpoint_bytes(int position);
+    std::string prefix_device_key() const;
     PrefixSnapshot snapshot_prefix(int boundary);
     void import_prefix(const PrefixSnapshot& snapshot);
     // Bytes of each KV piece of a snapshot that holds rows [0, position), in snapshot order.

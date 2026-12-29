@@ -114,6 +114,7 @@ int main() {
             return found;
         };
 
+        set_env("TINTERO_PREFIX_SCOPE", "");
         set_env("TINTERO_PREFIX_PERSIST_DIR", "");
         Archive off;
         open(off);
@@ -285,11 +286,49 @@ int main() {
             CHECK(!a.load(probe, 0, pieces).length);
         }
         set_env("TINTERO_QWEN4_FIXTURE", "");
+        // Two workers write the same IDs with different bytes. Neither can
+        // replace the other's checkpoint or adopt the unscoped entry.
+        Engine scoped;
+        scoped.read_again(0, 7);
+        CHECK(scoped.expected(40) != engine.expected(40));
+        set_env("TINTERO_PREFIX_SCOPE", "one");
         {
             Archive a;
             open(a);
-            CHECK(a.load(probe, 0, pieces).length == 40);
+            CHECK(a && !a.load(probe, 0, pieces).length);
+            a.save(probe, 40, pieces, scoped.capture());
         }
+        set_env("TINTERO_PREFIX_SCOPE", "two");
+        {
+            Archive a;
+            open(a);
+            CHECK(a && !a.load(probe, 0, pieces).length);
+            a.save(probe, 40, pieces, engine.capture());
+        }
+        set_env("TINTERO_PREFIX_SCOPE", "one");
+        for (auto name : {"ROCBLAS_USE_HIPBLASLT", "ROCBLAS_USE_HIPBLASLT_BATCHED",
+                          "ROCBLAS_DEFAULT_ATOMICS_MODE", "HIPBLASLT_TUNING_OVERRIDE_FILE",
+                          "CUBLAS_WORKSPACE_CONFIG", "NVIDIA_TF32_OVERRIDE"}) {
+            const char* old = std::getenv(name);
+            const std::string before = old ? old : "";
+            set_env(name, before + "-changed");
+            Archive a;
+            open(a);
+            CHECK(a && !a.load(probe, 0, pieces).length);
+            set_env(name, before);
+        }
+        {
+            Archive a;
+            open(a);
+            CHECK(a.load(probe, 0, pieces).data == scoped.expected(40));
+        }
+        set_env("TINTERO_PREFIX_SCOPE", "");
+        {
+            Archive a;
+            open(a);
+            CHECK(a.load(probe, 0, pieces).data == engine.expected(40));
+        }
+        std::puts("PASS scoped checkpoints, arithmetic settings and unscoped restart");
         // Settings that size caches or print diagnostics keep the saved conversations.
         for (const char* name : {"TINTERO_QWEN4_VRAM_RESERVE_MIB", "TINTERO_QWEN4_HOST_CACHE_MIB",
                                  "TINTERO_QWEN4_SLOT_PARK_MIB", "TINTERO_QWEN4_SLOT_DISK_MIB",
