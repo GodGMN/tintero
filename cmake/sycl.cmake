@@ -24,7 +24,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 add_executable(tintero-qwen4-sycl
-  src/sycl/main.cpp src/sycl/weights.cpp
+  src/sycl/main.cpp src/sycl/weights.cpp src/sycl/score_engine.cpp
+  src/systemone/score_session.cpp
   src/qwen4/attention.cpp src/qwen4/recurrent.cpp src/qwen4/moe.cpp
   src/qwen4/ple.cpp src/qwen4/model.cpp)
 target_link_libraries(tintero-qwen4-sycl PRIVATE tintero_sycl Threads::Threads)
@@ -47,12 +48,17 @@ if(TINTERO_BUILD_TESTS)
     set(sycl_test_args --cpu)
   endif()
   add_test(NAME sycl_projection COMMAND tintero-sycl-check ${sycl_test_args})
+  add_executable(systemone_score_session_test tests/systemone_score_session_test.cpp src/systemone/score_session.cpp)
+  add_test(NAME systemone_score_session_test COMMAND systemone_score_session_test)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_test(NAME sycl_gguf COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/sycl_gguf_test.py
            $<TARGET_FILE:tintero-sycl-check> ${sycl_test_args})
   add_test(NAME sycl_qwen4 COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/sycl_qwen4_smoke.py
            $<TARGET_FILE:tintero-qwen4-sycl> ${sycl_test_args})
   set_tests_properties(sycl_qwen4 PROPERTIES TIMEOUT 300)
+  add_test(NAME sycl_score COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/sycl_score_smoke.py
+           $<TARGET_FILE:tintero-qwen4-sycl> ${sycl_test_args})
+  set_tests_properties(sycl_score PROPERTIES TIMEOUT 600)
   if(TINTERO_SYCL_TEST_XMX)
     add_test(NAME sycl_qwen4_xmx COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/sycl_qwen4_smoke.py
              $<TARGET_FILE:tintero-qwen4-sycl> --xmx)

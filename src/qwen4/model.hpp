@@ -24,6 +24,11 @@ public:
     // Advance one bounded chunk, leaving logits and sampling to the caller.
     size_t prefill(std::span<const int> tokens);
     int greedy_step(int token);
+    const Arch& arch() const;
+    size_t host_layers() const;
+    std::vector<std::string> host_layer_list() const;
+    size_t host_calls() const;
+    bool allow_host_layers() const;
     // Available for greedy requests on a model with a resident MTP layer.
     void start_draft();
     void stop_draft();

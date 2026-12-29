@@ -1,0 +1,293 @@
+{
+ "format": "tintero-sycl-gen-baseline-v1",
+ "model": "/mnt/pny/Modelos/decider-2b-v12/decider-2b-v12-Q8_0.gguf",
+ "model_sha256": "b89b9bed14dc889075de93136e9a9e3cd859c26b008bfb4bb0211ca0d7357c27",
+ "max_context": 2048,
+ "cache_mib": 4096,
+ "flags": [
+  "--preload-projections"
+ ],
+ "prompts": [
+  {
+   "prompt_id": "hello",
+   "prompt_ids": [
+    9419
+   ],
+   "gen": 16,
+   "tokens": [
+    11,
+    353,
+    1044,
+    264,
+    220,
+    17,
+    20,
+    4514,
+    6086,
+    8513,
+    852,
+    682,
+    978,
+    23330,
+    264,
+    24207
+   ],
+   "vocab": 248320,
+   "logits_rows_sha256": [
+    "eb0a5a2d5f0a5b5feead90ddcf91f34b3c51794f0842d6d9f4e85fdaa70f411a",
+    "44a59258f22fb1a363d254f25b58ca605d9ddc7e26ebf1376066048fff3f5fbb",
+    "6add35abe27f18b14204097d0030ff805cdfefb771b5c15da5556431fb5453e6",
+    "ebd6d4b90dd16115859c8225f44fbc1b2728a7ac7eea437b12ae24062442cc28",
+    "7b5eb1a0a350e25dde0ab16f4aad3887463ef64f2e7e49203cd88514e72a3e61",
+    "2d7fa769a34e79aae4636566ad22c7216897aacd23433cfe13a1c7e1278ad770",
+    "7e43d323e51bbcae43260db4b7273276d09fb5242b1336e474e9fce108a2de65",
+    "5467f781bd01de9a50050b9e81ee150c713c56dba83687041cb6172a4cc1fb7d",
+    "dfbcc77aa5058d6f651298ca4569d015885eb76209724ed2b7cb89685d509912",
+    "d288a770b88ebc439396c113e6369e36ed35b216b9fd64e4d9d5b8cc4eed3662",
+    "ad6cf6a6980424d20a44bdf2887223cf40a40a9d989b031f8cd62b68f5e08b66",
+    "3e80d055699b643858a3c6984275440ecb4a7d6a9100c0cb7b386cd0850482a4",
+    "34a98b26341842f932e1cec2a2c80b3aed056702b0cc6769c6a8250f0ed30959",
+    "e835d346ec45d9f187cd4d68b6708e15b7b4b99d297c8cd5a31bf1f4fac6ea23",
+    "f9d6eff74b88b9c64defd440d009b7493929538e1b1a7a19fe668fff182de2d8",
+    "21eff0962f13b2cf04336392ce53f5ba7733ee624744564ef258f88847d455e7"
+   ]
+  },
+  {
+   "prompt_id": "capital_fr",
+   "prompt_ids": [
+    760,
+    6511,
+    314,
+    9338,
+    369
+   ],
+   "gen": 16,
+   "tokens": [
+    11751,
+    13,
+    198,
+    32,
+    13,
+    2912,
+    198,
+    248068,
+    198,
+    1596,
+    513,
+    2574,
+    25,
+    328,
+    760,
+    6511
+   ],
+   "vocab": 248320,
+   "logits_rows_sha256": [
+    "a7d3aabb98848cabb64099cae17bed8cff6e484aac9fb6aae79493fd7fd4d936",
+    "a9965f4342c87043ca3eac3b249a5f0620bab8adca2c0215b3c8b46100fe54e4",
+    "21de2ca6d40e6b7f9ead12c9b924dbec343404854cb1e861e7c5b281a99d73ce",
+    "5d311b559e30ab8cb76edb469886642ed878ce7d02a4c351fbac1aa186958ddf",
+    "deec05a2bc53da67f5c3ebdaabb16b2566f0ebbb5b28335854b6d83867810ffa",
+    "b233ffe6474e3404cffcdb76dec98ad24b8d5295568ad5eb8e17f411854c176b",
+    "8dabf139fa5b8ba4986060082664a66aabba92c149821b77daa6d15c05f39af2",
+    "f0119a0a972c75d12bf883507844dc4a79b32962cef6ae9f541bea3d93fb926f",
+    "5779205db58b6cf2957377c3968b71df45eee13789ccbaebda2516d1b6f60161",
+    "f75e6e07570337afa1c8eb7dd0428a5d68d5da3ab06f6039ac9e31fe95c5fbdf",
+    "bb98e1a57bb277352e6825ed12747dbb80eac0bd40183855fe3bc49da571ba5d",
+    "7939c1edc4f4e5d796ee7fe26e7777880a5a62414d8337530891571a5ebc3f38",
+    "625daefc3754a5707e2c263d03c3da6d73a3e8ff25c581c95f8edab02c4bc6e6",
+    "29adbc819f661b4f919968cbb3205e8332e362498b1f51dc19bed76571878f39",
+    "8fae6b3291dfc96475e702cad7a4c64276138a69e18daa91596e31f59a337145",
+    "e5ddda9bef375ece124e72d2f0578807d4b279d76d7f800284333c3bd6782afc"
+   ]
+  },
+  {
+   "prompt_id": "arith",
+   "prompt_ids": [
+    17,
+    478,
+    220,
+    17,
+    283
+   ],
+   "gen": 16,
+   "tokens": [
+    220,
+    19,
+    11,
+    220,
+    18,
+    478,
+    220,
+    18,
+    283,
+    220,
+    21,
+    11,
+    220,
+    19,
+    478,
+    220
+   ],
+   "vocab": 248320,
+   "logits_rows_sha256": [
+    "66fb9d15a952ed62da817a312d83396e79647787097ab1ae433736f60982f8c7",
+    "b4f59b22b9502a38cc0d21f977fbd2f46ad0891971daa04da1a8562501fba2ef",
+    "c17ded121b7399a8ac336f93411a0bf41875f1919965135420a373e315a2a7bd",
+    "862d06197783024a9762fd729c9ba61516b8830c25eb61ddd897b561d0e3a7a3",
+    "5b7e3daaadb5e882373e991c4c85b22e74b21ce0a672182677e30fe8ac799061",
+    "0f59875a0ae207f86ab6aaf76069c596ce76119437ceac1e8698d6eceb6c29aa",
+    "3ec9942d32ceb3c0f2503aaa044fcbe91250b2a2d79aea2d4a326fada04c9414",
+    "41045dc79871d8a04830eb2cb6638b96768153be573bc8634fa11326bec7962c",
+    "14b0cc705a614f97a17b1b86ff0223408e56151a87dac320c3bb28b89daee722",
+    "97c764ef4ca8e5ea32f14acab6836e2818c27ab067764fb1f9d6524aecc0e185",
+    "0769e0d52dd585c6b554dc781de3c24206c591b2b909acb8ef1a7782af5b5b67",
+    "93c9987ab0925d4591202f6fac6df47d306969b1f79dcb9346b110e94c5f9f3b",
+    "1d35b034d983122eb4ddd0ef56686f9d2aa2d8bd716b9bbeea71f865338bf9d0",
+    "09949a268290a74ab264220aa720dd6f21ea55f3807a23869c0aa23d284462bc",
+    "351a2f09c34f82e3749bf3c914f1af20c57064f47634c3a4225af17097d2909f",
+    "f933610bd33061ce1fa127a92613d5fcd4526e00feaea530d21a7d128cd9d821"
+   ]
+  },
+  {
+   "prompt_id": "sentence",
+   "prompt_ids": [
+    7734,
+    264,
+    2716,
+    11316,
+    883,
+    279,
+    9117,
+    13
+   ],
+   "gen": 16,
+   "tokens": [
+    271,
+    248068,
+    198,
+    77264,
+    11,
+    279,
+    1156,
+    6587,
+    264,
+    2716,
+    11316,
+    883,
+    279,
+    9117,
+    13,
+    1061
+   ],
+   "vocab": 248320,
+   "logits_rows_sha256": [
+    "8fcf13f5292eecca0ee91ccc1239288c2f7b86133743f14823ef4f2658e22dd1",
+    "21e1be91c97b109c2f6be04684167de2e3cdd6ff0a0b72cf7a3fbcedf0fe091d",
+    "40a17d538dd8766b4b0b66c2d066b3fa70560c5bd571f64b9f29cd98fd7e3991",
+    "2bda45aded9d557bd9d49150115256f68091bfee4ee19fa1da07f10899ec4fbc",
+    "89752c333d91a92acce38020f53716a9a79c19c14de78a181b0e1407cc9119f7",
+    "afd9b9d931c4d257cdc316087d49c50958622fac1e6fbea6658ed1bf3aae6c6c",
+    "73ea91c615e171283890f1bec4d0fb94f22bdb7e74346cc1978bb908ce78df58",
+    "21a9cf70df06121da5986e5e4421838a081440e58dc49fbe0d0bcfc4fc3928f0",
+    "0e16b115085a47d9d598d77b920601ac09fa94b07cdfa15fd68d69fba2019e0a",
+    "9dbc660526db76efd1a6eb83d601cfad665b05d22c7eb5359eb62713ce185d82",
+    "81feaf8496dbdbf8fb610bd28c0878b907c9d28518573a6dd670ac12cf2c724e",
+    "55331cdbc11a70a1191b4027f8a84a84ad90f0e78b947e40a26cc3b28ff358d6",
+    "4fda3fbbcf8f70ec877fabd8c9a7d1eedeb732e4cf32186a251acd5e11a156fd",
+    "5498c6f8a18d21c300f929202baf06345cffd25c136086738112b0d0b33aa6b7",
+    "c0a0b06aa95745338d4d351ea73ac825f56cd31c69ff31b7462d930cc4056095",
+    "45d71343da914b0942e509b4dbffa2da7dfc458d1ecfcae0b89b980fe61f0f05"
+   ]
+  },
+  {
+   "prompt_id": "capital_es",
+   "prompt_ids": [
+    8482,
+    6511,
+    401,
+    54614,
+    1477
+   ],
+   "gen": 16,
+   "tokens": [
+    23327,
+    13,
+    198,
+    2434,
+    198,
+    3913,
+    271,
+    248068,
+    198,
+    1596,
+    513,
+    2574,
+    25,
+    328,
+    8482,
+    6511
+   ],
+   "vocab": 248320,
+   "logits_rows_sha256": [
+    "dc0d7af263be4cd742c9cb8124124a4ef12ec7003a8e789ed932c1e92791169e",
+    "9a388b66d419b570c7ea6e112f94767df353030f400504562522bcd169cabcf6",
+    "98c57f9958a3035553712f23e681d26adcf6e3e10f2e52bbf160c82036dd6142",
+    "01a0cf2381fa27884cd16c639d3261c8ab681ef48aac378162d152f18fa0ee64",
+    "3ebe0c64a9c679735190c925f220e439cbcaf909ca157ca3f683f21226ee384e",
+    "9eda515f18ef9642c2541d8d7f6dea7c68ab34f0d01dd8f397d0c789420576a0",
+    "e9071615b34505fa8fca5f44a68999204f7103b8b02509b5cf4bd4b941ad483b",
+    "c387a77db98592555639c95f2ac87c390a74b5fcaba29ddab6bb02e6bdd50342",
+    "c709de9895f6b7002fca478341d83a2f298af2e7d769d7455233c189202d228a",
+    "8cca67c2838bcee84b60958b678892813cf682303a0d6640b71fd924b8a2a83e",
+    "264fcb0e13d0538549c67ac9940d19191c33b2abb6345c8cbbc9e1ea32f17973",
+    "42c65998b3f45d415d2d55f17327caa74584ffac9e8cd3e0f4cf2e9634096f46",
+    "52aec15b77edc15822e3ba0591391ea4b01b479949175fe2e44eaf7d59502a8d",
+    "4a6f0ec55acd8fdba004b28b6b91f17ebafeaa1033c627810fe65a3b9205dbd3",
+    "268068bb959593df6ed627e567401c519ea4573c74fd4dec227de8e016448b98",
+    "ab2fbb357eb1c2bc694340e06233be3f7adf7b8705fa7c9bd58807072dac7b9b"
+   ]
+  }
+ ],
+ "sampled": [
+  {
+   "prompt_id": "capital_es_sampled",
+   "prompt_ids": [
+    8482,
+    6511,
+    401,
+    54614,
+    1477
+   ],
+   "gen": 8,
+   "options": "temp=0.8 top_k=8 seed=123",
+   "tokens": [
+    23327,
+    13,
+    271,
+    248068,
+    198,
+    6374,
+    15901,
+    6185
+   ]
+  },
+  {
+   "prompt_id": "hello_sampled",
+   "prompt_ids": [
+    9419
+   ],
+   "gen": 8,
+   "options": "temp=0.8 top_k=8 seed=123",
+   "tokens": [
+    11,
+    271,
+    760,
+    1822,
+    7193,
+    314,
+    279,
+    5392
+   ]
+  }
+ ]
+}
