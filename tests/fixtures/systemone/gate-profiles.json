@@ -1,0 +1,97 @@
+{
+ "description": "Pinned gate profiles. calibrated-v2 (sha 8084b970...) is the user-chosen acceptance profile. design-v1 (sha 3fed57c8...) is reference-only. calibrated-v3 (sha a09958a5...) is a REJECTED candidate, NOT an acceptance profile: its served noul Δp gate false-fails legitimate llama.cpp CPU fa-off runs on full sets (AUDITOR evidence: cases-v1 case 420 = 0.311; teacher 706 = 0.334) and its raw-Δ Z gate false-fails a uniform +0.125 shift whose Δp is ~1e-7; kept pinned only so old outputs remain reproducible.",
+ "profiles": {
+  "design-v1": {
+   "centered_row_max_abs_logit_p95_max": 0.05,
+   "centered_row_max_abs_logit_max": 0.15,
+   "noul_abs_delta_yes_minus_no_logit_max": 0.05,
+   "margin_buckets": [
+    {
+     "name": ">=0.2",
+     "lo": 0.2,
+     "hi": null,
+     "require_agreement": 1.0,
+     "require_nonempty": true
+    },
+    {
+     "name": "[0.05,0.2)",
+     "lo": 0.05,
+     "hi": 0.2,
+     "require_agreement": 0.99
+    },
+    {
+     "name": "<0.05",
+     "lo": null,
+     "hi": 0.05,
+     "report_only": true
+    }
+   ],
+   "dp_question_mean_max": 0.01,
+   "dp_question_p99_max": 0.05,
+   "strict_tie_break": true
+  },
+  "calibrated-v2": {
+   "centered_row_max_abs_logit_p95_max": 0.2,
+   "centered_row_max_abs_logit_max": 0.5,
+   "noul_abs_delta_yes_minus_no_logit_max": 0.3,
+   "margin_buckets": [
+    {
+     "name": ">=0.3",
+     "lo": 0.3,
+     "hi": null,
+     "require_agreement": 1.0,
+     "require_nonempty": true
+    },
+    {
+     "name": "[0.1,0.3)",
+     "lo": 0.1,
+     "hi": 0.3,
+     "max_miss_fraction": 0.01
+    },
+    {
+     "name": "<0.1",
+     "lo": null,
+     "hi": 0.1,
+     "report_only": true
+    }
+   ],
+   "dp_question_mean_max": 0.01,
+   "dp_question_p99_max": 0.05,
+   "strict_tie_break": true
+  },
+  "calibrated-v3": {
+   "centered_row_max_abs_logit_p95_max": 0.2,
+   "centered_row_max_abs_logit_max": 0.5,
+   "noul_abs_delta_yes_minus_no_logit_max": 0.3,
+   "margin_buckets": [
+    {
+     "name": ">=0.3",
+     "lo": 0.3,
+     "hi": null,
+     "require_agreement": 1.0,
+     "require_nonempty": true
+    },
+    {
+     "name": "[0.1,0.3)",
+     "lo": 0.1,
+     "hi": 0.3,
+     "max_miss_fraction": 0.01
+    },
+    {
+     "name": "<0.1",
+     "lo": null,
+     "hi": 0.1,
+     "report_only": true
+    }
+   ],
+   "dp_question_mean_max": 0.01,
+   "dp_question_p99_max": 0.05,
+   "strict_tie_break": true,
+   "noul_served_dp_p99_max": 0.23,
+   "noul_served_dp_max_max": 0.25,
+   "noul_signed_logit_mean_abs_max": 0.06,
+   "centered_position_signed_logit_mean_abs_max": 0.1,
+   "choice_option_index_signed_logit_mean_abs_max": 0.08
+  }
+ }
+}

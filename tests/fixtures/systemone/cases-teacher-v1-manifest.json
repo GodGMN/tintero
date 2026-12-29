@@ -1,0 +1,124 @@
+{
+ "seed": 20261020,
+ "per_type": 500,
+ "teacher_dir": "/mnt/pny/Modelos/systemone-ref/decider-src/teacher_data",
+ "files": [
+  "commands.jsonl",
+  "routing_terse.jsonl",
+  "routing_messages.jsonl",
+  "custom_questions.jsonl"
+ ],
+ "total_questions": 46782,
+ "skipped_total": 0,
+ "skipped_reasons": {},
+ "candidates_by_type": {
+  "choice": 27124,
+  "score": 6012,
+  "noul": 13646
+ },
+ "selected_by_type": {
+  "choice": 500,
+  "noul": 500,
+  "score": 500
+ },
+ "selected_total": 1500,
+ "strata": {
+  "choice": {
+   "candidates": 27124,
+   "selected": 500,
+   "strata": {
+    "commands.jsonl:commands": {
+     "candidates": 4771,
+     "selected": 88
+    },
+    "custom_questions.jsonl:catchall": {
+     "candidates": 1358,
+     "selected": 25
+    },
+    "custom_questions.jsonl:generic": {
+     "candidates": 2785,
+     "selected": 51
+    },
+    "custom_questions.jsonl:plain": {
+     "candidates": 3024,
+     "selected": 56
+    },
+    "custom_questions.jsonl:specific_with_catchall": {
+     "candidates": 1338,
+     "selected": 25
+    },
+    "routing_messages.jsonl:routing": {
+     "candidates": 7449,
+     "selected": 137
+    },
+    "routing_terse.jsonl:routing_terse": {
+     "candidates": 6399,
+     "selected": 118
+    }
+   }
+  },
+  "score": {
+   "candidates": 6012,
+   "selected": 500,
+   "strata": {
+    "custom_questions.jsonl:catchall": {
+     "candidates": 947,
+     "selected": 79
+    },
+    "custom_questions.jsonl:generic": {
+     "candidates": 2128,
+     "selected": 177
+    },
+    "custom_questions.jsonl:plain": {
+     "candidates": 2033,
+     "selected": 169
+    },
+    "custom_questions.jsonl:specific_with_catchall": {
+     "candidates": 904,
+     "selected": 75
+    }
+   }
+  },
+  "noul": {
+   "candidates": 13646,
+   "selected": 500,
+   "strata": {
+    "commands.jsonl:commands": {
+     "candidates": 4771,
+     "selected": 175
+    },
+    "custom_questions.jsonl:catchall": {
+     "candidates": 1390,
+     "selected": 51
+    },
+    "custom_questions.jsonl:generic": {
+     "candidates": 3134,
+     "selected": 115
+    },
+    "custom_questions.jsonl:plain": {
+     "candidates": 3014,
+     "selected": 110
+    },
+    "custom_questions.jsonl:specific_with_catchall": {
+     "candidates": 1337,
+     "selected": 49
+    }
+   }
+  }
+ },
+ "cases_file": "tests/fixtures/systemone/cases-teacher-v1.jsonl",
+ "golds_file": "tests/fixtures/systemone/cases-teacher-v1-golds.jsonl",
+ "cases_bytes": 873077,
+ "subset": {
+  "file": "tests/fixtures/systemone/cases-teacher-v1-subset900.json",
+  "seed": 20261021,
+  "per_type": 300,
+  "count": 900
+ },
+ "small_subset": {
+  "file": "tests/fixtures/systemone/cases-teacher-v1-subset300.json",
+  "seed": 20261022,
+  "per_type": 100,
+  "count": 300
+ }
+}
