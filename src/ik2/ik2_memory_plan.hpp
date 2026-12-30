@@ -632,6 +632,42 @@ inline MemoryPlanEstimate estimate_memory_plan(const MemoryPlanInputs& in, const
     return est;
 }
 
+// When host_ram_budget was auto-sized (no explicit --ram-gb) for 3-tier HostExpertStore,
+// default_host_ram_budget() reserves OS headroom (e.g. 2 GiB on Linux) without subtracting
+// pinned work buffers, parked slots, or the 32-slot staging ring. On a 16 GiB RAM host where
+// default headroom equals kDefaultHostPinnedMargin, that leaves the auto-selected 3-tier plan
+// short by ram_pinned_work (~5-6 MiB). Trim only the auto-sized expert budget so pre-check
+// and HostExpertStore::init() agree on the same fitting ceiling.
+inline size_t clamp_auto_host_ram_budget(MemoryPlanInputs& in, const DeviceMemoryInfo& dev,
+                                         const ik2::tier::HostRamInfo& ram) {
+    if (in.ram_limit_set || !in.use_host_store || in.host_mmap || in.fits_all_experts || ram.avail == 0) {
+        return in.host_ram_budget;
+    }
+    const MemoryPlanEstimate est = estimate_memory_plan(in, dev);
+    if (est.ram_required <= ram.avail) return in.host_ram_budget;
+
+    size_t total_exp_all_aligned = 0;
+    size_t max_sb_all = 0;
+    for (const auto& ly : in.layers) {
+        const size_t sb = align_up(ly.raw_slot_bytes, 256);
+        total_exp_all_aligned += sb * static_cast<size_t>(std::max(0, in.E));
+        max_sb_all = std::max(max_sb_all, sb);
+    }
+
+    const size_t fixed = est.ram_required - est.ram_pinned_experts;
+    if (ram.avail <= fixed) {
+        in.host_ram_budget = 0;
+        return in.host_ram_budget;
+    }
+    size_t budget = std::min(in.host_ram_budget, ram.avail - fixed);
+    if (budget < total_exp_all_aligned && max_sb_all > 0 && budget < 32 * max_sb_all) {
+        const size_t stage = 32 * max_sb_all;
+        budget = (ram.avail > fixed + stage) ? std::min(budget, ram.avail - fixed - stage) : 0;
+    }
+    in.host_ram_budget = budget;
+    return in.host_ram_budget;
+}
+
 inline bool can_fit_resident(const MemoryPlanInputs& base, const DeviceMemoryInfo& dev) {
     MemoryPlanInputs probe = base;
     probe.fits_all_experts = true;
