@@ -768,10 +768,15 @@ struct Weights::Impl {
                          expert_cache >> 20, cache_floor >> 20);
         }
 
-        // Priority 3: upload the PLE table only if plenty of headroom (> 8 GiB) remains.
+        // Priority 3: upload the PLE table when all experts fit in VRAM and enough
+        // headroom remains for KV cache, DFlash2/bitplane, and graphs.
         if (!ple_embd_name.empty()) {
+            const char* ple_vram_env = std::getenv("TINTERO_QWEN4_PLE_VRAM");
+            const bool ple_vram_off = ple_vram_env && std::strcmp(ple_vram_env, "0") == 0;
+            const bool ple_vram_on = ple_vram_env && ple_vram_env[0] != '\0' && !ple_vram_off;
             const size_t ple_bytes = get(ple_embd_name).total_bytes;
-            if (!expert_cache && budget > ple_bytes + (size_t(8) << 30)) {
+            const size_t min_headroom = ple_vram_on ? (size_t(1) << 30) : (size_t(3) << 30);
+            if (!ple_vram_off && !expert_cache && budget > ple_bytes + min_headroom) {
                 try_upload_tensor(get_mut(ple_embd_name), budget);
             }
         }

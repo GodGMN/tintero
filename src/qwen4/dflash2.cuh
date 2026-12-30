@@ -210,11 +210,13 @@ __global__ void head_norm_rope_neox_kernel(float* __restrict__ x, const float* _
 // Write injected K/V rows into circular FP16 context KV ring buffer of capacity `cap`.
 __global__ void store_kv_ring_kernel(const float* __restrict__ k, const float* __restrict__ v,
                                      __half* __restrict__ k_ring, __half* __restrict__ v_ring,
-                                     int kv_dim, int cap, int start_pos, int count) {
+                                     int kv_dim, int cap, int start_pos, int count,
+                                     const int* __restrict__ start_pos_ptr = nullptr) {
     const int m = blockIdx.y;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (m >= count || c >= kv_dim) return;
-    const int slot = (start_pos + m) % cap;
+    const int pos0 = start_pos_ptr ? *start_pos_ptr : start_pos;
+    const int slot = (pos0 + m) % cap;
     k_ring[size_t(slot) * kv_dim + c] = __float2half_rn(k[size_t(m) * kv_dim + c]);
     v_ring[size_t(slot) * kv_dim + c] = __float2half_rn(v[size_t(m) * kv_dim + c]);
 }
