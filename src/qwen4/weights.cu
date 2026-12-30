@@ -30,6 +30,26 @@
 namespace qwen4 {
 namespace {
 
+#ifndef STRATA_USE_HIP
+__global__ void probe_weights_sm120a_fp4_kernel(int* out) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+    *out = 1;
+#else
+    *out = 0;
+#endif
+}
+
+bool weights_sm120a_fp4_compiled() {
+    int* d_flag = nullptr;
+    int h_flag = 0;
+    if (cudaMalloc(&d_flag, sizeof(int)) != cudaSuccess) return false;
+    probe_weights_sm120a_fp4_kernel<<<1, 1>>>(d_flag);
+    if (cudaMemcpy(&h_flag, d_flag, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) h_flag = 0;
+    cudaFree(d_flag);
+    return h_flag != 0;
+}
+#endif
+
 template <Quant type>
 __global__ void matvec(const uint8_t* weights, size_t row_bytes, const float* x, float* y,
                        int columns, int rows) {
@@ -560,17 +580,31 @@ struct Weights::Impl {
     bool try_upload_quantized_tensor(const std::string& name, Tensor& t, uint32_t dst_type, size_t& budget) {
         if (t.gpu_data != nullptr) return true;
         if (t.width == 0 || (t.width % 32) != 0 || t.shape2 != 1) return false;
-        const size_t new_rb = size_t(t.width / 32) * (dst_type == QUANT_Q8_0 ? 34u : 18u);
-        const size_t new_bytes = size_t(t.shape1) * new_rb;
+        const bool to_nvfp4 = (dst_type == QUANT_NVFP4);
+        if (to_nvfp4 && ((t.width % 256) != 0 || t.shape1 < 256)) return false;
+        const size_t new_rb = to_nvfp4
+            ? nvfp4::fp4_row_bytes(int(t.width))
+            : size_t(t.width / 32) * (dst_type == QUANT_Q8_0 ? 34u : 18u);
+        const size_t new_bytes = to_nvfp4
+            ? nvfp4::expert_bytes(int(t.shape1), int(t.width))
+            : size_t(t.shape1) * new_rb;
         if (new_bytes >= t.total_bytes || new_bytes > budget) return false;
         std::vector<uint8_t> qbytes;
-        if (dst_type == QUANT_Q8_0 && is_bf16_or_f16(t.info->type) && t.data != nullptr) {
+        if (to_nvfp4 && is_bf16_or_f16(t.info->type) && t.data != nullptr) {
+            quantize_bf16_f16_to_nvfp4_parallel(t.data, t.info->type, int(t.shape1), int(t.width), qbytes);
+        } else if (dst_type == QUANT_Q8_0 && is_bf16_or_f16(t.info->type) && t.data != nullptr) {
             quantize_bf16_f16_to_q8_0_parallel(t.data, t.info->type, int(t.shape1), int(t.width), qbytes);
         } else {
             Vec f32(size_t(t.rows) * t.width);
             unpack_rows(t, 0, t.rows, f32);
-            if (dst_type == QUANT_Q8_0) quantize_f32_to_q8_0(f32.data(), int(t.shape1), int(t.width), qbytes);
-            else quantize_f32_to_iq4_nl(f32.data(), int(t.shape1), int(t.width), qbytes);
+            if (to_nvfp4) {
+                qbytes.resize(new_bytes);
+                nvfp4::quantize_f32_to_nvfp4_expert(f32.data(), int(t.shape1), int(t.width), qbytes.data());
+            } else if (dst_type == QUANT_Q8_0) {
+                quantize_f32_to_q8_0(f32.data(), int(t.shape1), int(t.width), qbytes);
+            } else {
+                quantize_f32_to_iq4_nl(f32.data(), int(t.shape1), int(t.width), qbytes);
+            }
         }
         auto buf = std::make_unique<DeviceBuffer>();
         buf->reserve(new_bytes);
@@ -826,7 +860,24 @@ struct Weights::Impl {
         const bool quant_kv_q8 = experts_will_cache && !env_flag_on("TINTERO_QWEN4_KEEP_BF16_KV_PROJ") &&
             !env_is_false(std::getenv("TINTERO_QWEN4_QUANT_DENSE_Q8"));
         const bool compact_mtp = experts_will_cache && env_flag_on("TINTERO_QWEN4_QUANT_MTP_IQ4");
-        int n_hc_q8 = 0, n_kv_q8 = 0, n_dense_q8 = 0, n_mtp_iq4 = 0;
+        bool quant_dense_nvfp4 = false;
+#ifndef STRATA_USE_HIP
+        {
+            int dev_id = 0, cc_maj = 0;
+            if (cudaGetDevice(&dev_id) == cudaSuccess) {
+                cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev_id);
+            }
+            const bool sm120a_ok = (cc_maj >= 12) && weights_sm120a_fp4_compiled();
+            const bool has_nvfp4_exps = (st_model != nullptr && !st_model->nvfp4_groups.empty());
+            const char* env_dn = std::getenv("TINTERO_QWEN4_DENSE_NVFP4");
+            if (env_dn && env_dn[0] != '\0') {
+                quant_dense_nvfp4 = env_is_true(env_dn) && sm120a_ok && quant_dense_q8;
+            } else {
+                quant_dense_nvfp4 = sm120a_ok && has_nvfp4_exps && quant_dense_q8;
+            }
+        }
+#endif
+        int n_hc_q8 = 0, n_kv_q8 = 0, n_dense_q8 = 0, n_mtp_iq4 = 0, n_hc_fp4 = 0, n_dense_fp4 = 0;
         size_t quant_saved_bytes = 0;
         for (const auto& name : dense_names) {
             Tensor& t = get_mut(name);
@@ -841,6 +892,15 @@ struct Weights::Impl {
                 continue;
             }
             const DenseQuantClass cls = classify_dense_q8_tensor(name, t.info->type, t.shape1, t.width, t.shape2);
+            if (quant_dense_nvfp4 &&
+                (cls == DenseQuantClass::DenseProj || cls == DenseQuantClass::HyperConnection) &&
+                t.shape2 == 1 && t.shape1 >= 256 && (t.width % 256 == 0) &&
+                try_upload_quantized_tensor(name, t, QUANT_NVFP4, budget)) {
+                if (cls == DenseQuantClass::HyperConnection) ++n_hc_fp4;
+                else ++n_dense_fp4;
+                quant_saved_bytes += t.total_bytes - gpu_overrides[name].total_bytes;
+                continue;
+            }
             const bool is_legacy_kv_bf16 = quant_kv_q8 && t.info->type == QUANT_BF16 && t.shape2 == 1 && (t.width % 32 == 0) &&
                 (name.ends_with(".attn_k.weight") || name.ends_with(".attn_v.weight"));
             const bool is_st_bf16_head = st_model && quant_dense_q8 && name == "output.weight" &&
@@ -856,9 +916,9 @@ struct Weights::Impl {
             }
             try_upload_tensor(name, t, budget);
         }
-        if (n_hc_q8 > 0 || n_kv_q8 > 0 || n_dense_q8 > 0 || n_mtp_iq4 > 0) {
-            std::fprintf(stderr, "tintero: Qwen4 load-time quant: %d HC, %d attn_kv, %d dense BF16/F16->Q8_0, %d MTP dense->IQ4_NL (saved %.1f MiB VRAM)\n",
-                         n_hc_q8, n_kv_q8, n_dense_q8, n_mtp_iq4, double(quant_saved_bytes) / double(1 << 20));
+        if (n_hc_q8 > 0 || n_kv_q8 > 0 || n_dense_q8 > 0 || n_mtp_iq4 > 0 || n_hc_fp4 > 0 || n_dense_fp4 > 0) {
+            std::fprintf(stderr, "tintero: Qwen4 load-time quant: %d HC + %d dense->NVFP4, %d HC + %d attn_kv + %d dense->Q8_0, %d MTP->IQ4_NL (saved %.1f MiB VRAM)\n",
+                         n_hc_fp4, n_dense_fp4, n_hc_q8, n_kv_q8, n_dense_q8, n_mtp_iq4, double(quant_saved_bytes) / double(1 << 20));
         }
 
         // Priority 2: the routed experts, when all of them fit. Otherwise they stay in the file
@@ -1175,7 +1235,8 @@ TensorView Weights::view(const std::string& name) const {
     if (const auto ov = impl_->gpu_overrides.find(name); ov != impl_->gpu_overrides.end() && t.gpu_data != nullptr) {
         tv.type = ov->second.type;
         tv.row_bytes = ov->second.row_bytes;
-        tv.expert_bytes = static_cast<size_t>(t.shape1) * ov->second.row_bytes;
+        tv.expert_bytes = (tv.type == QUANT_NVFP4) ? ov->second.total_bytes
+                                                   : static_cast<size_t>(t.shape1) * ov->second.row_bytes;
         tv.total_bytes = ov->second.total_bytes;
     }
     tv.file_idx = t.file_idx;

@@ -1,0 +1,332 @@
+// Real-GPU correctness & cold-DRAM throughput test for Blackwell sm_120a NVFP4 dense,
+// Hyper-Connection, shared-expert, and 64x64 prefill kernels.
+
+#include "../src/qwen4/nvfp4_dense_kernels.cuh"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+#define CHECK_CUDA(expr) do { \
+    cudaError_t _e = (expr); \
+    if (_e != cudaSuccess) { \
+        std::fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(_e)); \
+        std::exit(1); \
+    } \
+} while (0)
+
+static float det_val(size_t idx) {
+    uint64_t z = idx * 6364136223846793005ULL + 1442695040888963407ULL;
+    z ^= z >> 33;
+    z *= 0xff51afd7ed558ccdULL;
+    z ^= z >> 33;
+    return (static_cast<float>(static_cast<int32_t>(z & 0xffff) - 32768) / 32768.0f) * 0.5f;
+}
+
+static float host_sig(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+static double rel_l2(const std::vector<float>& a, const std::vector<float>& b) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double d = double(a[i]) - double(b[i]);
+        num += d * d;
+        den += double(b[i]) * double(b[i]);
+    }
+    return std::sqrt(num / std::max(den, 1e-12));
+}
+
+static void test_dense_case(int M, int N, int K, bool bench_cold) {
+    std::vector<float> wf(size_t(N) * K), xf(size_t(M) * K);
+    for (size_t i = 0; i < wf.size(); ++i) wf[i] = det_val(i + 13);
+    for (size_t i = 0; i < xf.size(); ++i) xf[i] = det_val(i + 77777);
+
+    const size_t eb = qwen4::nvfp4::expert_bytes(N, K);
+    std::vector<uint8_t> w_slab(eb, 0);
+    qwen4::nvfp4::quantize_f32_to_nvfp4_expert(wf.data(), N, K, w_slab.data());
+
+    uint8_t *d_w = nullptr, *d_xfp4 = nullptr, *d_xsf = nullptr;
+    float *d_x = nullptr, *d_xout = nullptr, *d_y = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_w, eb));
+    CHECK_CUDA(cudaMalloc(&d_x, xf.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_xfp4, size_t(M) * (K >> 1)));
+    CHECK_CUDA(cudaMalloc(&d_xsf, size_t(M) * (K >> 4)));
+    CHECK_CUDA(cudaMalloc(&d_xout, size_t(M) * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_y, size_t(M) * N * sizeof(float)));
+    CHECK_CUDA(cudaMemcpy(d_w, w_slab.data(), eb, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_x, xf.data(), xf.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    if (M == 1) {
+        qwen4::nvfp4_dense::launch_gemv_nvfp4_m1(d_w, d_x, d_y, K, N, nullptr);
+    } else if (M <= 8) {
+        qwen4::nvfp4_k::quantize_rows_nvfp4_kernel<<<M, 256>>>(d_x, d_xfp4, d_xsf, d_xout, M, K);
+        qwen4::nvfp4_dense::launch_nvfp4_mma_small(d_w, d_xfp4, d_xsf, d_xout, d_y, M, K, N, nullptr);
+    } else {
+        qwen4::nvfp4_k::quantize_rows_nvfp4_kernel<<<M, 256>>>(d_x, d_xfp4, d_xsf, d_xout, M, K);
+        qwen4::nvfp4_dense::launch_nvfp4_mma_prefill(d_w, d_xfp4, d_xsf, d_xout, d_y, M, N, K, nullptr);
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<float> hy(size_t(M) * N);
+    CHECK_CUDA(cudaMemcpy(hy.data(), d_y, hy.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    const int cm = std::min(M, 8), cn = std::min(N, 256);
+    std::vector<float> got(size_t(cm) * cn), ref(size_t(cm) * cn);
+    for (int m = 0; m < cm; ++m) {
+        for (int r = 0; r < cn; ++r) {
+            got[size_t(m) * cn + r] = hy[size_t(m) * N + r];
+            ref[size_t(m) * cn + r] = qwen4::nvfp4::dot_nvfp4_f32_ref(w_slab.data(), N, K, r, xf.data() + size_t(m) * K);
+        }
+    }
+    const double rl2 = rel_l2(got, ref);
+    std::printf("NVFP4 dense (%dx%dx%d): rel_L2=%.4f\n", M, N, K, rl2);
+    const double tol = (M == 1) ? 0.01 : 0.14;
+    if (rl2 > tol) {
+        std::fprintf(stderr, "FAIL NVFP4 dense (%dx%dx%d): rel_L2=%.4f > %.4f\n", M, N, K, rl2, tol);
+        std::exit(1);
+    }
+
+    if (bench_cold) {
+        const size_t ring_bytes = size_t(160) << 20;
+        const int n_slots = std::max(1, static_cast<int>((ring_bytes + eb - 1) / eb));
+        uint8_t* d_ring = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_ring, size_t(n_slots) * eb));
+        for (int s = 0; s < n_slots; ++s) {
+            CHECK_CUDA(cudaMemcpy(d_ring + size_t(s) * eb, w_slab.data(), eb, cudaMemcpyHostToDevice));
+        }
+        cudaEvent_t t0, t1;
+        CHECK_CUDA(cudaEventCreate(&t0));
+        CHECK_CUDA(cudaEventCreate(&t1));
+        for (int i = 0; i < 4; ++i) {
+            const uint8_t* wp = d_ring + size_t(i % n_slots) * eb;
+            if (M == 1) qwen4::nvfp4_dense::launch_gemv_nvfp4_m1(wp, d_x, d_y, K, N, nullptr);
+            else if (M <= 8) qwen4::nvfp4_dense::launch_nvfp4_mma_small(wp, d_xfp4, d_xsf, d_xout, d_y, M, K, N, nullptr);
+            else qwen4::nvfp4_dense::launch_nvfp4_mma_prefill(wp, d_xfp4, d_xsf, d_xout, d_y, M, N, K, nullptr);
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+        const int iters = (M > 8) ? 20 : 64;
+        CHECK_CUDA(cudaEventRecord(t0));
+        for (int i = 0; i < iters; ++i) {
+            const uint8_t* wp = d_ring + size_t(i % n_slots) * eb;
+            if (M == 1) qwen4::nvfp4_dense::launch_gemv_nvfp4_m1(wp, d_x, d_y, K, N, nullptr);
+            else if (M <= 8) qwen4::nvfp4_dense::launch_nvfp4_mma_small(wp, d_xfp4, d_xsf, d_xout, d_y, M, K, N, nullptr);
+            else qwen4::nvfp4_dense::launch_nvfp4_mma_prefill(wp, d_xfp4, d_xsf, d_xout, d_y, M, N, K, nullptr);
+        }
+        CHECK_CUDA(cudaEventRecord(t1));
+        CHECK_CUDA(cudaEventSynchronize(t1));
+        float ms = 0.0f;
+        CHECK_CUDA(cudaEventElapsedTime(&ms, t0, t1));
+        const double us = (ms * 1000.0) / iters;
+        const double gbs = (double(eb) / 1e9) / (us * 1e-6);
+        const double tflops = (2.0 * double(M) * double(N) * double(K) / 1e12) / (us * 1e-6);
+        if (M > 8) std::printf("  COLD-DRAM prefill M=%d %dx%d: %.2f us (%.1f TFLOPS)\n", M, N, K, us, tflops);
+        else std::printf("  COLD-DRAM M=%d %dx%d: %.2f us (%.1f GB/s)\n", M, N, K, us, gbs);
+        CHECK_CUDA(cudaEventDestroy(t0));
+        CHECK_CUDA(cudaEventDestroy(t1));
+        CHECK_CUDA(cudaFree(d_ring));
+    }
+
+    CHECK_CUDA(cudaFree(d_w)); CHECK_CUDA(cudaFree(d_x));
+    CHECK_CUDA(cudaFree(d_xfp4)); CHECK_CUDA(cudaFree(d_xsf));
+    CHECK_CUDA(cudaFree(d_xout)); CHECK_CUDA(cudaFree(d_y));
+}
+
+static void test_hc_and_shexp() {
+    const int width = 2048, streams = 4, rank = 256, down_rows = 260, K_down = 8192, ff = 512;
+    // 1. hc_up_reduce M=1 & M=8
+    {
+        const int M = 8;
+        std::vector<float> wf(size_t(streams) * width * rank), low(size_t(M) * rank), norm(size_t(M) * streams * width);
+        for (size_t i = 0; i < wf.size(); ++i) wf[i] = det_val(i + 111);
+        for (size_t i = 0; i < low.size(); ++i) low[i] = det_val(i + 222);
+        for (size_t i = 0; i < norm.size(); ++i) norm[i] = det_val(i + 333);
+        const size_t eb = qwen4::nvfp4::expert_bytes(streams * width, rank);
+        std::vector<uint8_t> w_slab(eb, 0);
+        qwen4::nvfp4::quantize_f32_to_nvfp4_expert(wf.data(), streams * width, rank, w_slab.data());
+
+        uint8_t* d_w = nullptr; float *d_low = nullptr, *d_norm = nullptr, *d_hid = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_w, eb));
+        CHECK_CUDA(cudaMalloc(&d_low, low.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_norm, norm.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_hid, size_t(M) * width * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_w, w_slab.data(), eb, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_low, low.data(), low.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_norm, norm.data(), norm.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        // M=1
+        qwen4::nvfp4_dense::hc_up_reduce_nvfp4_m1_kernel<<<width / 8, dim3(32, 8)>>>(d_w, d_low, d_norm, d_hid, width);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<float> h1(width), r1(width);
+        CHECK_CUDA(cudaMemcpy(h1.data(), d_hid, width * sizeof(float), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < width; ++i) {
+            float acc = 0.0f;
+            for (int s = 0; s < streams; ++s) {
+                float g = qwen4::nvfp4::dot_nvfp4_f32_ref(w_slab.data(), streams * width, rank, s * width + i, low.data());
+                acc += norm[size_t(s) * width + i] * host_sig(g);
+            }
+            r1[i] = acc * 0.25f;
+        }
+        double e1 = rel_l2(h1, r1);
+        std::printf("hc_up_reduce_nvfp4_m1: rel_L2=%.5f\n", e1);
+        if (e1 > 0.01) { std::fprintf(stderr, "FAIL hc_up M=1\n"); std::exit(1); }
+
+        // M=8
+        qwen4::nvfp4_dense::launch_hc_up_reduce_nvfp4_mma_small(d_w, d_low, d_norm, d_hid, M, width, nullptr);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<float> h8(size_t(M) * width), r8(size_t(M) * width);
+        CHECK_CUDA(cudaMemcpy(h8.data(), d_hid, h8.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        for (int m = 0; m < M; ++m) {
+            for (int i = 0; i < width; ++i) {
+                float acc = 0.0f;
+                for (int s = 0; s < streams; ++s) {
+                    float g = qwen4::nvfp4::dot_nvfp4_f32_ref(w_slab.data(), streams * width, rank, s * width + i, low.data() + size_t(m) * rank);
+                    acc += norm[(size_t(m) * streams + s) * width + i] * host_sig(g);
+                }
+                r8[size_t(m) * width + i] = acc * 0.25f;
+            }
+        }
+        double e8 = rel_l2(h8, r8);
+        std::printf("hc_up_reduce_nvfp4_mma (M=8): rel_L2=%.4f\n", e8);
+        if (e8 > 0.05) { std::fprintf(stderr, "FAIL hc_up M=8\n"); std::exit(1); }
+
+        CHECK_CUDA(cudaFree(d_w)); CHECK_CUDA(cudaFree(d_low));
+        CHECK_CUDA(cudaFree(d_norm)); CHECK_CUDA(cudaFree(d_hid));
+    }
+
+    // 2. hc_down M=1 & M=8
+    {
+        const int M = 8;
+        std::vector<float> wf(size_t(down_rows) * K_down), xf(size_t(M) * K_down);
+        for (size_t i = 0; i < wf.size(); ++i) wf[i] = det_val(i + 444);
+        for (size_t i = 0; i < xf.size(); ++i) xf[i] = det_val(i + 555);
+        const size_t eb = qwen4::nvfp4::expert_bytes(down_rows, K_down);
+        std::vector<uint8_t> w_slab(eb, 0);
+        qwen4::nvfp4::quantize_f32_to_nvfp4_expert(wf.data(), down_rows, K_down, w_slab.data());
+
+        uint8_t *d_w = nullptr, *d_xf = nullptr, *d_xs = nullptr;
+        float *d_x = nullptr, *d_xo = nullptr, *d_tmp = nullptr, *d_low = nullptr, *d_sc = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_w, eb));
+        CHECK_CUDA(cudaMalloc(&d_x, xf.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_xf, size_t(M) * (K_down >> 1)));
+        CHECK_CUDA(cudaMalloc(&d_xs, size_t(M) * (K_down >> 4)));
+        CHECK_CUDA(cudaMalloc(&d_xo, size_t(M) * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_tmp, size_t(M) * down_rows * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_low, size_t(M) * rank * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_sc, size_t(M) * streams * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_w, w_slab.data(), eb, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_x, xf.data(), xf.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        qwen4::nvfp4_dense::hc_down_nvfp4_m1_kernel<<<down_rows, dim3(32, 8)>>>(d_w, d_x, d_low, d_sc, K_down, rank, streams, down_rows);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<float> hl1(rank), rl1(rank);
+        CHECK_CUDA(cudaMemcpy(hl1.data(), d_low, rank * sizeof(float), cudaMemcpyDeviceToHost));
+        for (int r = 0; r < rank; ++r) {
+            float vm = qwen4::nvfp4::dot_nvfp4_f32_ref(w_slab.data(), down_rows, K_down, r, xf.data()) / float(streams);
+            rl1[r] = vm * host_sig(vm);
+        }
+        double e1 = rel_l2(hl1, rl1);
+        std::printf("hc_down_nvfp4_m1: rel_L2=%.5f\n", e1);
+        if (e1 > 0.01) { std::fprintf(stderr, "FAIL hc_down M=1\n"); std::exit(1); }
+
+        qwen4::nvfp4_k::quantize_rows_nvfp4_kernel<<<M, 256>>>(d_x, d_xf, d_xs, d_xo, M, K_down);
+        qwen4::nvfp4_dense::launch_hc_down_nvfp4_mma(d_w, d_xf, d_xs, d_xo, d_tmp, d_low, d_sc, M, K_down, rank, streams, down_rows, nullptr);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<float> hl8(size_t(M) * rank), rl8(size_t(M) * rank);
+        CHECK_CUDA(cudaMemcpy(hl8.data(), d_low, hl8.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        for (int m = 0; m < M; ++m) {
+            for (int r = 0; r < rank; ++r) {
+                float vm = qwen4::nvfp4::dot_nvfp4_f32_ref(w_slab.data(), down_rows, K_down, r, xf.data() + size_t(m) * K_down) / float(streams);
+                rl8[size_t(m) * rank + r] = vm * host_sig(vm);
+            }
+        }
+        double e8 = rel_l2(hl8, rl8);
+        std::printf("hc_down_nvfp4_mma (M=8): rel_L2=%.4f\n", e8);
+        if (e8 > 0.14) { std::fprintf(stderr, "FAIL hc_down M=8\n"); std::exit(1); }
+
+        CHECK_CUDA(cudaFree(d_w)); CHECK_CUDA(cudaFree(d_x)); CHECK_CUDA(cudaFree(d_xf)); CHECK_CUDA(cudaFree(d_xs));
+        CHECK_CUDA(cudaFree(d_xo)); CHECK_CUDA(cudaFree(d_tmp)); CHECK_CUDA(cudaFree(d_low)); CHECK_CUDA(cudaFree(d_sc));
+    }
+
+    // 3. shexp_fused_gate_up M=1 & M=8
+    {
+        const int M = 8;
+        std::vector<float> wg(size_t(ff) * width), wu(size_t(ff) * width), xf(size_t(M) * width);
+        for (size_t i = 0; i < wg.size(); ++i) wg[i] = det_val(i + 666);
+        for (size_t i = 0; i < wu.size(); ++i) wu[i] = det_val(i + 777);
+        for (size_t i = 0; i < xf.size(); ++i) xf[i] = det_val(i + 888);
+        const size_t eb = qwen4::nvfp4::expert_bytes(ff, width);
+        std::vector<uint8_t> sg(eb, 0), su(eb, 0);
+        qwen4::nvfp4::quantize_f32_to_nvfp4_expert(wg.data(), ff, width, sg.data());
+        qwen4::nvfp4::quantize_f32_to_nvfp4_expert(wu.data(), ff, width, su.data());
+
+        uint8_t *d_g = nullptr, *d_u = nullptr, *d_xf = nullptr, *d_xs = nullptr;
+        float *d_x = nullptr, *d_xo = nullptr, *d_out = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_g, eb)); CHECK_CUDA(cudaMalloc(&d_u, eb));
+        CHECK_CUDA(cudaMalloc(&d_x, xf.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_xf, size_t(M) * (width >> 1)));
+        CHECK_CUDA(cudaMalloc(&d_xs, size_t(M) * (width >> 4)));
+        CHECK_CUDA(cudaMalloc(&d_xo, size_t(M) * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_out, size_t(M) * ff * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_g, sg.data(), eb, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_u, su.data(), eb, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_x, xf.data(), xf.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        qwen4::nvfp4_dense::shexp_fused_gate_up_nvfp4_m1_kernel<<<(ff + 1) / 2, dim3(32, 2)>>>(d_g, d_u, d_x, d_out, width, ff);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<float> ho1(ff), ro1(ff);
+        CHECK_CUDA(cudaMemcpy(ho1.data(), d_out, ff * sizeof(float), cudaMemcpyDeviceToHost));
+        for (int r = 0; r < ff; ++r) {
+            float g = qwen4::nvfp4::dot_nvfp4_f32_ref(sg.data(), ff, width, r, xf.data());
+            float u = qwen4::nvfp4::dot_nvfp4_f32_ref(su.data(), ff, width, r, xf.data());
+            ro1[r] = (g * host_sig(g)) * u;
+        }
+        double e1 = rel_l2(ho1, ro1);
+        std::printf("shexp_fused_gate_up_nvfp4_m1: rel_L2=%.5f\n", e1);
+        if (e1 > 0.01) { std::fprintf(stderr, "FAIL shexp M=1\n"); std::exit(1); }
+
+        qwen4::nvfp4_k::quantize_rows_nvfp4_kernel<<<M, 256>>>(d_x, d_xf, d_xs, d_xo, M, width);
+        qwen4::nvfp4_dense::launch_shexp_gate_up_nvfp4_mma_small(d_g, d_u, d_xf, d_xs, d_xo, d_out, M, width, ff, nullptr);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<float> ho8(size_t(M) * ff), ro8(size_t(M) * ff);
+        CHECK_CUDA(cudaMemcpy(ho8.data(), d_out, ho8.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        for (int m = 0; m < M; ++m) {
+            for (int r = 0; r < ff; ++r) {
+                float g = qwen4::nvfp4::dot_nvfp4_f32_ref(sg.data(), ff, width, r, xf.data() + size_t(m) * width);
+                float u = qwen4::nvfp4::dot_nvfp4_f32_ref(su.data(), ff, width, r, xf.data() + size_t(m) * width);
+                ro8[size_t(m) * ff + r] = (g * host_sig(g)) * u;
+            }
+        }
+        double e8 = rel_l2(ho8, ro8);
+        std::printf("shexp_fused_gate_up_nvfp4_mma (M=8): rel_L2=%.4f\n", e8);
+        if (e8 > 0.16) { std::fprintf(stderr, "FAIL shexp M=8\n"); std::exit(1); }
+
+        CHECK_CUDA(cudaFree(d_g)); CHECK_CUDA(cudaFree(d_u)); CHECK_CUDA(cudaFree(d_x));
+        CHECK_CUDA(cudaFree(d_xf)); CHECK_CUDA(cudaFree(d_xs)); CHECK_CUDA(cudaFree(d_xo)); CHECK_CUDA(cudaFree(d_out));
+    }
+}
+
+int main() {
+    cudaDeviceProp prop{};
+    CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
+    std::printf("GPU: %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
+    if (!qwen4::nvfp4_k::sm120a_fp4_mma_compiled()) {
+        std::printf("Skipping sm_120a NVFP4 dense test (not compiled for sm_120a)\n");
+        return 77;
+    }
+
+    test_dense_case(1, 12288, 2048, true);
+    test_dense_case(1, 2048, 4096, true);
+    test_dense_case(8, 12288, 2048, true);
+    test_dense_case(8, 2048, 4096, true);
+    test_dense_case(8, 2048, 512, true);
+    test_dense_case(8, 260, 8192, true);
+    test_dense_case(2048, 12288, 2048, true);
+    test_hc_and_shexp();
+
+    std::printf("qwen4_nvfp4_dense_gpu_test: OK\n");
+    return 0;
+}

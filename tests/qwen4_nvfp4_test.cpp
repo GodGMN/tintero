@@ -1,8 +1,10 @@
+#include "qwen4/dense_quant.hpp"
 #include "qwen4/nvfp4.cuh"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -108,6 +110,29 @@ int main() {
     std::printf("qwen4_nvfp4_test: rel_err W4A32=%.4f W4A4=%.4f\n", rel_w4a32, rel_w4a4);
     check(rel_w4a32 < 0.11, "NVFP4 W4A32 relative L2 error < 11%");
     check(rel_w4a4 < 0.14, "NVFP4 W4A4 relative L2 error < 14%");
+
+    // 5. Parallel BF16/F16 -> NVFP4 host quantizer matches quantize_f32_to_nvfp4_expert bit-for-bit.
+    {
+        const int pr = 256, pc = 512;
+        std::vector<uint16_t> bf16_buf(size_t(pr) * pc);
+        std::vector<float> f32_from_bf16(size_t(pr) * pc);
+        for (size_t i = 0; i < bf16_buf.size(); ++i) {
+            const float v = nd(rng);
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, 4);
+            const uint16_t b = static_cast<uint16_t>(bits >> 16);
+            bf16_buf[i] = b;
+            f32_from_bf16[i] = qwen4::bf16_bits_to_f32(b);
+        }
+        std::vector<uint8_t> slab_ref(expert_bytes(pr, pc)), slab_p1, slab_p4;
+        quantize_f32_to_nvfp4_expert(f32_from_bf16.data(), pr, pc, slab_ref.data());
+        qwen4::quantize_bf16_f16_to_nvfp4_parallel(reinterpret_cast<const uint8_t*>(bf16_buf.data()),
+                                                   qwen4::QUANT_BF16, pr, pc, slab_p1, 1);
+        qwen4::quantize_bf16_f16_to_nvfp4_parallel(reinterpret_cast<const uint8_t*>(bf16_buf.data()),
+                                                   qwen4::QUANT_BF16, pr, pc, slab_p4, 4);
+        check(slab_p1 == slab_ref, "BF16 parallel NVFP4 (1 thread) bit-exact vs f32 reference");
+        check(slab_p4 == slab_ref, "BF16 parallel NVFP4 (4 threads) bit-exact vs f32 reference");
+    }
 
     std::printf("qwen4_nvfp4_test: ALL PASSED\n");
     return 0;
