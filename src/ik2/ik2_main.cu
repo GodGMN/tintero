@@ -1908,6 +1908,8 @@ int main(int argc, char** argv) {
     const auto* arch = S.get("general.architecture");
     if (decision && (!arch || (arch->s != "qwen4exp" && arch->s != "qwen35")))
         die("--decision is only supported for native qwen4exp/qwen35 models");
+    if (decision && !lora_args.empty())
+        die("--decision requires a base model without startup --lora (use live LoRA instead)");
     if (arch && arch->s == "nemochonk") {
 #ifdef TINTERO_NEMOCHONK
         if (!serve_maya || n_gpu != 1 || cache_slots != 1 || batch_width != 1 || !dump.empty() ||

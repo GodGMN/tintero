@@ -67,6 +67,10 @@ def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
         env.pop(name, None)
     if extra:
         env.update({str(k): str(v) for k, v in extra.items()})
+    # The cold-reference engine is always serial: its GEN command has no
+    # numeric rid, and the batched reader rejects that without emitting DONE,
+    # which would hang ColdEngine._read_done().
+    env["TINTERO_QWEN4_BATCH"] = "1"
     return env
 
 

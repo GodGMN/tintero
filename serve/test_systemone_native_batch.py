@@ -134,6 +134,18 @@ class BatchFairnessTest(unittest.TestCase):
         self.assertEqual(res.returncode, 1, (res.stdout, res.stderr))
         self.assertIn("--decision is only supported for native qwen4exp/qwen35 models", res.stderr)
 
+    def test_decision_rejected_with_startup_lora(self):
+        import subprocess
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TINTERO_")}
+        res = subprocess.run(
+            [str(ENGINE), "--model", str(self.mini), "--serve", "--decision",
+             "--lora", str(self.tmp / "missing-adapter.gguf")],
+            capture_output=True, text=True, timeout=60, env=env,
+        )
+        self.assertEqual(res.returncode, 1, (res.stdout, res.stderr))
+        self.assertIn("--decision requires a base model without startup --lora", res.stderr)
+
     def test_decision_disabled_answered_while_gen_is_active(self):
         prompt = [(i * 5 + 3) % 100 for i in range(20)]
         with self._engine("disabled", {

@@ -577,7 +577,24 @@ struct Session {
     }
 
     bool capture_gen_state(GenGpuState& st, std::string& err) {
-        if (!gpu_model) return true;
+        if (!gpu_model) {
+            // CPU reference path: no device state or checkpoints, but a live
+            // runtime adapter may still be bound in Weights.
+            st.saved_lora = cpu_lora_generation;
+            try {
+                if (st.saved_lora != 0) {
+                    select_lora(0);
+                    st.toggled_lora = true;
+                }
+            } catch (const std::exception& e) {
+                try {
+                    if (st.toggled_lora) select_lora(st.saved_lora);
+                } catch (...) {}
+                err = std::string("SCORE cannot select base weights: ") + e.what();
+                return false;
+            }
+            return true;
+        }
         st.live_pos = gpu_model->position();
         size_t boundary = 0;
         st.has_checkpoints = gen_has_device_checkpoints(boundary);
@@ -633,9 +650,12 @@ struct Session {
     }
 
     void restore_gen_state(const GenGpuState& st) {
-        if (!gpu_model) return;
         if (env_flag("TINTERO_QWEN4_SCORE_FAIL_RESTORE"))
             throw std::runtime_error("injected SCORE restore failure");
+        if (!gpu_model) {
+            if (st.toggled_lora) select_lora(st.saved_lora);
+            return;
+        }
         if (st.toggled_lora) select_lora(st.saved_lora);
         if (st.toggled_ablate) gpu_model->set_ablate(st.had_ablate);
         if (st.live_pos > 0) {
@@ -2307,6 +2327,11 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         const bool live_lora = serve && env_flag("TINTERO_QWEN4_LIVE_LORA");
         if (live_lora && !lora_args.empty())
             throw std::invalid_argument("live LoRA requires a base model without startup --lora");
+        // Contract §5.9: SCORE must use base weights.  A startup adapter is
+        // loaded as Weights::startup_lora and selected by generation 0, so
+        // there is no unadapted binding to select around scoring.
+        if (decision && !lora_args.empty())
+            throw std::invalid_argument("--decision requires a base model without startup --lora (use live LoRA instead)");
         size_t lora_cache_budget = size_t(256) << 20;
         if (live_lora) {
             if (const char* value = std::getenv("TINTERO_QWEN4_LORA_CACHE_MIB")) {
