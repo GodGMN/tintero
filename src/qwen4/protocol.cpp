@@ -850,7 +850,21 @@ struct Session {
                                   env_flag("TINTERO_QWEN4_DEEP_SPEC");
         const bool adaptive_dflash = dflash_drafting && (req.sampling.temp <= 0.0 || coupled) && !deep_spec_on &&
                                      env_flag("TINTERO_QWEN4_DFLASH_ADAPTIVE");
+        const bool sampled_adaptive_dflash = dflash_drafting && (req.sampling.temp > 0.0) && !coupled && !deep_spec_on &&
+                                             env_flag_default_on("TINTERO_QWEN4_DFLASH_SAMPLED_ADAPTIVE");
         const double confidence = adaptive_dflash ? dflash_min_p() : 0.0;
+        const double sampled_conf = [&]() {
+            if (const char* v = std::getenv("TINTERO_QWEN4_DFLASH_SAMPLED_MIN_P"); v && v[0] != '\0') {
+                return std::clamp(std::atof(v), 0.0, 0.99);
+            }
+            return 0.25;
+        }();
+        const double draft_temp_scale = [&]() {
+            if (const char* v = std::getenv("TINTERO_QWEN4_DFLASH_TEMP_SCALE"); v && v[0] != '\0') {
+                return std::clamp(std::atof(v), 0.1, 2.0);
+            }
+            return 0.6;
+        }();
         DeepSpec deep_spec;
         SuffixDraft suffix;
         int suffix_confirm_wins = 0, suffix_direct_wins = 0, suffix_extra_proposed = 0, suffix_extra_accepted = 0;
@@ -860,12 +874,13 @@ struct Session {
             if (suffix_first && (env_flag("TINTERO_QWEN4_SUFFIX_EDIT") || dflash_look_on))
                 suffix.enable_edit_tracking();
         }
-        int drafted = 0, accepted = 0;
+        int drafted = 0, accepted = 0, proposed_total = 0;
         int mtp_chains = 0, mtp_short = 0;
         int spec_rounds = 0;
         const bool draft_trace = env_flag("TINTERO_QWEN4_DRAFT_TRACE");
         constexpr int kMaxDflashVerify = 16;
         int acc_hist[kMaxDflashVerify] = {};
+        int verify_hist[kMaxDflashVerify + 1] = {};
         double spec_draft_ms = 0.0, spec_verify_ms = 0.0, spec_keep_ms = 0.0;
         const char* metrics_env = std::getenv("TINTERO_SPEC_METRICS");
         const bool spec_metrics_on = metrics_env && std::atoi(metrics_env) != 0;
@@ -1035,7 +1050,7 @@ struct Session {
                 const int lim_room = limit - static_cast<int>(out.size()) - 1;
                 const bool draft_n_override = std::getenv("TINTERO_QWEN4_DRAFT_N") != nullptr;
                 static const int sampled_n = std::clamp(env_int("TINTERO_QWEN4_DRAFT_N_SAMPLED", 5), 1, 7);
-                const int default_n = (!draft_n_override && req.sampling.temp > 0.0)
+                const int default_n = (!draft_n_override && req.sampling.temp > 0.0 && !sampled_adaptive_dflash)
                     ? std::min(gpu_model->draft_max_tokens(), sampled_n)
                     : gpu_model->draft_max_tokens();
                 const int n_draft = std::min({default_n, ctx_room, lim_room});
@@ -1083,10 +1098,18 @@ struct Session {
                             for (int k = 0; k < n_draft; ++k) uniforms[k] = udist(draft_rng);
                         }
                     }
+                    const double draft_temp = sample_draft
+                        ? (coupled ? req.sampling.temp : (req.sampling.temp * draft_temp_scale))
+                        : 0.0;
                     batch = gpu_model->draft_block(
-                        id, n_draft, sample_draft ? req.sampling.temp : 0.0, sample_draft ? uniforms : nullptr);
-                    got = adaptive_dflash ? batch.confident_prefix(confidence > 0.0 ? confidence : 0.35)
-                                          : batch.verify_count(draft_cutoff);
+                        id, n_draft, draft_temp, sample_draft ? uniforms : nullptr);
+                    if (adaptive_dflash) {
+                        got = batch.confident_prefix(confidence > 0.0 ? confidence : 0.35);
+                    } else if (sampled_adaptive_dflash && sample_draft && sampled_conf > 0.0) {
+                        got = batch.confident_prefix(sampled_conf);
+                    } else {
+                        got = batch.verify_count(draft_cutoff);
+                    }
                     df2_n = got;
                     for (int k = 0; k < got; ++k) seq[k + 1] = batch.steps[k].token;
                     if (dflash_look_on && use_suffix && got > 0 && got < look_cap) {
@@ -1219,7 +1242,9 @@ struct Session {
                 gpu_model->keep(kept);
                 const auto t_k1 = Clock::now();
                 ++spec_rounds;
+                proposed_total += got;
                 if (acc_this < kMaxDflashVerify) ++acc_hist[acc_this];
+                if (got + 1 <= kMaxDflashVerify) ++verify_hist[got + 1];
                 const double verify_ms = std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
                 if (from_look) suffix_extra_accepted += std::max(0, acc_this - 1);
                 else if (got > df2_n) suffix_extra_accepted += std::max(0, acc_this - df2_n);
@@ -1392,16 +1417,28 @@ struct Session {
                              fifo_updates, fifo_rows, fifo_setup_ms, fifo_enqueue_ms);
             }
             const int hist_n = std::clamp(dflash_drafting ? (gpu_model->draft_max_tokens() + 1) : suffix_max_extra + 2, 8, kMaxDflashVerify);
+            const int prop_cnt = proposed_total > 0 ? proposed_total : drafted;
             std::fprintf(stderr,
-                         "qwen4 spec: mode=%s rounds=%d drafted=%d accepted=%d acc_per_step=%.3f "
+                         "qwen4 spec: mode=%s rounds=%d proposed=%d examined=%d accepted=%d "
+                         "acc_proposed=%.1f%% acc_per_step=%.3f mean_draft=%.3f mean_verify=%.3f "
                          "t_draft_ms=%.3f t_verify_ms=%.3f t_keep_ms=%.3f hist=",
-                         dflash_drafting ? "dflash2" : suffix_only ? "suffix" : "mtp", spec_rounds, drafted, accepted,
+                         dflash_drafting ? "dflash2" : suffix_only ? "suffix" : "mtp", spec_rounds,
+                         prop_cnt, drafted, accepted,
+                         prop_cnt > 0 ? (100.0 * double(accepted) / double(prop_cnt)) : 0.0,
                          double(accepted) / double(spec_rounds),
+                         double(prop_cnt) / double(spec_rounds),
+                         double(prop_cnt + spec_rounds) / double(spec_rounds),
                          spec_draft_ms / double(spec_rounds),
                          spec_verify_ms / double(spec_rounds),
                          spec_keep_ms / double(spec_rounds));
             for (int i = 0; i < hist_n; ++i) {
                 std::fprintf(stderr, "%s%d", i ? "," : "", acc_hist[i]);
+            }
+            if (dflash_drafting) {
+                std::fprintf(stderr, " vrows=");
+                for (int i = 1; i <= hist_n; ++i) {
+                    std::fprintf(stderr, "%s%d", i > 1 ? "," : "", verify_hist[i]);
+                }
             }
             std::fprintf(stderr, "\n");
             std::fflush(stderr);

@@ -877,6 +877,7 @@ struct Weights::Impl {
             }
         }
 #endif
+        const bool quant_hc_nvfp4 = quant_dense_nvfp4 && !env_is_false(std::getenv("TINTERO_QWEN4_HC_NVFP4"));
         int n_hc_q8 = 0, n_kv_q8 = 0, n_dense_q8 = 0, n_mtp_iq4 = 0, n_hc_fp4 = 0, n_dense_fp4 = 0;
         size_t quant_saved_bytes = 0;
         for (const auto& name : dense_names) {
@@ -892,8 +893,9 @@ struct Weights::Impl {
                 continue;
             }
             const DenseQuantClass cls = classify_dense_q8_tensor(name, t.info->type, t.shape1, t.width, t.shape2);
-            if (quant_dense_nvfp4 &&
-                (cls == DenseQuantClass::DenseProj || cls == DenseQuantClass::HyperConnection) &&
+            const bool allow_nvfp4 = (cls == DenseQuantClass::DenseProj && quant_dense_nvfp4) ||
+                                     (cls == DenseQuantClass::HyperConnection && quant_hc_nvfp4);
+            if (allow_nvfp4 &&
                 t.shape2 == 1 && t.shape1 >= 256 && (t.width % 256 == 0) &&
                 try_upload_quantized_tensor(name, t, QUANT_NVFP4, budget)) {
                 if (cls == DenseQuantClass::HyperConnection) ++n_hc_fp4;

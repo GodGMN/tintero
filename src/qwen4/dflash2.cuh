@@ -244,6 +244,28 @@ __global__ void dflash2_conv_kernel(const float* __restrict__ h,
     out[size_t(t) * dim + c] = sum;
 }
 
+// Fused post-block DFlash2 causal dynamic grouped convolution + residual add (eliminates add_inplace launch).
+__global__ void dflash2_conv_add_kernel(const float* __restrict__ h,
+                                        const float* __restrict__ dyn,
+                                        const float* __restrict__ base,
+                                        float* __restrict__ x_io,
+                                        int B, int dim, int kernel_size, int group_size) {
+    const int t = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= B || c >= dim) return;
+    const int n_groups = dim / group_size;
+    const int g = c / group_size;
+    float sum = 0.0f;
+    for (int tap = 0; tap < kernel_size; ++tap) {
+        if (t >= tap) {
+            const float w_base = base[(size_t(1) * kernel_size + tap) * dim + c];
+            const float w_dyn = dyn[((size_t(t) * 2 + 1) * kernel_size + tap) * n_groups + g];
+            sum = fmaf(w_base + w_dyn, h[size_t(t - tap) * dim + c], sum);
+        }
+    }
+    x_io[size_t(t) * dim + c] += sum;
+}
+
 __global__ void add_inplace_kernel(float* __restrict__ a, const float* __restrict__ b, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) a[i] += b[i];
@@ -253,6 +275,140 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
                               float* __restrict__ out, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = d_silu(g[i]) * u[i];
+}
+
+// SwiGLU over row-interleaved packed [gate, up] of shape [B, 2 * ff_dim] -> [B, ff_dim].
+__global__ void swiglu_packed_kernel(const float* __restrict__ gu, float* __restrict__ out, int B, int ff_dim) {
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= B || i >= ff_dim) return;
+    const float* row = gu + size_t(t) * size_t(2 * ff_dim);
+    out[size_t(t) * ff_dim + i] = d_silu(row[i]) * row[ff_dim + i];
+}
+
+// Fused all-layer DFlash2 K-norm + NeoX RoPE + KV ring store over packed [n, n_layers * 2 * kv_dim].
+struct DfInjectLayers {
+    static constexpr int kMaxLayers = 8;
+    const float* k_norms[kMaxLayers];
+    __half* k_rings[kMaxLayers];
+    __half* v_rings[kMaxLayers];
+};
+
+__global__ void dflash_inject_all_layers_kernel(const float* __restrict__ all_kv,
+                                                DfInjectLayers layers,
+                                                int n, int kv_heads, int head_dim, int rope_dim,
+                                                int cap, int start_pos, float freq_base, float eps,
+                                                const int* __restrict__ start_pos_ptr = nullptr) {
+    const int h = blockIdx.x;
+    const int m = blockIdx.y;
+    const int il = blockIdx.z;
+    const int lane = threadIdx.x;
+    const int kv_dim = kv_heads * head_dim;
+    const int n_layers = gridDim.z;
+    const size_t row_stride = size_t(n_layers) * 2 * kv_dim;
+    const float* row = all_kv + size_t(m) * row_stride + size_t(il) * 2 * kv_dim;
+    const float* k_in = row + size_t(h) * head_dim;
+    const float* v_in = row + kv_dim + size_t(h) * head_dim;
+    const float* norm_w = layers.k_norms[il];
+
+    float k_reg[8];
+    const int elems = head_dim >> 5;
+    float sq = 0.0f;
+    for (int e = 0; e < elems; ++e) {
+        const float v = k_in[lane + e * 32];
+        k_reg[e] = v;
+        sq = fmaf(v, v, sq);
+    }
+    sq = warp_sum(sq);
+    const float inv = rsqrtf(__shfl_sync(0xffffffffu, sq, 0) / float(head_dim) + eps);
+    __shared__ float sk[256];
+    for (int e = 0; e < elems; ++e) {
+        const int d = lane + e * 32;
+        sk[d] = k_reg[e] * inv * norm_w[d];
+    }
+    __syncwarp();
+
+    const int pairs = rope_dim >> 1;
+    const int pos0 = start_pos_ptr ? *start_pos_ptr : start_pos;
+    const float pos = float(pos0 + m);
+    for (int i = lane; i < pairs; i += 32) {
+        const float freq = powf(freq_base, -2.0f * float(i) / float(rope_dim));
+        float s, c;
+        sincosf(pos * freq, &s, &c);
+        const float x0 = sk[i];
+        const float x1 = sk[i + pairs];
+        sk[i] = c * x0 - s * x1;
+        sk[i + pairs] = s * x0 + c * x1;
+    }
+    __syncwarp();
+
+    const int slot = (pos0 + m) % cap;
+    __half* k_dst = layers.k_rings[il] + size_t(slot) * kv_dim + size_t(h) * head_dim;
+    __half* v_dst = layers.v_rings[il] + size_t(slot) * kv_dim + size_t(h) * head_dim;
+    for (int e = 0; e < elems; ++e) {
+        const int d = lane + e * 32;
+        k_dst[d] = __float2half_rn(sk[d]);
+        v_dst[d] = __float2half_rn(v_in[d]);
+    }
+}
+
+// Split-head Q+K norm + NeoX RoPE directly over packed [B, q_dim + 2 * kv_dim] output of w_qkv!
+__global__ void dflash_qkv_norm_rope_kernel(const float* __restrict__ qkv,
+                                            const float* __restrict__ q_norm_w,
+                                            const float* __restrict__ k_norm_w,
+                                            float* __restrict__ q_out,
+                                            float* __restrict__ k_out,
+                                            float* __restrict__ v_out,
+                                            int B, int heads, int kv_heads, int head_dim, int rope_dim,
+                                            int start_pos, float freq_base, float eps,
+                                            const int* __restrict__ start_pos_ptr = nullptr) {
+    const int idx = blockIdx.x; // 0..heads+2*kv_heads-1
+    const int m = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int q_dim = heads * head_dim;
+    const int kv_dim = kv_heads * head_dim;
+    const size_t stride = size_t(q_dim + 2 * kv_dim);
+    const float* row = qkv + size_t(m) * stride;
+
+    if (idx >= heads + kv_heads) {
+        const int h = idx - (heads + kv_heads);
+        const float* src = row + q_dim + kv_dim + size_t(h) * head_dim;
+        float* dst = v_out + (size_t(m) * kv_heads + h) * head_dim;
+        for (int i = lane; i < head_dim; i += 32) dst[i] = src[i];
+        return;
+    }
+
+    const bool is_q = (idx < heads);
+    const int h = is_q ? idx : (idx - heads);
+    const float* src = is_q ? (row + size_t(h) * head_dim) : (row + q_dim + size_t(h) * head_dim);
+    const float* norm_w = is_q ? q_norm_w : k_norm_w;
+    float* dst = is_q ? (q_out + (size_t(m) * heads + h) * head_dim)
+                      : (k_out + (size_t(m) * kv_heads + h) * head_dim);
+
+    float sq = 0.0f;
+    for (int i = lane; i < head_dim; i += 32) {
+        const float v = src[i];
+        sq = fmaf(v, v, sq);
+    }
+    sq = warp_sum(sq);
+    const float inv = rsqrtf(__shfl_sync(0xffffffffu, sq, 0) / float(head_dim) + eps);
+    __shared__ float sh[256];
+    for (int i = lane; i < head_dim; i += 32) sh[i] = src[i] * inv * norm_w[i];
+    __syncwarp();
+
+    const int pairs = rope_dim >> 1;
+    const int pos0 = start_pos_ptr ? *start_pos_ptr : start_pos;
+    const float pos = float(pos0 + m);
+    for (int i = lane; i < pairs; i += 32) {
+        const float freq = powf(freq_base, -2.0f * float(i) / float(rope_dim));
+        float s, c;
+        sincosf(pos * freq, &s, &c);
+        const float x0 = sh[i];
+        const float x1 = sh[i + pairs];
+        dst[i] = c * x0 - s * x1;
+        dst[i + pairs] = s * x0 + c * x1;
+    }
+    for (int i = rope_dim + lane; i < head_dim; i += 32) dst[i] = sh[i];
 }
 
 // DFlash2 sliding-window GQA attention over context ring buffer [k_begin .. ctx_len-1]
@@ -365,6 +521,169 @@ __global__ void dflash2_attn_kernel(const float* __restrict__ q,
     }
 }
 
+// GQA-grouped split-context DFlash2 sliding-window attention (per_kv <= 8, head_dim == 128).
+// Shares each K/V ring load across ALL per_kv query heads AND splits the context window across n_splits CTAs!
+// Grid: (kv_heads, B, n_splits), Block: 128 threads (4 warps).
+template <int PER_KV>
+__global__ void dflash2_attn_gqa_split_kernel(const float* __restrict__ q,
+                                              const __half* __restrict__ k_ring,
+                                              const __half* __restrict__ v_ring,
+                                              const float* __restrict__ k_blk,
+                                              const float* __restrict__ v_blk,
+                                              float* __restrict__ part_m,
+                                              float* __restrict__ part_l,
+                                              float* __restrict__ part_o,
+                                              int B, int heads, int kv_heads, int head_dim,
+                                              int ctx_len, int cap, int window, bool causal,
+                                              const int* __restrict__ ctx_len_ptr = nullptr) {
+    const int kv_head = blockIdx.x;
+    const int t = blockIdx.y;
+    const int sp = blockIdx.z;
+    const int n_splits = gridDim.z;
+    if (kv_head >= kv_heads || t >= B) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    constexpr int kWarps = 4;
+
+    const int kv_dim = kv_heads * head_dim;
+    const float scale = rsqrtf(float(head_dim));
+    const int cur_ctx = ctx_len_ptr ? *ctx_len_ptr : ctx_len;
+    const int pos_q = cur_ctx + t;
+    const int k_begin = (window > 0 && pos_q >= window) ? (pos_q - window + 1) : 0;
+    const int ctx_vis = max(0, cur_ctx - k_begin);
+    const int blk_vis = causal ? (t + 1) : B;
+    const int total_k = ctx_vis + blk_vis;
+
+    const int s_begin = (total_k * sp) / n_splits;
+    const int s_end = (total_k * (sp + 1)) / n_splits;
+
+    const int h0 = kv_head * PER_KV;
+    float q_reg[PER_KV][4];
+    float acc[PER_KV][4];
+    float m_val[PER_KV];
+    float l_val[PER_KV];
+    #pragma unroll
+    for (int hh = 0; hh < PER_KV; ++hh) {
+        const float* qh = q + (size_t(t) * heads + h0 + hh) * 128;
+        const float4 qv = __ldg(reinterpret_cast<const float4*>(qh) + lane);
+        q_reg[hh][0] = qv.x * scale;
+        q_reg[hh][1] = qv.y * scale;
+        q_reg[hh][2] = qv.z * scale;
+        q_reg[hh][3] = qv.w * scale;
+        acc[hh][0] = acc[hh][1] = acc[hh][2] = acc[hh][3] = 0.0f;
+        m_val[hh] = -INFINITY;
+        l_val[hh] = 0.0f;
+    }
+
+    for (int idx = s_begin + warp; idx < s_end; idx += kWarps) {
+        float k0, k1, k2, k3;
+        float v0, v1, v2, v3;
+        if (idx < ctx_vis) {
+            const int slot = (k_begin + idx) % cap;
+            const __half2* kh2 = reinterpret_cast<const __half2*>(k_ring + size_t(slot) * kv_dim + size_t(kv_head) * 128);
+            const __half2* vh2 = reinterpret_cast<const __half2*>(v_ring + size_t(slot) * kv_dim + size_t(kv_head) * 128);
+            const uint2 ku = __ldg(reinterpret_cast<const uint2*>(kh2) + lane);
+            const uint2 vu = __ldg(reinterpret_cast<const uint2*>(vh2) + lane);
+            __half2 kh0, kh1, vh0, vh1;
+            memcpy(&kh0, &ku.x, 4); memcpy(&kh1, &ku.y, 4);
+            memcpy(&vh0, &vu.x, 4); memcpy(&vh1, &vu.y, 4);
+            const float2 kf0 = __half22float2(kh0), kf1 = __half22float2(kh1);
+            const float2 vf0 = __half22float2(vh0), vf1 = __half22float2(vh1);
+            k0 = kf0.x; k1 = kf0.y; k2 = kf1.x; k3 = kf1.y;
+            v0 = vf0.x; v1 = vf0.y; v2 = vf1.x; v3 = vf1.y;
+        } else {
+            const int j = idx - ctx_vis;
+            const float4 kv = __ldg(reinterpret_cast<const float4*>(k_blk + (size_t(j) * kv_heads + kv_head) * 128) + lane);
+            const float4 vv = __ldg(reinterpret_cast<const float4*>(v_blk + (size_t(j) * kv_heads + kv_head) * 128) + lane);
+            k0 = kv.x; k1 = kv.y; k2 = kv.z; k3 = kv.w;
+            v0 = vv.x; v1 = vv.y; v2 = vv.z; v3 = vv.w;
+        }
+        #pragma unroll
+        for (int hh = 0; hh < PER_KV; ++hh) {
+            float dot = q_reg[hh][0] * k0 + q_reg[hh][1] * k1 + q_reg[hh][2] * k2 + q_reg[hh][3] * k3;
+            dot = warp_sum(dot);
+            const float new_m = fmaxf(m_val[hh], dot);
+            const float alpha = (l_val[hh] > 0.0f) ? expf(m_val[hh] - new_m) : 0.0f;
+            const float p = expf(dot - new_m);
+            l_val[hh] = l_val[hh] * alpha + p;
+            acc[hh][0] = fmaf(p, v0, acc[hh][0] * alpha);
+            acc[hh][1] = fmaf(p, v1, acc[hh][1] * alpha);
+            acc[hh][2] = fmaf(p, v2, acc[hh][2] * alpha);
+            acc[hh][3] = fmaf(p, v3, acc[hh][3] * alpha);
+            m_val[hh] = new_m;
+        }
+    }
+
+    __shared__ float s_m[kWarps];
+    __shared__ float s_l[kWarps];
+    __shared__ float s_o[kWarps][128];
+
+    #pragma unroll
+    for (int hh = 0; hh < PER_KV; ++hh) {
+        if (lane == 0) {
+            s_m[warp] = m_val[hh];
+            s_l[warp] = l_val[hh];
+        }
+        s_o[warp][lane * 4 + 0] = acc[hh][0];
+        s_o[warp][lane * 4 + 1] = acc[hh][1];
+        s_o[warp][lane * 4 + 2] = acc[hh][2];
+        s_o[warp][lane * 4 + 3] = acc[hh][3];
+        __syncthreads();
+
+        const int head = h0 + hh;
+        const size_t slot_idx = (size_t(t) * heads + head) * n_splits + sp;
+        float gm = -INFINITY;
+        #pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            if (s_l[w] > 0.0f) gm = fmaxf(gm, s_m[w]);
+        }
+        float den = 0.0f;
+        float num = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            if (s_l[w] > 0.0f) {
+                const float f = expf(s_m[w] - gm);
+                den = fmaf(s_l[w], f, den);
+                num = fmaf(s_o[w][tid], f, num);
+            }
+        }
+        part_o[slot_idx * 128 + tid] = num;
+        if (tid == 0) {
+            part_m[slot_idx] = gm;
+            part_l[slot_idx] = den;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void dflash2_attn_gqa_reduce_kernel(const float* __restrict__ part_m,
+                                               const float* __restrict__ part_l,
+                                               const float* __restrict__ part_o,
+                                               float* __restrict__ out,
+                                               int B, int heads, int n_splits) {
+    const int head = blockIdx.x;
+    const int t = blockIdx.y;
+    const int d = threadIdx.x; // 0..127
+    const size_t base = (size_t(t) * heads + head) * n_splits;
+    float gm = -INFINITY;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        if (part_l[base + sp] > 0.0f) gm = fmaxf(gm, part_m[base + sp]);
+    }
+    float den = 0.0f;
+    float num = 0.0f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        const float lv = part_l[base + sp];
+        if (lv > 0.0f) {
+            const float f = expf(part_m[base + sp] - gm);
+            den = fmaf(lv, f, den);
+            num = fmaf(part_o[(base + sp) * 128 + d], f, num);
+        }
+    }
+    out[(size_t(t) * heads + head) * 128 + d] = (den > 0.0f) ? (num / den) : 0.0f;
+}
+
 struct SelectorStepOut {
     int token;
     float confidence;
@@ -462,6 +781,8 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
                     }
                 }
                 res.token = s_ids[picked];
+                // Max conditional probability BEFORE drawing u: valid stopping signal for exact rejection sampling.
+                res.confidence = static_cast<float>(probs[best]);
                 for (int i = 0; i < top_k; ++i) {
                     res.cand_ids[i] = s_ids[i];
                     res.cand_probs[i] = probs[i];
@@ -472,14 +793,17 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
                 }
             } else {
                 res.token = s_ids[best];
-                if (confidence) {
-                    float sum = 0.0f;
-                    for (int i = 0; i < top_k; ++i) sum += expf(s_scores[i] - s_scores[best]);
-                    res.confidence = 1.0f / sum;
+                float sum = 0.0f;
+                float exps[16];
+                for (int i = 0; i < top_k; ++i) {
+                    exps[i] = expf(s_scores[i] - s_scores[best]);
+                    sum += exps[i];
                 }
+                const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+                res.confidence = confidence ? inv_sum : 1.0f;
                 for (int i = 0; i < top_k; ++i) {
                     res.cand_ids[i] = s_ids[i];
-                    res.cand_probs[i] = (i == best) ? 1.0 : 0.0;
+                    res.cand_probs[i] = double(exps[i] * inv_sum);
                 }
                 for (int i = top_k; i < 16; ++i) {
                     res.cand_ids[i] = -1;

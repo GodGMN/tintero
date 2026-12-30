@@ -315,6 +315,121 @@ int main() {
         const double prel_l2 = std::sqrt(psq_err / std::max(psq_ref, 1e-12));
         std::printf("sm_120a TN=4/2/1 prefill (74 pairs) W4A4 vs W4A32 rel L2: %.4f\n", prel_l2);
         check(prel_l2 < 0.22, "sm_120a TN=4/2/1 prefill matches W4A32");
+
+        // 2d. Test NEW fused verify gate_up_fp4 + down_slot_k64 (zero FP32 mid & zero quant launch!)
+        {
+            uint8_t *d_mfp4 = nullptr, *d_msf = nullptr;
+            float* d_k64_xo = nullptr;
+            ck(cudaMalloc(&d_mfp4, size_t(pairs) * (FF >> 1)), "v mfp4");
+            ck(cudaMalloc(&d_msf, size_t(pairs) * (FF >> 4)), "v msf");
+            ck(cudaMalloc(&d_k64_xo, size_t(pairs) * (FF >> 6) * sizeof(float)), "v k64_xo");
+            ck(cudaMemset(d_slot_m, 0, size_t(pairs) * K * sizeof(float)), "zero slot v2");
+            nvfp4_k::launch_quantize_rows_nvfp4(d_hid_m, d_xfp4, d_xsf, d_xouter, M, K);
+            nvfp4_k::moe_nvfp4_mma_gate_up_fp4_kernel<<<dim3(FF / 64, h_nact), dim3(32, 8)>>>(
+                d_gate, g_eb, d_up, g_eb, d_xfp4, d_xsf, d_xouter, d_off, d_btok,
+                d_mfp4, d_msf, d_k64_xo, K, FF, nullptr, d_act, d_nact);
+            nvfp4_k::moe_nvfp4_mma_down_slot_k64_kernel<<<dim3((K + 63) / 64, h_nact), dim3(32, 4)>>>(
+                d_down, d_eb, d_mfp4, d_msf, d_k64_xo, d_off, d_slot_m, FF, K, nullptr, d_act, d_nact);
+            ck(cudaDeviceSynchronize(), "sync verify fused fp4");
+            std::vector<float> vf_slot(size_t(pairs) * K);
+            ck(cudaMemcpy(vf_slot.data(), d_slot_m, vf_slot.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h vf");
+            double vref = 0.0, verr = 0.0;
+            for (size_t i = 0; i < vf_slot.size(); ++i) {
+                vref += double(gpu_slot[i]) * double(gpu_slot[i]);
+                verr += double(vf_slot[i] - gpu_slot[i]) * double(vf_slot[i] - gpu_slot[i]);
+            }
+            const double vrl2 = std::sqrt(verr / std::max(vref, 1e-12));
+            std::printf("sm_120a fused verify gate_up_fp4+down_k64 vs W4A32 rel L2: %.4f\n", vrl2);
+            check(vrl2 < 0.20, "fused verify MoE matches W4A32");
+            cudaFree(d_mfp4); cudaFree(d_msf); cudaFree(d_k64_xo);
+        }
+
+        // 2e. Test NEW load-balanced prefill MoE (build_moe_work_tiles + pack + 64x64 gate_up_fp4 + 128x64 down_k64!)
+        // Include a hot expert with 95 tokens (splits across 2 work tiles: 64 + 31!).
+        {
+            constexpr int PM2 = 128;
+            std::vector<float> h_phid2(size_t(PM2) * K);
+            for (float& v : h_phid2) v = nd(rng) * 3.0f;
+            std::vector<int> h_poff2(E + 1, 0), h_pbtok2;
+            const int pcounts2[3] = {95, 37, 12};
+            int pcur2 = 0;
+            for (int e = 0; e < E; ++e) {
+                h_poff2[e] = pcur2;
+                if (e < 3) {
+                    for (int k = 0; k < pcounts2[e]; ++k) h_pbtok2.push_back((k * 5 + e) % PM2);
+                    pcur2 += pcounts2[e];
+                }
+            }
+            h_poff2[E] = pcur2;
+            const int pp2 = pcur2;
+            const int max_tiles = E + (pp2 + 63) / 64;
+            float *d_ph2 = nullptr, *d_pm2 = nullptr, *d_ps2 = nullptr;
+            uint8_t *d_xf2 = nullptr, *d_xs2 = nullptr, *d_pxf2 = nullptr, *d_pxs2 = nullptr;
+            uint8_t *d_mf2 = nullptr, *d_ms2 = nullptr;
+            float *d_xo2 = nullptr, *d_pxo2 = nullptr, *d_mk2 = nullptr;
+            int *d_po2 = nullptr, *d_pb2 = nullptr, *d_pa2 = nullptr, *d_pna2 = nullptr, *d_nt2 = nullptr;
+            nvfp4_k::MoeWorkTile* d_wt2 = nullptr;
+            std::vector<int> h_pa2 = {0, 1, 2};
+            int h_pna2 = 3;
+            ck(cudaMalloc(&d_ph2, h_phid2.size() * sizeof(float)), "p2 h");
+            ck(cudaMalloc(&d_pm2, size_t(pp2) * FF * sizeof(float)), "p2 m");
+            ck(cudaMalloc(&d_ps2, size_t(pp2) * K * sizeof(float)), "p2 s");
+            ck(cudaMalloc(&d_xf2, size_t(PM2) * (K >> 1)), "p2 xf");
+            ck(cudaMalloc(&d_xs2, size_t(PM2) * (K >> 4)), "p2 xs");
+            ck(cudaMalloc(&d_xo2, size_t(PM2) * sizeof(float)), "p2 xo");
+            ck(cudaMalloc(&d_pxf2, size_t(pp2) * (K >> 1)), "p2 pxf");
+            ck(cudaMalloc(&d_pxs2, size_t(pp2) * (K >> 4)), "p2 pxs");
+            ck(cudaMalloc(&d_pxo2, size_t(pp2) * sizeof(float)), "p2 pxo");
+            ck(cudaMalloc(&d_mf2, size_t(pp2) * (FF >> 1)), "p2 mf");
+            ck(cudaMalloc(&d_ms2, size_t(pp2) * (FF >> 4)), "p2 ms");
+            ck(cudaMalloc(&d_mk2, size_t(pp2) * (FF >> 6) * sizeof(float)), "p2 mk");
+            ck(cudaMalloc(&d_po2, h_poff2.size() * sizeof(int)), "p2 po");
+            ck(cudaMalloc(&d_pb2, h_pbtok2.size() * sizeof(int)), "p2 pb");
+            ck(cudaMalloc(&d_pa2, h_pa2.size() * sizeof(int)), "p2 pa");
+            ck(cudaMalloc(&d_pna2, sizeof(int)), "p2 pna");
+            ck(cudaMalloc(&d_wt2, size_t(max_tiles + 1) * sizeof(nvfp4_k::MoeWorkTile)), "p2 wt");
+            ck(cudaMalloc(&d_nt2, sizeof(int)), "p2 nt");
+            ck(cudaMemcpy(d_ph2, h_phid2.data(), h_phid2.size() * sizeof(float), cudaMemcpyHostToDevice), "cp ph2");
+            ck(cudaMemcpy(d_po2, h_poff2.data(), h_poff2.size() * sizeof(int), cudaMemcpyHostToDevice), "cp po2");
+            ck(cudaMemcpy(d_pb2, h_pbtok2.data(), h_pbtok2.size() * sizeof(int), cudaMemcpyHostToDevice), "cp pb2");
+            ck(cudaMemcpy(d_pa2, h_pa2.data(), h_pa2.size() * sizeof(int), cudaMemcpyHostToDevice), "cp pa2");
+            ck(cudaMemcpy(d_pna2, &h_pna2, sizeof(int), cudaMemcpyHostToDevice), "cp pna2");
+
+            nvfp4_k::moe_nvfp4_grouped_gate_up_kernel<8><<<dim3((FF + 3) / 4, h_pna2), dim3(32, 4)>>>(
+                d_gate, g_eb, d_up, g_eb, d_ph2, d_po2, d_pb2, d_pm2, K, FF, nullptr, d_pa2, d_pna2);
+            nvfp4_k::moe_nvfp4_grouped_down_slot_kernel<8><<<dim3((K + 3) / 4, h_pna2), dim3(32, 4)>>>(
+                d_down, d_eb, d_pm2, d_po2, d_ps2, FF, K, nullptr, d_pa2, d_pna2);
+            ck(cudaDeviceSynchronize(), "sync p2 ref");
+            std::vector<float> p2_ref(size_t(pp2) * K), p2_got(size_t(pp2) * K);
+            ck(cudaMemcpy(p2_ref.data(), d_ps2, p2_ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h p2 ref");
+
+            ck(cudaMemset(d_ps2, 0, size_t(pp2) * K * sizeof(float)), "zero ps2");
+            nvfp4_k::launch_quantize_rows_nvfp4(d_ph2, d_xf2, d_xs2, d_xo2, PM2, K);
+            nvfp4_k::build_moe_work_tiles_kernel<<<1, 256>>>(d_po2, E, d_wt2, d_nt2);
+            nvfp4_k::pack_moe_x_nvfp4_kernel<<<pp2, 256>>>(d_xf2, d_xs2, d_xo2, d_pb2, d_pxf2, d_pxs2, d_pxo2, pp2, K);
+            nvfp4_k::moe_nvfp4_prefill_gate_up_fp4_kernel<<<dim3(FF / 64, max_tiles), dim3(32, 8)>>>(
+                d_gate, g_eb, d_up, g_eb, d_pxf2, d_pxs2, d_pxo2, d_wt2, d_nt2,
+                d_mf2, d_ms2, d_mk2, K, FF, nullptr);
+            nvfp4_k::moe_nvfp4_prefill_down_k64_kernel<<<dim3((K + 127) / 128, max_tiles), dim3(32, 8)>>>(
+                d_down, d_eb, d_mf2, d_ms2, d_mk2, d_wt2, d_nt2, d_ps2, FF, K, nullptr);
+            ck(cudaDeviceSynchronize(), "sync p2 fused");
+            ck(cudaMemcpy(p2_got.data(), d_ps2, p2_got.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h p2 got");
+            double qref = 0.0, qerr = 0.0;
+            for (size_t i = 0; i < p2_got.size(); ++i) {
+                qref += double(p2_ref[i]) * double(p2_ref[i]);
+                qerr += double(p2_got[i] - p2_ref[i]) * double(p2_got[i] - p2_ref[i]);
+            }
+            const double qrl2 = std::sqrt(qerr / std::max(qref, 1e-12));
+            std::printf("sm_120a load-balanced prefill MoE (144 pairs, hot=95) vs W4A32 rel L2: %.4f\n", qrl2);
+            check(qrl2 < 0.20, "load-balanced prefill MoE matches W4A32");
+            cudaFree(d_ph2); cudaFree(d_pm2); cudaFree(d_ps2);
+            cudaFree(d_xf2); cudaFree(d_xs2); cudaFree(d_xo2);
+            cudaFree(d_pxf2); cudaFree(d_pxs2); cudaFree(d_pxo2);
+            cudaFree(d_mf2); cudaFree(d_ms2); cudaFree(d_mk2);
+            cudaFree(d_po2); cudaFree(d_pb2); cudaFree(d_pa2); cudaFree(d_pna2);
+            cudaFree(d_wt2); cudaFree(d_nt2);
+        }
+
         cudaFree(d_phid); cudaFree(d_pmid); cudaFree(d_pslot); cudaFree(d_pxf); cudaFree(d_pxs); cudaFree(d_pxo);
         cudaFree(d_poff); cudaFree(d_pbtok); cudaFree(d_pact); cudaFree(d_pnact);
     } else {
