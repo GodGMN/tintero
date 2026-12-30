@@ -64,6 +64,8 @@ def assign_requests(events: list[dict[str, Any]], manifest: dict[str, Any]) -> d
     by_rid = {str(r["rid"]): r for r in manifest.get("requests", [])}
     reqs: dict[int, dict[str, Any]] = {}
     current_req = None
+    in_request = False
+    pending_cmd: list[dict[str, Any]] = []
     for ev in events:
         kind = ev["event"]
         if kind == "req_begin":
@@ -87,12 +89,19 @@ def assign_requests(events: list[dict[str, Any]], manifest: dict[str, Any]) -> d
                 "subphases": [],
                 "cmd_phases": [],
             }
+            if pending_cmd:
+                # capture_gen_state is logged before req_begin; attach buffered
+                # leading cmd_phase events to the request they precede.
+                reqs[current_req]["cmd_phases"].extend(pending_cmd)
+                pending_cmd.clear()
+            in_request = True
         elif kind == "req_end":
             req = int(ev["req"])
             if req in reqs:
                 reqs[req]["end_us"] = float(ev.get("end_us", 0.0))
                 reqs[req]["total_us"] = float(ev.get("total_us", 0.0))
                 reqs[req]["path"] = ev.get("path")
+            in_request = False
         elif kind == "phase":
             req = int(ev["req"])
             if req in reqs:
@@ -104,8 +113,17 @@ def assign_requests(events: list[dict[str, Any]], manifest: dict[str, Any]) -> d
                 if req in reqs:
                     reqs[req]["subphases"].append(ev)
         elif kind == "cmd_phase":
-            if current_req is not None and current_req in reqs:
+            if in_request and current_req is not None and current_req in reqs:
                 reqs[current_req]["cmd_phases"].append(ev)
+            elif ev.get("name") == "capture_gen_state":
+                # Leading event for the next request (logged before req_begin).
+                pending_cmd.append(ev)
+            elif current_req is not None and current_req in reqs:
+                # Trailing phases (run_score/restore_gen_state/emit_lines) are
+                # logged after req_end and belong to the request that just ended.
+                reqs[current_req]["cmd_phases"].append(ev)
+            else:
+                pending_cmd.append(ev)
     return reqs
 
 

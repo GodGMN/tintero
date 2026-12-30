@@ -329,6 +329,7 @@ ScoreResult run_score(const ScoreRequest& request, ScoreEngine& engine, int voca
                           end_us - request_start_us, request_start_us, end_us);
     };
 
+    try {
     const int prefix_len = static_cast<int>(request.prefix_ids.size());
     ScoreResult result;
     result.rows = static_cast<int>(request.rows.size());
@@ -465,6 +466,10 @@ ScoreResult run_score(const ScoreRequest& request, ScoreEngine& engine, int voca
     result.rows_ms = elapsed_ms(rows_start);
     finish_request("recompute");
     return result;
+    } catch (...) {
+        finish_request("error");
+        throw;
+    }
 }
 
 std::string format_logit(float value) {
