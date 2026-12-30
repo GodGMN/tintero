@@ -30,6 +30,7 @@ import json
 import math
 import os
 import re
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -50,6 +51,8 @@ LETTERS = "ABCDEFGHIJ"
 NARROW = len(LETTERS)
 MAX_OPTIONS = 255
 MAX_LEVELS = 10
+# Upper bound on cached option-text encodings (request-supplied text).
+OPT_CACHE_MAX = 4096
 ANNOTATE_MIN = 8
 NEUTRAL_NONE = "not listed here"
 NOUL_WITHOUT_INSTRUCTIONS = "Which answer fits the context?"
@@ -484,7 +487,8 @@ class DeciderAdapter(DecisionAdapter):
             self.tokenizer_sha256 = _sha256_file(tok_path)
             self._tokenizer = self._load_tokenizer(tok_path)
         self._labels: tuple[list[str], list[int], list[int]] | None = None
-        self._opt_cache: dict[str, list[int]] = {}
+        # Option text comes from requests, so the cache is bounded (LRU).
+        self._opt_cache: OrderedDict[str, list[int]] = OrderedDict()
 
     @staticmethod
     def _load_tokenizer(tok_path: str) -> Any:
@@ -539,10 +543,15 @@ class DeciderAdapter(DecisionAdapter):
         return list(ids)
 
     def _enc_opt(self, text: str) -> list[int]:
-        v = self._opt_cache.get(text)
+        cache = self._opt_cache
+        v = cache.get(text)
         if v is None:
             v = self._encode(") " + text)
-            self._opt_cache[text] = v
+            cache[text] = v
+            if len(cache) > OPT_CACHE_MAX:
+                cache.popitem(last=False)
+        else:
+            cache.move_to_end(text)
         return v
 
     def _label_table(self) -> tuple[list[str], list[int], list[int]]:
@@ -631,8 +640,9 @@ class DeciderAdapter(DecisionAdapter):
 
         isolated = (self.isolated_levels if request.isolated is None else request.isolated) and request.independent
         flat, index = plan_rows(rqs, isolated)
-        # Enforce the row cap before tokenizing the state.
-        check_row_count(len(flat), self.limits)
+        # Enforce the row cap before tokenizing the state. Joint requests pack
+        # every slot into a single backend row.
+        check_row_count(len(flat) if request.independent else 1, self.limits)
         types = row_types(rqs, index)
         temperatures = self._row_temperatures(flat, types)
 
