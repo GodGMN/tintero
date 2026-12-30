@@ -29,24 +29,24 @@ per `SCORE` request unless marked otherwise.
 
 | phase | code path | hypothesis / expected cost |
 | --- | --- | --- |
-| `reset` (once per request) | `GpuScoreEngine::reset` → `Impl::reset` | Clears caches/host flags, launches zeroing of `d_mtp_h`, `d_pos`, `d_qsa_hist`, PLE previous kernels, and per-layer `d_conv_state`, `d_ssm_state`, `d_pool_sum`, `d_recent_kv`, `d_ple_hist`; calls `shrink_kv_to_floor()`. If `stashed_decode_M > 0`, also releases prefill scratch and restores decode scratch. Expected ~0.05–1 ms steady state; can sync/resize or reallocate if KV mapping/scratch changes. |
-| prefix prefill chunk(s) | `GpuScoreEngine::prefill` → `GpuModel::prefill_chunk` → `run_window` → `run_chunk` | For the 2B decider the prefill chunk is 1024 (`prefill_defaults`; `split_prompt_gemm` is off because `split_compatible` requires the 40-layer/2048-wide/256-expert shape), so ~65-token and ~1024-token prefixes each run one `run_chunk` with `logits=false`. Expected cost is dominated by 24 dense/recurrent layers plus PLE, but its shape-dependent kernels and host-memory PLE path are the prime suspects for the observed inversion (short ~83–88 ms > long ~58–63 ms). See §1.5. |
+| `reset` (once per request) | `GpuScoreEngine::reset` → `Impl::reset` | Clears caches/host flags, launches zeroing kernels; calls `shrink_kv_to_floor()`. Confirmed R9700: 0.23–0.27 ms; the extra reset in `finish_gen_state` is not the fixed cost. |
+| prefix prefill chunk(s) | `GpuScoreEngine::prefill` → `GpuModel::prefill_chunk` → `run_window` → `run_chunk` | For the 2B decider the prefill chunk is 1024 (`prefill_defaults`; `split_prompt_gemm` is off because `split_compatible` requires the 40-layer/2048-wide/256-expert shape), so ~65-token and ~1024-token prefixes each run one `run_chunk` with `logits=false`. **Confirmed:** cost is 24 dense/recurrent layers; M=65 takes the small-M `linear_tile_kernel<Q8>` (76.2 ms, 95% of kernel time) while M~1024 takes `q8_to_fp16` + rocBLAS GEMM (57–71 ms total). No PLE is present. See §1.5 and §4. |
 |  - `enter_prefill_mode(M, M)` | `gpu_engine.cu` | `wait_adapt_pending()`, computes `retain_short` (requires MTP and `M<=64`), `stash_decode_scratch` only when an expert-cache pool is active, and `alloc_activation_scratch(M)`. Scratch only grows when M exceeds `alloc_scratch_M`; growing calls `destroy_graphs()` if `M != alloc_scratch_M && stashed_decode_M == 0`. Steady state per request should be a no-op, but the first request of each prefix-length change pays allocation + graph destruction (a candidate initialization cost, not a per-request steady cost). |
 |  - `ensure_kv_capacity(pos+M)` | `gpu_engine.cu` | No-op while the elastic KV mapping already covers the context (the M04 log showed 4096/32768 mapped for `--max-context 4096`). If mapping grows, VMM remap + expert-pool shrink can sync. Expected 0 steady state. |
 |  - uploads / embed | `run_chunk` | Two H2D `cudaMemcpyAsync` per chunk (`d_pos` 4 B, `d_tokens` M×4 B) and an embedding broadcast kernel; expected small fixed API overhead plus M-dependent kernel. |
 |  - per-layer work | `run_chunk` | 24 layers × (PLE where present, mixer, recurrent/attention, combine, FFN/MoE, combine). Launch count is high; M=65 vs M=1024 changes GEMM/tile/recurrent kernel selection (e.g. WY/fused paths have M thresholds around 32/64/128). |
-|  - PLE gather | `run_ple` → `gather_ple` → `gather_ple_indices` | When the PLE table is on host and not host-mapped via `TINTERO_QWEN4_PLE_HOST_MIB`, the host path copies indices D2H, **calls `cudaStreamSynchronize("sync ple indices")` per chunk**, reads/unpacks PLE rows from the file/mmap, then copies embeddings H2D. Read-ahead/row-cache behavior depends on `ple_auto_window`, `ple_read_ahead`, `TINTERO_QWEN4_PLE_READ_AHEAD`, `TINTERO_QWEN4_PLE_ROW_CACHE_MIB`. This is the only obvious hard device sync inside the prefix prefill; hypothesis: PLE host I/O + sync is a material part of the fixed cost and may behave differently for 65 vs 1024 tokens. `TINTERO_QWEN4_PLE_STATS=1` (and the SPROF phases) will confirm. |
+|  - PLE gather | `run_ple` → `gather_ple` → `gather_ple_indices` | **Not applicable to Decider-2b-v12** (no `ple.layers`/`per_layer_token_embd` keys, no PLE kernels/copies).  For PLE models, the host path copies indices D2H, calls `cudaStreamSynchronize("sync ple indices")` per chunk and uploads embeddings H2D; the confirmed R9700 window shows this is not the fixed cost here. |
 |  - no logits on prefix | `run_chunk` | `logits=false`, so no head GEMM or logits D2H here. The stream is still asynchronous when `prefill_chunk` returns; the actual device work is drained by `save_window_state`. |
 |  - graph capture/replay | `gpu_engine.cu` decode/verify graphs | **Not used by SCORE prefill**: `run_chunk` for M>16 (prefix 65/1024 and suffix 36) takes the prefill path, and `step_decode` graph replay is only for M==1; `destroy_graphs()` is only reachable on a scratch-size change (`alloc_activation_scratch`), LoRA switch, or an expert-cache `enter_decode_mode` release. On this dense model `cache.total_rows == 0`, so graph capture/replay is expected to contribute nothing per request; verify in the rocprof trace (hip graph launch records) and SPROF. |
 |  - device syncs | `gpu_engine.cu` | No `hipDeviceSynchronize` on the steady per-request path; the explicit syncs are `cudaStreamSynchronize` under the HIP compat shim: `sync ple indices` (per PLE chunk, host PLE path), `sync logits` (per logits read), `finish saving prefix window` (once per request), `finish restoring prefix window` (once per row), and `sync win_offs` if `enter_decode_mode` flushes recorded window offsets. |
-| `save_state` | `GpuScoreEngine::save_state` → `GpuModel::save_window_state` | Allocates a host `std::vector<uint8_t>` of `prefix_state_bytes()` (this value-initializes the whole buffer to zero on the CPU), then issues one `cudaMemcpyAsync(D2H)` per buffer in `prefix_buffers()`: `d_ple_prev`, optional MTP residual, and per-layer `d_ple_hist`, `d_conv_state`, `d_ssm_state`, `d_pool_sum`, `d_recent_kv` — on the order of ~100+ small copies plus the large recurrent matrices (tens of MiB total; exact `bytes` is emitted by SPROF). Then `cudaStreamSynchronize("finish saving prefix window")`, which waits for the whole prefix GPU pipeline plus the copies. **Expected fixed cost: host zero-fill of the state buffer + ~100 memcpy enqueues + PCIe D2H bandwidth + the prefix GPU work attribution point.** This is included in SDONE `prefill_ms`. |
+| `save_state` | `GpuScoreEngine::save_state` → `GpuModel::save_window_state` | Allocates a host `std::vector<uint8_t>` of `prefix_state_bytes()` (this value-initializes the whole buffer to zero on the CPU), then issues one `cudaMemcpyAsync(D2H)` per buffer in `prefix_buffers()`: `d_ple_prev`, optional MTP residual, and per-layer `d_ple_hist`, `d_conv_state`, `d_ssm_state`, `d_pool_sum`, `d_recent_kv` — on the order of ~100+ small copies plus the large recurrent matrices (tens of MiB total; exact `bytes` is emitted by SPROF). Then `cudaStreamSynchronize("finish saving prefix window")`, which waits for the whole prefix GPU pipeline plus the copies. **Confirmed R9700:** 36 copies = 19.69 MB, copy time ~0.89 ms, save phase 2.2 ms total (host gap ~1.3 ms); it also drains the prefix GPU pipeline and is included in SDONE `prefill_ms`.  Not the fixed cost. |
 
 ### 1.3 Snapshot-on per-row `rows_ms`
 
 | phase (per row) | code path | hypothesis / expected cost |
 | --- | --- | --- |
-| `restore_state` | `GpuScoreEngine::restore_state` → `GpuModel::restore_window_state` | Re-issues ~100+ `cudaMemcpyAsync(H2D)` of the recurrent/PLE window state from `saved_` (KV stays in the active sequence), then `cudaStreamSynchronize("finish restoring prefix window")`, then `resume_prefix` (host flags only). Expected fixed per-row cost of PCIe H2D + many small-copy API calls + sync; a prime candidate for a large part of the ~22 ms/row cost. |
-| suffix prefill chunk (~36 tokens) | `GpuScoreEngine::prefill` → `prefill_chunk(count=36, logits=true)` → `run_chunk` | Same 24-layer path at M=36; `enter_prefill_mode(36, 36)` runs because 36 > `kMaxVerifyTokens` (16) and does not grow scratch once `alloc_scratch_M >= 36`; includes H2D `d_pos`/`d_tokens`, embed, layers, and `enter_decode_mode()` at the end because `GpuScoreEngine` passes `following=0`. In the dense/no-expert-cache branch `enter_decode_mode()` can still call `cudaStreamSynchronize("sync win_offs")` when `win_offs_records` is non-empty; in expert-cache mode it also flushes/shrinks/reloads pools. |
+| `restore_state` | `GpuScoreEngine::restore_state` → `GpuModel::restore_window_state` | Re-issues 36 `cudaMemcpyAsync(H2D)` of the recurrent window state from `saved_` (19.69 MB, KV stays in the active sequence), then `cudaStreamSynchronize("finish restoring prefix window")`, then `resume_prefix` (host flags only). **Confirmed R9700:** 1.4 ms per row (0.9 ms copy time); disproved as the main part of the ~22 ms/row cost. |
+| suffix prefill chunk (~36 tokens) | `GpuScoreEngine::prefill` → `prefill_chunk(count=36, logits=true)` → `run_chunk` | Same 24-layer path at M=36; `enter_prefill_mode(36, 36)` runs because 36 > `kMaxVerifyTokens` (16) and does not grow scratch once `alloc_scratch_M >= 36`; includes H2D `d_pos`/`d_tokens`, embed, layers, and `enter_decode_mode()` at the end because `GpuScoreEngine` passes `following=0`. **Confirmed R9700:** ~18–19 ms kernels per row, of which `linear_tile_kernel<Q8>` is 13.2–13.7 ms; the small-M kernel is the per-row cost. |
 | head + logits download | `run_chunk` `need_logits` → `dense_linear(output_w, ..., rows=1)` → `read_logits(1, compact=null)` | Allocates `Vec(vocab)` (~248k floats ≈ 993 KB for this model), `cudaMemcpyAsync(D2H)` full logits row, `cudaStreamSynchronize("sync logits")`; `GpuScoreEngine` moves the vector into `last_` (no extra copy). Expected ~0.1–1 ms plus sync; SPROF logs exact `bytes`. If the fast head proxy/bitplane path is taken, `GpuScoreEngine` falls back to `download_last_logits_row` which re-projects `dense_linear` and syncs. |
 
 ### 1.4 Recompute (snapshot-off) path
@@ -61,26 +61,27 @@ wins because the prefix is not recomputed per row.
 
 Observed in M04 snapshot-on SDONE `prefill_ms` (which includes `reset`, prefix
 prefill and `save_state`): ~83–88 ms for 65 tokens vs ~58–63 ms for ~1024
-tokens; per-row `rows_ms` is ~22 ms in both.  Static candidates, in priority
-order for the profiling window:
+tokens; per-row `rows_ms` is ~22 ms in both.  These were the pre-profiling
+hypotheses, now resolved by the confirmed R9700 window (§4):
 
-1. **PLE host path + per-chunk `sync ple indices`** in `gather_ple_indices`.
-   If the PLE table is served from the host file/mmap without mapped gather,
-   the sync and host read/unpack are paid per chunk; short prefixes have little
-   GPU work to overlap, while long prefixes may overlap via `PleReadAhead` and
-   amortize the read cost over 1024 tokens.  `TINTERO_QWEN4_PLE_STATS=1`
-   reports row counts/hits/wait time; the SPROF `gpu_chunk` and rocprof kernel
-   trace will show the gap between `sync ple indices` and the rest.
-2. **Shape-dependent prefill kernel paths at M=65 vs M=1024** (WY/fused
-   recurrent paths, tensor-core/tile selection, small-M tails).  The
-   `gpu_chunk` host/sync split plus rocprof per-kernel time will show whether
-   the extra ~20–25 ms is in specific kernels or in device idle/sync.
-3. **Clock/power warm-up** is a minor possibility (short scenarios run first)
-   but does not fit the steady per-row cost being equal; the SPROF timestamps
-   and rocprof timestamps will show whether the first staged scenarios have
-   low clock periods.
-4. **Save/restore copy/zero-init cost is prefix-independent** and therefore
-   only explains a constant baseline, not the short-vs-long difference.
+1. **PLE uploads** — **disproved for Decider**: the model has no
+   `per_layer_token_embd` / `ple.layers` keys and the trace has no PLE
+   kernels or prefix copies; the 275 model-load H2D copies are all before
+   `score_request`.  (Keep the PLE host gather in mind only for PLE models;
+   measured H2D restore copies are the recurrent state, not PLE rows.)
+2. **Shape-dependent kernel path at M=65 vs M=1024** — **confirmed**:
+   small M (<= 128) takes `linear_tile_kernel<Q8>` (76.2 ms for 65 tokens,
+   186 calls, 95% of prefix kernel time, 2.99% of memory roofline); M > 128
+   takes `q8_to_fp16` + rocBLAS FP16 GEMM and is cheaper per pass (57–71 ms
+   for ~1024 tokens).  The same `linear_tile` kernel dominates the 36-token
+   suffix rows (13.2–13.7 ms/row).
+3. **Clock/power warm-up** — minor; steady timed requests show the same
+   kernel mix, and the ~195 ms host stall in the first window was a first
+   `hipLaunchKernel` warm-up artifact, not steady state.
+4. **Reset / save / restore / host overhead** — **disproved as the main
+   cause**: reset is 0.25 ms; save/restore phases are 2.2 + 1.4 ms with
+   ~0.9 ms of copies each way; prefix copies are zero.  They do not explain
+   the ~76 ms kernel cost (though save/restore adds ~12 ms across 8q rows).
 
 The profiling script separates reset, prefix prefill chunk (with its
 host/sync split), save, restore, suffix prefill, logits download, backend
@@ -144,98 +145,147 @@ The script:
    breakdown.
 
 Expected duration: ~2–4 minutes on an exclusive R9700 (four engine loads,
-~9 s of SCORE work per mode and the 16-request traces; the previous partial
-window took ~1 minute; no 30 s idle/energy phase).  The R9700 window has not
-been rerun with the fix yet.
+~9 s of SCORE work per mode and the 16-request traces; the partial first
+window took ~1 minute, and the fixed rerun at 8bf137da completed in ~2
+minutes; no 30 s idle/energy phase).  Results are in §4.
 
-## 4. Partial R9700 window (warm-up only; 2026-12-30, e8d5ec77)
+## 4. R9700 results (confirmed attribution; rerun at 8bf137da)
 
-The first R9700 profiling window ran `profile_hip_score.sh` at `e8d5ec77`
-(00:30–00:31, production restored afterwards), with outputs in
-`/mnt/pny/Modelos/systemone-ref/m06-hip-profile/` and log
-`../m06-hip-profile.log`.  **The rocprofv3 part is partial: only request 1
-(warm-up `short_state_1q`, 68 tokens) was traced in each mode.**  Root cause:
-the old script redirected `requests.txt` (16 requests + `QUIT`) to rocprofv3's
-stdin; the engine's non-batch `ik2_metal::serve` reader thread treats
-`QUIT`/EOF as shutdown, clears the queued requests and closes the loop, so only
-the in-flight request ran.  This is not a timeout or crash, and not rocprof
-finalizing early.  A second bug in the old rocprof loop: it did not set
-`TINTERO_SCORE_NO_SNAPSHOT=1` for mode `off`, so both traces actually have
-`snapshot=1` (both SPROF logs show this; the reported snapshot-off numbers
-below come from the separate SPROF phase, which did set the knob).
+The second R9700 window ran `profile_hip_score.sh` at `8bf137da`
+(00:57–00:59; production restored afterwards).  Outputs:
+`/mnt/pny/Modelos/systemone-ref/m06-hip-profile-rerun/`; log
+`../m06-hip-profile-rerun.log`; `profile.json` sha256
+`0463526a5b27a21c7fa5ef014251baeafaf7ae77cec35ea4de3a91049947b992`,
+`profile.md` sha256 `1d7f2474475617f25c602482215f961b10d5d1fd74f9c7aa6e8c850db999d47a`.
+All 16 requests per mode matched and parsed (`window_source=roctx_markers`).
 
-### 4.1 SPROF host phases (complete 16-request runs per mode)
+### 4.1 Confirmed snapshot-on attribution (medians of timed requests)
 
-Snapshot-on, median ms over the 3 timed requests per scenario:
-
-| scenario | total | reset | prefix prefill | suffix prefill | save | restore | logits download |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| short_state_1q | 106.55 | 0.18 | 82.61 | 19.77 | 2.46 | 1.49 | 18.77 |
-| short_state_8q | 258.96 | 0.19 | 82.00 | 161.29 | 2.50 | 12.42 | 152.53 |
-| long_state_1q | 94.10 | 0.19 | 69.33 | 20.57 | 2.75 | 1.50 | 19.46 |
-| long_state_8q | 238.71 | 0.19 | 56.44 | 167.31 | 2.42 | 12.13 | 162.34 |
-
-Snapshot-off (recompute), median ms:
-
-| scenario | total | reset | row prefill | logits download |
+| phase | short_1q ms | short_8q ms | long_1q ms | long_8q ms |
 | --- | ---: | ---: | ---: | ---: |
-| short_state_1q | 89.30 | 0.16 | 89.12 | 88.54 |
-| short_state_8q | 727.48 | 1.42 | 725.93 | 718.55 |
-| long_state_1q | 137.99 | 0.18 | 137.80 | 77.47 |
-| long_state_8q | 586.95 | 1.39 | 585.45 | 131.89 |
+| prefix prefill total | 83.84 | 83.45 | 71.34 | 57.34 |
+| prefix prefill kernels | 80.30 | 79.48 | 66.02 | 54.66 |
+| prefix prefill copies | 0.00 (0 B) | 0.00 (0 B) | 0.00 (0 B) | 0.00 (0 B) |
+| prefix prefill host gap | 3.54 | 3.64 | 5.32 | 2.67 |
+| suffix prefill total | 20.65 | 21.15 | 21.78 | 21.93 |
+| suffix prefill kernels | 17.67 | 18.21 | 18.85 | 18.95 |
+| save_state total / copy | 2.24 / 0.89 | 2.24 / 0.90 | 2.20 / 0.89 | 2.30 / 0.90 |
+| restore_state total / copy (per row) | 1.38 / 0.88 | 1.53 / 0.89 | 1.41 / 0.90 | 1.51 / 0.88 |
+| reset total | 0.23 | 0.25 | 0.26 | 0.27 |
 
-The snapshot-off per-request spread is wide (long 1q: 79.70, 137.99, 140.40
-ms): `logits_download` is the sync point that absorbs the queued GPU work, so
-host timing alone cannot attribute the recompute path; this is why the
-kernel/copy/sync traces are needed.  Snapshot-on steady prefix prefill is still
-~82.6 ms for 65-token short states vs ~56–69 ms for ~1024-token long states.
+Kernel breakdown (snapshot-on, medians):
 
-### 4.2 Partial rocprof trace: warm-up short 1q only
+- **Short prefix (65 tokens), 83.8 ms / 80.3 ms kernels**:
+  `linear_tile_kernel<Q8>` **76.20 ms (95% of kernel time, 186 calls)**,
+  `linear_sum_kernel` 2.01 ms, other recurrent/attention/norm kernels
+  <1.5 ms total; 0 copies; host gap 3.5 ms.  Cost is device-bound in the
+  small-M linear path.
+- **Long prefix (~1024 tokens), 57–71 ms**:
+  rocBLAS FP16 GEMMs `Cijk_*` (MT64x64x64 16.4–16.7 ms + MT128x128x32
+  8.8–9.1 ms), `q8_to_fp16` 3.8–3.9 ms, `linear_tile_kernel<Q8>` 9.0 ms,
+  `recurrent_conv_silu` 7.1–7.6 ms, `attn_flash_rdna4` 4.5–5.4 ms, plus
+  `float_to_half`, `swiglu`, WY scan and recurrent kernels.
+- **Per-row suffix (36 tokens), ~18–19 ms kernels**:
+  `linear_tile_kernel<Q8>` **13.2–13.7 ms** (186 calls per row),
+  `linear_sum_kernel` ~2.0 ms, `gemv_quant_kernel<Q8>` 0.86 ms (tied output
+  head), attention/recurrent/wy < 1 ms each.
+- **Save/restore**: 36 D2H copies = 19.69 MB (18×98,304 B + 18×1,048,576 B)
+  on stream 1, ~0.89 ms copy time; save phase 2.2 ms, restore phase 1.4 ms;
+  per-row restore for 8q = 12.0–12.4 ms total.
+- **Reset**: 0.23–0.27 ms.
 
-One traced warm-up (`short_state_1q`, 68 tokens, snapshot on; the
-`rocprof-off` trace is also snapshot on):
+Snapshot-off (`profile.md`, `rocprof-off`): the same small-M kernels are
+repeated per row (e.g. short_1q row prefill 89.67 ms, kernels 85.84 ms;
+long_1q row prefill 140.42 ms, kernels 133.46 ms; long_8q 603.92 ms).  The
+absence of save/restore is why 1q recompute is slightly faster, while 8q
+snapshot-on avoids repeating the prefix (`linear_tile` / GEMM) per row.
 
-- `score_request` 313.57 ms; `prefill_prefix_chunk` marker 283.29 ms:
-  - kernels 82.90 ms: `linear_tile_kernel<Q8>` 78.62 ms across 186 calls
-    (94.8% of prefix kernel time), `linear_sum_kernel` 2.03 ms,
-    `recurrent_wy_prep/scan` ~0.6 ms, `float_to_half` 0.48 ms;
-  - memory copies 0.00 ms / 0 bytes;
-  - host gap 200.39 ms, dominated by the first `hipLaunchKernel` blocking
-    195.3 ms (first-launch/warm-up overhead; not steady state);
-  - sync API 83.54 ms (`hipStreamSynchronize` 78.47 ms + `hipDeviceSynchronize`
-    5.07 ms), during which the queued kernels ran;
-- `save_state` marker 6.88 ms: 36 D2H copies, 20,643,840 bytes in total
-  (18×98,304 B + 18×1,048,576 B), copy time 0.90 ms, host gap 5.98 ms
-  (host buffer zero-init/enqueue on first allocation; steady SPROF save ~2.5 ms);
-- `restore_state` marker 1.37 ms: 36 H2D copies, 20,643,840 bytes, copy time
-  0.89 ms, host gap 0.48 ms;
-- `prefill_suffix_chunk` marker 21.45 ms: kernels 18.24 ms, 1 D2H copy
-  993,280 bytes (full logits row, 0.04 ms), sync API 0.63 ms.
+### 4.2 Conclusion: the fixed cost is the small-M `linear_tile` path
 
-The earlier attribution of "275 H2D copies / 79.3 ms" was the **whole process**,
-not the request: all 275 H2D copies (79.3 ms, 2.02 GB total) occur before the
-`score_request` marker during model load/weight upload.  Inside
-`prefill_prefix_chunk` there are zero memory-copy records; the only two
-`hipMemcpyAsync` calls are tiny runtime copy-buffer kernels for `d_pos` (4 B)
-and `d_tokens` (M×4 = 272 B).  This model has no PLE (`per_layer_token_embd` /
-`ple.layers` keys absent from the GGUF, no PLE kernels in the trace), so none of
-the H2D copies are PLE row uploads.  The request H2D copies are only
-`restore_state` (36 buffers, 19.69 MB, stream 1).
+The ~80 ms "fixed" prefix cost is **not** host overhead, copies or reset:
 
-### 4.3 Why does a 65-token prefix cost more than a 1024-token prefix?
+- reset is 0.25 ms; save/restore phases are 2.2 ms + 1.4 ms, with only ~0.9 ms
+  of actual copies each way (prefix has zero copies; host gap is 2.7–5.3 ms);
+- it is device compute in `linear_tile_kernel<Q8>` for **M <= 128**
+  (`launch_linear` threshold `2*kTileTokens = 128`): **76.2 ms for 65 tokens**
+  (95% of the 80.3 ms kernel total), and the same kernel dominates the
+  36-token suffix rows at **13.2–13.7 ms/row** (186 calls per pass = 18
+  recurrent layers × 8 Q8 matrices + 6 attention layers × 7 Q8 matrices);
+- the large-M path (M > 128) dequantizes Q8 to FP16 (`q8_to_fp16`) and calls
+  rocBLAS FP16 GEMM (`Cijk_*`), which is cheaper **per pass** despite ~15×
+  more tokens: long prefix is 57–71 ms vs 83.8 ms for 65 tokens;
+- at M=65 `linear_tile` splits 65 tokens into `ceil(65/64)=2` token tiles
+  (one full 64-token tile and a 1-token tile) plus split-k `linear_sum`
+  reductions, while at M=1024 the large-M GEMM path is used.
 
-The kernel trace and the static dispatch explain the inversion.  In
-`launch_linear` (`src/qwen4/gpu_engine.cu`), prefill shapes with
-`M <= 2*kTileTokens` (kTileTokens = 64, so M <= 128) use the fused
-`linear_tile_kernel`; at M=65, `token_tiles = ceil(65/64) = 2` (one full
-64-token tile and one 1-token tile, ~2× padded rows) plus split-k
-`linear_sum_kernel` reductions.  For M=1024 (>128), `dense_base_linear`
-instead takes the cached FP16/BF16 weight path with `dense_wmma::launch_gemm`
-on gfx1201 (or hipBLAS/rocBLAS FP16 GEMM if the WMMA tile declines), which is
-far more efficient per token.  The R9700 warm-up trace confirms that the
-short prefix spends 94.8% of its kernel time in `linear_tile_kernel<Q8>`
-(78.6 ms of 82.9 ms).  The iGPU validation in §5 reproduces the same inversion
-and catches both kernels in the same WARM/Cold trace (see §5.3).
+Consequences for earlier hypotheses:
+
+- **PLE row uploads**: disproved for this model — Decider-2b-v12 has no PLE
+  tensors/keys and no PLE kernels; the 275 H2D copies / 79.3 ms seen in the
+  first window were all before `score_request` (model load/weight upload,
+  2.02 GB); request H2D copies are only the 36 restore buffers (19.69 MB,
+  stream 1).  Fixed by replacing the file-stdin race with the interactive
+  `--mode trace` driver and adding rocpd copy sizes/streams to the parser.
+- **Redundant reset as main cause**: disproved — reset is 0.25 ms; the extra
+  reset in `finish_gen_state` is <1% of the cost.
+- **Save/restore copy cost**: disproved as main cause — 2.2 + 1.4 ms phases
+  (0.9 ms copies each); meaningful for 8q rows (12 ms total) but tiny next to
+  ~169 ms of suffix kernels.
+- **Host launch gap**: not the fixed cost — the 200 ms host gap in the first
+  warm-up trace was a first-`hipLaunchKernel` warm-up artifact; steady runs
+  show 2.7–5.3 ms host gap.  Sync API time (~80 ms) is the host waiting for
+  the queued device kernels, not extra work.
+
+### 4.3 Roofline estimate
+
+Weight bytes for Decider-2b-v12 Q8_0 (GGUF tensor table, excluding metadata):
+total tensors = **2,001,050,880 B = 2.0011 GB (1.864 GiB)**, matching the
+engine's "1.86 GiB on GPU".  Of this:
+
+- `token_embd.weight` = 540,344,320 B (0.5403 GB, 248,320×2,048 Q8_0;
+  tied output head) — used for embedding gather and, for suffix logits, the
+  `gemv_quant_kernel<Q8>` output head (0.86 ms measured);
+- **dense block Q8 matrices** = **1,458,511,872 B = 1.4585 GB (1.358 GiB)**
+  — exactly the 186 matrices read by `linear_tile_kernel<Q8>` per pass:
+  `ffn_down`/`ffn_gate`/`ffn_up` 3×320,864,256 B; `attn_qkv` 240,648,192 B;
+  `attn_gate` + `ssm_out` 2×80,216,064 B; `attn_q` 53,477,376 B;
+  `attn_output` 26,738,688 B; `attn_k` + `attn_v` 2×6,684,672 B;
+  `ssm_alpha` + `ssm_beta` 2×626,688 B (sum = 1,458,511,872 B).
+
+R9700 memory bandwidth: **640 GB/s** (32 GB GDDR6, 256-bit, 20 Gbps pins;
+`pp_dpm_mclk` max 1258 MHz, 16:1 GDDR6 data-rate relation).  The memory-bound
+roofline floor for one dense-block pass is:
+
+`1.458511872 GB / 640 GB/s = 0.0022789 s = 2.28 ms`
+(if counting the tied 0.5403 GB embedding/output head too: 2.0011/640 =
+3.13 ms; `linear_tile` does not read it).
+
+Efficiency of `linear_tile_kernel<Q8>` (weight bandwidth = dense block bytes /
+measured kernel time):
+
+- **M = 65** (short prefix): `1.458511872 GB / 0.0762 s = 19.14 GB/s`
+  = **2.99% of 640 GB/s**; **33.4× above the 2.28 ms roofline**.
+- **M = 36** (suffix row, 13.2–13.7 ms, midpoint 13.5 ms):
+  `1.458511872 GB / 0.0135 s = 108.04 GB/s` = **16.88% of 640 GB/s**
+  (range 106.5–110.5 GB/s, 16.6–17.3%); **5.9× above roofline**.
+- Sanity check: the tied output head `gemv` reads 0.5403 GB in 0.86 ms =
+  `628 GB/s` = **98.2% of 640 GB/s**, so the bandwidth figure is right and
+  small-M `linear_tile` is far from memory-bound.
+
+### 4.4 Partial first window (warm-up only; kept as history)
+
+The first R9700 window at `e8d5ec77` (00:30–00:31) had a rocprof stdin bug:
+only request 1 (warm-up `short_state_1q`, 68 tokens) was traced in each mode,
+and the old rocprof loop did not set `TINTERO_SCORE_NO_SNAPSHOT=1` so both
+traces were snapshot-on.  Its SPROF phase did complete all 16 requests per
+mode: snapshot-on median prefix prefill was 82.61 ms (short 1q), 82.00 ms
+(short 8q), 69.33 ms (long 1q), 56.44 ms (long 8q); save 2.4–2.8 ms,
+restore 1.5 ms (1q) / 12.1–12.4 ms (8q); `logits_download` in snapshot-off
+absorbed the queued recompute (e.g. 88.54 ms of the 89.30 ms short-1q row),
+which is why the first window could not attribute the recompute path from
+host timings alone.  The single warm-up trace showed the same prefix kernel
+mix: `linear_tile_kernel<Q8>` 78.62 ms of 82.90 ms kernels (186 calls), zero
+prefix copies, and a first-launch host gap of 195 ms (warm-up artifact).
 
 ## 5. iGPU (gfx1036) end-to-end rocprof validation (never R9700)
 
