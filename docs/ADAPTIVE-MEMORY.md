@@ -1,11 +1,18 @@
-# Observe a Mini launch without changing it
+# Experimental memory planning for Mini
 
-The server defaults to `--experimental-memory off`. This leaves the observer
-unloaded. With `--experimental-memory shadow`, the server estimates costs at
-startup and restart. There is no apply mode in this change. The server
-still starts the configured command, passes
-the same environment and leaves cache ownership, admission and eviction to
-the original engine. A deferred worker waits until its first real launch.
+The optional planner runs once per worker launch, including a restart or
+the first request to a deferred worker. Choose the mode on the native
+HTTP server command line. A configuration file on its own cannot enable it.
+
+| `--experimental-memory` | Effect |
+| --- | --- |
+| `off` (default) | Start the configured worker. No planner, calibration read or lease. |
+| `shadow` | Log an estimate and start the same command with the same environment. No lease, retry or policy change. |
+| `apply` | On a dedicated worker, admit an eligible plan or retain the original command. Check a candidate before serving. |
+
+The manager never selects a different device, changes KV precision,
+moves experts, alters sampling, or changes strategy during a request.
+It does not deploy services or run a benchmark at startup.
 
 ## Scope
 
@@ -17,9 +24,9 @@ are specific to the measured configurations. A suggested policy does not prove
 a latency improvement, a quality guarantee or sufficient memory on another host.
 
 Use a [dedicated server](PREFIX-REPLAY.md#one-trust-boundary-per-worker)
-with one API key and a `TINTERO_WORKER_DOMAIN`. The frontend binds the observer
+with one API key and a `TINTERO_WORKER_DOMAIN`. The frontend binds the planner
 to the derived worker identity before startup. A missing or changed identity
-disables the forecast. A catalog, when supplied, must be a private local file
+disables the shadow forecast and prevents an apply launch. A catalog, when supplied, must be a private local file
 containing only explicitly approved token prefixes. A request cannot grant
 permission, change a catalog or supply a launch forecast. A positive sharing
 forecast grants no permission and does not activate shared pages.
@@ -121,18 +128,86 @@ The second command simulates a smaller budget and leaves the original
 record unchanged. The reader verifies the saved decision before simulation.
 Remove the optional flag and restart to stop observation.
 
+## Try a plan in an isolated test worker
+
+Check the shadow trace and the operator's permissions first. Always run
+a separate instance on a private port with a single configured API key.
+The same key authorizes all grants on this worker. To revoke access,
+drain it and stop the entire HTTP server. Provision a new identity and
+private files before starting again. A child reload cannot change the
+authenticated domain.
+
+Set `quality` to `evaluated` only after checking the matching workload and
+model. This opts into strategies that can change rounding or reuse. Use
+`latency_ms` to cap the **estimated upper cost of the declared workload**
+and `limit_mib` to lower the observed RAM or GPU budget. These admission
+limits are not quotas on the original engine. If no plan is admitted,
+`native_checks` means that the unmodified command is subject to the
+engine's own memory checks.
+
+```sh
+python3 -m serve.server --engine tintero --host 127.0.0.1 --port 8181 \
+    --config /private/mini.json --experimental-memory apply
+```
+
+- With one editor the only alternative is `points`, an interior checkpoint
+  every 4096 tokens. It uses no batch catalog. Exact repeats may require
+  recomputing the last segment. Set neither a checkpoint interval nor
+  persistence flags when asking the planner to choose.
+- With four readers use total context 40960, chunk 1024 and four cache
+  slots. Supply an operator-approved `memory_policy.catalog` as described in
+  [batch prefix grants](BATCH-PREFIX.md). Omit the manual `IK2_BATCH_PREFIX*`
+  and parking flags. Mixing manual grants with managed apply is an error.
+  A catalog permits host copies. Page loans additionally require explicit
+  `share_pages: true`. The forecast checks for an approved prefix of the
+  declared length. The engine compares the actual token IDs before reuse.
+  Equal lengths alone cannot authorize a hit. The managed batch bypasses
+  frontend prompt memoization and reasoning restoration, including during
+  fallback. This does not isolate clients using the same API key.
+
+For example, the following declaration describes four readers of one
+document, with 8192 approved initial tokens in the private catalog. Set the
+paths and measure actual reuse before using this as an estimate.
+
+```json
+{
+  "sampling": {"temperature": 0, "top_p": 1},
+  "memory_policy": {
+    "calibration": "/private/calibration.json",
+    "quality": "evaluated",
+    "catalog": "/private/scope-<worker digest>/approved.csv",
+    "workload": {
+      "sessions": 4, "prompt_tokens": 8344, "output_tokens": 75,
+      "shared_tokens": 8192, "reuse_percent": 100,
+      "cache_mib": 1024, "share_pages": true
+    }
+  }
+}
+```
+
 ## Candidate admission boundary
 
-The [startup transaction](../serve/memory/launch.py) is a separate internal
-component. Neither the default server nor the observer calls it. Its host
-tests use synthetic workers and launch receipts.
+Only `--experimental-memory apply` invokes the
+[startup transaction](../serve/memory/launch.py). Both `off` and `shadow`
+bypass it. Its host tests use protocol fixtures and simulated hardware
+observations.
 
 For cooperating Linux HIP Mini workers the transaction takes an exclusive
-per-account lease before sampling free capacity. It holds that lease through
+per-account lease in `/run/user/<uid>` before sampling free capacity, even
+for a declined alternative. The directory must be private (mode `0700`)
+and stable. Keep the lock file in place. Busy or unusable leases stop
+the launch. Separate users, unmanaged launches and containers still need
+an external scheduler. The process holds the lease through
 the child's inherited descriptor. A page grant travels in a sealed read-only
 snapshot. A checkpoint candidate needs no catalog. Before a candidate can
 enter service it must match the calibrated executable, runtime, device,
 geometry, placement and memory envelope.
+
+On Linux HIP Mini, `apply` rejects a GPU vision encoder (`vision.gpu`)
+before constructing either worker. The encoder can start before the text
+worker acquires its lease, including with `--start-unloaded`. CPU vision
+keeps the original text command. For GPU vision use `off` or `shadow`
+and coordinate device use externally.
 
 The [native HIP fields](SETTINGS.md#inkling-plan-fields) `plan_pci` and
 `plan_hip` are optional for ordinary startup. If either is missing, the
@@ -148,13 +223,42 @@ The single-editor checkpoint path does not require batch support.
 Cancellation and uncertain cleanup stop the transaction. A rejected
 candidate permits at most one original start after reaping the child,
 closing its pipes, reacquiring the lease and checking for reclaimed memory.
+If another worker holds the lease, startup stops. A later load must still
+check fresh memory readings before it can start the original worker.
 The 180-second deadline applies to a managed child while waiting for
 readiness and checking its receipt. It cannot interrupt filesystem reads
 in the parent or bound the time needed to finish cleanup. No application
 request enters this boundary. It cannot retry a generation.
 
+The trace records the forecast. `applied` reports the confirmed choice
+or `original` on a successful fallback. Inspect the reason and attempt
+count as well. If a candidate fails to start or publish its readiness,
+the supervisor disables new overrides until the HTTP server restarts.
+Losing a worker unexpectedly has the same effect. A planned unload allows
+a new decision at the next launch. To roll back, drain and restart with `off`.
+Keep the worker's authentication and storage restrictions in place.
+
+## Evidence and limits
+
+A candidate must beat the original by more than 1.05× even at opposite
+ends of the estimated cost ranges. Admission uses the larger of the two
+peak reservations in each pool, since any retry must run sequentially.
+The native engine still checks its own plan. A forecast is not a measured
+speedup or a general quality guarantee.
+
+In the earlier four-workload study the mixed cycle averaged 70.52 s for
+apply and 71.23 s for the best fixed strategy per worker geometry. Both
+had 141 correct responses across 12 cycles. Charging a single 8.77 s
+calibration to apply across those cycles removed the small advantage.
+None of the four individual comparisons against the best fixed strategy
+cleared the study's speed threshold. These are historical results from
+the research implementation on the reference system. They do not measure
+this patch. Evaluate against a well-tuned fixed plan and include calibration
+when deciding whether to opt in.
+
 Run the boundary tests without a GPU.
 
 ```sh
 python3 -B -m unittest serve.test_memory_lease serve.test_memory_attempt serve.test_memory_profile
+python3 -B -m unittest serve.test_memory_launch
 ```
