@@ -3,7 +3,6 @@
 
 #include "nvfp4_dense_kernels.hpp"
 #include "nvfp4.cuh"
-#include "nvfp4_moe_kernels.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -11,8 +10,74 @@
 #include <cstdint>
 #include <cstring>
 
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+#define QWEN4_HAS_SM120A_FP4 1
+#endif
+#endif
+
 namespace qwen4::nvfp4_dense {
 namespace {
+
+__device__ __forceinline__ float sigmoid_f(float x) {
+    return 1.0f / (1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ float warp_reduce_sum(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float decode_f8_e4m3_one(uint8_t b) {
+#ifdef QWEN4_HAS_SM120A_FP4
+    const uint16_t pair = static_cast<uint16_t>(b);
+    uint32_t out = 0;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(pair));
+    const __half lo = __ushort_as_half(static_cast<uint16_t>(out & 0xFFFFu));
+    const float f = __half2float(lo);
+    return ((b & 0x7Fu) == 0x7Fu) ? 0.0f : f;
+#else
+    return nvfp4::f8_e4m3_to_f32(b);
+#endif
+}
+
+__device__ __forceinline__ void decode_f8_e4m3x2(uint16_t two_bytes, float& s0, float& s1) {
+#ifdef QWEN4_HAS_SM120A_FP4
+    uint32_t out = 0;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(two_bytes));
+    const __half2 h2 = __halves2half2(__ushort_as_half(static_cast<uint16_t>(out & 0xFFFFu)),
+                                      __ushort_as_half(static_cast<uint16_t>(out >> 16)));
+    const float2 f2 = __half22float2(h2);
+    s0 = ((two_bytes & 0x7Fu) == 0x7Fu) ? 0.0f : f2.x;
+    s1 = (((two_bytes >> 8) & 0x7Fu) == 0x7Fu) ? 0.0f : f2.y;
+#else
+    s0 = nvfp4::f8_e4m3_to_f32(static_cast<uint8_t>(two_bytes & 0xFFu));
+    s1 = nvfp4::f8_e4m3_to_f32(static_cast<uint8_t>(two_bytes >> 8));
+#endif
+}
+
+__device__ __forceinline__ void decode_e2m1x8(uint32_t packed,
+                                              __half2& h0, __half2& h1, __half2& h2, __half2& h3) {
+#ifdef QWEN4_HAS_SM120A_FP4
+    uint32_t r0, r1, r2, r3;
+    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; "
+        "cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(packed));
+    h0 = __halves2half2(__ushort_as_half(r0 & 0xFFFFu), __ushort_as_half(r0 >> 16));
+    h1 = __halves2half2(__ushort_as_half(r1 & 0xFFFFu), __ushort_as_half(r1 >> 16));
+    h2 = __halves2half2(__ushort_as_half(r2 & 0xFFFFu), __ushort_as_half(r2 >> 16));
+    h3 = __halves2half2(__ushort_as_half(r3 & 0xFFFFu), __ushort_as_half(r3 >> 16));
+#else
+    h0 = __floats2half2_rn(nvfp4::e2m1_to_f32(packed & 0xFu), nvfp4::e2m1_to_f32((packed >> 4) & 0xFu));
+    h1 = __floats2half2_rn(nvfp4::e2m1_to_f32((packed >> 8) & 0xFu), nvfp4::e2m1_to_f32((packed >> 12) & 0xFu));
+    h2 = __floats2half2_rn(nvfp4::e2m1_to_f32((packed >> 16) & 0xFu), nvfp4::e2m1_to_f32((packed >> 20) & 0xFu));
+    h3 = __floats2half2_rn(nvfp4::e2m1_to_f32((packed >> 24) & 0xFu), nvfp4::e2m1_to_f32((packed >> 28) & 0xFu));
+#endif
+}
 
 // ============================================================================
 // 0. Fast FP16x2 (__hfma2) E2M1 dot16 helpers (global & SMEM variants)
@@ -20,8 +85,8 @@ namespace {
 __device__ __forceinline__ float dot16_e2m1_h2_global(uint32_t w_lo, uint32_t w_hi,
                                                       const float* __restrict__ xp) {
     __half2 h0, h1, h2, h3, h4, h5, h6, h7;
-    nvfp4_k::decode_e2m1x8(w_lo, h0, h1, h2, h3);
-    nvfp4_k::decode_e2m1x8(w_hi, h4, h5, h6, h7);
+    decode_e2m1x8(w_lo, h0, h1, h2, h3);
+    decode_e2m1x8(w_hi, h4, h5, h6, h7);
     const float4 x0 = __ldg(reinterpret_cast<const float4*>(xp));
     const float4 x1 = __ldg(reinterpret_cast<const float4*>(xp + 4));
     const float4 x2 = __ldg(reinterpret_cast<const float4*>(xp + 8));
@@ -47,8 +112,8 @@ __device__ __forceinline__ __half2 u32_to_h2(uint32_t u) {
 __device__ __forceinline__ float dot16_e2m1_h2_smem(uint32_t w_lo, uint32_t w_hi,
                                                     const __half2* sx) {
     __half2 h0, h1, h2, h3, h4, h5, h6, h7;
-    nvfp4_k::decode_e2m1x8(w_lo, h0, h1, h2, h3);
-    nvfp4_k::decode_e2m1x8(w_hi, h4, h5, h6, h7);
+    decode_e2m1x8(w_lo, h0, h1, h2, h3);
+    decode_e2m1x8(w_hi, h4, h5, h6, h7);
     const uint4 x0 = *reinterpret_cast<const uint4*>(sx);
     const uint4 x1 = *reinterpret_cast<const uint4*>(sx + 4);
     __half2 a0 = __hmul2(h0, u32_to_h2(x0.x));
@@ -126,7 +191,7 @@ __global__ void gemv_nvfp4_m1_smem_kernel(const uint8_t* __restrict__ w_slab,
                 const uint4 ww = __ldg(reinterpret_cast<const uint4*>(w_fp4 + size_t(b0) * 8));
                 const uint16_t s2 = __ldg(reinterpret_cast<const uint16_t*>(w_sf + b0));
                 float sf0, sf1;
-                nvfp4_k::decode_f8_e4m3x2(s2, sf0, sf1);
+                decode_f8_e4m3x2(s2, sf0, sf1);
                 const __half2* sx0 = &s_x[b0 * 8];
                 sum = fmaf(dot16_e2m1_h2_smem(ww.x, ww.y, sx0), sf0, sum);
                 sum = fmaf(dot16_e2m1_h2_smem(ww.z, ww.w, sx0 + 8), sf1, sum);
@@ -136,18 +201,18 @@ __global__ void gemv_nvfp4_m1_smem_kernel(const uint8_t* __restrict__ w_slab,
             for (int g = kw; g < n512; g += KWARPS) {
                 const int b = (g << 5) + lane;
                 const uint2 ww = __ldg(reinterpret_cast<const uint2*>(w_fp4 + size_t(b) * 8));
-                const float sf = nvfp4_k::decode_f8_e4m3_one(__ldg(w_sf + b));
+                const float sf = decode_f8_e4m3_one(__ldg(w_sf + b));
                 sum = fmaf(dot16_e2m1_h2_smem(ww.x, ww.y, &s_x[b * 8]), sf, sum);
             }
         } else {
             const int nb = K >> 4;
             for (int b = kw * 32 + lane; b < nb; b += 32 * KWARPS) {
                 const uint2 ww = __ldg(reinterpret_cast<const uint2*>(w_fp4 + size_t(b) * 8));
-                const float sf = nvfp4_k::decode_f8_e4m3_one(__ldg(w_sf + b));
+                const float sf = decode_f8_e4m3_one(__ldg(w_sf + b));
                 sum = fmaf(dot16_e2m1_h2_smem(ww.x, ww.y, &s_x[b * 8]), sf, sum);
             }
         }
-        sum = nvfp4_k::warp_reduce_sum(sum);
+        sum = warp_reduce_sum(sum);
     }
     if constexpr (KWARPS == 1) {
         if (row < N && lane == 0) y[row] = sum * w_s2;
@@ -186,12 +251,12 @@ __global__ void gemv_nvfp4_m1_global_kernel(const uint8_t* __restrict__ w_slab,
         const uint4 ww = __ldg(reinterpret_cast<const uint4*>(w_fp4 + size_t(b0) * 8));
         const uint16_t s2 = __ldg(reinterpret_cast<const uint16_t*>(w_sf + b0));
         float sf0, sf1;
-        nvfp4_k::decode_f8_e4m3x2(s2, sf0, sf1);
+        decode_f8_e4m3x2(s2, sf0, sf1);
         const float* xp0 = x + size_t(b0) * 16;
         sum = fmaf(dot16_e2m1_h2_global(ww.x, ww.y, xp0), sf0, sum);
         sum = fmaf(dot16_e2m1_h2_global(ww.z, ww.w, xp0 + 16), sf1, sum);
     }
-    const float v = nvfp4_k::warp_reduce_sum(sum) * w_s2;
+    const float v = warp_reduce_sum(sum) * w_s2;
     if (lane == 0) y[row] = v;
 }
 
@@ -221,12 +286,12 @@ __global__ void hc_down_nvfp4_m1_kernel(const uint8_t* __restrict__ w_slab,
         const uint4 ww = __ldg(reinterpret_cast<const uint4*>(w_fp4 + size_t(b0) * 8));
         const uint16_t s2 = __ldg(reinterpret_cast<const uint16_t*>(w_sf + b0));
         float sf0, sf1;
-        nvfp4_k::decode_f8_e4m3x2(s2, sf0, sf1);
+        decode_f8_e4m3x2(s2, sf0, sf1);
         const float* xp0 = x + size_t(b0) * 16;
         sum = fmaf(dot16_e2m1_h2_global(ww.x, ww.y, xp0), sf0, sum);
         sum = fmaf(dot16_e2m1_h2_global(ww.z, ww.w, xp0 + 16), sf1, sum);
     }
-    sum = nvfp4_k::warp_reduce_sum(sum);
+    sum = warp_reduce_sum(sum);
     __shared__ float sm[8];
     if (lane == 0) sm[warp] = sum;
     __syncthreads();
@@ -237,9 +302,9 @@ __global__ void hc_down_nvfp4_m1_kernel(const uint8_t* __restrict__ w_slab,
         const float w_s2 = *reinterpret_cast<const float*>(w_slab + meta_off);
         const float vm = (v * w_s2) * (1.0f / float(streams));
         if (row < rank) {
-            low[row] = vm * nvfp4_k::sigmoid_f(vm);
+            low[row] = vm * sigmoid_f(vm);
         } else {
-            scatter[row - rank] = 2.0f * nvfp4_k::sigmoid_f(vm);
+            scatter[row - rank] = 2.0f * sigmoid_f(vm);
         }
     }
 }
@@ -276,15 +341,15 @@ __global__ void hc_up_reduce_nvfp4_m1_kernel(const uint8_t* __restrict__ w_slab,
         const int st = pair * 2 + half;
         const int r  = st * width + i;
         const uint2 ww = __ldg(reinterpret_cast<const uint2*>(w_slab + size_t(r) * fp4_rb + size_t(b) * 8));
-        const float sf = nvfp4_k::decode_f8_e4m3_one(__ldg(w_slab + sf_off + size_t(r) * sf_rb + b));
+        const float sf = decode_f8_e4m3_one(__ldg(w_slab + sf_off + size_t(r) * sf_rb + b));
         float acc = dot16_e2m1_h2_smem(ww.x, ww.y, &s_low_h2[b * 8]) * sf;
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
         const float g0 = __shfl_sync(0xffffffffu, acc, 0) * w_s2;
         const float g1 = __shfl_sync(0xffffffffu, acc, 16) * w_s2;
         if (lane == 0) {
-            out_sum = fmaf(__ldg(normalized + size_t(pair * 2) * width + i), nvfp4_k::sigmoid_f(g0), out_sum);
-            out_sum = fmaf(__ldg(normalized + size_t(pair * 2 + 1) * width + i), nvfp4_k::sigmoid_f(g1), out_sum);
+            out_sum = fmaf(__ldg(normalized + size_t(pair * 2) * width + i), sigmoid_f(g0), out_sum);
+            out_sum = fmaf(__ldg(normalized + size_t(pair * 2 + 1) * width + i), sigmoid_f(g1), out_sum);
         }
     }
     if (lane == 0) hidden[i] = out_sum * 0.25f;
@@ -336,8 +401,8 @@ __global__ void shexp_fused_gate_up_nvfp4_m1_kernel(const uint8_t* __restrict__ 
                 const uint16_t gs2 = __ldg(reinterpret_cast<const uint16_t*>(g_sf + b0));
                 const uint16_t us2 = __ldg(reinterpret_cast<const uint16_t*>(u_sf + b0));
                 float gs0, gs1, us0, us1;
-                nvfp4_k::decode_f8_e4m3x2(gs2, gs0, gs1);
-                nvfp4_k::decode_f8_e4m3x2(us2, us0, us1);
+                decode_f8_e4m3x2(gs2, gs0, gs1);
+                decode_f8_e4m3x2(us2, us0, us1);
                 const __half2* sx0 = &s_x[b0 * 8];
                 sg = fmaf(dot16_e2m1_h2_smem(gw.x, gw.y, sx0), gs0, sg);
                 sg = fmaf(dot16_e2m1_h2_smem(gw.z, gw.w, sx0 + 8), gs1, sg);
@@ -350,15 +415,15 @@ __global__ void shexp_fused_gate_up_nvfp4_m1_kernel(const uint8_t* __restrict__ 
                 const int b = (g << 5) + lane;
                 const uint2 gw = __ldg(reinterpret_cast<const uint2*>(g_fp4 + size_t(b) * 8));
                 const uint2 uw = __ldg(reinterpret_cast<const uint2*>(u_fp4 + size_t(b) * 8));
-                const float gs = nvfp4_k::decode_f8_e4m3_one(__ldg(g_sf + b));
-                const float us = nvfp4_k::decode_f8_e4m3_one(__ldg(u_sf + b));
+                const float gs = decode_f8_e4m3_one(__ldg(g_sf + b));
+                const float us = decode_f8_e4m3_one(__ldg(u_sf + b));
                 const __half2* sx = &s_x[b * 8];
                 sg = fmaf(dot16_e2m1_h2_smem(gw.x, gw.y, sx), gs, sg);
                 su = fmaf(dot16_e2m1_h2_smem(uw.x, uw.y, sx), us, su);
             }
         }
-        sg = nvfp4_k::warp_reduce_sum(sg);
-        su = nvfp4_k::warp_reduce_sum(su);
+        sg = warp_reduce_sum(sg);
+        su = warp_reduce_sum(su);
     }
     __shared__ float s_g[4][2], s_u[4][2];
     if (lane == 0) { s_g[r_loc][kw] = sg; s_u[r_loc][kw] = su; }
@@ -366,7 +431,7 @@ __global__ void shexp_fused_gate_up_nvfp4_m1_kernel(const uint8_t* __restrict__ 
     if (row < ff_dim && kw == 0 && lane == 0) {
         const float gv = (s_g[r_loc][0] + s_g[r_loc][1]) * g_s2;
         const float uv = (s_u[r_loc][0] + s_u[r_loc][1]) * u_s2;
-        out[row] = (gv * nvfp4_k::sigmoid_f(gv)) * uv;
+        out[row] = (gv * sigmoid_f(gv)) * uv;
     }
 }
 
@@ -581,8 +646,8 @@ __global__ void hc_down_nvfp4_reduce_act_kernel(const float* __restrict__ tmp_pa
     const int m = idx / down_rows;
     const int r = idx - m * down_rows;
     const float vm = v * (1.0f / float(streams));
-    if (r < rank) low[size_t(m) * rank + r] = vm * nvfp4_k::sigmoid_f(vm);
-    else scatter[size_t(m) * streams + (r - rank)] = 2.0f * nvfp4_k::sigmoid_f(vm);
+    if (r < rank) low[size_t(m) * rank + r] = vm * sigmoid_f(vm);
+    else scatter[size_t(m) * streams + (r - rank)] = 2.0f * sigmoid_f(vm);
 }
 
 // ============================================================================
@@ -636,7 +701,7 @@ __global__ void hc_up_reduce_nvfp4_mma_kernel(const uint8_t* __restrict__ w_slab
                 sf_byte = static_cast<uint8_t>(enc & 0x7Fu);
             }
             if (q_lane == 0) s_low_sf[t][b] = sf_byte;
-            const float sf_f32 = nvfp4_k::decode_f8_e4m3_one(sf_byte);
+            const float sf_f32 = decode_f8_e4m3_one(sf_byte);
             const float inv = (sf_f32 > 0.0f && outer > 0.0f) ? (1.0f / (sf_f32 * outer)) : 0.0f;
             uint16_t pair = 0;
             asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; mov.b16 %0, {q, 0}; }"
@@ -695,7 +760,7 @@ __global__ void hc_up_reduce_nvfp4_mma_kernel(const uint8_t* __restrict__ w_slab
         #pragma unroll
         for (int st = 0; st < 4; ++st) {
             const float x = __ldg(normalized + (size_t(t) * 4 + st) * width + col_base + loc);
-            h = fmaf(x, nvfp4_k::sigmoid_f(s_h[st][t][loc]), h);
+            h = fmaf(x, sigmoid_f(s_h[st][t][loc]), h);
         }
         hidden[size_t(t) * width + col_base + loc] = h * 0.25f;
     }
@@ -771,13 +836,13 @@ __global__ void shexp_fused_gate_up_nvfp4_mma_kernel(const uint8_t* __restrict__
             const float xo = __ldg(x_outer + col0);
             const float gv = (s_g[0][group][col0] + s_g[1][group][col0] + s_g[2][group][col0] + s_g[3][group][col0]) * (g_s2 * xo);
             const float uv = (s_u[0][group][col0] + s_u[1][group][col0] + s_u[2][group][col0] + s_u[3][group][col0]) * (u_s2 * xo);
-            out[size_t(col0) * ff_dim + row] = (gv * nvfp4_k::sigmoid_f(gv)) * uv;
+            out[size_t(col0) * ff_dim + row] = (gv * sigmoid_f(gv)) * uv;
         }
         if (col1 < M) {
             const float xo = __ldg(x_outer + col1);
             const float gv = (s_g[0][group][col1] + s_g[1][group][col1] + s_g[2][group][col1] + s_g[3][group][col1]) * (g_s2 * xo);
             const float uv = (s_u[0][group][col1] + s_u[1][group][col1] + s_u[2][group][col1] + s_u[3][group][col1]) * (u_s2 * xo);
-            out[size_t(col1) * ff_dim + row] = (gv * nvfp4_k::sigmoid_f(gv)) * uv;
+            out[size_t(col1) * ff_dim + row] = (gv * sigmoid_f(gv)) * uv;
         }
     }
 #else
