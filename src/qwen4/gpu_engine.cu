@@ -25945,6 +25945,15 @@ struct GpuModel::Impl {
 #ifndef STRATA_USE_HIP
         if (use_bitplane) {
             head_bitplane.argmax_f32(d_hidden.as<float>(), 1, d_bp_tokens.as<int>(), d_bp_scores.as<float>(), stream);
+        } else if (cuda_m1_dense_q8 && !exact_rows && tensor_cores && cc_major >= 8 && allow_adapter_q8() &&
+                   output_w.on_gpu && !output_w.lora && output_w.type == QUANT_Q8_0 &&
+                   (output_w.width % 256 == 0) &&
+                   ((reinterpret_cast<uintptr_t>(output_w.data) & 15) == 0) &&
+                   ((output_w.row_bytes & 15) == 0)) {
+            ensure_hidden_q8(1);
+            gemv_q8_0_q8_1_u4_smem_rows_kernel<1, 2><<<(output_w.rows + 7) / 8, dim3(32, 4), 0, stream>>>(
+                output_w.data, output_w.row_bytes, d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                d_logits.as<float>(), output_w.width, output_w.rows);
         } else
 #else
         (void)use_bitplane;

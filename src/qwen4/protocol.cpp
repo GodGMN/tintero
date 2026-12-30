@@ -848,7 +848,7 @@ struct Session {
                                   (env_flag("TINTERO_QWEN4_SUFFIX_FIRST") || dflash_look_on);
         const bool deep_spec_on = dflash_drafting && (req.sampling.temp <= 0.0 || coupled) &&
                                   env_flag("TINTERO_QWEN4_DEEP_SPEC");
-        const bool adaptive_dflash = dflash_drafting && req.sampling.temp <= 0.0 && !deep_spec_on &&
+        const bool adaptive_dflash = dflash_drafting && (req.sampling.temp <= 0.0 || coupled) && !deep_spec_on &&
                                      env_flag("TINTERO_QWEN4_DFLASH_ADAPTIVE");
         const double confidence = adaptive_dflash ? dflash_min_p() : 0.0;
         DeepSpec deep_spec;
