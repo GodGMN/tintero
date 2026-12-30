@@ -2027,6 +2027,7 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
     verify_rows.reserve(active);
     prototype.ready(active, cached, park_mib, true, disk_mib);
     std::thread reader([&] {
+        bool cancel = false;
         try {
             std::string line;
             while (std::getline(input, line)) {
@@ -2034,7 +2035,10 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                 std::string op, rid, word;
                 words >> op;
                 std::lock_guard lock(mutex);
-                if (op == "QUIT") break;
+                if (op == "QUIT") {
+                    cancel = true;
+                    break;
+                }
                 if (op == "STOP") {
                     if (words >> rid) {
                         auto found = stops.find(rid);
@@ -2075,10 +2079,19 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             }
         } catch (...) {
             std::fprintf(stderr, "qwen4: batch input failed\n");
+            cancel = true;
+        }
+        // getline also stops on a read error reported only through the stream
+        // state (badbit); that is not EOF and must cancel like QUIT.
+        if (!cancel && input.bad()) {
+            std::fprintf(stderr, "qwen4: batch input failed\n");
+            cancel = true;
         }
         std::lock_guard lock(mutex);
         closed = true;
-        for (auto& [id, stop] : stops) stop->store(true);
+        // EOF drains queued and in-flight requests; only QUIT/read errors cancel them.
+        if (cancel)
+            for (auto& [id, stop] : stops) stop->store(true);
         changed.notify_one();
     });
 
@@ -2153,7 +2166,9 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             Command cmd;
             {
                 std::unique_lock lock(mutex);
-                if (closed || pending.empty()) break;
+                // EOF closes input after setting closed, but queued GENs must
+                // still be admitted and drained; only QUIT/read errors cancel.
+                if (pending.empty()) break;
                 // Do not admit new GENs ahead of a due SCORE; only after this
                 // outer iteration already ran one SCORE do queued GENs get in.
                 if (!score_pending.empty() && !score_ran) break;
