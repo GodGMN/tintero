@@ -2092,6 +2092,34 @@ class RoutePreservationTest(unittest.TestCase):
                 _reap_engine(engine)
 
 
+class RetiredReaderEofTest(unittest.TestCase):
+    def test_retired_reader_eof_does_not_end_the_starting_engine(self):
+        # restart() resets `ended` before the new process replaces self.proc; the old
+        # reader's EOF in that window must not mark the starting engine as ended.
+        import io
+        from serve.server import StrataEngine
+
+        engine = object.__new__(StrataEngine)
+        old = mock.Mock()
+        old.stdout = io.StringIO("")
+        engine.proc = old
+        engine._supervisor = None
+        engine.multi = 0
+        engine.lines = queue.Queue()
+        engine._lora_replies = queue.Queue()
+        engine._routes, engine._routes_lock = {}, threading.Lock()
+        with StrataEngine._END_LOCK:          # what restart() does before spawning
+            engine._retired_proc = engine.proc
+            engine.ended, engine.end_reason = False, ""
+        engine._pump(old, engine.lines)
+        self.assertFalse(engine.ended)
+        # A live (not retired) engine's EOF still marks it ended.
+        engine._retired_proc = None
+        old.stdout = io.StringIO("")
+        engine._pump(old, engine.lines)
+        self.assertTrue(engine.ended)
+
+
 class DrainThreadStartFailureTest(unittest.TestCase):
     def test_start_drain_cleans_up_when_thread_start_raises(self):
         class Stub:
