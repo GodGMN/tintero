@@ -88,7 +88,15 @@ class NativeBackend(DecisionBackend):
             raise EngineError(f"engine INFO ctx= must be positive, got {ctx}")
         self.info = info
         self.max_context = ctx
-        self.last_timings: dict[str, Any] | None = None
+        # Timings are a per-request snapshot: concurrent scores on the shared
+        # backend must not attach another request's SDONE timings (api.py reads
+        # last_timings after score() returns, on the same worker thread).
+        self._timings_tls = threading.local()
+
+    @property
+    def last_timings(self) -> dict[str, Any] | None:
+        """The calling thread's timings from its last score (None before one)."""
+        return getattr(self._timings_tls, "last_timings", None)
 
     def describe(self) -> dict[str, Any]:
         info = self.info
@@ -115,6 +123,7 @@ class NativeBackend(DecisionBackend):
 
     def score(self, request: ScoreRequest) -> list[list[list[float]]]:
         # The transport owns serialization and the whole-wait timeout.
+        self._timings_tls.last_timings = None
         try:
             rid = self.transport.next_rid()
         except Exception as exc:
@@ -137,7 +146,7 @@ class NativeBackend(DecisionBackend):
             raise _map_wire_error(exc) from exc
         except Exception as exc:  # defensive; decode_score promises WireError only
             raise EngineError(f"malformed SCORE response: {exc}") from exc
-        self.last_timings = {
+        self._timings_tls.last_timings = {
             "prefill_ms": float(timings.prefill_ms),
             "rows_ms": float(timings.rows_ms),
             "prefix_tokens": int(timings.prefix_tokens),

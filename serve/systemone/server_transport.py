@@ -277,11 +277,22 @@ class ServerScoreTransport:
             route = self.engine.open_route(rid)
             sent_proc = getattr(self.engine, "proc", None)
             try:
-                self.engine.write_command(line)
+                writer = getattr(self.engine, "write_command_deadline", None)
+                if callable(writer):
+                    writer(line, deadline)
+                else:
+                    self.engine.write_command(line)
                 sent = True
+            except TimeoutError:
+                if route is not None:
+                    self.engine.close_route(rid, route)
+                    route = None
+                self._fail_engine(f"timed out writing SCORE request rid {rid}", sent_proc)
+                raise self._timeout_error(rid) from None
             except (OSError, ValueError, AttributeError) as exc:
-                self.engine.close_route(rid, route)
-                route = None
+                if route is not None:
+                    self.engine.close_route(rid, route)
+                    route = None
                 raise OSError(f"the System One engine stopped unexpectedly: {exc}") from None
             finally:
                 write_acquired = False

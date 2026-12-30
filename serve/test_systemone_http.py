@@ -912,17 +912,17 @@ class SystemOneTransportTest(unittest.TestCase):
             engine = _spawn_fake_engine(Path(tmp), extra_args=["--fake-delay", "0.4"])
             try:
                 writes = []
-                original_write = engine.write_command
+                original_write = engine.write_command_deadline
 
-                def counting_write(line):
+                def counting_write(line, deadline):
                     writes.append(line)
-                    return original_write(line)
+                    return original_write(line, deadline)
 
                 request = ScoreRequest(
                     prefix_ids=[1],
                     rows=[ScoreRow(suffix_ids=[2], slots=[1], candidate_ids=[[1, 2]])],
                 )
-                with mock.patch.object(engine, "write_command", side_effect=counting_write):
+                with mock.patch.object(engine, "write_command_deadline", side_effect=counting_write):
                     fast = ServerScoreTransport(engine, timeout_s=0.1)
                     rid = fast.next_rid()
                     with self.assertRaises(TimeoutError):
@@ -944,6 +944,40 @@ class SystemOneTransportTest(unittest.TestCase):
                 self.assertTrue(fast.wait_for_drains(2.0))
                 self.assertNotIn(int(rid), engine._routes)
             finally:
+                _reap_engine(engine)
+
+    def test_score_write_respects_deadline_and_retires_stalled_engine(self):
+        with tempfile.TemporaryDirectory(prefix="systemone-stall-write-") as tmp:
+            engine = _spawn_fake_engine(Path(tmp), extra_args=["--fake-stdin-stall"])
+            try:
+                transport = ServerScoreTransport(engine, timeout_s=0.2)
+                rid = transport.next_rid()
+                # Larger than the pipe capacity: write_command blocks once the pipe fills.
+                request = ScoreRequest(
+                    prefix_ids=[1] * 60000,
+                    rows=[ScoreRow(suffix_ids=[2], slots=[0], candidate_ids=[[1]])],
+                )
+                line = encode_score(rid, request)
+                self.assertGreater(len(line), 65536)
+                started = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    _bounded_call(
+                        lambda: list(transport.score_lines(rid, line)),
+                        timeout=3.0, label="stalled-write")
+                self.assertLess(time.monotonic() - started, 1.0)
+                # A timed-out or partially written SCORE must retire/break the stalled engine.
+                self.assertTrue(_wait_until(lambda: not engine.alive(), timeout=2.0),
+                                "stalled engine was not retired after write timeout")
+                self.assertTrue(engine.ended)
+                # The engine's stdin lock must be released, not held forever by the SCORE writer.
+                acquired = engine._stdin_lock.acquire(timeout=0.5)
+                if acquired:
+                    engine._stdin_lock.release()
+                self.assertTrue(acquired, "engine _stdin_lock stayed held after the write timeout")
+                self.assertTrue(transport.wait_for_drains(2.0))
+                self.assertNotIn(int(rid), engine._routes)
+            finally:
+                _kill_engine(engine)
                 _reap_engine(engine)
 
     def test_client_giving_up_mid_response_is_drained(self):

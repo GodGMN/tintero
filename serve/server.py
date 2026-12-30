@@ -33,6 +33,7 @@ import json
 import math
 import os
 import queue
+import select
 import shutil
 import signal
 import socket
@@ -1299,6 +1300,77 @@ class StrataEngine:
                 raise OSError("the engine stdin is closed")
             self.proc.stdin.write(line.rstrip("\r\n") + "\n")
             self.proc.stdin.flush()
+
+    def _break_stdin(self, reason: str) -> None:
+        """Break the engine after an incomplete stdin write so the next request restarts it.
+
+        Caller holds ``_stdin_lock`` (or timed out trying to get it): marking ended and
+        killing the process closes the pipe read end, so any writer blocked on the broken
+        command unblocks with EPIPE instead of holding the lock forever."""
+        print(f"[tintero] {reason}", flush=True)
+        self.ended = True
+        try:
+            if self.proc.poll() is None:
+                self.proc.kill()
+        except (AttributeError, OSError):
+            pass
+
+    def write_command_deadline(self, line: str, deadline: float) -> None:
+        """Write one complete protocol line on stdin within ``deadline`` (monotonic seconds).
+
+        Used by System One SCORE, whose line can exceed the pipe buffer.  Wait on select()
+        with the remaining time and write at most PIPE_BUF bytes so a stalled engine cannot
+        hold ``_stdin_lock`` past the deadline.  On timeout, partial write or error the
+        engine is broken (``_break_stdin``); write_command (chat/GEN) is unchanged."""
+        data = (line.rstrip("\r\n") + "\n").encode("utf-8")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out before writing to the engine stdin")
+        if not self._stdin_lock.acquire(timeout=remaining):
+            # Another writer is stuck on a full pipe: break this engine so it unblocks
+            # and releases _stdin_lock, and the manager restarts a fresh engine.
+            self._break_stdin("engine stdin write lock was still held at the deadline")
+            raise TimeoutError("timed out waiting for the engine stdin lock")
+        try:
+            if self.proc.stdin is None:
+                raise OSError("the engine stdin is closed")
+            try:
+                fd = self.proc.stdin.fileno()
+            except (AttributeError, OSError, ValueError) as exc:
+                raise OSError(f"the engine stdin is closed: {exc}") from None
+            view = memoryview(data)
+            total = 0
+            chunk = getattr(select, "PIPE_BUF", 4096)
+            while view:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._break_stdin(f"SCORE write timed out after {total} of {len(data)} bytes "
+                                      "(partial line on stdin)")
+                    raise TimeoutError("timed out writing the SCORE request to the engine stdin")
+                try:
+                    _, writable, _ = select.select([], [fd], [], remaining)
+                except (OSError, ValueError) as exc:
+                    self._break_stdin(f"SCORE write failed after {total} of {len(data)} bytes: {exc}")
+                    raise OSError(f"the engine stdin failed: {exc}") from None
+                if not writable:
+                    self._break_stdin(f"SCORE write timed out after {total} of {len(data)} bytes "
+                                      "(partial line on stdin)")
+                    raise TimeoutError("timed out writing the SCORE request to the engine stdin")
+                try:
+                    written = os.write(fd, view[:chunk])
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except (BrokenPipeError, OSError, ValueError) as exc:
+                    self._break_stdin(f"SCORE write failed after {total} of {len(data)} bytes: {exc}")
+                    raise OSError(f"the engine stdin failed: {exc}") from None
+                if written <= 0:
+                    self._break_stdin(f"SCORE write failed after {total} of {len(data)} bytes "
+                                      "(stdin write made no progress)")
+                    raise OSError("the engine stdin failed: write made no progress")
+                total += written
+                view = view[written:]
+        finally:
+            self._stdin_lock.release()
 
     def death_note(self) -> str:
         """Why the engine most likely ended, from the end of its log: its own watchdog (issue #29), a GPU's fault it

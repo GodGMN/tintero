@@ -23,7 +23,8 @@ SERR mapping and transport draining:
 
 Options: ``--fake-ctx N``, ``--fake-delay SECONDS`` (before the response),
 ``--fake-delay-file PATH`` (per-SCORE delay override), ``--fake-line-delay SECONDS``
-(after each SL line), ``--fake-decoy`` (emit decoy SL/SDONE lines for another rid
+(after each SL line), ``--fake-stdin-stall`` (after READY, never read stdin so
+writes to a full pipe block), ``--fake-decoy`` (emit decoy SL lines for another rid
 before each real response), ``--fake-spawn-file PATH``, ``--fake-fail-start-file
 PATH``, ``--fake-bad-info-file PATH``, ``--fake-start-delay-file PATH`` and
 ``--fake-noisy`` (test lifecycle controls).
@@ -144,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     decoy = "--fake-decoy" in argv
     noisy = "--fake-noisy" in argv
     decision_mode = "--decision" in argv
+    stdin_stall = "--fake-stdin-stall" in argv
     delay = 0.0
     line_delay = 0.0
     fail_start_file = None
@@ -196,6 +198,9 @@ def main(argv: list[str] | None = None) -> int:
         info += " decision=1 score_v=2 score_max_rows=512 score_max_slots=512 score_max_candidates=256"
     print(info, flush=True)
     print(f"READY {ctx}", flush=True)
+    if stdin_stall:
+        while True:
+            time.sleep(1.0)
     for raw in sys.stdin:
         line = raw.rstrip("\r\n")
         if not line:
