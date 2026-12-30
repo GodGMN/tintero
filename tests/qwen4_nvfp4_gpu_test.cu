@@ -189,15 +189,26 @@ int main() {
     std::printf("Grouped M=8 parity: max_slot_err=%.2e\n", max_grp_err);
     check(max_grp_err < 1e-4f, "Grouped NVFP4 MoE matches CPU ref");
 
-    // 2b. Test Blackwell sm_120a native FP4 Tensor Core MMA (m16n8k64) when compiled for sm_120a!
+    // 2b. Test Blackwell sm_120a native FP4 Tensor Core MMA (m16n8k64) with pre-quantized activations!
     if (nvfp4_k::sm120a_fp4_mma_compiled()) {
-        std::printf("sm_120a native FP4 MMA detected! Verifying m16n8k64 parity...\n");
+        std::printf("sm_120a native FP4 MMA detected! Verifying pre-quantized m16n8k64 parity...\n");
+        const size_t max_nv_elems = std::max(size_t(M) * K, size_t(pairs) * FF);
+        uint8_t *d_xfp4 = nullptr, *d_xsf = nullptr;
+        float* d_xouter = nullptr;
+        ck(cudaMalloc(&d_xfp4, max_nv_elems >> 1), "m xfp4");
+        ck(cudaMalloc(&d_xsf, max_nv_elems >> 4), "m xsf");
+        ck(cudaMalloc(&d_xouter, (max_nv_elems >> 6) * sizeof(float)), "m xouter");
+
         ck(cudaMemset(d_mid_m, 0, size_t(pairs) * FF * sizeof(float)), "zero mid");
         ck(cudaMemset(d_slot_m, 0, size_t(pairs) * K * sizeof(float)), "zero slot");
+        const int h_tiles = M * (K >> 6);
+        const int m_tiles = pairs * (FF >> 6);
+        nvfp4_k::quantize_rows_nvfp4_kernel<<<(h_tiles + 31) / 32, 128>>>(d_hid_m, d_xfp4, d_xsf, d_xouter, M, K);
         nvfp4_k::moe_nvfp4_mma_gate_up_kernel<<<dim3((FF + 31) / 32, h_nact), dim3(32, 4)>>>(
-            d_gate, g_eb, d_up, g_eb, d_hid_m, d_off, d_btok, d_mid_m, K, FF, nullptr, d_act, d_nact);
+            d_gate, g_eb, d_up, g_eb, d_xfp4, d_xsf, d_xouter, d_off, d_btok, d_mid_m, K, FF, nullptr, d_act, d_nact);
+        nvfp4_k::quantize_rows_nvfp4_kernel<<<(m_tiles + 31) / 32, 128>>>(d_mid_m, d_xfp4, d_xsf, d_xouter, pairs, FF);
         nvfp4_k::moe_nvfp4_mma_down_slot_kernel<<<dim3((K + 63) / 64, h_nact), dim3(32, 4)>>>(
-            d_down, d_eb, d_mid_m, d_off, d_slot_m, FF, K, nullptr, d_act, d_nact);
+            d_down, d_eb, d_xfp4, d_xsf, d_xouter, d_off, d_slot_m, FF, K, nullptr, d_act, d_nact);
         ck(cudaDeviceSynchronize(), "sync mma");
         std::vector<float> mma_slot(size_t(pairs) * K);
         ck(cudaMemcpy(mma_slot.data(), d_slot_m, mma_slot.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h mma");
@@ -207,11 +218,11 @@ int main() {
             sq_err += double(mma_slot[i] - gpu_slot[i]) * double(mma_slot[i] - gpu_slot[i]);
         }
         const double rel_l2 = std::sqrt(sq_err / std::max(sq_ref, 1e-12));
-        std::printf("sm_120a m16n8k64 W4A4 vs W4A32 relative L2 diff: %.4f\n", rel_l2);
+        std::printf("sm_120a prequant m16n8k64 W4A4 vs W4A32 relative L2 diff: %.4f\n", rel_l2);
         // Two stacked FP4 activation quantizations (hidden->FP4->SwiGLU->FP4->down) compound to ~0.16 rel L2.
         check(rel_l2 < 0.22, "sm_120a m16n8k64 W4A4 matches W4A32 within stacked FP4 tolerance");
 
-        // Microbenchmark W4A32 cvt.e2m1x2 vs sm_120a m16n8k64 FP4 Tensor Core on M=8 grouped MoE!
+        // Microbenchmark W4A32 cvt.e2m1x2 vs pre-quantized sm_120a m16n8k64 FP4 Tensor Core on M=8 grouped MoE!
         cudaEvent_t me0, me1;
         ck(cudaEventCreate(&me0), "me0");
         ck(cudaEventCreate(&me1), "me1");
@@ -230,16 +241,18 @@ int main() {
 
         ck(cudaEventRecord(me0), "mrec2");
         for (int i = 0; i < G_ITERS; ++i) {
+            nvfp4_k::quantize_rows_nvfp4_kernel<<<(h_tiles + 31) / 32, 128>>>(d_hid_m, d_xfp4, d_xsf, d_xouter, M, K);
             nvfp4_k::moe_nvfp4_mma_gate_up_kernel<<<dim3((FF + 31) / 32, h_nact), dim3(32, 4)>>>(
-                d_gate, g_eb, d_up, g_eb, d_hid_m, d_off, d_btok, d_mid_m, K, FF, nullptr, d_act, d_nact);
+                d_gate, g_eb, d_up, g_eb, d_xfp4, d_xsf, d_xouter, d_off, d_btok, d_mid_m, K, FF, nullptr, d_act, d_nact);
+            nvfp4_k::quantize_rows_nvfp4_kernel<<<(m_tiles + 31) / 32, 128>>>(d_mid_m, d_xfp4, d_xsf, d_xouter, pairs, FF);
             nvfp4_k::moe_nvfp4_mma_down_slot_kernel<<<dim3((K + 63) / 64, h_nact), dim3(32, 4)>>>(
-                d_down, d_eb, d_mid_m, d_off, d_slot_m, FF, K, nullptr, d_act, d_nact);
+                d_down, d_eb, d_xfp4, d_xsf, d_xouter, d_off, d_slot_m, FF, K, nullptr, d_act, d_nact);
         }
         ck(cudaEventRecord(me1), "mrec3");
         ck(cudaEventSynchronize(me1), "msync3");
         float ms_mma = 0.0f;
         ck(cudaEventElapsedTime(&ms_mma, me0, me1), "melapsed1");
-        std::printf("Grouped 5-expert (15 pairs): W4A32_cvt=%.2f us vs sm120a_m16n8k64=%.2f us\n",
+        std::printf("Grouped 5-expert (15 pairs): W4A32_cvt=%.2f us vs prequant_sm120a_m16n8k64=%.2f us\n",
                     ms_w4a32 * 1000.0f / G_ITERS, ms_mma * 1000.0f / G_ITERS);
     } else {
         std::printf("sm_120a FP4 MMA not compiled in this binary (skipping m16n8k64 test)\n");

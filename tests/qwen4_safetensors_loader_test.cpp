@@ -90,9 +90,9 @@ int main() {
     fs::remove_all(dir);
     fs::create_directories(dir);
 
-    // Tiny 2-layer Qwen4 NVFP4 model: layer 0 = linear_attention + PLE, layer 1 = full_attention + QSA.
+    // Tiny 2-layer Qwen4 NVFP4 model: layer 0 = linear_attention (kh=2, vh=4 -> v_per_k=2) + PLE, layer 1 = full_attention + QSA.
     const int hidden = 64, hc_count = 4, hc_rank = 16, n_exp = 2, moe_ff = 32, vocab = 32;
-    const int ssm_dim = 16, ssm_kh = 2, ssm_vh = 2, ssm_ch = (2 * ssm_kh + ssm_vh) * ssm_dim, ssm_vw = ssm_vh * ssm_dim;
+    const int ssm_dim = 16, ssm_kh = 2, ssm_vh = 4, ssm_ch = (2 * ssm_kh + ssm_vh) * ssm_dim, ssm_vw = ssm_vh * ssm_dim;
     const int n_heads = 2, n_kv = 1, head_dim = 32, idx_heads = 2, idx_dim = 16;
 
     {
@@ -117,7 +117,7 @@ int main() {
     "layer_types": ["linear_attention", "full_attention"],
     "linear_key_head_dim": 16,
     "linear_num_key_heads": 2,
-    "linear_num_value_heads": 2,
+    "linear_num_value_heads": 4,
     "linear_value_head_dim": 16,
     "linear_conv_kernel_dim": 4,
     "indexer_compress_ratio": 4,
@@ -169,9 +169,9 @@ int main() {
         const std::string lp = pfx + "layers." + std::to_string(l) + ".";
         for (const char* hc : {"attn_hyper_connection.", "mlp_hyper_connection."}) {
             sh2.add_bf16(lp + hc + "hc_norm.weight", {hc_count * hidden}, std::vector<float>(hc_count * hidden, 0.5f));
-            sh2.add_bf16(lp + hc + "input_mix_weight_down.weight", {hc_rank, hc_count * hidden}, std::vector<float>(hc_rank * hc_count * hidden, 0.01f));
+            sh2.add_bf16(lp + hc + "input_mix_weight_down.weight", {hc_rank, hc_count * hidden}, std::vector<float>(hc_rank * hc_count * hidden, 1.0f));
             sh2.add_bf16(lp + hc + "input_mix_weight_up.weight", {hc_count * hidden, hc_rank}, std::vector<float>(hc_count * hidden * hc_rank, 0.01f));
-            sh2.add_bf16(lp + hc + "block_inject_weight.weight", {hc_count, hc_count * hidden}, std::vector<float>(hc_count * hc_count * hidden, 0.01f));
+            sh2.add_bf16(lp + hc + "block_inject_weight.weight", {hc_count, hc_count * hidden}, std::vector<float>(hc_count * hc_count * hidden, 2.0f));
         }
         if (l == 0) {
             sh2.add_bf16(lp + "ple.key_proj.weight", {hc_count * hidden, hidden}, std::vector<float>(hc_count * hidden * hidden, 0.01f));
@@ -184,14 +184,43 @@ int main() {
             sh2.add_i64(lp + "ple.ple_embedding.ngram_heads_offsets", {4}, {0, 5, 10, 15});
             sh2.add_i64(lp + "ple.ple_embedding.ngram_heads_vocab_sizes", {4}, {5, 5, 5, 5});
 
-            sh2.add_bf16(lp + "linear_attn.in_proj_qkv.weight", {ssm_ch, hidden}, std::vector<float>(ssm_ch * hidden, 0.01f));
-            sh2.add_bf16(lp + "linear_attn.in_proj_z.weight", {ssm_vw, hidden}, std::vector<float>(ssm_vw * hidden, 0.01f));
-            sh2.add_bf16(lp + "linear_attn.in_proj_b.weight", {ssm_vh, hidden}, std::vector<float>(ssm_vh * hidden, 0.01f));
-            sh2.add_bf16(lp + "linear_attn.in_proj_a.weight", {ssm_vh, hidden}, std::vector<float>(ssm_vh * hidden, 0.01f));
-            sh2.add_bf16(lp + "linear_attn.out_proj.weight", {hidden, ssm_vw}, std::vector<float>(hidden * ssm_vw, 0.01f));
-            sh2.add_bf16(lp + "linear_attn.conv1d.weight", {ssm_ch, 1, 4}, std::vector<float>(ssm_ch * 4, 0.02f));
-            sh2.add_bf16(lp + "linear_attn.dt_bias", {ssm_vh}, {1.0f, -1.0f});
-            sh2.add_bf16(lp + "linear_attn.A_log", {ssm_vh}, {0.0f, 1.0f});
+            // Tag each HF value head h in {0,1,2,3} with distinct values to verify (kh=2, vpk=2)->(vpk=2, kh=2) permutation:
+            // HF order [0, 1, 2, 3] must map to GGUF order [0, 2, 1, 3]!
+            std::vector<float> qkv_w(ssm_ch * hidden, 0.5f);
+            for (int h = 0; h < ssm_vh; ++h) {
+                const int r0 = (2 * ssm_kh + h) * ssm_dim;
+                for (int i = 0; i < ssm_dim * hidden; ++i) qkv_w[size_t(r0) * hidden + i] = float(10 + h);
+            }
+            std::vector<float> z_w(ssm_vw * hidden, 0.0f);
+            for (int h = 0; h < ssm_vh; ++h) {
+                for (int i = 0; i < ssm_dim * hidden; ++i) z_w[size_t(h) * ssm_dim * hidden + i] = float(20 + h);
+            }
+            std::vector<float> b_w(ssm_vh * hidden, 0.0f), a_w(ssm_vh * hidden, 0.0f);
+            for (int h = 0; h < ssm_vh; ++h) {
+                for (int c = 0; c < hidden; ++c) {
+                    b_w[size_t(h) * hidden + c] = float(30 + h);
+                    a_w[size_t(h) * hidden + c] = float(40 + h);
+                }
+            }
+            std::vector<float> out_w(hidden * ssm_vw, 0.0f);
+            for (int r = 0; r < hidden; ++r) {
+                for (int h = 0; h < ssm_vh; ++h) {
+                    for (int c = 0; c < ssm_dim; ++c) out_w[size_t(r) * ssm_vw + h * ssm_dim + c] = float(50 + h);
+                }
+            }
+            std::vector<float> conv_w(ssm_ch * 4, 0.25f);
+            for (int h = 0; h < ssm_vh; ++h) {
+                const int c0 = (2 * ssm_kh + h) * ssm_dim;
+                for (int i = 0; i < ssm_dim * 4; ++i) conv_w[size_t(c0) * 4 + i] = float(60 + h);
+            }
+            sh2.add_bf16(lp + "linear_attn.in_proj_qkv.weight", {ssm_ch, hidden}, qkv_w);
+            sh2.add_bf16(lp + "linear_attn.in_proj_z.weight", {ssm_vw, hidden}, z_w);
+            sh2.add_bf16(lp + "linear_attn.in_proj_b.weight", {ssm_vh, hidden}, b_w);
+            sh2.add_bf16(lp + "linear_attn.in_proj_a.weight", {ssm_vh, hidden}, a_w);
+            sh2.add_bf16(lp + "linear_attn.out_proj.weight", {hidden, ssm_vw}, out_w);
+            sh2.add_bf16(lp + "linear_attn.conv1d.weight", {ssm_ch, 1, 4}, conv_w);
+            sh2.add_bf16(lp + "linear_attn.dt_bias", {ssm_vh}, {1.0f, 2.0f, 3.0f, 4.0f});
+            sh2.add_bf16(lp + "linear_attn.A_log", {ssm_vh}, {0.0f, 1.0f, 2.0f, 3.0f});
             sh2.add_bf16(lp + "linear_attn.norm.weight", {ssm_dim}, std::vector<float>(ssm_dim, 0.9f));
         } else {
             sh2.add_bf16(lp + "self_attn.q_proj.weight", {n_heads * head_dim * 2, hidden}, std::vector<float>(n_heads * head_dim * 2 * hidden, 0.01f));
@@ -261,9 +290,52 @@ int main() {
     check(std::fabs(read_f32(m->tensors.at("blk.1.indexer.k_norm.weight"), 0) - 0.5f) < 1e-3f, "indexer.k_norm +1");
     check(std::fabs(st::bf16_bytes_to_f32(m->tensors.at("blk.0.ssm_norm.weight").data) - 0.9f) < 0.02f, "ssm_norm unshifted");
 
-    // Verify A_log -> -exp(A_log).
-    check(std::fabs(read_f32(m->tensors.at("blk.0.ssm_a"), 0) - (-1.0f)) < 1e-4f, "ssm_a[0] = -exp(0)");
-    check(std::fabs(read_f32(m->tensors.at("blk.0.ssm_a"), 1) - (-std::exp(1.0f))) < 1e-3f, "ssm_a[1] = -exp(1)");
+    // Verify merged HC down+inject tensor ([hc_rank + hc_count, hc_count * hidden]).
+    const auto& hc_di = m->tensors.at("blk.0.hc_attn_down_inject.weight");
+    check(hc_di.shape1 == hc_rank + hc_count && hc_di.width == hc_count * hidden, "hc_attn_down_inject merged shape");
+    check(std::fabs(st::bf16_bytes_to_f32(hc_di.data) - 1.0f) < 1e-3f, "hc_attn_down_inject down slice");
+    check(std::fabs(st::bf16_bytes_to_f32(hc_di.data + size_t(hc_rank) * hc_di.row_bytes) - 2.0f) < 1e-3f, "hc_attn_down_inject inject slice");
+
+    // Verify GatedDeltaNet value-head permutation (kh=2, vpk=2) -> (vpk=2, kh=2): expected HF head order [0, 2, 1, 3].
+    const int exp_src[4] = {0, 2, 1, 3};
+    const auto& ssm_dt = m->tensors.at("blk.0.ssm_dt.bias");
+    const auto& ssm_a = m->tensors.at("blk.0.ssm_a");
+    for (int dh = 0; dh < 4; ++dh) {
+        const int sh = exp_src[dh];
+        check(std::fabs(read_f32(ssm_dt, dh) - float(sh + 1)) < 1e-3f, "ssm_dt.bias head permutation");
+        check(std::fabs(read_f32(ssm_a, dh) - (-std::exp(float(sh)))) < 0.05f, "ssm_a head permutation");
+    }
+    const auto& qkv_g = m->tensors.at("blk.0.attn_qkv_gate.weight");
+    check(qkv_g.shape1 == 2 * ssm_kh * ssm_dim + 2 * ssm_vw && qkv_g.width == hidden, "attn_qkv_gate merged shape");
+    check(std::fabs(st::bf16_bytes_to_f32(qkv_g.data) - 0.5f) < 1e-3f, "attn_qkv_gate Q/K slice");
+    for (int dh = 0; dh < 4; ++dh) {
+        const int sh = exp_src[dh];
+        const size_t v_row = size_t(2 * ssm_kh + dh) * ssm_dim;
+        const size_t z_row = size_t(2 * ssm_kh + ssm_vh + dh) * ssm_dim;
+        check(std::fabs(st::bf16_bytes_to_f32(qkv_g.data + v_row * qkv_g.row_bytes) - float(10 + sh)) < 1e-3f, "attn_qkv_gate V perm");
+        check(std::fabs(st::bf16_bytes_to_f32(qkv_g.data + z_row * qkv_g.row_bytes) - float(20 + sh)) < 1e-3f, "attn_qkv_gate Z perm");
+    }
+    const auto& ba = m->tensors.at("blk.0.ssm_beta_alpha.weight");
+    check(ba.shape1 == 2 * ssm_vh && ba.width == hidden, "ssm_beta_alpha merged shape");
+    for (int dh = 0; dh < 4; ++dh) {
+        const int sh = exp_src[dh];
+        check(std::fabs(st::bf16_bytes_to_f32(ba.data + size_t(dh) * ba.row_bytes) - float(30 + sh)) < 1e-3f, "ssm_beta perm");
+        check(std::fabs(st::bf16_bytes_to_f32(ba.data + size_t(ssm_vh + dh) * ba.row_bytes) - float(40 + sh)) < 1e-3f, "ssm_alpha perm");
+    }
+    const auto& sout = m->tensors.at("blk.0.ssm_out.weight");
+    check(sout.shape1 == hidden && sout.width == ssm_vw, "ssm_out shape");
+    for (int dh = 0; dh < 4; ++dh) {
+        const int sh = exp_src[dh];
+        check(std::fabs(st::bf16_bytes_to_f32(sout.data + size_t(dh) * ssm_dim * 2) - float(50 + sh)) < 1e-3f, "ssm_out col perm");
+    }
+    const auto& sconv = m->tensors.at("blk.0.ssm_conv1d.weight");
+    check(sconv.shape1 == ssm_ch && sconv.width == 4, "ssm_conv1d shape");
+    check(std::fabs(st::bf16_bytes_to_f32(sconv.data) - 0.25f) < 1e-3f, "ssm_conv1d Q/K slice");
+    for (int dh = 0; dh < 4; ++dh) {
+        const int sh = exp_src[dh];
+        const size_t c_row = size_t(2 * ssm_kh + dh) * ssm_dim;
+        check(std::fabs(st::bf16_bytes_to_f32(sconv.data + c_row * sconv.row_bytes) - float(60 + sh)) < 1e-3f, "ssm_conv1d V perm");
+    }
 
     // Verify indexer.index_qk_proj split (Q=1.0, K=2.0).
     const auto& iq = m->tensors.at("blk.1.indexer.q_proj.weight");

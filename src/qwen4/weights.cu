@@ -908,6 +908,16 @@ struct Weights::Impl {
         }
 
         flush_uploads();
+        if (st_model) {
+            // Release large temporary merged/permuted host buffers (attn_qkv_gate, ssm_out, hc_*_down_inject)
+            // once their GPU copies are resident, keeping tiny 1D norms/biases/conv1d available for device_f32().
+            for (auto& [tname, t] : tensors) {
+                if (t.gpu_data != nullptr && t.total_bytes >= (size_t(1) << 20)) {
+                    st_model->release_synth_buf(tname);
+                    if (t.file_idx < 0) t.data = nullptr;
+                }
+            }
+        }
         warm_host_tensors();
         gpu_prepared = true;
         std::fprintf(stderr, "tintero: Qwen4 GPU weights loaded: %.2f GiB on GPU (%d/%d MoE expert layers GPU-resident, embd on %s, PLE on %s%s)\n",

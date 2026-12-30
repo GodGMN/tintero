@@ -3945,6 +3945,12 @@ void with_exact_token_count_2_8(int M, F&& f) {
     }
 }
 
+template <typename F>
+void with_exact_token_count_1_8(int M, F&& f) {
+    if (M <= 1) f(std::integral_constant<int, 1>{});
+    else with_exact_token_count_2_8(M, std::forward<F>(f));
+}
+
 // ---------------------------------------------------------------------------
 // PLE kernels (100% GPU-resident state + hash + gather + dilated causal conv)
 // ---------------------------------------------------------------------------
@@ -13961,6 +13967,7 @@ struct GpuModel::Impl {
     GpuBuf d_active_experts, d_n_active;
     GpuBuf d_hidden_half, d_moe_mid_half, d_moe_slot_out;
     GpuBuf d_hidden_q8, d_hidden_ds, d_moe_mid_q8, d_moe_mid_ds;
+    GpuBuf d_nvfp4_x_fp4, d_nvfp4_x_sf, d_nvfp4_x_outer;
     GpuBuf d_small_q8, d_small_ds;
     GpuBuf d_hit_rows, d_moe_down_parts, d_pk_moe_sync, d_row_of, d_row_updates;
     GpuBuf d_wy_W, d_wy_U, d_wy_Qs, d_wy_Ks, d_wy_M, d_wy_g_end;
@@ -15688,6 +15695,14 @@ struct GpuModel::Impl {
             d_moe_mid_q8.alloc(q8_rows * k_used * ff_dim * sizeof(int8_t));
             d_moe_mid_ds.alloc(q8_rows * k_used * (ff_dim >> 5) * sizeof(__half2));
         }
+#ifndef STRATA_USE_HIP
+        if (cuda_sm120a_fp4_mma && (width % 64 == 0) && (ff_dim % 64 == 0)) {
+            const size_t max_nv_elems = std::max(q8_rows * size_t(width), q8_rows * size_t(k_used) * size_t(ff_dim));
+            d_nvfp4_x_fp4.alloc(max_nv_elems >> 1);
+            d_nvfp4_x_sf.alloc(max_nv_elems >> 4);
+            d_nvfp4_x_outer.alloc((max_nv_elems >> 6) * sizeof(float));
+        }
+#endif
 
         d_pos.alloc(sizeof(int));
         d_visible.alloc(sizeof(int));
@@ -16033,6 +16048,9 @@ struct GpuModel::Impl {
         fn(d_hidden_ds);
         fn(d_moe_mid_q8);
         fn(d_moe_mid_ds);
+        fn(d_nvfp4_x_fp4);
+        fn(d_nvfp4_x_sf);
+        fn(d_nvfp4_x_outer);
         fn(d_small_q8);
         fn(d_small_ds);
         fn(d_linear_half);
@@ -17387,8 +17405,13 @@ struct GpuModel::Impl {
                     xq = d_small_q8.as<int8_t>();
                     xds = d_small_ds.as<__half2>();
                 }
-                gemv_q8_0_q8_1_u4_smem_rows_kernel<1, 1><<<(tv.rows + 3) / 4, dim3(32, 4), 0, stream>>>(
-                    tv.data, tv.row_bytes, xq, xds, d_y, tv.width, tv.rows);
+                if (tv.rows >= 8192) {
+                    gemv_q8_0_q8_1_u4_smem_rows_kernel<1, 2><<<(tv.rows + 7) / 8, dim3(32, 4), 0, stream>>>(
+                        tv.data, tv.row_bytes, xq, xds, d_y, tv.width, tv.rows);
+                } else {
+                    gemv_q8_0_q8_1_u4_smem_rows_kernel<1, 1><<<(tv.rows + 3) / 4, dim3(32, 4), 0, stream>>>(
+                        tv.data, tv.row_bytes, xq, xds, d_y, tv.width, tv.rows);
+                }
                 return;
             }
         }
@@ -17666,7 +17689,12 @@ struct GpuModel::Impl {
             return;
         }
 
-        const bool fast_q8_small = !exact_rows && tensor_cores && cc_major >= 8 && M >= 2 && M <= kGemvMaxTokens &&
+#ifndef STRATA_USE_HIP
+        const int min_q8_hc_m = cuda_m1_dense_q8 ? 1 : 2;
+#else
+        const int min_q8_hc_m = 2;
+#endif
+        const bool fast_q8_small = !exact_rows && tensor_cores && cc_major >= 8 && M >= min_q8_hc_m && M <= kGemvMaxTokens &&
                                    mx.down.on_gpu && mx.up.on_gpu && (mx.merged || !mx.has_inject || down_rows == rank);
         const bool down_is_q8 = fast_q8_small && mx.down.type == QUANT_Q8_0 && (mx.down.width % 256 == 0);
         const bool decode_mixer = rdna4_decode_reductions && rdna4_mixer && (!reading_prompt || verifying) &&
@@ -17717,7 +17745,7 @@ struct GpuModel::Impl {
                     quantize_to_q8_1_kernel<float><<<(d_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
                         d_norm.as<float>(), d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(), d_blks);
                 }
-                with_exact_token_count_2_8(M, [&](auto nt) {
+                with_exact_token_count_1_8(M, [&](auto nt) {
                     hc_down_q8_kernel<decltype(nt)::value><<<down_rows, dim3(32, 8), 0, stream>>>(
                         mx.down.data, mx.down.row_bytes, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
                         d_low.as<float>(), d_scatter.as<float>(), mx.down.width, rank, streams);
@@ -17744,14 +17772,14 @@ struct GpuModel::Impl {
                 return;
             }
 #endif
-            if (!exact_rows && tensor_cores && cc_major >= 8 && M >= 2 && mx.up.type == QUANT_Q8_0 && (mx.up.width % 256 == 0)) {
+            if (!exact_rows && tensor_cores && cc_major >= 8 && M >= min_q8_hc_m && mx.up.type == QUANT_Q8_0 && (mx.up.width % 256 == 0)) {
                 const bool can_smem_up = dense_opt_qfuse(is_sm89_plus() || verify_q8) && mx.up.width == 256;
                 const bool fuse_hc_hidden = dense_opt_hc_fused_h(is_sm89_plus() || verify_q8);
                 if (can_smem_up && fuse_hc_hidden && (width % 32 == 0)) {
                     const int h_blks = M * (width >> 5);
                     d_hidden_q8.alloc(size_t(M) * width * sizeof(int8_t));
                     d_hidden_ds.alloc(size_t(h_blks) * sizeof(__half2));
-                    with_exact_token_count_2_8(M, [&](auto nt) {
+                    with_exact_token_count_1_8(M, [&](auto nt) {
 #ifdef STRATA_USE_HIP
                         if constexpr (decltype(nt)::value >= 5) {
                             if (rdna4_batch_rows) {
@@ -17786,7 +17814,7 @@ struct GpuModel::Impl {
                     });
                     hidden_q8_rows = M;
                 } else if (can_smem_up) {
-                    with_exact_token_count_2_8(M, [&](auto nt) {
+                    with_exact_token_count_1_8(M, [&](auto nt) {
                         hc_up_reduce_q8_smem_kernel<decltype(nt)::value><<<decode_grid().rows(width, 4), dim3(32, 4), 0, stream>>>(
                             mx.up.data, mx.up.row_bytes, d_low.as<float>(), d_norm.as<float>(), d_hidden.as<float>(),
                             width, streams);
@@ -17797,7 +17825,7 @@ struct GpuModel::Impl {
                     d_small_ds.alloc(size_t(u_blks) * sizeof(__half2));
                     quantize_to_q8_1_kernel<float><<<(u_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
                         d_low.as<float>(), d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(), u_blks);
-                    with_exact_token_count_2_8(M, [&](auto nt) {
+                    with_exact_token_count_1_8(M, [&](auto nt) {
                         hc_up_reduce_q8_kernel<decltype(nt)::value><<<decode_grid().rows(width, 4), dim3(32, 4), 0, stream>>>(
                             mx.up.data, mx.up.row_bytes, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
                             d_norm.as<float>(), d_hidden.as<float>(), mx.up.width, width, streams);
@@ -20511,15 +20539,32 @@ struct GpuModel::Impl {
                                            (width % 512 == 0) && (ff_dim % 512 == 0);
             if (use_nvfp4_grouped) {
                 if (cuda_sm120a_fp4_mma && !exact_rows && M >= cuda_nvfp4_mma_min_m) {
+                    const size_t max_nv_elems = std::max(size_t(M) * width, pairs * ff_dim);
+                    if (!graph_mode) {
+                        d_nvfp4_x_fp4.alloc(max_nv_elems >> 1);
+                        d_nvfp4_x_sf.alloc(max_nv_elems >> 4);
+                        d_nvfp4_x_outer.alloc((max_nv_elems >> 6) * sizeof(float));
+                    }
+                    const int h_tiles = M * (width >> 6);
+                    nvfp4_k::quantize_rows_nvfp4_kernel<<<(h_tiles + 31) / 32, 128, 0, stream>>>(
+                        d_hidden.as<float>(), d_nvfp4_x_fp4.as<uint8_t>(),
+                        d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(), M, width);
                     nvfp4_k::moe_nvfp4_mma_gate_up_kernel<<<dim3((ff_dim + 31) / 32, max_active), dim3(32, 4), 0, stream>>>(
                         gate_tv.data, gate_tv.expert_bytes,
                         up_tv.data, up_tv.expert_bytes,
-                        d_hidden.as<float>(), d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
+                        d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(),
+                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
                         d_moe_mid.as<float>(), width, ff_dim, slots_of,
                         d_active_experts.as<int>(), d_n_active.as<int>());
+                    const int m_rows = static_cast<int>(pairs);
+                    const int m_tiles = m_rows * (ff_dim >> 6);
+                    nvfp4_k::quantize_rows_nvfp4_kernel<<<(m_tiles + 31) / 32, 128, 0, stream>>>(
+                        d_moe_mid.as<float>(), d_nvfp4_x_fp4.as<uint8_t>(),
+                        d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(), m_rows, ff_dim);
                     nvfp4_k::moe_nvfp4_mma_down_slot_kernel<<<dim3((width + 63) / 64, max_active), dim3(32, 4), 0, stream>>>(
                         L.down_exps.data, L.down_exps.expert_bytes,
-                        d_moe_mid.as<float>(), d_exp_offsets.as<int>(), slot_buf.as<float>(),
+                        d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(),
+                        d_exp_offsets.as<int>(), slot_buf.as<float>(),
                         ff_dim, width, slots_of,
                         d_active_experts.as<int>(), d_n_active.as<int>());
                 } else if (M == 2) {

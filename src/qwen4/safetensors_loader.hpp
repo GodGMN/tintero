@@ -12,6 +12,7 @@
 #include "../ik2/gguf_reader.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -21,10 +22,12 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -618,11 +621,47 @@ struct LoadedModel {
     std::vector<std::unique_ptr<MmapFile>> shards;
     std::vector<std::string> shard_paths;
     std::deque<strata::TensorInfo> infos;
-    std::deque<std::vector<uint8_t>> synth_bufs; // tiny F32 transformed vectors (norms +1, -exp(A_log), etc.)
+    std::deque<std::vector<uint8_t>> synth_bufs; // transformed/merged host tensors (norms +1, -exp(A_log), permuted GDN, merged HC)
+    std::unordered_map<std::string, size_t> synth_buf_idx;
     std::unordered_map<std::string, strata::MetaValue> meta;
     std::unordered_map<std::string, LoadedTensor> tensors;
     std::unordered_map<std::string, Nvfp4ExpertGroup> nvfp4_groups;
     std::filesystem::path model_dir;
+
+    void release_synth_buf(const std::string& tname) {
+        auto it = synth_buf_idx.find(tname);
+        if (it == synth_buf_idx.end()) return;
+        std::vector<uint8_t>().swap(synth_bufs[it->second]);
+        auto tit = tensors.find(tname);
+        if (tit != tensors.end()) tit->second.data = nullptr;
+        synth_buf_idx.erase(it);
+    }
+
+    uint8_t* add_synth_raw(const std::string& tname, uint32_t quant, int width, int rows) {
+        const size_t rb = static_cast<size_t>(width) * dtype_elem_bytes(quant);
+        const size_t tb = static_cast<size_t>(rows) * rb;
+        const size_t idx = synth_bufs.size();
+        synth_bufs.emplace_back(tb);
+        uint8_t* ptr = synth_bufs.back().data();
+        std::vector<uint64_t> shape = (rows == 1)
+            ? std::vector<uint64_t>{static_cast<uint64_t>(width)}
+            : std::vector<uint64_t>{static_cast<uint64_t>(width), static_cast<uint64_t>(rows)};
+        const auto* info = add_info(tname, quant, std::move(shape));
+        LoadedTensor lt;
+        lt.info = info;
+        lt.data = ptr;
+        lt.width = width;
+        lt.rows = static_cast<size_t>(rows);
+        lt.row_bytes = rb;
+        lt.shape1 = rows;
+        lt.shape2 = 1;
+        lt.total_bytes = tb;
+        lt.file_idx = -1;
+        lt.file_offset = 0;
+        tensors.emplace(tname, lt);
+        synth_buf_idx.emplace(tname, idx);
+        return ptr;
+    }
 
     const strata::TensorInfo* add_info(const std::string& name, uint32_t type, std::vector<uint64_t> shape) {
         strata::TensorInfo ti;
@@ -661,6 +700,7 @@ struct LoadedModel {
     void add_synth_f32(const std::string& tname, std::vector<float> vals, int width, int rows = 1) {
         std::vector<uint8_t> raw(vals.size() * sizeof(float));
         std::memcpy(raw.data(), vals.data(), raw.size());
+        const size_t idx = synth_bufs.size();
         synth_bufs.push_back(std::move(raw));
         const uint8_t* ptr = synth_bufs.back().data();
         std::vector<uint64_t> shape = (rows == 1)
@@ -679,39 +719,44 @@ struct LoadedModel {
         lt.file_idx = -1;
         lt.file_offset = 0;
         tensors.emplace(tname, lt);
+        synth_buf_idx.emplace(tname, idx);
+    }
+
+    static float read_elem_f32(const RawStEntry& e, size_t i) {
+        if (e.dtype == "F32") {
+            float v = 0.0f;
+            std::memcpy(&v, e.ptr + i * 4, 4);
+            return v;
+        }
+        if (e.dtype == "BF16") return bf16_bytes_to_f32(e.ptr + i * 2);
+        if (e.dtype == "F16") return f16_bytes_to_f32(e.ptr + i * 2);
+        throw std::runtime_error("safetensors: unsupported scalar element dtype " + e.dtype);
     }
 
     void add_shifted_norm(const std::string& tname, const RawStEntry& e, float shift) {
         const size_t n = e.shape.empty() ? 1 : static_cast<size_t>(e.shape[0]);
         std::vector<float> vals(n);
-        if (e.dtype == "F32") {
-            for (size_t i = 0; i < n; ++i) {
-                float v = 0.0f;
-                std::memcpy(&v, e.ptr + i * 4, 4);
-                vals[i] = v + shift;
-            }
-        } else if (e.dtype == "BF16") {
-            for (size_t i = 0; i < n; ++i) vals[i] = bf16_bytes_to_f32(e.ptr + i * 2) + shift;
-        } else if (e.dtype == "F16") {
-            for (size_t i = 0; i < n; ++i) vals[i] = f16_bytes_to_f32(e.ptr + i * 2) + shift;
-        } else {
-            throw std::runtime_error("safetensors: unsupported norm dtype " + e.dtype + " for " + tname);
-        }
+        for (size_t i = 0; i < n; ++i) vals[i] = read_elem_f32(e, i) + shift;
         add_synth_f32(tname, std::move(vals), static_cast<int>(n), 1);
     }
 
-    void add_neg_exp(const std::string& tname, const RawStEntry& e) {
-        const size_t n = e.shape.empty() ? 1 : static_cast<size_t>(e.shape[0]);
-        std::vector<float> vals(n);
-        for (size_t i = 0; i < n; ++i) {
-            float v = 0.0f;
-            if (e.dtype == "F32") std::memcpy(&v, e.ptr + i * 4, 4);
-            else if (e.dtype == "BF16") v = bf16_bytes_to_f32(e.ptr + i * 2);
-            else if (e.dtype == "F16") v = f16_bytes_to_f32(e.ptr + i * 2);
-            else throw std::runtime_error("safetensors: unsupported A_log dtype " + e.dtype);
-            vals[i] = -std::exp(v);
+    // Permute 1D GatedDeltaNet value-head vector from HF (k_heads, v_per_k) to GGUF/Tintero (v_per_k, k_heads).
+    void add_gdn_head_vec_f32(const std::string& tname, const RawStEntry& e,
+                              int k_heads, int v_heads, bool neg_exp) {
+        const int n = e.shape.empty() ? 1 : static_cast<int>(e.shape[0]);
+        if (n != v_heads || k_heads <= 0 || (v_heads % k_heads) != 0) {
+            throw std::runtime_error("safetensors: invalid GatedDeltaNet head count for " + tname);
         }
-        add_synth_f32(tname, std::move(vals), static_cast<int>(n), 1);
+        const int v_per_k = v_heads / k_heads;
+        std::vector<float> vals(static_cast<size_t>(v_heads));
+        for (int dst_h = 0; dst_h < v_heads; ++dst_h) {
+            const int g = dst_h / k_heads;
+            const int k = dst_h % k_heads;
+            const int src_h = k * v_per_k + g;
+            const float v = read_elem_f32(e, static_cast<size_t>(src_h));
+            vals[static_cast<size_t>(dst_h)] = neg_exp ? -std::exp(v) : v;
+        }
+        add_synth_f32(tname, std::move(vals), v_heads, 1);
     }
 };
 
@@ -911,7 +956,8 @@ inline std::unique_ptr<LoadedModel> load_qwen4_safetensors(const std::string& pa
         model->add_direct("output_hc_up.weight", oup, static_cast<int>(oup.shape.at(1)), static_cast<int>(oup.shape.at(0)));
     }
 
-    // 4. Per-layer weights.
+    // 4. Per-layer weights (collect heavy row-merge / head-permutation memcpy jobs to run in parallel).
+    std::vector<std::function<void()>> copy_jobs;
     auto map_2d = [&](const std::string& dst, const std::string& src) {
         const auto& e = req_raw(src);
         if (e.shape.size() != 2) throw std::runtime_error("safetensors: expected 2D tensor " + src);
@@ -922,13 +968,33 @@ inline std::unique_ptr<LoadedModel> load_qwen4_safetensors(const std::string& pa
         const std::string hp = lm_pfx + "layers." + std::to_string(l) + ".";
         const std::string tp = "blk." + std::to_string(l) + ".";
 
-        // Hyper-connection mixers (attn + ffn).
+        // Hyper-connection mixers (attn + ffn): merge [down, inject] into hc_*_down_inject.weight
+        // to match GGUF's fused layout (eliminates 80 inject GEMVs + 80 scatter_act launches/step).
         for (const auto& [hsub, tsub] : {std::pair{"attn_hyper_connection.", "hc_attn"},
                                          std::pair{"mlp_hyper_connection.", "hc_ffn"}}) {
             model->add_shifted_norm(tp + tsub + "_norm.weight", req_raw(hp + hsub + "hc_norm.weight"), 1.0f);
-            map_2d(tp + tsub + "_down.weight", hp + hsub + "input_mix_weight_down.weight");
+            const auto& down = req_raw(hp + hsub + "input_mix_weight_down.weight");
+            const auto& inj = req_raw(hp + hsub + "block_inject_weight.weight");
+            if (down.shape.size() == 2 && inj.shape.size() == 2 &&
+                down.dtype == inj.dtype && down.shape[1] == inj.shape[1]) {
+                const uint32_t q = dtype_to_quant(down.dtype);
+                const int w_cols = static_cast<int>(down.shape[1]);
+                const int r_down = static_cast<int>(down.shape[0]);
+                const int r_inj = static_cast<int>(inj.shape[0]);
+                uint8_t* dst = model->add_synth_raw(tp + tsub + "_down_inject.weight", q, w_cols, r_down + r_inj);
+                const uint8_t* src_d = down.ptr;
+                const uint8_t* src_i = inj.ptr;
+                const size_t bd = down.nbytes;
+                const size_t bi = inj.nbytes;
+                copy_jobs.emplace_back([dst, src_d, src_i, bd, bi]() {
+                    std::memcpy(dst, src_d, bd);
+                    std::memcpy(dst + bd, src_i, bi);
+                });
+            } else {
+                map_2d(tp + tsub + "_down.weight", hp + hsub + "input_mix_weight_down.weight");
+                map_2d(tp + tsub + "_inject.weight", hp + hsub + "block_inject_weight.weight");
+            }
             map_2d(tp + tsub + "_up.weight", hp + hsub + "input_mix_weight_up.weight");
-            map_2d(tp + tsub + "_inject.weight", hp + hsub + "block_inject_weight.weight");
         }
 
         // PLE (only on ple_layer).
@@ -1012,19 +1078,134 @@ inline std::unique_ptr<LoadedModel> load_qwen4_safetensors(const std::string& pa
         }
 
         // Attention or Linear Attention (GatedDeltaNet).
+        // HF orders GatedDeltaNet value heads grouped per key head: (ssm_k_heads, v_per_k).
+        // GGUF / Tintero uses strided head % ssm_k_heads: (v_per_k, ssm_k_heads).
+        // Permute all value-head tensors and merge [qkv, z] + [beta, alpha] to match GGUF fast paths.
         if (recurrent_flags[l]) {
             const std::string lp = hp + "linear_attn.";
-            map_2d(tp + "attn_qkv.weight", lp + "in_proj_qkv.weight");
-            map_2d(tp + "attn_gate.weight", lp + "in_proj_z.weight");
-            map_2d(tp + "ssm_beta.weight", lp + "in_proj_b.weight");
-            map_2d(tp + "ssm_alpha.weight", lp + "in_proj_a.weight");
-            map_2d(tp + "ssm_out.weight", lp + "out_proj.weight");
-            const auto& conv = req_raw(lp + "conv1d.weight");
-            model->add_direct(tp + "ssm_conv1d.weight", conv,
-                              static_cast<int>(conv.shape.back()), static_cast<int>(conv.shape.at(0)));
-            const auto& dt = req_raw(lp + "dt_bias");
-            model->add_direct(tp + "ssm_dt.bias", dt, static_cast<int>(dt.shape.at(0)), 1);
-            model->add_neg_exp(tp + "ssm_a", req_raw(lp + "A_log"));
+            if (ssm_k_heads <= 0 || ssm_v_heads <= 0 || (ssm_v_heads % ssm_k_heads) != 0) {
+                throw std::runtime_error("safetensors: invalid GatedDeltaNet head counts");
+            }
+            const int v_per_k = ssm_v_heads / ssm_k_heads;
+            const int key_width = ssm_k_heads * ssm_dim;
+            const int val_width = ssm_v_heads * ssm_v_dim;
+
+            // Merged attn_qkv_gate.weight: [Q (key_width), K (key_width), V_perm (val_width), Z_perm (val_width)].
+            {
+                const auto& qkv = req_raw(lp + "in_proj_qkv.weight");
+                const auto& z = req_raw(lp + "in_proj_z.weight");
+                if (qkv.shape.size() != 2 || z.shape.size() != 2 ||
+                    qkv.dtype != z.dtype || qkv.shape[1] != z.shape[1] ||
+                    qkv.shape[0] != 2 * key_width + val_width || z.shape[0] != val_width) {
+                    throw std::runtime_error("safetensors: unexpected linear_attn qkv/z shape at layer " + std::to_string(l));
+                }
+                const uint32_t q = dtype_to_quant(qkv.dtype);
+                const int cols = static_cast<int>(qkv.shape[1]);
+                const size_t rb = static_cast<size_t>(cols) * dtype_elem_bytes(q);
+                uint8_t* dst = model->add_synth_raw(tp + "attn_qkv_gate.weight", q, cols, 2 * key_width + 2 * val_width);
+                const uint8_t* src_qkv = qkv.ptr;
+                const uint8_t* src_z = z.ptr;
+                copy_jobs.emplace_back([dst, src_qkv, src_z, rb, key_width, val_width, ssm_k_heads, ssm_v_heads, v_per_k, ssm_v_dim]() {
+                    const size_t qk_bytes = static_cast<size_t>(2 * key_width) * rb;
+                    std::memcpy(dst, src_qkv, qk_bytes);
+                    const size_t head_bytes = static_cast<size_t>(ssm_v_dim) * rb;
+                    uint8_t* dst_v = dst + qk_bytes;
+                    const uint8_t* src_v = src_qkv + qk_bytes;
+                    uint8_t* dst_z = dst_v + static_cast<size_t>(val_width) * rb;
+                    for (int dst_h = 0; dst_h < ssm_v_heads; ++dst_h) {
+                        const int src_h = (dst_h % ssm_k_heads) * v_per_k + (dst_h / ssm_k_heads);
+                        std::memcpy(dst_v + size_t(dst_h) * head_bytes, src_v + size_t(src_h) * head_bytes, head_bytes);
+                        std::memcpy(dst_z + size_t(dst_h) * head_bytes, src_z + size_t(src_h) * head_bytes, head_bytes);
+                    }
+                });
+            }
+
+            // Merged ssm_beta_alpha.weight: [beta_perm (v_heads), alpha_perm (v_heads)].
+            {
+                const auto& b = req_raw(lp + "in_proj_b.weight");
+                const auto& a = req_raw(lp + "in_proj_a.weight");
+                if (b.shape.size() != 2 || a.shape.size() != 2 ||
+                    b.dtype != a.dtype || b.shape[1] != a.shape[1] ||
+                    b.shape[0] != ssm_v_heads || a.shape[0] != ssm_v_heads) {
+                    throw std::runtime_error("safetensors: unexpected linear_attn b/a shape at layer " + std::to_string(l));
+                }
+                const uint32_t q = dtype_to_quant(b.dtype);
+                const int cols = static_cast<int>(b.shape[1]);
+                const size_t rb = static_cast<size_t>(cols) * dtype_elem_bytes(q);
+                uint8_t* dst = model->add_synth_raw(tp + "ssm_beta_alpha.weight", q, cols, 2 * ssm_v_heads);
+                const uint8_t* src_b = b.ptr;
+                const uint8_t* src_a = a.ptr;
+                copy_jobs.emplace_back([dst, src_b, src_a, rb, ssm_k_heads, ssm_v_heads, v_per_k]() {
+                    uint8_t* dst_a = dst + size_t(ssm_v_heads) * rb;
+                    for (int dst_h = 0; dst_h < ssm_v_heads; ++dst_h) {
+                        const int src_h = (dst_h % ssm_k_heads) * v_per_k + (dst_h / ssm_k_heads);
+                        std::memcpy(dst + size_t(dst_h) * rb, src_b + size_t(src_h) * rb, rb);
+                        std::memcpy(dst_a + size_t(dst_h) * rb, src_a + size_t(src_h) * rb, rb);
+                    }
+                });
+            }
+
+            // Column-permuted ssm_out.weight: [hidden, value_width], columns permuted in blocks of ssm_v_dim.
+            {
+                const auto& outp = req_raw(lp + "out_proj.weight");
+                if (outp.shape.size() != 2 || outp.shape[1] != val_width) {
+                    throw std::runtime_error("safetensors: unexpected linear_attn out_proj shape at layer " + std::to_string(l));
+                }
+                if (v_per_k == 1) {
+                    model->add_direct(tp + "ssm_out.weight", outp, val_width, static_cast<int>(outp.shape[0]));
+                } else {
+                    const uint32_t q = dtype_to_quant(outp.dtype);
+                    const int rows = static_cast<int>(outp.shape[0]);
+                    const size_t eb = dtype_elem_bytes(q);
+                    const size_t rb = static_cast<size_t>(val_width) * eb;
+                    const size_t hbytes = static_cast<size_t>(ssm_v_dim) * eb;
+                    uint8_t* dst = model->add_synth_raw(tp + "ssm_out.weight", q, val_width, rows);
+                    const uint8_t* src = outp.ptr;
+                    copy_jobs.emplace_back([dst, src, rows, rb, hbytes, ssm_k_heads, ssm_v_heads, v_per_k]() {
+                        std::vector<int> src_map(static_cast<size_t>(ssm_v_heads));
+                        for (int dh = 0; dh < ssm_v_heads; ++dh) {
+                            src_map[static_cast<size_t>(dh)] = (dh % ssm_k_heads) * v_per_k + (dh / ssm_k_heads);
+                        }
+                        for (int r = 0; r < rows; ++r) {
+                            uint8_t* drow = dst + size_t(r) * rb;
+                            const uint8_t* srow = src + size_t(r) * rb;
+                            for (int dh = 0; dh < ssm_v_heads; ++dh) {
+                                std::memcpy(drow + size_t(dh) * hbytes,
+                                            srow + size_t(src_map[static_cast<size_t>(dh)]) * hbytes, hbytes);
+                            }
+                        }
+                    });
+                }
+            }
+
+            // ssm_conv1d.weight: [2*key_width + val_width, 1, ssm_conv], V channels permuted by value head.
+            {
+                const auto& conv = req_raw(lp + "conv1d.weight");
+                const int c_rows = static_cast<int>(conv.shape.at(0));
+                const int c_k = static_cast<int>(conv.shape.back());
+                if (c_rows != 2 * key_width + val_width) {
+                    throw std::runtime_error("safetensors: unexpected linear_attn conv1d shape at layer " + std::to_string(l));
+                }
+                if (v_per_k == 1) {
+                    model->add_direct(tp + "ssm_conv1d.weight", conv, c_k, c_rows);
+                } else {
+                    const uint32_t q = dtype_to_quant(conv.dtype);
+                    const size_t rb = static_cast<size_t>(c_k) * dtype_elem_bytes(q);
+                    uint8_t* dst = model->add_synth_raw(tp + "ssm_conv1d.weight", q, c_k, c_rows);
+                    const size_t qk_bytes = static_cast<size_t>(2 * key_width) * rb;
+                    std::memcpy(dst, conv.ptr, qk_bytes);
+                    const size_t head_bytes = static_cast<size_t>(ssm_v_dim) * rb;
+                    uint8_t* dst_v = dst + qk_bytes;
+                    const uint8_t* src_v = conv.ptr + qk_bytes;
+                    for (int dh = 0; dh < ssm_v_heads; ++dh) {
+                        const int sh = (dh % ssm_k_heads) * v_per_k + (dh / ssm_k_heads);
+                        std::memcpy(dst_v + size_t(dh) * head_bytes, src_v + size_t(sh) * head_bytes, head_bytes);
+                    }
+                }
+            }
+
+            model->add_gdn_head_vec_f32(tp + "ssm_dt.bias", req_raw(lp + "dt_bias"), ssm_k_heads, ssm_v_heads, false);
+            model->add_gdn_head_vec_f32(tp + "ssm_a", req_raw(lp + "A_log"), ssm_k_heads, ssm_v_heads, true);
             // linear_attn.norm.weight is ALREADY centered around 1.0 (not zero-centered!).
             const auto& sn = req_raw(lp + "norm.weight");
             model->add_direct(tp + "ssm_norm.weight", sn, static_cast<int>(sn.shape.at(0)), 1);
@@ -1108,6 +1289,29 @@ inline std::unique_ptr<LoadedModel> load_qwen4_safetensors(const std::string& pa
             elt.file_offset = 0;
             model->tensors.emplace(full_name, elt);
             model->nvfp4_groups.emplace(full_name, std::move(grp));
+        }
+    }
+
+    // Execute merged/permuted 2D weight copies in parallel across CPU cores.
+    if (!copy_jobs.empty()) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t workers = std::min<size_t>(copy_jobs.size(), std::clamp<unsigned>(hw, 1u, 8u));
+        std::atomic<size_t> next_job{0};
+        auto run_jobs = [&]() {
+            while (true) {
+                const size_t ji = next_job.fetch_add(1, std::memory_order_relaxed);
+                if (ji >= copy_jobs.size()) break;
+                copy_jobs[ji]();
+            }
+        };
+        if (workers <= 1) {
+            run_jobs();
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve(workers - 1);
+            for (size_t wi = 1; wi < workers; ++wi) pool.emplace_back(run_jobs);
+            run_jobs();
+            for (auto& th : pool) th.join();
         }
     }
 
