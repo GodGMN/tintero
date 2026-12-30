@@ -283,11 +283,13 @@ class ServerScoreTransport:
                 else:
                     self.engine.write_command(line)
                 sent = True
-            except TimeoutError:
+            except TimeoutError as exc:
                 if route is not None:
                     self.engine.close_route(rid, route)
                     route = None
-                self._fail_engine(f"timed out writing SCORE request rid {rid}", sent_proc)
+                if not getattr(exc, "engine_intact", False):
+                    # A partial line may be on stdin: the engine cannot be reused.
+                    self._fail_engine(f"timed out writing SCORE request rid {rid}", sent_proc)
                 raise self._timeout_error(rid) from None
             except (OSError, ValueError, AttributeError) as exc:
                 if route is not None:

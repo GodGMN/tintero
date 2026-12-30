@@ -980,6 +980,33 @@ class SystemOneTransportTest(unittest.TestCase):
                 _kill_engine(engine)
                 _reap_engine(engine)
 
+    def test_score_write_lock_held_by_other_writer_times_out_without_killing_engine(self):
+        # A chat/GEN writer holding the stdin lock past the SCORE deadline must not make
+        # SCORE kill the engine: nothing of the SCORE line was written, so it is intact.
+        with tempfile.TemporaryDirectory(prefix="systemone-lock-held-") as tmp:
+            engine = _spawn_fake_engine(Path(tmp))
+            try:
+                transport = ServerScoreTransport(engine, timeout_s=0.2)
+                rid = transport.next_rid()
+                request = ScoreRequest(
+                    prefix_ids=[1],
+                    rows=[ScoreRow(suffix_ids=[2], slots=[0], candidate_ids=[[1]])],
+                )
+                self.assertTrue(engine._stdin_lock.acquire(timeout=1.0))
+                try:
+                    with self.assertRaises(TimeoutError):
+                        _bounded_call(
+                            lambda: list(transport.score_lines(rid, encode_score(rid, request))),
+                            timeout=3.0, label="lock-held-write")
+                finally:
+                    engine._stdin_lock.release()
+                self.assertTrue(engine.alive(), "engine was killed although nothing was written")
+                self.assertFalse(engine.ended)
+                self.assertNotIn(int(rid), engine._routes)
+            finally:
+                _kill_engine(engine)
+                _reap_engine(engine)
+
     def test_client_giving_up_mid_response_is_drained(self):
         with tempfile.TemporaryDirectory(prefix="systemone-drain-") as tmp:
             engine = _spawn_fake_engine(Path(tmp), extra_args=["--fake-line-delay", "0.03"])

@@ -1327,10 +1327,12 @@ class StrataEngine:
         if remaining <= 0:
             raise TimeoutError("timed out before writing to the engine stdin")
         if not self._stdin_lock.acquire(timeout=remaining):
-            # Another writer is stuck on a full pipe: break this engine so it unblocks
-            # and releases _stdin_lock, and the manager restarts a fresh engine.
-            self._break_stdin("engine stdin write lock was still held at the deadline")
-            raise TimeoutError("timed out waiting for the engine stdin lock")
+            # Another writer (chat/GEN) still holds the lock.  Nothing of this line was
+            # written, so the stream is intact: give up on this request only and leave
+            # the engine, and whoever holds the lock, alone.
+            exc = TimeoutError("timed out waiting for the engine stdin lock")
+            exc.engine_intact = True
+            raise exc
         try:
             if self.proc.stdin is None:
                 raise OSError("the engine stdin is closed")
