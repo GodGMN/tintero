@@ -286,6 +286,173 @@ struct SyclDeltaState {
         });
     }
 
+    // qwen35 dense GatedDeltaNet: separate gate/beta/alpha projections and
+    // a SiLU output gate. qwen4exp keeps the original methods above unchanged.
+    void step_qwen35(sycl::queue& q, size_t key_heads, size_t heads, float eps,
+                     float* qkv, float* beta, float* output,
+                     float* alpha_gate = nullptr, const float* z_gate = nullptr) {
+        const size_t n = channels;
+        const size_t current = slot;
+        slot = (slot + 1) % 4;
+        auto* past = taps;
+        const auto* kernel = parameters->data();
+        const auto* dt = kernel + 4 * n;
+        const auto* a = dt + heads;
+        const auto* norm = a + heads;
+        auto* alpha = alpha_gate ? alpha_gate : beta + heads;
+        const auto* z = z_gate ? z_gate : qkv + n;
+        q.parallel_for(sycl::nd_range<1>(n, dim), [=](sycl::nd_item<1> item) {
+            const size_t i = item.get_global_id(0);
+            past[current * n + i] = qkv[i];
+            float v = 0;
+            for (size_t t = 0; t < 4; ++t)
+                v += past[((current + t + 1) % 4) * n + i] * kernel[i * 4 + t];
+            v *= 1.0f / (1.0f + sycl::exp(-v));
+            if (item.get_group(0) < 2 * key_heads) {
+                const float energy = sycl::reduce_over_group(item.get_group(), v * v, sycl::plus<float>());
+                v *= 1.0f / sycl::sqrt(energy + eps);
+            }
+            qkv[i] = v;
+            if (i < heads) {
+                const float u = alpha[i] + dt[i];
+                alpha[i] = sycl::exp(a[i] * (sycl::fmax(u, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(u)))));
+                beta[i] = 1.0f / (1.0f + sycl::exp(-beta[i]));
+            }
+        });
+        update(q, key_heads, heads * dim, qkv, alpha, beta, output);
+        q.parallel_for(sycl::nd_range<1>(heads * dim, dim), [=](sycl::nd_item<1> item) {
+            const size_t i = item.get_global_id(0);
+            const float v = output[i] * (1.0f / sycl::sqrt(float(dim)));
+            const float energy = sycl::reduce_over_group(item.get_group(), v * v, sycl::plus<float>());
+            const float inv = 1.0f / sycl::sqrt(energy / dim + eps);
+            const float gate = z[i];
+            output[i] = v * (inv * norm[item.get_local_id(0)] *
+                             (1.0f / (1.0f + sycl::exp(-gate))) * gate);
+        });
+    }
+
+    // qwen35 verification is unreachable because MTP is refused for qwen35;
+    // this is the ordinary prompt-chunk path only.
+    void prefill_qwen35(sycl::queue& q, size_t key_heads, size_t heads, float eps, size_t batch,
+                        const float* qkv, float* beta, float* filtered, float* output,
+                        const float* z_gate = nullptr, float* alpha_gate = nullptr,
+                        size_t qkv_stride = 0) {
+        const size_t n = channels, width = heads * dim, stride = qkv_stride ? qkv_stride : n + width;
+        auto* alpha = alpha_gate ? alpha_gate : beta + heads;
+        const size_t control_stride = alpha_gate ? heads : 2 * heads;
+        if (batch < 4 || batch % 4) throw std::logic_error("Invalid SYCL prompt length");
+        const size_t current = slot;
+        auto* past = taps;
+        auto* state_data = memory.data();
+        const auto previous = pending;
+        pending.length = 0;
+        const auto* kernel = parameters->data();
+        const auto* dt = kernel + 4 * n;
+        const auto* a = dt + heads;
+        const auto* norm = a + heads;
+        q.parallel_for(sycl::nd_range<1>(batch * n, dim), [=](sycl::nd_item<1> item) {
+            const size_t index = item.get_global_id(0), pos = index / n, i = index % n;
+            float taps[4];
+            float v = 0;
+#pragma unroll
+            for (size_t t = 0; t < 4; ++t) {
+                const size_t j = pos + t;
+                const float raw = j < 3 ? past[((current + j + 1) % 4) * n + i]
+                                        : qkv[(j - 3) * stride + i];
+                taps[t] = raw;
+            }
+            for (size_t t = 0; t < 4; ++t) v += taps[t] * kernel[i * 4 + t];
+            v *= 1.0f / (1.0f + sycl::exp(-v));
+            if (i < 2 * key_heads * dim) {
+                const float energy = sycl::reduce_over_group(item.get_group(), v * v, sycl::plus<float>());
+                v *= 1.0f / sycl::sqrt(energy + eps);
+            }
+            filtered[index] = v;
+            if (i < heads) {
+                const size_t j = pos * control_stride + i;
+                const float u = alpha[j] + dt[i];
+                alpha[j] = sycl::exp(a[i] * (sycl::fmax(u, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(u)))));
+                beta[j] = 1.0f / (1.0f + sycl::exp(-beta[j]));
+            }
+        });
+        q.parallel_for(sycl::range<1>(4 * n), [=](sycl::id<1> id) {
+            const size_t pos = id[0] / n, i = id[0] % n;
+            past[((current + pos) % 4) * n + i] = qkv[(batch - 4 + pos) * stride + i];
+        });
+        auto submit = [&]<unsigned rows>() {
+            constexpr unsigned lanes = 32, columns = dim / lanes;
+            static_assert(dim % rows == 0);
+            q.parallel_for(sycl::nd_range<1>(width / rows * lanes, lanes),
+                           [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+                const size_t row = item.get_group(0) * rows, lane = item.get_local_id(0), h = row / dim;
+                auto* values = state_data + row * dim;
+                float state[rows][columns];
+#pragma unroll
+                for (unsigned r = 0; r < rows; ++r)
+                    for (unsigned j = 0; j < columns; ++j)
+                        state[r][j] = values[r * dim + lane + j * lanes];
+                auto store = [&] {
+#pragma unroll
+                    for (unsigned r = 0; r < rows; ++r)
+                        for (unsigned j = 0; j < columns; ++j)
+                            values[r * dim + lane + j * lanes] = state[r][j];
+                };
+                if (previous.length) previous.replay(state, row, lane, heads, key_heads);
+#pragma unroll 1
+                for (size_t pos = 0; pos < batch; ++pos) {
+                    const auto* input = filtered + pos * n;
+                    const auto* query = input + (h % key_heads) * dim;
+                    const auto* key = query + key_heads * dim;
+                    const size_t control = pos * control_stride + h;
+                    float prediction[rows]{}, delta[rows], sum[rows]{};
+#pragma unroll
+                    for (unsigned r = 0; r < rows; ++r) {
+                        for (unsigned j = 0; j < columns; ++j) {
+                            state[r][j] *= alpha[control];
+                            prediction[r] += state[r][j] * key[lane + j * lanes];
+                        }
+                    }
+#pragma unroll
+                    for (unsigned r = 0; r < rows; ++r) {
+                        const float p = sycl::reduce_over_group(item.get_sub_group(), prediction[r],
+                                                                sycl::plus<float>());
+                        delta[r] = (input[2 * key_heads * dim + row + r] - p) * beta[control];
+                    }
+#pragma unroll
+                    for (unsigned r = 0; r < rows; ++r) {
+                        for (unsigned j = 0; j < columns; ++j) {
+                            const size_t i = lane + j * lanes;
+                            state[r][j] += delta[r] * key[i];
+                            sum[r] += state[r][j] * query[i];
+                        }
+                    }
+#pragma unroll
+                    for (unsigned r = 0; r < rows; ++r) {
+                        const float v = sycl::reduce_over_group(item.get_sub_group(), sum[r], sycl::plus<float>());
+                        if (!lane) output[pos * width + row + r] = v;
+                    }
+                }
+                store();
+            });
+        };
+        if (tintero::intel::supports_bmg_tiles(q.get_device()))
+            submit.template operator()<2>();
+        else
+            submit.template operator()<1>();
+
+        q.parallel_for(sycl::nd_range<1>(batch * width, dim), [=](sycl::nd_item<1> item) {
+            const size_t i = item.get_global_id(0);
+            const float v = output[i] * (1.0f / sycl::sqrt(float(dim)));
+            const float energy = sycl::reduce_over_group(item.get_group(), v * v, sycl::plus<float>());
+            const float inv = 1.0f / sycl::sqrt(energy / dim + eps);
+            const size_t token = i / width, col = i % width;
+            const float gate = z_gate ? z_gate[token * width + col]
+                                      : qkv[token * stride + n + col];
+            output[i] = v * (inv * norm[item.get_local_id(0)] *
+                             (1.0f / (1.0f + sycl::exp(-gate))) * gate);
+        });
+    }
+
     void update(sycl::queue& q, size_t key_heads, size_t width, const float* x,
                 const float* d, const float* u, float* y) {
         constexpr size_t lanes = 32;

@@ -248,10 +248,10 @@ class Prepared:
               remaining.get(self.gpu, 0) >= (640*MIB if width == 4 else 0) + 512*MIB, "ready_pressure")
         check(0 <= time.monotonic_ns() - sample.sampled_ns < MAX_AGE_NS, "stale")
 
-    def fallback_ready(self) -> bool:
-        """A reaped PID alone does not establish that the device has reclaimed its memory."""
-        sample = inventory()
-        available = sample.available()
-        needed = self.request.offers[0].peak
-        return (all(available.get(pool, 0) >= amount for pool, amount in needed.items())
-                and 0 <= time.monotonic_ns() - sample.sampled_ns < MAX_AGE_NS)
+
+def fallback_ready(needed: dict[str, int]) -> bool:
+    """A reaped PID alone does not establish that the device has reclaimed its memory."""
+    sample = inventory()
+    available = sample.available()
+    return (all(available.get(pool, 0) >= amount for pool, amount in needed.items())
+            and 0 <= time.monotonic_ns() - sample.sampled_ns < MAX_AGE_NS)
