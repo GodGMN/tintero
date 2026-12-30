@@ -65,11 +65,13 @@ inherited and worker/IK2 identity variables are stripped), `log` (engine log
 path; defaults to top-level `log`), `backend` (decision-engine backend
 override; defaults to top-level `backend`), and `model_sha256` (64 hex chars,
 verified against the GGUF once before spawn; a mismatch refuses startup).
-`decision.timeout_s` defaults to 600 s and can be overridden by
-`TINTERO_SYSTEMONE_SCORE_TIMEOUT_S`; the server body limit is controlled by
-`TINTERO_MAX_BODY_MIB` (legacy `MAYA_MAX_BODY_MIB`) and the effective System
-One body limit is the minimum of that and `decision.limits.max_request_bytes`
-(`API.md` §Configuration). The server appends `--decision` to the decision
+`decision.timeout_s` defaults to 600 s; `TINTERO_SYSTEMONE_SCORE_TIMEOUT_S`
+applies only when `decision.timeout_s` is unset (it does not override an
+explicit value; `API.md` §Configuration). The server body limit is controlled
+by `TINTERO_MAX_BODY_MIB` (legacy `MAYA_MAX_BODY_MIB`) and the effective
+System One body limit is the minimum of that and
+`decision.limits.max_request_bytes` (`API.md` §Configuration). The server
+appends `--decision` to the decision
 engine's args if absent; it never adds it to the generative engine's args
 (`API.md` §Configuration).
 
@@ -88,7 +90,7 @@ uses the SYCL engine, explicit Level Zero selection and longer timeouts:
     "model": "decider-2b",
     "adapter": "decider",
     "model_dir": "models/decider-2b-v12",
-    "gguf": "models/decider-2b-v12-Q8_0.gguf",
+    "gguf": "models/decider-2b-v12/decider-2b-v12-Q8_0.gguf",
     "exe": "build-sycl/tintero-qwen4-sycl",
     "args": ["--max-context", "32768", "--cache-mib", "4096", "--preload-projections"],
     "backend": "sycl",
