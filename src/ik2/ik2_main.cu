@@ -2291,7 +2291,7 @@ int main(int argc, char** argv) {
         return info;
     };
     const auto host_ram_info = ik2::tier::query_host_ram();
-    const size_t host_ram_budget = ram_limit_set ? ram_limit : ik2::tier::default_host_ram_budget(host_ram_info);
+    size_t host_ram_budget = ram_limit_set ? ram_limit : ik2::tier::default_host_ram_budget(host_ram_info);
     const bool force_tier_store = getenv("IK2_TIER_STORE") && std::atoi(getenv("IK2_TIER_STORE"));
     std::vector<ik2::memplan::DeviceMemoryInfo> initial_dev_mem(n_gpu);
     for (int d = 0; d < n_gpu; ++d) initial_dev_mem[d] = query_device_vram(d, d == 0);
@@ -2981,6 +2981,9 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
+            if (d == 0) {
+                host_ram_budget = ik2::memplan::clamp_auto_host_ram_budget(pin_in, initial_dev_mem[d], host_ram_info);
+            }
             const auto chk = ik2::memplan::check_memory_plan(pin_in, initial_dev_mem[d], host_ram_info, d == 0);
             std::printf("%s\n", chk.summary.c_str());
             std::fflush(stdout);

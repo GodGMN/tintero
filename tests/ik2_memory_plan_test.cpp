@@ -701,6 +701,46 @@ int test_memory_plan_scenarios() {
         }
     }
 
+    // 4. 16 GiB RAM Linux host with auto-sized 3-tier HostExpertStore:
+    // default_host_ram_budget() leaves 2 GiB headroom (matching kDefaultHostPinnedMargin),
+    // which falls short by ram_pinned_work (~5.6 MiB) unless clamped before check_memory_plan.
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.is_hip = true;
+        in.is_windows = false;
+        in.gpu_served = false;
+        in.use_host_store = true;
+        in.host_mmap = false;
+        in.ram_limit_set = false;
+        DeviceMemoryInfo dev12{size_t(12) << 30, size_t(12) << 30, false, false};
+        ik2::tier::HostRamInfo ram16{size_t(15913) << 20, size_t(14234) << 20};  // ~15.54 GiB total, 13.90 GiB avail
+        // Simulate Linux default_host_ram_budget (avail - 2 GiB) portably across host OSes.
+        const size_t raw_budget = ram16.avail - kDefaultHostPinnedMargin;
+        in.host_ram_budget = raw_budget;
+        const auto before = check_memory_plan(in, dev12, ram16);
+        if (before.ok || before.ram_shortfall == 0) {
+            std::fprintf(stderr, "4 expected un-clamped auto 3-tier budget on 16 GiB Linux to fail by work buffers\n");
+            return 42;
+        }
+        const size_t clamped = clamp_auto_host_ram_budget(in, dev12, ram16);
+        const auto after = check_memory_plan(in, dev12, ram16);
+        if (!after.ok || clamped >= raw_budget || clamped == 0) {
+            std::fprintf(stderr, "4 expected clamped auto 3-tier budget to pass pre-check: %s\n", after.error.c_str());
+            return 43;
+        }
+
+        // Explicit --ram-gb must NOT be silently clamped.
+        auto explicit_in = in;
+        explicit_in.ram_limit_set = true;
+        explicit_in.ram_limit = raw_budget;
+        explicit_in.host_ram_budget = raw_budget;
+        const size_t unchanged = clamp_auto_host_ram_budget(explicit_in, dev12, ram16);
+        if (unchanged != raw_budget || check_memory_plan(explicit_in, dev12, ram16).ok) {
+            std::fprintf(stderr, "4 explicit --ram-gb must not be auto-clamped\n");
+            return 44;
+        }
+    }
+
     return 0;
 }
 
