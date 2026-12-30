@@ -90,7 +90,13 @@ def check_port(port):
 
 def server(config, port):
     check_port(port)
-    return subprocess.Popen([PYTHON, "tintero.py", "--config", config, "--host", "127.0.0.1", "--port", str(port)])
+    cmd = [PYTHON, "tintero.py", "--config", config, "--host", "127.0.0.1", "--port", str(port)]
+    if config != CONFIG:
+        # Stop validation by EOF. Keep any fallback Ctrl+Break inside the
+        # validation group and leave the live server attached to Ctrl+C.
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+        return subprocess.Popen([*cmd, "--parent-pipe"], stdin=subprocess.PIPE, creationflags=flags)
+    return subprocess.Popen(cmd)
 
 
 @contextmanager
