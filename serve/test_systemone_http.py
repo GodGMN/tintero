@@ -2248,6 +2248,59 @@ class StartFailureCleanupTest(unittest.TestCase):
                     with contextlib.suppress(Exception):
                         engine.log.close()
 
+    def test_timer_firing_after_last_recheck_is_reported_as_timeout(self):
+        import serve.server as S
+        with tempfile.TemporaryDirectory(prefix="systemone-timeout-postcheck-") as tmp:
+            tmpdir = Path(tmp)
+            exe = _script_exe(tmpdir, "fake_engine")
+            log_path = tmpdir / "engine.log"
+            engine = S.StrataEngine(exe, ["--model", "fake.gguf", "--decision"],
+                                    log=str(log_path), start=False)
+            seen = {}
+            timers = []
+
+            class ManualTimer:
+                def __init__(self, interval, function):
+                    self.function = function
+                    self.daemon = False
+                    timers.append(self)
+
+                def start(self):
+                    pass
+
+                def cancel(self):
+                    pass
+
+            class ReadyAfterTimer:
+                def __iter__(self):
+                    # _read_ready has returned the READY tuple and the last
+                    # timed_out re-check has passed; fire the start timer now.
+                    timers[0].function()
+                    yield from ({}, 4096, 1, True, False)
+
+            def fake_read_ready(this, *args, **kwargs):
+                seen["proc"] = this.proc
+                return ReadyAfterTimer()
+
+            try:
+                with mock.patch.object(S.threading, "Timer", ManualTimer), \
+                        mock.patch.object(S.StrataEngine, "_read_ready", fake_read_ready):
+                    with self.assertRaises(TimeoutError) as cm:
+                        engine.restart(start_timeout_s=0.05)
+                self.assertIn("did not become ready within 0.05 s", str(cm.exception))
+                proc = seen["proc"]
+                self.assertTrue(engine.ended)
+                self.assertIsNotNone(proc.poll())
+                self.assertTrue(proc.stdin.closed)
+                self.assertTrue(proc.stdout.closed)
+                self.assertTrue(engine.log.closed)
+            finally:
+                _kill_engine(engine)
+                _reap_engine(engine)
+                if hasattr(engine, "log") and hasattr(engine.log, "close"):
+                    with contextlib.suppress(Exception):
+                        engine.log.close()
+
     def test_timer_firing_during_batch_confirm_is_rechecked(self):
         import serve.server as S
         with tempfile.TemporaryDirectory(prefix="systemone-timeout-f2-") as tmp:
