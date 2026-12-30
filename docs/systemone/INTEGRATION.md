@@ -86,6 +86,13 @@ Validation after the merge: PR3 HTTP tests `76 OK`; full serve suite
 `1145 tests OK (skipped=25)`; memory tests `-p 'test_memory*.py'`
 `126 tests OK`.
 
+**Memory apply + System One:** `--experimental-memory apply` applies only to
+the generative Mini worker through `memory_launch_options`; the separate
+System One decision engine does not take #340's memory lease. Its VRAM is
+only accounted for when the Mini worker plans if the decision engine is
+already running at that time. Do not run the apply worker and the decision
+engine on the same GPU without explicit headroom (or use separate GPUs).
+
 ## Review fixes and stack (SO-M06a follow-up)
 
 The architecture review fixes were applied as new commits on the owning PR
