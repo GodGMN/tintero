@@ -791,14 +791,239 @@ __device__ __forceinline__ void moe_nvfp4_mma_down_tile(
         }
     }
 }
+template <int TN>
+__device__ __forceinline__ void moe_nvfp4_mma_gate_up_smem_tile(
+    const uint8_t* g_fp4_row, const uint8_t* g_sf_row, float g_s2,
+    const uint8_t* u_fp4_row, const uint8_t* u_sf_row, float u_s2,
+    const uint8_t* x_fp4, const uint8_t* x_sf, const float* x_outer,
+    const int* bucket_tok, float* moe_mid,
+    int t0, int end, int row, int ff_dim, int n64, size_t fp4_rb, size_t sf_rb, int r_in_warp, int t_sub) {
+    constexpr int TOK_TILE = TN * 8;
+    const int lid = threadIdx.y * 32 + threadIdx.x; // 0..255 (8 warps!)
+    __shared__ uint32_t s_xfp4[TOK_TILE][8];
+    __shared__ uint32_t s_xsf[TOK_TILE];
+    __shared__ int s_btok[TOK_TILE];
+
+    if (lid < TOK_TILE) {
+        const int slot = t0 + lid;
+        s_btok[lid] = (slot < end) ? bucket_tok[slot] : -1;
+    }
+    __syncthreads();
+
+    float acc[TN][4] = {};
+    for (int k64 = 0; k64 < n64; ++k64) {
+        const size_t off32 = size_t(k64) * 32;
+        const size_t off4  = size_t(k64) * 4;
+        // 256 threads load TOK_TILE * 8 uint32s (64*8=512 -> 2 iters; 32*8=256 -> 1 iter).
+        #pragma unroll
+        for (int u = 0; u < (TOK_TILE * 8) / 256; ++u) {
+            const int idx = u * 256 + lid;
+            const int lt = idx >> 3;
+            const int c4 = idx & 7;
+            const int tid = s_btok[lt];
+            s_xfp4[lt][c4] = (tid >= 0)
+                ? __ldg(reinterpret_cast<const uint32_t*>(x_fp4 + size_t(tid) * fp4_rb + off32) + c4)
+                : 0u;
+        }
+        if (lid < TOK_TILE) {
+            const int tid = s_btok[lid];
+            s_xsf[lid] = (tid >= 0)
+                ? __ldg(reinterpret_cast<const uint32_t*>(x_sf + size_t(tid) * sf_rb + off4))
+                : 0u;
+        }
+        __syncthreads();
+
+        const uint32_t q0 = __ldg(reinterpret_cast<const uint32_t*>(g_fp4_row + off32 + 4 * t_sub));
+        const uint32_t q1 = __ldg(reinterpret_cast<const uint32_t*>(u_fp4_row + off32 + 4 * t_sub));
+        const uint32_t q2 = __ldg(reinterpret_cast<const uint32_t*>(g_fp4_row + off32 + 16 + 4 * t_sub));
+        const uint32_t q3 = __ldg(reinterpret_cast<const uint32_t*>(u_fp4_row + off32 + 16 + 4 * t_sub));
+        const uint32_t raw_sf = __ldg(reinterpret_cast<const uint32_t*>(((t_sub & 1) ? u_sf_row : g_sf_row) + off4));
+        const uint32_t w_scales = (raw_sf & 0x7f7f7f7fu) & ~__vcmpeq4(raw_sf, 0x7f7f7f7fu);
+        #pragma unroll
+        for (int tg = 0; tg < TN; ++tg) {
+            const int lt = tg * 8 + r_in_warp;
+            mma_m16n8k64_acc_direct(acc[tg], q0, q1, q2, q3, w_scales,
+                                    s_xfp4[lt][t_sub], s_xfp4[lt][4 + t_sub], s_xsf[lt]);
+        }
+        __syncthreads();
+    }
+    if (row < ff_dim) {
+        #pragma unroll
+        for (int tg = 0; tg < TN; ++tg) {
+            const int base_t = t0 + tg * 8;
+            const int cnt = min(8, max(0, end - base_t));
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int local_t = t_sub * 2 + j;
+                if (local_t < cnt) {
+                    const int tid = s_btok[tg * 8 + local_t];
+                    const float xo = __ldg(x_outer + tid);
+                    const float gv = (j ? acc[tg][1] : acc[tg][0]) * (g_s2 * xo);
+                    const float uv = (j ? acc[tg][3] : acc[tg][2]) * (u_s2 * xo);
+                    moe_mid[size_t(base_t + local_t) * ff_dim + row] = (gv * sigmoid_f(gv)) * uv;
+                }
+            }
+        }
+    }
+}
+
+template <int TN>
+__device__ __forceinline__ void moe_nvfp4_mma_down_smem_tile(
+    const uint8_t* a_fp4_row, const uint8_t* a_sf_row,
+    const uint8_t* b_fp4_row, const uint8_t* b_sf_row, float d_s2,
+    const uint8_t* x_fp4, const uint8_t* x_sf, const float* x_outer,
+    float* slot_out,
+    int t0, int end, int row0, int row1, int width, int n64, size_t fp4_rb, size_t sf_rb, int r_in_warp, int t_sub) {
+    constexpr int TOK_TILE = TN * 8;
+    const int lid = threadIdx.y * 32 + threadIdx.x; // 0..255
+    __shared__ uint32_t s_xfp4[TOK_TILE][8];
+    __shared__ uint32_t s_xsf[TOK_TILE];
+
+    float acc[TN][4] = {};
+    for (int k64 = 0; k64 < n64; ++k64) {
+        const size_t off32 = size_t(k64) * 32;
+        const size_t off4  = size_t(k64) * 4;
+        #pragma unroll
+        for (int u = 0; u < (TOK_TILE * 8) / 256; ++u) {
+            const int idx = u * 256 + lid;
+            const int lt = idx >> 3;
+            const int c4 = idx & 7;
+            const int slot = t0 + lt;
+            s_xfp4[lt][c4] = (slot < end)
+                ? __ldg(reinterpret_cast<const uint32_t*>(x_fp4 + size_t(slot) * fp4_rb + off32) + c4)
+                : 0u;
+        }
+        if (lid < TOK_TILE) {
+            const int slot = t0 + lid;
+            s_xsf[lid] = (slot < end)
+                ? __ldg(reinterpret_cast<const uint32_t*>(x_sf + size_t(slot) * sf_rb + off4))
+                : 0u;
+        }
+        __syncthreads();
+
+        const uint32_t q0 = __ldg(reinterpret_cast<const uint32_t*>(a_fp4_row + off32 + 4 * t_sub));
+        const uint32_t q1 = __ldg(reinterpret_cast<const uint32_t*>(b_fp4_row + off32 + 4 * t_sub));
+        const uint32_t q2 = __ldg(reinterpret_cast<const uint32_t*>(a_fp4_row + off32 + 16 + 4 * t_sub));
+        const uint32_t q3 = __ldg(reinterpret_cast<const uint32_t*>(b_fp4_row + off32 + 16 + 4 * t_sub));
+        const uint32_t raw_sf = __ldg(reinterpret_cast<const uint32_t*>(((t_sub & 1) ? b_sf_row : a_sf_row) + off4));
+        const uint32_t w_scales = (raw_sf & 0x7f7f7f7fu) & ~__vcmpeq4(raw_sf, 0x7f7f7f7fu);
+        #pragma unroll
+        for (int tg = 0; tg < TN; ++tg) {
+            const int lt = tg * 8 + r_in_warp;
+            mma_m16n8k64_acc_direct(acc[tg], q0, q1, q2, q3, w_scales,
+                                    s_xfp4[lt][t_sub], s_xfp4[lt][4 + t_sub], s_xsf[lt]);
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int tg = 0; tg < TN; ++tg) {
+        const int base_t = t0 + tg * 8;
+        const int cnt = min(8, max(0, end - base_t));
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int local_t = t_sub * 2 + j;
+            if (local_t < cnt) {
+                const float sc = d_s2 * __ldg(x_outer + base_t + local_t);
+                if (row0 < width) slot_out[size_t(base_t + local_t) * width + row0] = (j ? acc[tg][1] : acc[tg][0]) * sc;
+                if (row1 < width) slot_out[size_t(base_t + local_t) * width + row1] = (j ? acc[tg][3] : acc[tg][2]) * sc;
+            }
+        }
+    }
+}
 #endif // QWEN4_HAS_SM120A_FP4
 
-// Pre-quantize FP32 activation rows [M, K] (K % 64 == 0) ONCE into planar NVFP4 B-operand layout
-// with a single per-row FP32 outer scale (eliminates all FP32 FMAs from m16n8k64 inner K-loops!):
-//   x_fp4  [M, K/2]  : packed E2M1 (byte-for-byte compatible with m16n8k64 B-operand)
-//   x_sf   [M, K/16] : OCP FP8 E4M3FN block-16 scales (4 bytes per k64 tile)
-//   x_outer[M]       : single per-row FP32 outer scale (row_amax / (6 * 448))
-// Grid: (M), Block: (256).
+// Fast single-pass register-cached activation quantizer (zero 2nd global read!).
+// Every 4 consecutive lanes own 4 float4s = 16 elements (1 NVFP4 block), writing coalesced uint16_t fp4.
+template <int THREADS, int MAX_V4>
+__global__ void quantize_rows_nvfp4_fast_kernel(const float* __restrict__ x,
+                                                uint8_t* __restrict__ x_fp4,
+                                                uint8_t* __restrict__ x_sf,
+                                                float* __restrict__ x_outer,
+                                                int M, int K) {
+    const int row = blockIdx.x;
+    if (row >= M) return;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n4   = K >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(x + size_t(row) * K);
+
+    float4 vals[MAX_V4];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int u = 0; u < MAX_V4; ++u) {
+        const int i4 = u * THREADS + tid;
+        if (i4 < n4) {
+            const float4 v = __ldg(x4 + i4);
+            vals[u] = v;
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    constexpr int NWARPS = THREADS / 32;
+    __shared__ float s_wmax[NWARPS];
+    if (lane == 0) s_wmax[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < NWARPS) ? s_wmax[lane] : 0.0f;
+        #pragma unroll
+        for (int off = NWARPS / 2; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+        if (lane == 0) {
+            const float outer = (m > 0.0f) ? (m / (6.0f * 448.0f)) : 0.0f;
+            s_wmax[0] = outer;
+            x_outer[row] = outer;
+        }
+    }
+    __syncthreads();
+
+    const float outer = s_wmax[0];
+    const float inv_6_outer = (outer > 0.0f) ? (1.0f / (6.0f * outer)) : 0.0f;
+    uint16_t* fp4_u16 = reinterpret_cast<uint16_t*>(x_fp4 + size_t(row) * (K >> 1));
+    uint8_t* sf_row   = x_sf + size_t(row) * (K >> 4);
+
+    #pragma unroll
+    for (int u = 0; u < MAX_V4; ++u) {
+        const int i4 = u * THREADS + tid;
+        const bool active = (i4 < n4);
+        const float4 v = active ? vals[u] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float bm = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 2));
+        bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 1));
+        if (active) {
+            uint8_t sf_byte = 0;
+            if (outer > 0.0f && bm > 0.0f) {
+                const float sc = bm * inv_6_outer;
+#ifdef QWEN4_HAS_SM120A_FP4
+                uint16_t enc = 0;
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;" : "=h"(enc) : "f"(sc));
+                sf_byte = static_cast<uint8_t>(enc & 0x7Fu);
+#else
+                sf_byte = nvfp4::f32_to_f8_e4m3_rn(sc);
+#endif
+            }
+            if ((tid & 3) == 0) sf_row[i4 >> 2] = sf_byte;
+            const float sf_f32 = decode_f8_e4m3_one(sf_byte);
+            const float inv = (sf_f32 > 0.0f && outer > 0.0f) ? (1.0f / (sf_f32 * outer)) : 0.0f;
+            uint16_t packed2 = 0;
+#ifdef QWEN4_HAS_SM120A_FP4
+            uint16_t p0 = 0, p1 = 0;
+            asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; mov.b16 %0, {q, 0}; }"
+                : "=h"(p0) : "f"(v.x * inv), "f"(v.y * inv));
+            asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; mov.b16 %0, {q, 0}; }"
+                : "=h"(p1) : "f"(v.z * inv), "f"(v.w * inv));
+            packed2 = static_cast<uint16_t>((p0 & 0xFFu) | ((p1 & 0xFFu) << 8));
+#else
+            const uint8_t b0 = static_cast<uint8_t>(nvfp4::encode_e2m1_rn(v.x * inv) | (nvfp4::encode_e2m1_rn(v.y * inv) << 4));
+            const uint8_t b1 = static_cast<uint8_t>(nvfp4::encode_e2m1_rn(v.z * inv) | (nvfp4::encode_e2m1_rn(v.w * inv) << 4));
+            packed2 = static_cast<uint16_t>(b0 | (uint16_t(b1) << 8));
+#endif
+            fp4_u16[i4] = packed2;
+        }
+    }
+}
+
+// General fallback quantizer for arbitrary K % 64 == 0 (K > 8192).
 __global__ void quantize_rows_nvfp4_kernel(const float* __restrict__ x,
                                            uint8_t* __restrict__ x_fp4,
                                            uint8_t* __restrict__ x_sf,
@@ -876,9 +1101,26 @@ __global__ void quantize_rows_nvfp4_kernel(const float* __restrict__ x,
     }
 }
 
-// Blackwell sm_120a FP4 Tensor Core Gate + Up + SwiGLU (8 output rows/warp: rows 0..7 = gate, 8..15 = up).
-// Consumes pre-quantized planar NVFP4 activations from quantize_rows_nvfp4_kernel (zero redundant quant!).
-// Grid: ((ff_dim + 31) / 32, grid_y), Block: (32, 4).
+inline void launch_quantize_rows_nvfp4(const float* x, uint8_t* x_fp4, uint8_t* x_sf,
+                                       float* x_outer, int M, int K, cudaStream_t s = nullptr) {
+    if (M <= 0 || K <= 0) return;
+    if (K <= 1024) {
+        quantize_rows_nvfp4_fast_kernel<128, 2><<<M, 128, 0, s>>>(x, x_fp4, x_sf, x_outer, M, K);
+    } else if (K <= 2048) {
+        quantize_rows_nvfp4_fast_kernel<512, 1><<<M, 512, 0, s>>>(x, x_fp4, x_sf, x_outer, M, K);
+    } else if (K <= 4096) {
+        quantize_rows_nvfp4_fast_kernel<512, 2><<<M, 512, 0, s>>>(x, x_fp4, x_sf, x_outer, M, K);
+    } else if (K <= 8192) {
+        quantize_rows_nvfp4_fast_kernel<512, 4><<<M, 512, 0, s>>>(x, x_fp4, x_sf, x_outer, M, K);
+    } else {
+        quantize_rows_nvfp4_kernel<<<M, 256, 0, s>>>(x, x_fp4, x_sf, x_outer, M, K);
+    }
+}
+
+// Blackwell sm_120a FP4 Tensor Core Gate + Up + SwiGLU (8 output rows/warp, 8 warps/CTA = 64 rows/CTA).
+// Prefill (rem > 16) stages activations into shared memory once across all 8 warps (8x activation reuse!).
+// Decode (rem <= 16) runs direct-register zero-barrier m16n8k64.
+// Grid: ((ff_dim + 63) / 64, grid_y), Block: (32, 8).
 __global__ void moe_nvfp4_mma_gate_up_kernel(const uint8_t* __restrict__ gate_exps, size_t g_eb,
                                              const uint8_t* __restrict__ up_exps, size_t u_eb,
                                              const uint8_t* __restrict__ x_fp4,
@@ -892,6 +1134,7 @@ __global__ void moe_nvfp4_mma_gate_up_kernel(const uint8_t* __restrict__ gate_ex
                                              const int* __restrict__ active_experts,
                                              const int* __restrict__ n_active) {
 #ifdef QWEN4_HAS_SM120A_FP4
+    if (blockIdx.x * 64 >= ff_dim) return;
     const int exp = active_experts ? ((blockIdx.y < *n_active) ? active_experts[blockIdx.y] : -1)
                                    : static_cast<int>(blockIdx.y);
     if (exp < 0) return;
@@ -901,10 +1144,9 @@ __global__ void moe_nvfp4_mma_gate_up_kernel(const uint8_t* __restrict__ gate_ex
 
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
-    const int row_base = (blockIdx.x * blockDim.y + warp) * 8;
+    const int row_base = (blockIdx.x * 8 + warp) * 8;
     const int r_in_warp = lane >> 2; // 0..7
     const int row = row_base + r_in_warp;
-    if (row_base >= ff_dim) return;
     const int safe_row = (row < ff_dim) ? row : (ff_dim - 1);
 
     const size_t e_idx = size_t(slot_of ? slot_of[exp] : exp);
@@ -927,14 +1169,14 @@ __global__ void moe_nvfp4_mma_gate_up_kernel(const uint8_t* __restrict__ gate_ex
     for (int t0 = start; t0 < end; ) {
         const int rem = end - t0;
         if (rem > 32) {
-            moe_nvfp4_mma_gate_up_tile<8>(g_fp4_row, g_sf_row, g_s2, u_fp4_row, u_sf_row, u_s2,
-                                          x_fp4, x_sf, x_outer, bucket_tok, moe_mid,
-                                          t0, end, row, ff_dim, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
+            moe_nvfp4_mma_gate_up_smem_tile<8>(g_fp4_row, g_sf_row, g_s2, u_fp4_row, u_sf_row, u_s2,
+                                               x_fp4, x_sf, x_outer, bucket_tok, moe_mid,
+                                               t0, end, row, ff_dim, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
             t0 += 64;
         } else if (rem > 16) {
-            moe_nvfp4_mma_gate_up_tile<4>(g_fp4_row, g_sf_row, g_s2, u_fp4_row, u_sf_row, u_s2,
-                                          x_fp4, x_sf, x_outer, bucket_tok, moe_mid,
-                                          t0, end, row, ff_dim, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
+            moe_nvfp4_mma_gate_up_smem_tile<4>(g_fp4_row, g_sf_row, g_s2, u_fp4_row, u_sf_row, u_s2,
+                                               x_fp4, x_sf, x_outer, bucket_tok, moe_mid,
+                                               t0, end, row, ff_dim, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
             t0 += 32;
         } else if (rem > 8) {
             moe_nvfp4_mma_gate_up_tile<2>(g_fp4_row, g_sf_row, g_s2, u_fp4_row, u_sf_row, u_s2,
@@ -956,9 +1198,9 @@ __global__ void moe_nvfp4_mma_gate_up_kernel(const uint8_t* __restrict__ gate_ex
 #endif
 }
 
-// Blackwell sm_120a FP4 Tensor Core Down Projection -> slot_buf (16 output rows/warp).
-// Consumes pre-quantized planar NVFP4 activations of moe_mid from quantize_rows_nvfp4_kernel.
-// Grid: ((width + 63) / 64, grid_y), Block: (32, 4).
+// Blackwell sm_120a FP4 Tensor Core Down Projection -> slot_buf (16 output rows/warp, 8 warps/CTA = 128 rows/CTA).
+// Prefill (rem > 16) stages activations into shared memory once across all 8 warps (8x activation reuse!).
+// Grid: ((width + 127) / 128, grid_y), Block: (32, 8).
 __global__ void moe_nvfp4_mma_down_slot_kernel(const uint8_t* __restrict__ down_exps, size_t d_eb,
                                                const uint8_t* __restrict__ x_fp4,
                                                const uint8_t* __restrict__ x_sf,
@@ -970,6 +1212,7 @@ __global__ void moe_nvfp4_mma_down_slot_kernel(const uint8_t* __restrict__ down_
                                                const int* __restrict__ active_experts,
                                                const int* __restrict__ n_active) {
 #ifdef QWEN4_HAS_SM120A_FP4
+    if (blockIdx.x * 128 >= width) return;
     const int exp = active_experts ? ((blockIdx.y < *n_active) ? active_experts[blockIdx.y] : -1)
                                    : static_cast<int>(blockIdx.y);
     if (exp < 0) return;
@@ -979,11 +1222,10 @@ __global__ void moe_nvfp4_mma_down_slot_kernel(const uint8_t* __restrict__ down_
 
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
-    const int row_base = (blockIdx.x * blockDim.y + warp) * 16;
+    const int row_base = (blockIdx.x * 8 + warp) * 16;
     const int r_in_warp = lane >> 2; // 0..7
     const int row0 = row_base + r_in_warp;
     const int row1 = row0 + 8;
-    if (row_base >= width) return;
     const int safe_r0 = (row0 < width) ? row0 : (width - 1);
     const int safe_r1 = (row1 < width) ? row1 : (width - 1);
 
@@ -1005,14 +1247,14 @@ __global__ void moe_nvfp4_mma_down_slot_kernel(const uint8_t* __restrict__ down_
     for (int t0 = start; t0 < end; ) {
         const int rem = end - t0;
         if (rem > 32) {
-            moe_nvfp4_mma_down_tile<8>(a_fp4_row, a_sf_row, b_fp4_row, b_sf_row, d_s2,
-                                       x_fp4, x_sf, x_outer, slot_out,
-                                       t0, end, row0, row1, width, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
+            moe_nvfp4_mma_down_smem_tile<8>(a_fp4_row, a_sf_row, b_fp4_row, b_sf_row, d_s2,
+                                            x_fp4, x_sf, x_outer, slot_out,
+                                            t0, end, row0, row1, width, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
             t0 += 64;
         } else if (rem > 16) {
-            moe_nvfp4_mma_down_tile<4>(a_fp4_row, a_sf_row, b_fp4_row, b_sf_row, d_s2,
-                                       x_fp4, x_sf, x_outer, slot_out,
-                                       t0, end, row0, row1, width, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
+            moe_nvfp4_mma_down_smem_tile<4>(a_fp4_row, a_sf_row, b_fp4_row, b_sf_row, d_s2,
+                                            x_fp4, x_sf, x_outer, slot_out,
+                                            t0, end, row0, row1, width, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
             t0 += 32;
         } else if (rem > 8) {
             moe_nvfp4_mma_down_tile<2>(a_fp4_row, a_sf_row, b_fp4_row, b_sf_row, d_s2,

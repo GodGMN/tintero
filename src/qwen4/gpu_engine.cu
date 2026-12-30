@@ -3276,7 +3276,8 @@ __global__ void hc_rmsnorm_kernel(float* __restrict__ residual, const float* __r
                                   float* __restrict__ normalized, int width, int streams, float eps,
                                   Source source, const float* __restrict__ scatter,
                                   int norm_16_mode = 0, int8_t* __restrict__ q_out = nullptr,
-                                  __half2* __restrict__ ds_out = nullptr) {
+                                  __half2* __restrict__ ds_out = nullptr,
+                                  __half2* __restrict__ h2_out = nullptr) {
     constexpr bool from_slots = !std::is_pointer_v<Source>;
     const float* block_out = nullptr;
     if constexpr (!from_slots) block_out = source;
@@ -3334,6 +3335,16 @@ __global__ void hc_rmsnorm_kernel(float* __restrict__ residual, const float* __r
             if (q_out && ds_out) {
                 hc_quant_group8_store(r0, idx0, q_out, ds_out, base);
                 hc_quant_group8_store(r1, idx1, q_out, ds_out, base);
+            }
+            if (h2_out) {
+                uint2* yh = reinterpret_cast<uint2*>(h2_out + (base >> 1));
+                const __half2 h00 = __floats2half2_rn(r0.x, r0.y), h01 = __floats2half2_rn(r0.z, r0.w);
+                const __half2 h10 = __floats2half2_rn(r1.x, r1.y), h11 = __floats2half2_rn(r1.z, r1.w);
+                uint2 u0, u1;
+                memcpy(&u0.x, &h00, 4); memcpy(&u0.y, &h01, 4);
+                memcpy(&u1.x, &h10, 4); memcpy(&u1.y, &h11, 4);
+                yh[idx0] = u0;
+                yh[idx1] = u1;
             }
         } else if (norm_16_mode == 1) {
             uint2* yh = reinterpret_cast<uint2*>(reinterpret_cast<__half*>(normalized) + base);
@@ -13850,7 +13861,7 @@ struct GpuModel::Impl {
         double temp;
         double uniforms[kMaxVerifyTokens];
     };
-    bool head_bitplane_topk = false;
+    bool head_bitplane_topk = env_flag("TINTERO_QWEN4_HEAD_BITPLANE_TOPK");
     DfGraphInput* h_df_in_pinned = nullptr;
     dflash2_k::SelectorStepOut* h_df_steps_pinned = nullptr;
 
@@ -13995,7 +14006,7 @@ struct GpuModel::Impl {
     GpuBuf d_hidden_q8, d_hidden_ds, d_moe_mid_q8, d_moe_mid_ds;
     GpuBuf d_nvfp4_x_fp4, d_nvfp4_x_sf, d_nvfp4_x_outer;
     GpuBuf d_hidden_nvfp4_fp4, d_hidden_nvfp4_sf, d_hidden_nvfp4_outer;
-    GpuBuf d_hc_down_part;
+    GpuBuf d_hc_down_part, d_norm_h2;
     int hidden_nvfp4_rows = 0;
     GpuBuf d_small_q8, d_small_ds;
     GpuBuf d_hit_rows, d_moe_down_parts, d_pk_moe_sync, d_row_of, d_row_updates;
@@ -14414,10 +14425,6 @@ struct GpuModel::Impl {
                               nvfp4_k::sm120a_fp4_mma_compiled(stream);
         if (const char* v = std::getenv("TINTERO_QWEN4_NVFP4_MMA_MIN_M"); v && *v) {
             cuda_nvfp4_mma_min_m = std::max(2, std::atoi(v));
-        }
-        {
-            const int bp_topk_env = env_tristate("TINTERO_QWEN4_HEAD_BITPLANE_TOPK");
-            head_bitplane_topk = (bp_topk_env >= 0) ? (bp_topk_env != 0) : is_sm89_plus();
         }
 #endif
         {
@@ -15767,6 +15774,7 @@ struct GpuModel::Impl {
             d_hidden_nvfp4_sf.alloc(q8_rows * (size_t(width) >> 4));
             d_hidden_nvfp4_outer.alloc(q8_rows * sizeof(float));
             d_hc_down_part.alloc(size_t(8) * q8_rows * size_t(rank + streams) * sizeof(float));
+            d_norm_h2.alloc(size_t(streams) * size_t(width) * sizeof(__half));
         }
 #endif
 
@@ -16121,6 +16129,7 @@ struct GpuModel::Impl {
         fn(d_hidden_nvfp4_sf);
         fn(d_hidden_nvfp4_outer);
         fn(d_hc_down_part);
+        fn(d_norm_h2);
         fn(d_small_q8);
         fn(d_small_ds);
         fn(d_linear_half);
@@ -17316,9 +17325,9 @@ struct GpuModel::Impl {
         d_hidden_nvfp4_fp4.alloc(size_t(M) * (size_t(width) >> 1));
         d_hidden_nvfp4_sf.alloc(size_t(M) * (size_t(width) >> 4));
         d_hidden_nvfp4_outer.alloc(size_t(M) * sizeof(float));
-        nvfp4_k::quantize_rows_nvfp4_kernel<<<M, 256, 0, stream>>>(
+        nvfp4_k::launch_quantize_rows_nvfp4(
             d_hidden.as<float>(), d_hidden_nvfp4_fp4.as<uint8_t>(),
-            d_hidden_nvfp4_sf.as<uint8_t>(), d_hidden_nvfp4_outer.as<float>(), M, width);
+            d_hidden_nvfp4_sf.as<uint8_t>(), d_hidden_nvfp4_outer.as<float>(), M, width, stream);
         hidden_nvfp4_rows = M;
     }
 #endif
@@ -17455,9 +17464,9 @@ struct GpuModel::Impl {
                 d_nvfp4_x_fp4.alloc(size_t(M) * (size_t(K) >> 1));
                 d_nvfp4_x_sf.alloc(size_t(M) * (size_t(K) >> 4));
                 d_nvfp4_x_outer.alloc(size_t(M) * sizeof(float));
-                nvfp4_k::quantize_rows_nvfp4_kernel<<<M, 256, 0, stream>>>(
+                nvfp4_k::launch_quantize_rows_nvfp4(
                     d_x, d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
-                    d_nvfp4_x_outer.as<float>(), M, K);
+                    d_nvfp4_x_outer.as<float>(), M, K, stream);
                 xfp4 = d_nvfp4_x_fp4.as<uint8_t>();
                 xsf = d_nvfp4_x_sf.as<uint8_t>();
                 xouter = d_nvfp4_x_outer.as<float>();
@@ -17727,18 +17736,20 @@ struct GpuModel::Impl {
             width == 2048 && streams == 4 && rank == 256 && mx.down.width == 8192) {
             hc_rmsnorm_kernel<<<dim3(streams, M), 256, 0, stream>>>(
                 d_residual.as<float>(), mx.d_gamma, d_norm.as<float>(), width, streams, eps,
-                combine_pending ? d_block_out.as<float>() : nullptr, d_scatter.as<float>(), 0);
+                combine_pending ? d_block_out.as<float>() : nullptr, d_scatter.as<float>(), 0,
+                nullptr, nullptr, (M == 1) ? d_norm_h2.as<__half2>() : nullptr);
             combine_pending = false;
             if (M == 1) {
                 nvfp4_dense::launch_hc_down_nvfp4_m1(
-                    mx.down.data, d_norm.as<float>(), d_low.as<float>(), d_scatter.as<float>(),
+                    mx.down.data, d_norm.as<float>(), d_norm_h2.as<__half2>(),
+                    d_low.as<float>(), d_scatter.as<float>(),
                     mx.down.width, rank, streams, down_rows, stream);
                 nvfp4_dense::launch_hc_up_reduce_nvfp4_m1(
                     mx.up.data, d_low.as<float>(), d_norm.as<float>(), d_hidden.as<float>(), width, stream);
             } else if (M <= kGemvMaxTokens && !exact_rows) {
-                nvfp4_k::quantize_rows_nvfp4_kernel<<<M, 256, 0, stream>>>(
+                nvfp4_k::launch_quantize_rows_nvfp4(
                     d_norm.as<float>(), d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
-                    d_nvfp4_x_outer.as<float>(), M, mx.down.width);
+                    d_nvfp4_x_outer.as<float>(), M, mx.down.width, stream);
                 nvfp4_dense::launch_hc_down_nvfp4_mma(
                     mx.down.data, d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
                     d_nvfp4_x_outer.as<float>(), d_hc_down_part.as<float>(), d_low.as<float>(),
@@ -17751,9 +17762,9 @@ struct GpuModel::Impl {
                 d_nvfp4_x_fp4.alloc(size_t(M) * (size_t(ch) >> 1));
                 d_nvfp4_x_sf.alloc(size_t(M) * (size_t(ch) >> 4));
                 d_nvfp4_x_outer.alloc(size_t(M) * sizeof(float));
-                nvfp4_k::quantize_rows_nvfp4_kernel<<<M, 256, 0, stream>>>(
+                nvfp4_k::launch_quantize_rows_nvfp4(
                     d_norm.as<float>(), d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
-                    d_nvfp4_x_outer.as<float>(), M, ch);
+                    d_nvfp4_x_outer.as<float>(), M, ch, stream);
                 nvfp4_dense::launch_nvfp4_mma_prefill(
                     mx.down.data, d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
                     d_nvfp4_x_outer.as<float>(), d_down_out.as<float>(), M, down_rows, ch, stream);
@@ -17761,14 +17772,12 @@ struct GpuModel::Impl {
                 hc_low_act_kernel<<<(n_tot + 255) / 256, 256, 0, stream>>>(
                     d_down_out.as<float>(), d_low.as<float>(), d_scatter.as<float>(),
                     rank, streams, down_rows, mx.merged, M);
-                nvfp4_k::quantize_rows_nvfp4_kernel<<<M, 256, 0, stream>>>(
+                nvfp4_k::launch_quantize_rows_nvfp4(
                     d_low.as<float>(), d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
-                    d_nvfp4_x_outer.as<float>(), M, rank);
-                nvfp4_dense::launch_nvfp4_mma_prefill(
+                    d_nvfp4_x_outer.as<float>(), M, rank, stream);
+                nvfp4_dense::launch_hc_up_reduce_nvfp4_mma_prefill(
                     mx.up.data, d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
-                    d_nvfp4_x_outer.as<float>(), d_gate.as<float>(), M, ch, rank, stream);
-                hc_reduce_streams_kernel<<<(M * (width >> 2) + 255) / 256, 256, 0, stream>>>(
-                    d_norm.as<float>(), d_gate.as<float>(), d_hidden.as<float>(), width, streams, M);
+                    d_nvfp4_x_outer.as<float>(), d_norm.as<float>(), d_hidden.as<float>(), M, width, stream);
             }
             return;
         }
@@ -19883,6 +19892,14 @@ struct GpuModel::Impl {
                                         is_sm89_plus(), decode_grid());
         } else
 #endif
+#ifndef STRATA_USE_HIP
+        if (!batch_decode && !exact_rows && cuda_sm120a_fp4_mma && M >= 2 && M <= kGemvMaxTokens &&
+            !L.down_shexp.lora && L.down_shexp.on_gpu && L.down_shexp.type == QUANT_NVFP4 &&
+            L.down_shexp.width == 512) {
+            nvfp4_dense::launch_shexp_down_nvfp4_mma_small(
+                L.down_shexp.data, d_shexp_g.as<float>(), out, M, L.down_shexp.rows, stream);
+        } else
+#endif
         if (!batch_decode && !exact_rows && dense_opt_qfuse(is_sm89_plus()) && M >= 2 && (M <= kMaxVerifyTokens || batch_verify) && tensor_cores && cc_major >= 8 &&
             !L.down_shexp.lora && L.down_shexp.on_gpu && L.down_shexp.type == QUANT_Q8_0 &&
             L.down_shexp.width == 512) {
@@ -20924,7 +20941,7 @@ struct GpuModel::Impl {
                         d_nvfp4_x_outer.alloc(max_nv_rows * sizeof(float));
                     }
                     ensure_hidden_nvfp4(M);
-                    nvfp4_k::moe_nvfp4_mma_gate_up_kernel<<<dim3((ff_dim + 31) / 32, max_active), dim3(32, 4), 0, stream>>>(
+                    nvfp4_k::moe_nvfp4_mma_gate_up_kernel<<<dim3((ff_dim + 63) / 64, max_active), dim3(32, 8), 0, stream>>>(
                         gate_tv.data, gate_tv.expert_bytes,
                         up_tv.data, up_tv.expert_bytes,
                         d_hidden_nvfp4_fp4.as<uint8_t>(), d_hidden_nvfp4_sf.as<uint8_t>(), d_hidden_nvfp4_outer.as<float>(),
@@ -20932,10 +20949,10 @@ struct GpuModel::Impl {
                         d_moe_mid.as<float>(), width, ff_dim, slots_of,
                         d_active_experts.as<int>(), d_n_active.as<int>());
                     const int m_rows = static_cast<int>(pairs);
-                    nvfp4_k::quantize_rows_nvfp4_kernel<<<m_rows, 256, 0, stream>>>(
+                    nvfp4_k::launch_quantize_rows_nvfp4(
                         d_moe_mid.as<float>(), d_nvfp4_x_fp4.as<uint8_t>(),
-                        d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(), m_rows, ff_dim);
-                    nvfp4_k::moe_nvfp4_mma_down_slot_kernel<<<dim3((width + 63) / 64, max_active), dim3(32, 4), 0, stream>>>(
+                        d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(), m_rows, ff_dim, stream);
+                    nvfp4_k::moe_nvfp4_mma_down_slot_kernel<<<dim3((width + 127) / 128, max_active), dim3(32, 8), 0, stream>>>(
                         L.down_exps.data, L.down_exps.expert_bytes,
                         d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(),
                         d_exp_offsets.as<int>(), slot_buf.as<float>(),

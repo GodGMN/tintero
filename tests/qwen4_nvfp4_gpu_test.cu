@@ -201,11 +201,11 @@ int main() {
 
         ck(cudaMemset(d_mid_m, 0, size_t(pairs) * FF * sizeof(float)), "zero mid");
         ck(cudaMemset(d_slot_m, 0, size_t(pairs) * K * sizeof(float)), "zero slot");
-        nvfp4_k::quantize_rows_nvfp4_kernel<<<M, 256>>>(d_hid_m, d_xfp4, d_xsf, d_xouter, M, K);
-        nvfp4_k::moe_nvfp4_mma_gate_up_kernel<<<dim3((FF + 31) / 32, h_nact), dim3(32, 4)>>>(
+        nvfp4_k::launch_quantize_rows_nvfp4(d_hid_m, d_xfp4, d_xsf, d_xouter, M, K);
+        nvfp4_k::moe_nvfp4_mma_gate_up_kernel<<<dim3((FF + 63) / 64, h_nact), dim3(32, 8)>>>(
             d_gate, g_eb, d_up, g_eb, d_xfp4, d_xsf, d_xouter, d_off, d_btok, d_mid_m, K, FF, nullptr, d_act, d_nact);
-        nvfp4_k::quantize_rows_nvfp4_kernel<<<pairs, 256>>>(d_mid_m, d_xfp4, d_xsf, d_xouter, pairs, FF);
-        nvfp4_k::moe_nvfp4_mma_down_slot_kernel<<<dim3((K + 63) / 64, h_nact), dim3(32, 4)>>>(
+        nvfp4_k::launch_quantize_rows_nvfp4(d_mid_m, d_xfp4, d_xsf, d_xouter, pairs, FF);
+        nvfp4_k::moe_nvfp4_mma_down_slot_kernel<<<dim3((K + 127) / 128, h_nact), dim3(32, 8)>>>(
             d_down, d_eb, d_xfp4, d_xsf, d_xouter, d_off, d_slot_m, FF, K, nullptr, d_act, d_nact);
         ck(cudaDeviceSynchronize(), "sync mma");
         std::vector<float> mma_slot(size_t(pairs) * K);
@@ -239,11 +239,11 @@ int main() {
 
         ck(cudaEventRecord(me0), "mrec2");
         for (int i = 0; i < G_ITERS; ++i) {
-            nvfp4_k::quantize_rows_nvfp4_kernel<<<M, 256>>>(d_hid_m, d_xfp4, d_xsf, d_xouter, M, K);
-            nvfp4_k::moe_nvfp4_mma_gate_up_kernel<<<dim3((FF + 31) / 32, h_nact), dim3(32, 4)>>>(
+            nvfp4_k::launch_quantize_rows_nvfp4(d_hid_m, d_xfp4, d_xsf, d_xouter, M, K);
+            nvfp4_k::moe_nvfp4_mma_gate_up_kernel<<<dim3((FF + 63) / 64, h_nact), dim3(32, 8)>>>(
                 d_gate, g_eb, d_up, g_eb, d_xfp4, d_xsf, d_xouter, d_off, d_btok, d_mid_m, K, FF, nullptr, d_act, d_nact);
-            nvfp4_k::quantize_rows_nvfp4_kernel<<<pairs, 256>>>(d_mid_m, d_xfp4, d_xsf, d_xouter, pairs, FF);
-            nvfp4_k::moe_nvfp4_mma_down_slot_kernel<<<dim3((K + 63) / 64, h_nact), dim3(32, 4)>>>(
+            nvfp4_k::launch_quantize_rows_nvfp4(d_mid_m, d_xfp4, d_xsf, d_xouter, pairs, FF);
+            nvfp4_k::moe_nvfp4_mma_down_slot_kernel<<<dim3((K + 127) / 128, h_nact), dim3(32, 8)>>>(
                 d_down, d_eb, d_xfp4, d_xsf, d_xouter, d_off, d_slot_m, FF, K, nullptr, d_act, d_nact);
         }
         ck(cudaEventRecord(me1), "mrec3");
@@ -299,11 +299,11 @@ int main() {
         std::vector<float> pref_ref(size_t(ppairs) * K), pref_mma(size_t(ppairs) * K);
         ck(cudaMemcpy(pref_ref.data(), d_pslot, pref_ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h pref ref");
 
-        nvfp4_k::quantize_rows_nvfp4_kernel<<<PM, 256>>>(d_phid, d_pxf, d_pxs, d_pxo, PM, K);
-        nvfp4_k::moe_nvfp4_mma_gate_up_kernel<<<dim3((FF + 31) / 32, h_pnact), dim3(32, 4)>>>(
+        nvfp4_k::launch_quantize_rows_nvfp4(d_phid, d_pxf, d_pxs, d_pxo, PM, K);
+        nvfp4_k::moe_nvfp4_mma_gate_up_kernel<<<dim3((FF + 63) / 64, h_pnact), dim3(32, 8)>>>(
             d_gate, g_eb, d_up, g_eb, d_pxf, d_pxs, d_pxo, d_poff, d_pbtok, d_pmid, K, FF, nullptr, d_pact, d_pnact);
-        nvfp4_k::quantize_rows_nvfp4_kernel<<<ppairs, 256>>>(d_pmid, d_pxf, d_pxs, d_pxo, ppairs, FF);
-        nvfp4_k::moe_nvfp4_mma_down_slot_kernel<<<dim3((K + 63) / 64, h_pnact), dim3(32, 4)>>>(
+        nvfp4_k::launch_quantize_rows_nvfp4(d_pmid, d_pxf, d_pxs, d_pxo, ppairs, FF);
+        nvfp4_k::moe_nvfp4_mma_down_slot_kernel<<<dim3((K + 127) / 128, h_pnact), dim3(32, 8)>>>(
             d_down, d_eb, d_pxf, d_pxs, d_pxo, d_poff, d_pslot, FF, K, nullptr, d_pact, d_pnact);
         ck(cudaDeviceSynchronize(), "sync pref mma");
         ck(cudaMemcpy(pref_mma.data(), d_pslot, pref_mma.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h pref mma");
