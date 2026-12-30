@@ -4,6 +4,7 @@
 #ifndef STRATA_USE_HIP
 #include "expert_device.cuh"
 #include "nvfp4_moe_kernels.cuh"
+#include "q8_mma_kernels.cuh"
 #endif
 #include "block_projection.hpp"
 #include "hadamard.cuh"
@@ -149,6 +150,13 @@ int dense_opt_master_tristate() {
 // QSA M>=2 hist top-k) default ON on all CUDA GPUs. Set TINTERO_QWEN4_DENSE_OPT=0 to revert all to baseline.
 bool dense_opt_q8_gemv(bool sm89) {
     static const int v = env_tristate("TINTERO_QWEN4_OPT_Q8_GEMV");
+    if (v >= 0) return v != 0;
+    const int m = dense_opt_master_tristate();
+    return (m >= 0) ? (m != 0) : sm89;
+}
+
+bool dense_opt_q8_mma(bool sm89) {
+    static const int v = env_tristate("TINTERO_QWEN4_Q8_MMA");
     if (v >= 0) return v != 0;
     const int m = dense_opt_master_tristate();
     return (m >= 0) ? (m != 0) : sm89;
@@ -13034,6 +13042,13 @@ void launch_gemv_q8_0_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
                                  float* d_y, int M, cudaStream_t s, bool sm89, DecodeGrid grid) {
     const int K = tv.width;
     const int N = tv.rows;
+#ifndef STRATA_USE_HIP
+    if (dense_opt_q8_mma(sm89) && M >= 2 && M <= 8 && (N >= 256) && (K >= 256) && (K % 256 == 0) &&
+        ((reinterpret_cast<uintptr_t>(w_ptr) & 15) == 0) && ((tv.row_bytes & 15) == 0)) {
+        q8_mma::launch_small(w_ptr, tv.row_bytes, d_xq, d_xds, d_y, M, K, N, s);
+        return;
+    }
+#endif
     const bool use_splitk = (N <= 512 && K >= 1024);
     const int warps = use_splitk ? ((K >= 4096 || N <= 256) ? 8 : 4) : 4;
     const bool use_u4_smem = dense_opt_q8_gemv(sm89) && !use_splitk && (N >= 2048) && (K >= 2048) && (K % 256 == 0) &&
@@ -13847,6 +13862,13 @@ struct GpuModel::Impl {
     int ple_kernel = 0, ple_heads_per_ngram = 0, ple_head_dim = 0, ple_n_heads = 0, ple_dilation = 0, ple_hist_cap = 0;
     int64_t ple_eos = 0;
     GpuBuf d_ple_mults, d_ple_offsets, d_ple_vocabs, d_ple_prev;
+    std::vector<int64_t> ple_mults_h, ple_offsets_h, ple_vocabs_h;
+    std::vector<int64_t> h_ple_prev, h_ple_prev_snaps;
+    int64_t* h_ple_prev_pinned = nullptr;
+    bool h_ple_prev_valid = false;
+    bool ple_mmap_direct = false;
+    cudaEvent_t ple_emb_uploaded = nullptr;
+    bool ple_emb_upload_pending = false;
     ik2::tier::DirectFile ple_file;
     ik2::tier::IoPool ple_io;
     PleRowCache ple_rows;
@@ -14864,6 +14886,14 @@ struct GpuModel::Impl {
             if (gfx1201 || env_flag("TINTERO_QWEN4_PLE_READ_AHEAD")) {
                 ple_prefetch = {mults, offsets, vocabs, ple_heads_per_ngram, ple_eos};
             }
+            ple_mults_h = mults;
+            ple_offsets_h = offsets;
+            ple_vocabs_h = vocabs;
+            const int prev_len = std::max(1, ple_dilation - 1);
+            h_ple_prev.assign(static_cast<size_t>(prev_len), ple_eos);
+            check_cuda(cudaMallocHost(&h_ple_prev_pinned, size_t(prev_len) * sizeof(int64_t)), "alloc h_ple_prev_pinned");
+            for (int k = 0; k < prev_len; ++k) h_ple_prev_pinned[k] = ple_eos;
+            check_cuda(cudaEventCreateWithFlags(&ple_emb_uploaded, cudaEventDisableTiming), "create ple_emb_uploaded");
             d_ple_mults.alloc(mults.size() * sizeof(int64_t));
             d_ple_offsets.alloc(offsets.size() * sizeof(int64_t));
             d_ple_vocabs.alloc(vocabs.size() * sizeof(int64_t));
@@ -15258,6 +15288,15 @@ struct GpuModel::Impl {
                                        auto_split && has_any_ple && all_gpu && experts_gpu && !cache.total_rows);
         prefill_chunk = plan.chunk;
         split_prompt_gemm = plan.split;
+#ifndef STRATA_USE_HIP
+        if (!chunk_override && !cache.total_rows && cuda_sm120a_fp4_mma && prefill_chunk < 2048) {
+            bool any_nvfp4 = false;
+            for (const GpuLayer& L : layers) {
+                if (!L.moe_fused && L.down_exps.type == QUANT_NVFP4) { any_nvfp4 = true; break; }
+            }
+            if (any_nvfp4) prefill_chunk = 2048;
+        }
+#endif
         if (split_prompt_gemm)
             std::fprintf(stderr, "tintero: Qwen4 gfx1201 prefill 2048, split GEMM 1024\n");
         if (has_any_ple) {
@@ -16566,6 +16605,8 @@ struct GpuModel::Impl {
         if (h_bp_tokens) cudaFreeHost(h_bp_tokens);
         if (h_bp_scores) cudaFreeHost(h_bp_scores);
         if (ple_indices_ready) cudaEventDestroy(ple_indices_ready);
+        if (ple_emb_uploaded) cudaEventDestroy(ple_emb_uploaded);
+        if (h_ple_prev_pinned) cudaFreeHost(h_ple_prev_pinned);
         if (emb_stage_done) cudaEventDestroy(emb_stage_done);
         if (verify_begin_ev) (void)cudaEventDestroy(verify_begin_ev);
         if (verify_end_ev) (void)cudaEventDestroy(verify_end_ev);
@@ -16665,6 +16706,7 @@ struct GpuModel::Impl {
 
     void select_slot(int slot) {
         if (slot == selected_slot) return;
+        h_ple_prev_valid = false;
         auto swap_state = [&](Sequence& seq) {
             for (size_t i = 0; i < layers.size(); ++i)
                 sequence_buffers(layers[i], seq.state[i], [](auto& a, auto& b) { std::swap(a, b); });
@@ -16960,6 +17002,7 @@ struct GpuModel::Impl {
     }
 
     void copy_prefix(GpuBuf& saved, bool save) {
+        if (!save) h_ple_prev_valid = false;
         size_t offset = 0;
         prefix_buffers([&](void* live, size_t bytes) {
             if (!bytes) return;
@@ -17199,6 +17242,8 @@ struct GpuModel::Impl {
         d_pos_dirty = false;
         if (has_any_ple) {
             ple_init_prev_kernel<<<1, 32, 0, stream>>>(d_ple_prev.as<int64_t>(), std::max(1, ple_dilation - 1), ple_eos);
+            std::fill(h_ple_prev.begin(), h_ple_prev.end(), ple_eos);
+            h_ple_prev_valid = true;
         }
         for (auto& L : layers) {
             if (L.is_recurrent) {
@@ -17385,7 +17430,7 @@ struct GpuModel::Impl {
 #ifndef STRATA_USE_HIP
         if (cuda_m1_dense_q8 && !reading_prompt && !exact_rows &&
             M == 1 && tensor_cores && cc_major >= 8 && allow_adapter_q8() && tv.on_gpu && !tv.lora &&
-            tv.type == QUANT_Q8_0 && (tv.rows >= 2048) && (tv.width >= 2048) && (tv.width % 256 == 0) &&
+            tv.type == QUANT_Q8_0 && (tv.rows >= 2048) && (tv.width >= 512) && (tv.width % 256 == 0) &&
             ((reinterpret_cast<uintptr_t>(tv.data) & 15) == 0) && ((tv.row_bytes & 15) == 0)) {
             const bool is_hidden = (d_x == d_hidden.as<float>()) && (width == tv.width);
             const bool can_small_q8 = !is_hidden &&
@@ -17473,6 +17518,32 @@ struct GpuModel::Impl {
             }
             return;
         }
+#ifndef STRATA_USE_HIP
+        if (!exact_rows && !half_gemm_out && tensor_cores && cc_major >= 8 && M > kGemvMaxTokens &&
+            tv.on_gpu && tv.type == QUANT_Q8_0 && allow_adapter_q8() &&
+            (tv.width >= 256) && (tv.width % 256 == 0) &&
+            ((reinterpret_cast<uintptr_t>(tv.data) & 15) == 0) && ((tv.row_bytes & 15) == 0) &&
+            dense_opt_q8_mma(is_sm89_plus())) {
+            const int K = tv.width, N = tv.rows;
+            const int8_t* xq = nullptr;
+            const __half2* xds = nullptr;
+            if (d_x == d_hidden.as<float>() && width == K) {
+                ensure_hidden_q8(M);
+                xq = d_hidden_q8.as<int8_t>();
+                xds = d_hidden_ds.as<__half2>();
+            } else {
+                const int n_blks = M * (K >> 5);
+                d_small_q8.alloc(size_t(M) * K * sizeof(int8_t));
+                d_small_ds.alloc(size_t(n_blks) * sizeof(__half2));
+                quantize_to_q8_1_kernel<float><<<(n_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
+                    d_x, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(), n_blks);
+                xq = d_small_q8.as<int8_t>();
+                xds = d_small_ds.as<__half2>();
+            }
+            q8_mma::launch_prefill(tv.data, tv.row_bytes, xq, xds, d_y, M, N, K, stream);
+            return;
+        }
+#endif
         if (tensor_cores && M > 2 * kTileTokens && tv.on_gpu && tv.type != QUANT_F32 &&
             (d_x == d_hidden.as<float>() || (use_win_f16_cache && tv.type != QUANT_BF16 && tv.type != QUANT_F16))) {
             const int K = tv.width, N = tv.rows;
@@ -17949,6 +18020,21 @@ struct GpuModel::Impl {
         }
         if (supported && !ple_table.on_gpu && ple_table.host != nullptr && budget >= ple_table.total_bytes && try_map_ple()) return;
 
+        const int mmap_tristate = env_tristate("TINTERO_QWEN4_PLE_MMAP_DIRECT");
+        const bool direct_flag = env_flag("TINTERO_QWEN4_PLE_DIRECT");
+        if (ple_table.host != nullptr && !direct_flag && mmap_tristate != 0) {
+            const auto ram = ik2::tier::query_host_ram();
+            const bool plenty_ram = ram.avail != std::numeric_limits<size_t>::max() &&
+                                    ram.avail >= ple_table.total_bytes + (size_t(8) << 30);
+            if (mmap_tristate > 0 || plenty_ram) {
+                ple_mmap_direct = true;
+                const unsigned hw = std::thread::hardware_concurrency();
+                ple_io.start(static_cast<int>(std::clamp<unsigned>(hw * 2, 4u, 16u)));
+                std::fprintf(stderr, "tintero: Qwen4 PLE using parallel mmap on the host (zero-sync host hash)\n");
+                return;
+            }
+        }
+
         if (ple_table.file_idx >= 0 && ple_table.file_idx < static_cast<int>(weights.shard_paths().size())) {
             try {
                 // On Windows, unbuffered reads from an already mapped shard can serialize.
@@ -18126,15 +18212,104 @@ struct GpuModel::Impl {
         }
     }
 
-    void run_ple(GpuLayer& L, int M, PleReadAhead* ahead = nullptr) {
-        gather_ple(M, ahead);
+    void run_ple(GpuLayer& L, int M, PleReadAhead* ahead = nullptr, const int* host_tokens = nullptr) {
+        gather_ple(M, ahead, host_tokens);
         if (ahead) ahead->start_next();
         apply_ple(L, M);
     }
 
     // The per-layer token embeddings of M tokens, into d_ple_emb. They depend only on the token
     // IDs, so with the table on the host a decode graph gathers them before it launches.
-    void gather_ple(int M, PleReadAhead* ahead = nullptr) {
+    void gather_ple(int M, PleReadAhead* ahead = nullptr, const int* host_tokens = nullptr) {
+        // Fast zero-sync host-side PLE hashing when table lives on host (avoids GPU hash kernel + D2H + stream sync!).
+        if (ple_on_host && host_tokens != nullptr && !ple_device.size() && !cache_graph && sequences.size() <= 1 &&
+            !ple_mults_h.empty() && h_ple_prev_pinned != nullptr) {
+            const size_t n_rows = size_t(M) * ple_n_heads;
+            const size_t n_floats = size_t(M) * width;
+            const int prev_len = std::max(1, ple_dilation - 1);
+            if (!h_ple_prev_valid) {
+                check_cuda(cudaMemcpyAsync(h_ple_prev_pinned, d_ple_prev.ptr, size_t(prev_len) * sizeof(int64_t),
+                                           cudaMemcpyDeviceToHost, stream), "sync host ple_prev");
+                check_cuda(cudaStreamSynchronize(stream), "sync host ple_prev");
+                for (int k = 0; k < prev_len; ++k) h_ple_prev[k] = h_ple_prev_pinned[k];
+                h_ple_prev_valid = true;
+            }
+            if (ple_emb_upload_pending) {
+                check_cuda(cudaEventSynchronize(ple_emb_uploaded), "wait previous ple emb upload");
+                ple_emb_upload_pending = false;
+            }
+            if (n_rows > h_ple_idx_cap) {
+                if (h_ple_idx) cudaFreeHost(h_ple_idx);
+                h_ple_idx = nullptr;
+                h_ple_idx_cap = 0;
+                check_cuda(cudaMallocHost(&h_ple_idx, n_rows * sizeof(int64_t)), "alloc h_ple_idx");
+                h_ple_idx_cap = n_rows;
+            }
+            if (n_floats > h_ple_emb_cap) {
+                if (h_ple_emb) cudaFreeHost(h_ple_emb);
+                h_ple_emb = nullptr;
+                h_ple_emb_cap = 0;
+                check_cuda(cudaMallocHost(&h_ple_emb, n_floats * sizeof(float)), "alloc h_ple_emb");
+                h_ple_emb_cap = n_floats;
+            }
+            const bool save_snaps = snap_verifying(M);
+            if (save_snaps) h_ple_prev_snaps.resize(size_t(verify_snap_slots) * prev_len);
+            for (int m = 0; m < M; ++m) {
+                const int tok = host_tokens[m];
+                uint64_t mixed = static_cast<uint64_t>(tok) * static_cast<uint64_t>(ple_mults_h[0]);
+                bool cut = false;
+                int64_t* idx_m = h_ple_idx + size_t(m) * ple_n_heads;
+                for (int back = 1; back < ple_dilation; ++back) {
+                    const int64_t prev = h_ple_prev[back - 1];
+                    cut = cut || (prev == ple_eos);
+                    mixed ^= static_cast<uint64_t>(cut ? ple_eos : prev) * static_cast<uint64_t>(ple_mults_h[back]);
+                    for (int g = 0; g < ple_heads_per_ngram; ++g) {
+                        const int h = (back - 1) * ple_heads_per_ngram + g;
+                        idx_m[h] = ple_offsets_h[h] + static_cast<int64_t>(mixed % static_cast<uint64_t>(ple_vocabs_h[h]));
+                    }
+                }
+                for (int k = ple_dilation - 2; k > 0; --k) h_ple_prev[k] = h_ple_prev[k - 1];
+                if (ple_dilation > 1) h_ple_prev[0] = static_cast<int64_t>(tok);
+                if (save_snaps && m + 1 < M) {
+                    for (int k = 0; k < prev_len; ++k) h_ple_prev_snaps[size_t(m) * prev_len + k] = h_ple_prev[k];
+                }
+            }
+            for (int k = 0; k < prev_len; ++k) h_ple_prev_pinned[k] = h_ple_prev[k];
+            check_cuda(cudaMemcpyAsync(d_ple_prev.ptr, h_ple_prev_pinned, size_t(prev_len) * sizeof(int64_t),
+                                       cudaMemcpyHostToDevice, stream), "mirror host ple_prev");
+
+            const auto unpack = [&](size_t slot, const uint8_t* src) {
+                unpack_host_row(ple_table.type, src, ple_head_dim, ple_table_scale,
+                                h_ple_emb + slot * ple_head_dim);
+            };
+            if (ple_mmap_direct) {
+                if (n_rows <= 256) {
+                    for (size_t i = 0; i < n_rows; ++i) {
+                        unpack(i, ple_table.host + size_t(h_ple_idx[i]) * ple_table.row_bytes);
+                    }
+                } else {
+                    ple_io.parallel_for(static_cast<int>(n_rows), [&](int i) {
+                        unpack(static_cast<size_t>(i), ple_table.host + size_t(h_ple_idx[i]) * ple_table.row_bytes);
+                    });
+                }
+            } else if (ple_file.is_open()) {
+                if (ahead) ahead->wait();
+                read_ple_file(h_ple_idx, n_rows, demand_stats, unpack);
+            } else {
+                std::vector<std::pair<int64_t, size_t>> items;
+                items.reserve(n_rows);
+                for (size_t i = 0; i < n_rows; ++i) items.emplace_back(h_ple_idx[i], i);
+                std::sort(items.begin(), items.end());
+                for (const auto& item : items)
+                    unpack(item.second, ple_table.host + size_t(item.first) * ple_table.row_bytes);
+            }
+            check_cuda(cudaMemcpyAsync(d_ple_emb.ptr, h_ple_emb, n_floats * sizeof(float),
+                                       cudaMemcpyHostToDevice, stream), "upload ple emb");
+            check_cuda(cudaEventRecord(ple_emb_uploaded, stream), "record ple_emb_uploaded");
+            ple_emb_upload_pending = true;
+            return;
+        }
+        h_ple_prev_valid = false;
         if (M > kMaxVerifyTokens) {
             ple_hash_chunk_parallel_kernel<<<(M + 255) / 256, 256, 0, stream>>>(
                 d_tokens.as<int>(), M, d_ple_prev.as<int64_t>(),
@@ -18189,7 +18364,16 @@ struct GpuModel::Impl {
                 unpack_host_row(ple_table.type, src, ple_head_dim, ple_table_scale,
                                 h_ple_emb + slot * ple_head_dim);
             };
-            if (ple_file.is_open()) {
+            if (ple_mmap_direct) {
+                if (n_rows <= 256) {
+                    for (size_t i = 0; i < n_rows; ++i)
+                        unpack(i, ple_table.host + size_t(h_ple_idx[i]) * ple_table.row_bytes);
+                } else {
+                    ple_io.parallel_for(static_cast<int>(n_rows), [&](int i) {
+                        unpack(static_cast<size_t>(i), ple_table.host + size_t(h_ple_idx[i]) * ple_table.row_bytes);
+                    });
+                }
+            } else if (ple_file.is_open()) {
                 if (ahead) ahead->wait();
                 if (ple_device.size() && n_rows <= size_t(std::max(prefill_chunk, kMaxVerifyTokens)) * ple_n_heads)
                     return gather_cached_ple(M, n_rows);
@@ -22355,7 +22539,9 @@ struct GpuModel::Impl {
             const int pi = cache.layer_pool[L.id];
             const VramPool& P = cache.pools[pi];
 
-            if (L.moe_fused) {
+            if (L.down_exps.type == QUANT_NVFP4) {
+                can_direct_io = false;
+            } else if (L.moe_fused) {
                 if (L.gate_up_exps.file_idx < 0 || L.down_exps.file_idx < 0) can_direct_io = false;
                 const size_t gu_b = L.gate_up_exps.expert_bytes;
                 const size_t dn_b = L.down_exps.expert_bytes;
@@ -23824,7 +24010,7 @@ struct GpuModel::Impl {
                                 const int exp = cache.missed[first + i].expert;
                                 size_t offset = 0;
                                 for (size_t t = 0; t < tensors.size(); ++t) {
-                                    tensors[t]->nvfp4_group->pack_expert(exp, staging + offset);
+                                    pack_nvfp4_expert_group(tensors[t]->nvfp4_group, exp, staging + offset);
                                     offset += L.expert_host_bytes[t];
                                 }
                             });
@@ -24473,7 +24659,7 @@ struct GpuModel::Impl {
                                 const int exp = cache.missed[first + i].expert;
                                 size_t offset = 0;
                                 for (size_t t = 0; t < tensors.size(); ++t) {
-                                    tensors[t]->nvfp4_group->pack_expert(exp, staging + offset);
+                                    pack_nvfp4_expert_group(tensors[t]->nvfp4_group, exp, staging + offset);
                                     offset += L.expert_host_bytes[t];
                                 }
                             });
@@ -25909,13 +26095,13 @@ struct GpuModel::Impl {
     }
 
     // What a graph step of M tokens needs from the host before it launches.
-    void prepare_graph_step(int M) {
+    void prepare_graph_step(int M, const int* host_tokens = nullptr) {
         ensure_moe_mma_scratch(M);
         if (cache_graph && d_ple_prev.bytes) {
             check_cuda(cudaMemcpyAsync(d_graph_ple_prev.ptr, d_ple_prev.ptr, d_ple_prev.bytes,
                                        cudaMemcpyDeviceToDevice, stream), "save PLE window");
         }
-        if (ple_on_host) gather_ple(M);
+        if (ple_on_host) gather_ple(M, nullptr, host_tokens);
     }
 
     // Queue the miss flag and routed expert ids of the graph step that was just launched.
@@ -27254,7 +27440,7 @@ struct GpuModel::Impl {
 
         if (!can_slab_decode && !can_doorbell_decode && can_use_graph && !use_proxy && graph_step_ready(1)) {
             stage_token_embd(token_embd, &token, 1);
-            prepare_graph_step(1);
+            prepare_graph_step(1, &token);
             launch_graph(decode_graph[ablate][use_bp ? 1 : 0], [&] { launch_decode_body_gpu(use_bp); });
             fetch_graph_status();
             Vec logits;
@@ -27321,7 +27507,7 @@ struct GpuModel::Impl {
             GpuLayer& L = layers[i];
             if (L.has_ple) {
                 flush_combine(M);
-                run_ple(L, M, ahead);
+                run_ple(L, M, ahead, tokens);
                 tick(kPle);
             }
 
@@ -28406,7 +28592,7 @@ struct GpuModel::Impl {
             check_cuda(cudaMemcpyAsync(d_pos.ptr, &pos, sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify pos");
             check_cuda(cudaMemcpyAsync(d_tokens.ptr, tokens, size_t(count) * sizeof(int), cudaMemcpyHostToDevice, stream), "upload verify tokens");
             stage_token_embd(token_embd, tokens, count);
-            prepare_graph_step(count);
+            prepare_graph_step(count, tokens);
             const auto prepared = verify_begin_ev ? Clock::now() : Clock::time_point{};
             const long captures = graph_captures;
             launch_graph(verify_graph[ablate][use_bp ? 1 : 0][count], [&] { launch_verify_body_gpu(count, use_bp); }, false, verify_begin_ev);
@@ -28625,6 +28811,28 @@ struct GpuModel::Impl {
                                                    d_ple_prev_first.as<uint8_t>() + snap * d_ple_prev.bytes,
                                                    d_ple_prev.bytes, cudaMemcpyDeviceToDevice, stream),
                                    "restore PLE window");
+                    }
+                }
+                if (has_any_ple && h_ple_prev_valid) {
+                    const int prev_len = std::max(1, ple_dilation - 1);
+                    if ((snap + 1) * size_t(prev_len) <= h_ple_prev_snaps.size()) {
+                        for (int k = 0; k < prev_len; ++k) {
+                            h_ple_prev[k] = h_ple_prev_snaps[snap * size_t(prev_len) + k];
+                        }
+                        if (h_ple_prev_pinned) {
+                            if (ple_emb_upload_pending) {
+                                check_cuda(cudaEventSynchronize(ple_emb_uploaded), "wait ple_prev upload");
+                                ple_emb_upload_pending = false;
+                            }
+                            for (int k = 0; k < prev_len; ++k) h_ple_prev_pinned[k] = h_ple_prev[k];
+                            check_cuda(cudaMemcpyAsync(d_ple_prev.ptr, h_ple_prev_pinned,
+                                                       size_t(prev_len) * sizeof(int64_t),
+                                                       cudaMemcpyHostToDevice, stream), "restore host ple_prev");
+                            check_cuda(cudaEventRecord(ple_emb_uploaded, stream), "record ple_prev restore");
+                            ple_emb_upload_pending = true;
+                        }
+                    } else {
+                        h_ple_prev_valid = false;
                     }
                 }
                 pos = verify_start + kept;

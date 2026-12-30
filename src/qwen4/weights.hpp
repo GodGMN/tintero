@@ -62,6 +62,8 @@ struct TensorView {
     const void* nvfp4_group = nullptr; // qwen4::st::Nvfp4ExpertGroup* when type == QUANT_NVFP4
 };
 
+void pack_nvfp4_expert_group(const void* nvfp4_group, int expert, uint8_t* dst);
+
 // GGUF dimensions are returned in file order. Dimension zero varies fastest.
 // The card cannot hold the dense weights and one layer of routed experts beside the reserve.
 struct GpuBudgetError : std::runtime_error {

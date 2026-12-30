@@ -254,6 +254,73 @@ int main() {
         ck(cudaEventElapsedTime(&ms_mma, me0, me1), "melapsed1");
         std::printf("Grouped 5-expert (15 pairs): W4A32_cvt=%.2f us vs prequant_sm120a_m16n8k64=%.2f us\n",
                     ms_w4a32 * 1000.0f / G_ITERS, ms_mma * 1000.0f / G_ITERS);
+
+        // 2c. Test TN=4/2/1 prefill tiling (expert 0 = 45 tokens -> TN=4 + TN=2; expert 1 = 19 tokens -> TN=4).
+        constexpr int PM = 64;
+        std::vector<float> h_phid(size_t(PM) * K);
+        for (float& v : h_phid) v = nd(rng) * 3.0f;
+        std::vector<int> h_poff(E + 1, 0), h_pbtok;
+        const int pcounts[3] = {45, 19, 10};
+        int pcur = 0;
+        for (int e = 0; e < E; ++e) {
+            h_poff[e] = pcur;
+            if (e < 3) {
+                for (int k = 0; k < pcounts[e]; ++k) h_pbtok.push_back((k * 7 + e) % PM);
+                pcur += pcounts[e];
+            }
+        }
+        h_poff[E] = pcur;
+        std::vector<int> h_pact = {0, 1, 2};
+        int h_pnact = 3;
+        const int ppairs = pcur;
+        float *d_phid = nullptr, *d_pmid = nullptr, *d_pslot = nullptr, *d_pxo = nullptr;
+        uint8_t *d_pxf = nullptr, *d_pxs = nullptr;
+        int *d_poff = nullptr, *d_pbtok = nullptr, *d_pact = nullptr, *d_pnact = nullptr;
+        const size_t p_max_e = std::max(size_t(PM) * K, size_t(ppairs) * FF);
+        ck(cudaMalloc(&d_phid, h_phid.size() * sizeof(float)), "pm hid");
+        ck(cudaMalloc(&d_pmid, size_t(ppairs) * FF * sizeof(float)), "pm mid");
+        ck(cudaMalloc(&d_pslot, size_t(ppairs) * K * sizeof(float)), "pm slot");
+        ck(cudaMalloc(&d_pxf, p_max_e >> 1), "pm xf");
+        ck(cudaMalloc(&d_pxs, p_max_e >> 4), "pm xs");
+        ck(cudaMalloc(&d_pxo, (p_max_e >> 6) * sizeof(float)), "pm xo");
+        ck(cudaMalloc(&d_poff, h_poff.size() * sizeof(int)), "pm off");
+        ck(cudaMalloc(&d_pbtok, h_pbtok.size() * sizeof(int)), "pm btok");
+        ck(cudaMalloc(&d_pact, h_pact.size() * sizeof(int)), "pm act");
+        ck(cudaMalloc(&d_pnact, sizeof(int)), "pm nact");
+        ck(cudaMemcpy(d_phid, h_phid.data(), h_phid.size() * sizeof(float), cudaMemcpyHostToDevice), "cp phid");
+        ck(cudaMemcpy(d_poff, h_poff.data(), h_poff.size() * sizeof(int), cudaMemcpyHostToDevice), "cp poff");
+        ck(cudaMemcpy(d_pbtok, h_pbtok.data(), h_pbtok.size() * sizeof(int), cudaMemcpyHostToDevice), "cp pbtok");
+        ck(cudaMemcpy(d_pact, h_pact.data(), h_pact.size() * sizeof(int), cudaMemcpyHostToDevice), "cp pact");
+        ck(cudaMemcpy(d_pnact, &h_pnact, sizeof(int), cudaMemcpyHostToDevice), "cp pnact");
+
+        nvfp4_k::moe_nvfp4_grouped_gate_up_kernel<8><<<dim3((FF + 3) / 4, h_pnact), dim3(32, 4)>>>(
+            d_gate, g_eb, d_up, g_eb, d_phid, d_poff, d_pbtok, d_pmid, K, FF, nullptr, d_pact, d_pnact);
+        nvfp4_k::moe_nvfp4_grouped_down_slot_kernel<8><<<dim3((K + 3) / 4, h_pnact), dim3(32, 4)>>>(
+            d_down, d_eb, d_pmid, d_poff, d_pslot, FF, K, nullptr, d_pact, d_pnact);
+        ck(cudaDeviceSynchronize(), "sync pref ref");
+        std::vector<float> pref_ref(size_t(ppairs) * K), pref_mma(size_t(ppairs) * K);
+        ck(cudaMemcpy(pref_ref.data(), d_pslot, pref_ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h pref ref");
+
+        const int ph_tiles = PM * (K >> 6);
+        const int pm_tiles = ppairs * (FF >> 6);
+        nvfp4_k::quantize_rows_nvfp4_kernel<<<(ph_tiles + 31) / 32, 128>>>(d_phid, d_pxf, d_pxs, d_pxo, PM, K);
+        nvfp4_k::moe_nvfp4_mma_gate_up_kernel<<<dim3((FF + 31) / 32, h_pnact), dim3(32, 4)>>>(
+            d_gate, g_eb, d_up, g_eb, d_pxf, d_pxs, d_pxo, d_poff, d_pbtok, d_pmid, K, FF, nullptr, d_pact, d_pnact);
+        nvfp4_k::quantize_rows_nvfp4_kernel<<<(pm_tiles + 31) / 32, 128>>>(d_pmid, d_pxf, d_pxs, d_pxo, ppairs, FF);
+        nvfp4_k::moe_nvfp4_mma_down_slot_kernel<<<dim3((K + 63) / 64, h_pnact), dim3(32, 4)>>>(
+            d_down, d_eb, d_pxf, d_pxs, d_pxo, d_poff, d_pslot, FF, K, nullptr, d_pact, d_pnact);
+        ck(cudaDeviceSynchronize(), "sync pref mma");
+        ck(cudaMemcpy(pref_mma.data(), d_pslot, pref_mma.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h pref mma");
+        double psq_ref = 0.0, psq_err = 0.0;
+        for (size_t i = 0; i < pref_mma.size(); ++i) {
+            psq_ref += double(pref_ref[i]) * double(pref_ref[i]);
+            psq_err += double(pref_mma[i] - pref_ref[i]) * double(pref_mma[i] - pref_ref[i]);
+        }
+        const double prel_l2 = std::sqrt(psq_err / std::max(psq_ref, 1e-12));
+        std::printf("sm_120a TN=4/2/1 prefill (74 pairs) W4A4 vs W4A32 rel L2: %.4f\n", prel_l2);
+        check(prel_l2 < 0.22, "sm_120a TN=4/2/1 prefill matches W4A32");
+        cudaFree(d_phid); cudaFree(d_pmid); cudaFree(d_pslot); cudaFree(d_pxf); cudaFree(d_pxs); cudaFree(d_pxo);
+        cudaFree(d_poff); cudaFree(d_pbtok); cudaFree(d_pact); cudaFree(d_pnact);
     } else {
         std::printf("sm_120a FP4 MMA not compiled in this binary (skipping m16n8k64 test)\n");
     }

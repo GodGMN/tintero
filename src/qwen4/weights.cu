@@ -1232,4 +1232,8 @@ int Weights::gpu_expert_layers() const { return impl_->gpu_exp_layers; }
 int Weights::total_expert_layers() const { return impl_->total_exp_layers; }
 const std::vector<std::string>& Weights::shard_paths() const { return impl_->file_paths; }
 
+void pack_nvfp4_expert_group(const void* nvfp4_group, int expert, uint8_t* dst) {
+    static_cast<const st::Nvfp4ExpertGroup*>(nvfp4_group)->pack_expert(expert, dst);
+}
+
 } // namespace qwen4
