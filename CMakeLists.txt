@@ -81,8 +81,12 @@ set(qwen4_gpu_sources
   src/qwen4/gpu_engine.cu
   src/qwen4/hadamard.cu
 )
+set(systemone_sources
+  src/systemone/score_session.cpp
+)
 set(qwen4_sources
   ${qwen4_gpu_sources}
+  ${systemone_sources}
   src/qwen4/attention.cpp
   src/qwen4/recurrent.cpp
   src/qwen4/ple.cpp
@@ -302,6 +306,8 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME glimmer_kv_store_test COMMAND glimmer_kv_store_test)
   add_executable(utf8_path_test tests/utf8_path_test.cpp)
   add_test(NAME utf8_path_test COMMAND utf8_path_test)
+  add_executable(systemone_score_session_test tests/systemone_score_session_test.cpp src/systemone/score_session.cpp)
+  add_test(NAME systemone_score_session_test COMMAND systemone_score_session_test)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(glimmer_prefix_test tests/glimmer_prefix_test.cpp)
     add_test(NAME glimmer_prefix_test COMMAND glimmer_prefix_test)
