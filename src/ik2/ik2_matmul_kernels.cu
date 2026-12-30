@@ -1547,6 +1547,7 @@ __global__ void experts_gate_up_kernel(const uint8_t* const* blob, const int* to
                                        const float* x, int C, int F, size_t rb_gate, size_t rb_up, float* gu) {
     extern __shared__ float xs[];
     const int s = blockIdx.y;
+    if (!blob[s]) return;   // (a null blob: a pick skipped by cold pruning or another launch)
     load_xs_f32(x + (size_t) tok[s] * C, C, xs);
     __syncthreads();
     const int warp = threadIdx.x >> 5;

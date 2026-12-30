@@ -127,6 +127,7 @@ __global__ void nv_token_wmma(const uint8_t* const* experts, size_t offset, cons
     __shared__ float partial[splits][Gate ? 2 : 1][16];
     const int lane = threadIdx.x & 31, col = lane & 15, split = threadIdx.x / 32;
     const int slot = blockIdx.y, row = blockIdx.x * 16 + col;
+    if (!experts[slot]) return;
     const uint8_t* w = experts[slot] + expert_byte_offset<kNVFP4>((size_t)row * K) + (Gate ? 0 : offset);
     const uint16_t* x = input + (Gate ? (lane & 1) * K : (size_t)slot * K);
     Float8 first = {}, second = {};
@@ -646,7 +647,7 @@ __global__ void rdna3_nvfp4_gu_kernel(const uint8_t* const* __restrict__ blob, c
     const int slot = blockIdx.y;
     const int lane = threadIdx.x & 31;
     const int first = (blockIdx.x * warps + (threadIdx.x >> 5)) * Rows;
-    if (first >= F) return;
+    if (first >= F || !blob[slot]) return;
     const size_t rb = (size_t)(C / 64) * 36;
     const uint8_t* base = blob[slot] + (size_t)first * rb;
     const float* xp = x + (size_t)tok[slot] * C;
@@ -700,7 +701,7 @@ __global__ void rdna3_nvfp4_down_kernel(const uint8_t* const* __restrict__ blob,
     const int slot = blockIdx.y;
     const int lane = threadIdx.x & 31;
     const int first = (blockIdx.x * warps + (threadIdx.x >> 5)) * Rows;
-    if (first >= C) return;
+    if (first >= C || !blob[slot]) return;
     const size_t rb = (size_t)(F / 64) * 36;
     const uint8_t* base = blob[slot] + off_down + (size_t)first * rb;
     const uint16_t* hp = h + (size_t)slot * F;
