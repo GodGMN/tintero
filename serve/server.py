@@ -1126,6 +1126,9 @@ class StrataEngine:
                 timer_done.set()
             if timer is not None:
                 timer.cancel()
+        if timed_out.is_set():
+            cleanup_failed_worker()
+            raise TimeoutError(f"the engine did not become ready within {start_timeout_s:g} s")
         if ctx <= 0:
             raise RuntimeError("the engine exited before it was ready" + (f" (see {log})" if log else ""))
         return ready
