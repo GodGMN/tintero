@@ -116,6 +116,23 @@ def cli_logits(model: Path, prompt: list[int], gen: int, decision: bool):
         return tokens, dump.read_bytes()
 
 
+# Device-capability fields that an explicit CPU test device may legitimately
+# change: a CPU without FP16 keeps attention on the host
+# (host_layers=1 host_layer_list=blk.3.attention), which CPU mode permits.
+CPU_CAPABILITY_FIELDS = ("host_layers", "host_layer_list")
+
+
+def cpu_info_matches(info: str, expected: str) -> bool:
+    """Compare INFO lines field by field, ignoring CPU capability fields."""
+    def fields(line: str) -> list[tuple[str, str]]:
+        out = []
+        for tok in line.split()[1:]:
+            key, _, val = tok.partition("=")
+            out.append((key, "*" if key in CPU_CAPABILITY_FIELDS else val))
+        return out
+    return info.startswith("INFO ") and fields(info) == fields(expected)
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="sycl-score-smoke-") as td:
         tmp = Path(td)
@@ -143,8 +160,9 @@ def main() -> int:
         # Flag off: INFO/READY unchanged; every SCORE line gets exactly one SERR.
         proc, info, ready = start_serve(model, decision=False)
         try:
-            if info != base_info:
+            if info != base_info and not (CPU and cpu_info_matches(info, base_info)):
                 raise AssertionError(f"flag-off INFO changed:\n{info}\n!=\n{base_info}")
+            off_info = info
             if ready != f"READY {CTX} stop":
                 raise AssertionError(f"flag-off READY changed: {ready!r}")
             for line, rid in (
@@ -167,8 +185,10 @@ def main() -> int:
         # Flag on: INFO appends exactly the contract fields.
         proc, info, ready = start_serve(model, decision=True)
         try:
-            if info != base_info + decision_suffix:
-                raise AssertionError(f"flag-on INFO mismatch:\n{info}\n!=\n{base_info + decision_suffix}")
+            # The flag must only append the contract suffix to whatever the
+            # flag-off INFO was on this device.
+            if info != off_info + decision_suffix:
+                raise AssertionError(f"flag-on INFO mismatch:\n{info}\n!=\n{off_info + decision_suffix}")
             if ready != f"READY {CTX} stop":
                 raise AssertionError(f"flag-on READY changed: {ready!r}")
             stop_serve(proc)
