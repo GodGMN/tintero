@@ -76,8 +76,8 @@ def token_case_stats(path: str, tokenizer_dir: str):
                 max_this = max(max_this, len(it["ids"]))
             total_tokens += toks_this
             max_prompt = max(max_prompt, max_this)
-            case_records.append({"i": n_cases - 1, "tokens": toks_this, "rows": len(prompt_rows),
-                                 "state_tokens": st_len})
+            case_records.append({"i": n_cases - 1, "tokens": toks_this, "max_this": max_this,
+                                 "rows": len(prompt_rows), "state_tokens": st_len})
     buckets = {
         "<64": sum(1 for x in state_lens if x < 64),
         "64-256": sum(1 for x in state_lens if 64 <= x < 256),
@@ -111,7 +111,7 @@ def subset_stats(subset_path: str, case_records):
     return {
         "file": subset_path, "count": len(sel), "rows": sum(r["rows"] for r in sel),
         "total_prompt_tokens": sum(r["tokens"] for r in sel),
-        "max_prompt_row_tokens": max((r["tokens"] for r in sel), default=0),
+        "max_prompt_row_tokens": max((r["max_this"] for r in sel), default=0),
         "seed": obj.get("seed") if isinstance(obj, dict) else None,
     }
 

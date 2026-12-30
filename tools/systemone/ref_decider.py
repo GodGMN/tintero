@@ -3,11 +3,13 @@
 
 Runs a JSONL case file through one of:
   * torch (default oracle): decider-ai `Decider(<hf dir>)` in PyTorch BF16, using decider-ai's
-    `_system_one_items` (state-first, config isolated_levels, independent as requested) and
+    `_system_one_items` (state-first, config isolated_levels unless the request's
+    options.isolated overrides it, independent as requested) and
     `DecisionModel.slot_logits` for raw option-letter logits, then decider-ai `assemble`.
   * gguf (default GGUF oracle): decider-ai's `GGUFEngine` with n_seq_max=1 (ONE PROMPT PER
     llama_decode, memory cleared per row), the same `_system_one_items` prompt planner and
-    `assemble` readout, with temperatures/isolation from decider_config.json.
+    `assemble` readout, with temperatures/isolation from decider_config.json and the
+    request's options (options.isolated overrides the config when present).
     This is decider-ai's GGUF path, NOT decide_gguf.py.
   * decide_gguf (extra cross-check only): literally runs the pinned `decide_gguf.py`
     `GGUFDecider` on choice-only cases. Note that `decide_gguf.py` is a standalone Choice-only
@@ -234,7 +236,8 @@ class TorchOracle:
         t0 = time.perf_counter()
         rqs, index, items = d._system_one_items(
             req["state"], req["questions"], independent=independent,
-            max_state_tokens=max_state_tokens, layout="state_first", isolated=None)
+            max_state_tokens=max_state_tokens, layout="state_first",
+            isolated=options.get("isolated"))
         build_ms = (time.perf_counter() - t0) * 1000.0
 
         t1 = time.perf_counter()
@@ -315,7 +318,8 @@ class GGUFOracle:
         t0 = time.perf_counter()
         rqs, index, items = d._system_one_items(
             req["state"], req["questions"], independent=independent,
-            max_state_tokens=max_state_tokens, layout="state_first", isolated=None)
+            max_state_tokens=max_state_tokens, layout="state_first",
+            isolated=options.get("isolated"))
         build_ms = (time.perf_counter() - t0) * 1000.0
 
         t1 = time.perf_counter()
@@ -545,10 +549,12 @@ def main(argv=None):
             if a.verify:
                 if a.backend == "decide_gguf":
                     raise SystemExit("--verify is not supported for --backend decide_gguf")
+                opts = req.get("options") or {}
                 expected = oracle.d.system_one(
                     req["state"], req["questions"],
-                    independent=bool((req.get("options") or {}).get("independent", True)),
-                    max_state_tokens=int((req.get("options") or {}).get("max_state_tokens", 32768)))
+                    independent=bool(opts.get("independent", True)),
+                    max_state_tokens=int(opts.get("max_state_tokens", 32768)),
+                    isolated=opts.get("isolated"))
                 # Compares only the 4-decimal rounded answers produced by decider-ai assemble.
                 if expected["answers"] != res["answers"]:
                     raise AssertionError(f"case {case_idx}: oracle readout differs from Decider.system_one")
