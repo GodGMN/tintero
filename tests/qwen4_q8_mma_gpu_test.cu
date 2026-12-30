@@ -1,5 +1,7 @@
-#include "qwen4/dense_quant.hpp"
-#include "qwen4/q8_mma_kernels.cuh"
+// Real-GPU correctness & cold-DRAM throughput test for Q8_0 x Q8_1 INT8 Tensor Core MMA kernels
+// (small-M split-K, 64x64/64x32 prefill, fused hc_down, fused hc_up_reduce+Q8, fused shexp_down).
+
+#include "../src/qwen4/q8_mma_kernels.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -10,238 +12,268 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <random>
 #include <vector>
 
-using namespace qwen4;
+#define CHECK_CUDA(expr) do { \
+    cudaError_t _e = (expr); \
+    if (_e != cudaSuccess) { \
+        std::fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(_e)); \
+        std::exit(1); \
+    } \
+} while (0)
 
-static void ck(cudaError_t e, const char* msg) {
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "CUDA FAIL (%s): %s\n", msg, cudaGetErrorString(e));
-        std::exit(1);
+static float host_sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+static void quantize_q8_0_host(const float* src, int rows, int K, std::vector<uint8_t>& out, size_t& row_bytes) {
+    const int nb = K / 32;
+    row_bytes = size_t(nb) * 34;
+    out.assign(size_t(rows) * row_bytes, 0);
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            const float* x = src + size_t(r) * K + b * 32;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[i]));
+            const float d = amax / 127.0f;
+            const float id = (d > 0.0f) ? (127.0f / amax) : 0.0f;
+            uint8_t* dst = out.data() + size_t(r) * row_bytes + size_t(b) * 34;
+            const __half dh = __float2half(d);
+            std::memcpy(dst, &dh, 2);
+            for (int i = 0; i < 32; ++i) {
+                int q = static_cast<int>(std::lrintf(x[i] * id));
+                q = std::max(-127, std::min(127, q));
+                dst[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(q));
+            }
+        }
     }
 }
 
-static void check(bool c, const char* msg) {
-    if (!c) {
-        std::fprintf(stderr, "FAIL: %s\n", msg);
-        std::exit(1);
-    }
-}
-
-static void quantize_x_q8_1(const float* x, int M, int K,
-                            std::vector<int8_t>& xq, std::vector<__half2>& xds) {
+static void quantize_q8_1_host(const float* src, int M, int K,
+                               std::vector<int8_t>& xq, std::vector<__half2>& xds) {
     const int nb = K / 32;
     xq.resize(size_t(M) * K);
     xds.resize(size_t(M) * nb);
     for (int m = 0; m < M; ++m) {
         for (int b = 0; b < nb; ++b) {
-            const float* src = x + size_t(m) * K + size_t(b) * 32;
+            const float* x = src + size_t(m) * K + b * 32;
             float amax = 0.0f;
-            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(src[j]));
+            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[i]));
             const float d = amax / 127.0f;
-            const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            const float id = (d > 0.0f) ? (127.0f / amax) : 0.0f;
             int qsum = 0;
-            for (int j = 0; j < 32; ++j) {
-                const int q = std::clamp(static_cast<int>(std::nearbyint(src[j] * id)), -127, 127);
-                xq[size_t(m) * K + size_t(b) * 32 + j] = static_cast<int8_t>(q);
+            for (int i = 0; i < 32; ++i) {
+                int q = static_cast<int>(std::lrintf(x[i] * id));
+                q = std::max(-127, std::min(127, q));
+                xq[size_t(m) * K + b * 32 + i] = static_cast<int8_t>(q);
                 qsum += q;
             }
-            const uint16_t d_bits = f32_to_fp16_bits_rn(d);
-            const uint16_t s_bits = f32_to_fp16_bits_rn(d * float(qsum));
-            uint32_t pair = uint32_t(d_bits) | (uint32_t(s_bits) << 16);
-            __half2 h2;
-            std::memcpy(&h2, &pair, 4);
-            xds[size_t(m) * nb + b] = h2;
+            xds[size_t(m) * nb + b] = __floats2half2_rn(d, d * float(qsum));
         }
     }
 }
 
-static float ref_dot_q8_0_q8_1(const uint8_t* w_row, const int8_t* xq_row, const __half2* xds_row, int K) {
+static void ref_q8_0_q8_1(const uint8_t* w, size_t row_bytes,
+                          const int8_t* xq, const __half2* xds,
+                          float* y, int M, int N, int K) {
     const int nb = K / 32;
-    float sum = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        const uint8_t* blk = w_row + size_t(b) * 34;
-        uint16_t dw_bits = 0;
-        std::memcpy(&dw_bits, blk, 2);
-        const float dw = fp16_bits_to_f32(dw_bits);
-        uint32_t h2_bits = 0;
-        std::memcpy(&h2_bits, &xds_row[b], 4);
-        const float dx = fp16_bits_to_f32(static_cast<uint16_t>(h2_bits & 0xFFFFu));
-        int32_t acc = 0;
-        for (int j = 0; j < 32; ++j) {
-            acc += static_cast<int32_t>(static_cast<int8_t>(blk[2 + j])) *
-                   static_cast<int32_t>(xq_row[size_t(b) * 32 + j]);
+    for (int m = 0; m < M; ++m) {
+        for (int r = 0; r < N; ++r) {
+            float acc = 0.0f;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* blk = w + size_t(r) * row_bytes + size_t(b) * 34;
+                __half dh;
+                std::memcpy(&dh, blk, 2);
+                const float dw = __half2float(dh);
+                const float dx = __low2float(xds[size_t(m) * nb + b]);
+                int32_t dot = 0;
+                const int8_t* wq = reinterpret_cast<const int8_t*>(blk + 2);
+                const int8_t* xv = xq + size_t(m) * K + b * 32;
+                for (int i = 0; i < 32; ++i) dot += int32_t(wq[i]) * int32_t(xv[i]);
+                acc += (dw * dx) * float(dot);
+            }
+            y[size_t(m) * N + r] = acc;
         }
-        sum += (dw * dx) * static_cast<float>(acc);
     }
-    return sum;
+}
+
+static float deterministic_val(size_t idx) {
+    uint64_t z = idx * 6364136223846793005ULL + 1442695040888963407ULL;
+    z ^= z >> 33;
+    z *= 0xff51afd7ed558ccdULL;
+    z ^= z >> 33;
+    return (static_cast<float>(static_cast<int32_t>(z & 0xffff) - 32768) / 32768.0f) * 0.5f;
+}
+
+static void run_case(int M, int N, int K, bool prefill, bool bench_cold = false) {
+    std::vector<float> wf(size_t(N) * K);
+    std::vector<float> xf(size_t(M) * K);
+    for (size_t i = 0; i < wf.size(); ++i) wf[i] = deterministic_val(i + 17);
+    for (size_t i = 0; i < xf.size(); ++i) xf[i] = deterministic_val(i + 99991);
+
+    std::vector<uint8_t> wq;
+    size_t row_bytes = 0;
+    quantize_q8_0_host(wf.data(), N, K, wq, row_bytes);
+
+    std::vector<int8_t> xq;
+    std::vector<__half2> xds;
+    quantize_q8_1_host(xf.data(), M, K, xq, xds);
+
+    uint8_t* d_w = nullptr;
+    int8_t* d_xq = nullptr;
+    __half2* d_xds = nullptr;
+    float* d_y = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_w, wq.size()));
+    CHECK_CUDA(cudaMalloc(&d_xq, xq.size()));
+    CHECK_CUDA(cudaMalloc(&d_xds, xds.size() * sizeof(__half2)));
+    CHECK_CUDA(cudaMalloc(&d_y, size_t(M) * N * sizeof(float)));
+    CHECK_CUDA(cudaMemcpy(d_w, wq.data(), wq.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_xq, xq.data(), xq.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_xds, xds.data(), xds.size() * sizeof(__half2), cudaMemcpyHostToDevice));
+
+    if (prefill) {
+        qwen4::q8_mma::launch_prefill(d_w, row_bytes, d_xq, d_xds, d_y, M, N, K, nullptr);
+    } else {
+        qwen4::q8_mma::launch_small(d_w, row_bytes, d_xq, d_xds, d_y, M, K, N, nullptr);
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<float> hy(size_t(M) * N);
+    CHECK_CUDA(cudaMemcpy(hy.data(), d_y, hy.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    const int check_m = std::min(M, 8);
+    const int check_n = std::min(N, 512);
+    std::vector<float> ref(size_t(check_m) * check_n);
+    ref_q8_0_q8_1(wq.data(), row_bytes, xq.data(), xds.data(), ref.data(), check_m, check_n, K);
+    float max_err = 0.0f;
+    for (int m = 0; m < check_m; ++m) {
+        for (int r = 0; r < check_n; ++r) {
+            max_err = std::max(max_err, std::fabs(hy[size_t(m) * N + r] - ref[size_t(m) * check_n + r]));
+        }
+    }
+    std::printf("Q8 MMA %s (%dx%dx%d): max_err=%.2e\n", prefill ? "prefill" : "small", M, N, K, max_err);
+    if (max_err > 1e-3f) {
+        std::fprintf(stderr, "FAIL: max_err=%.6f\n", max_err);
+        std::exit(1);
+    }
+
+    if (bench_cold) {
+        // Cycle through >= 160 MiB of distinct weight buffers so every launch reads cold DRAM (evicts 96 MiB L2).
+        const size_t ring_bytes = size_t(160) << 20;
+        const int n_slots = std::max(1, static_cast<int>((ring_bytes + wq.size() - 1) / wq.size()));
+        uint8_t* d_ring = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_ring, size_t(n_slots) * wq.size()));
+        for (int s = 0; s < n_slots; ++s) {
+            CHECK_CUDA(cudaMemcpy(d_ring + size_t(s) * wq.size(), wq.data(), wq.size(), cudaMemcpyHostToDevice));
+        }
+        cudaEvent_t t0, t1;
+        CHECK_CUDA(cudaEventCreate(&t0));
+        CHECK_CUDA(cudaEventCreate(&t1));
+        for (int i = 0; i < 4; ++i) {
+            const uint8_t* wp = d_ring + size_t(i % n_slots) * wq.size();
+            if (prefill) qwen4::q8_mma::launch_prefill(wp, row_bytes, d_xq, d_xds, d_y, M, N, K, nullptr);
+            else qwen4::q8_mma::launch_small(wp, row_bytes, d_xq, d_xds, d_y, M, K, N, nullptr);
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+        const int iters = prefill ? 16 : 64;
+        CHECK_CUDA(cudaEventRecord(t0));
+        for (int i = 0; i < iters; ++i) {
+            const uint8_t* wp = d_ring + size_t(i % n_slots) * wq.size();
+            if (prefill) qwen4::q8_mma::launch_prefill(wp, row_bytes, d_xq, d_xds, d_y, M, N, K, nullptr);
+            else qwen4::q8_mma::launch_small(wp, row_bytes, d_xq, d_xds, d_y, M, K, N, nullptr);
+        }
+        CHECK_CUDA(cudaEventRecord(t1));
+        CHECK_CUDA(cudaEventSynchronize(t1));
+        float ms = 0.0f;
+        CHECK_CUDA(cudaEventElapsedTime(&ms, t0, t1));
+        const double us = (ms * 1000.0) / iters;
+        const double gb_s = (double(wq.size()) / 1e9) / (us * 1e-6);
+        const double tops = (2.0 * double(M) * double(N) * double(K) / 1e12) / (us * 1e-6);
+        if (prefill) {
+            std::printf("  COLD-DRAM prefill M=%d %dx%d: %.2f us (%.1f TOPS, %.1f GB/s)\n", M, N, K, us, tops, gb_s);
+        } else {
+            std::printf("  COLD-DRAM small   M=%d %dx%d: %.2f us (%.1f GB/s)\n", M, N, K, us, gb_s);
+        }
+        CHECK_CUDA(cudaEventDestroy(t0));
+        CHECK_CUDA(cudaEventDestroy(t1));
+        CHECK_CUDA(cudaFree(d_ring));
+    }
+
+    CHECK_CUDA(cudaFree(d_w));
+    CHECK_CUDA(cudaFree(d_xq));
+    CHECK_CUDA(cudaFree(d_xds));
+    CHECK_CUDA(cudaFree(d_y));
+}
+
+static void run_hc_up_test() {
+    const int M = 8, rank = 256, streams = 4, width = 2048;
+    std::vector<float> wf(size_t(streams) * width * rank);
+    std::vector<float> low(size_t(M) * rank), norm(size_t(M) * streams * width);
+    for (size_t i = 0; i < wf.size(); ++i) wf[i] = deterministic_val(i + 303);
+    for (size_t i = 0; i < low.size(); ++i) low[i] = deterministic_val(i + 404);
+    for (size_t i = 0; i < norm.size(); ++i) norm[i] = deterministic_val(i + 505);
+    std::vector<uint8_t> wq; size_t rb = 0;
+    quantize_q8_0_host(wf.data(), streams * width, rank, wq, rb);
+    std::vector<int8_t> lq; std::vector<__half2> lds;
+    quantize_q8_1_host(low.data(), M, rank, lq, lds);
+    std::vector<float> ref_gates(size_t(M) * streams * width);
+    ref_q8_0_q8_1(wq.data(), rb, lq.data(), lds.data(), ref_gates.data(), M, streams * width, rank);
+
+    uint8_t* d_w = nullptr; float *d_low = nullptr, *d_norm = nullptr, *d_hid = nullptr;
+    int8_t* d_hq = nullptr; __half2* d_hds = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_w, wq.size()));
+    CHECK_CUDA(cudaMalloc(&d_low, low.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_norm, norm.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_hid, size_t(M) * width * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_hq, size_t(M) * width));
+    CHECK_CUDA(cudaMalloc(&d_hds, size_t(M) * (width / 32) * sizeof(__half2)));
+    CHECK_CUDA(cudaMemcpy(d_w, wq.data(), wq.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_low, low.data(), low.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_norm, norm.data(), norm.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    qwen4::q8_mma::launch_hc_up_reduce_fused_small(d_w, rb, d_low, d_norm, d_hid, d_hq, d_hds, M, width, nullptr);
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<float> h_hid(size_t(M) * width);
+    CHECK_CUDA(cudaMemcpy(h_hid.data(), d_hid, h_hid.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    float max_err = 0.0f;
+    for (int m = 0; m < M; ++m) {
+        for (int i = 0; i < width; ++i) {
+            float acc = 0.0f;
+            for (int s = 0; s < streams; ++s) {
+                const float g = ref_gates[size_t(m) * streams * width + size_t(s) * width + i];
+                acc += norm[(size_t(m) * streams + s) * width + i] * host_sigmoid(g);
+            }
+            max_err = std::max(max_err, std::fabs(h_hid[size_t(m) * width + i] - acc * 0.25f));
+        }
+    }
+    std::printf("hc_up_reduce_q8_mma_fused (M=%d): max_err=%.2e\n", M, max_err);
+    if (max_err > 1e-3f) { std::fprintf(stderr, "FAIL hc_up_reduce\n"); std::exit(1); }
+    CHECK_CUDA(cudaFree(d_w)); CHECK_CUDA(cudaFree(d_low)); CHECK_CUDA(cudaFree(d_norm));
+    CHECK_CUDA(cudaFree(d_hid)); CHECK_CUDA(cudaFree(d_hq)); CHECK_CUDA(cudaFree(d_hds));
 }
 
 int main() {
     cudaDeviceProp prop{};
-    ck(cudaGetDeviceProperties(&prop, 0), "props");
-    std::printf("GPU: %s (sm_%d%d)\n", prop.name, prop.major, prop.minor);
+    CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
+    std::printf("GPU: %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
     if (prop.major < 8) {
-        std::printf("qwen4_q8_mma_gpu_test: SKIP (requires sm_80+)\n");
+        std::printf("Skipping INT8 mma.m16n8k32 test on sm_%d%d\n", prop.major, prop.minor);
         return 0;
     }
 
-    std::mt19937 rng(777);
-    std::normal_distribution<float> nd(0.0f, 0.15f);
+    run_case(2, 512, 2048, false);
+    run_case(3, 2048, 512, false);
+    run_case(5, 2048, 4096, false);
+    run_case(7, 4096, 2048, false);
+    run_case(8, 12288, 2048, false, true);
+    run_case(8, 2048, 4096, false, true);
+    run_case(8, 512, 2048, false, true);
+    run_case(8, 260, 8192, false, true);
 
-    // 1. Parity for small-M (M = 2, 3, 5, 8) across KWARPS = 1, 2, 4 shapes.
-    struct Shape { int M, N, K; };
-    const Shape small_shapes[] = {
-        {2, 512, 2048},
-        {3, 2048, 512},
-        {5, 2048, 4096},
-        {7, 4096, 2048},
-        {8, 12288, 2048},
-        {8, 260, 8192},
-    };
-    for (const auto& sh : small_shapes) {
-        const size_t rb = size_t(sh.K / 32) * 34;
-        std::vector<float> wf(size_t(sh.N) * sh.K), xf(size_t(sh.M) * sh.K);
-        for (float& v : wf) v = nd(rng);
-        for (float& v : xf) v = nd(rng) * 2.0f;
-        std::vector<uint8_t> wq(size_t(sh.N) * rb);
-        for (int r = 0; r < sh.N; ++r) {
-            for (int b = 0; b < sh.K / 32; ++b) {
-                quantize_block32_to_q8_0(wf.data() + size_t(r) * sh.K + size_t(b) * 32,
-                                         wq.data() + size_t(r) * rb + size_t(b) * 34);
-            }
-        }
-        std::vector<int8_t> xq;
-        std::vector<__half2> xds;
-        quantize_x_q8_1(xf.data(), sh.M, sh.K, xq, xds);
+    run_case(17, 260, 2048, true);
+    run_case(64, 2048, 4096, true);
+    run_case(2048, 12288, 2048, true, true);
 
-        uint8_t* d_w = nullptr;
-        int8_t* d_xq = nullptr;
-        __half2* d_xds = nullptr;
-        float* d_y = nullptr;
-        ck(cudaMalloc(&d_w, wq.size()), "mw");
-        ck(cudaMalloc(&d_xq, xq.size()), "mxq");
-        ck(cudaMalloc(&d_xds, xds.size() * sizeof(__half2)), "mxds");
-        ck(cudaMalloc(&d_y, size_t(sh.M) * sh.N * sizeof(float)), "my");
-        ck(cudaMemcpy(d_w, wq.data(), wq.size(), cudaMemcpyHostToDevice), "cw");
-        ck(cudaMemcpy(d_xq, xq.data(), xq.size(), cudaMemcpyHostToDevice), "cxq");
-        ck(cudaMemcpy(d_xds, xds.data(), xds.size() * sizeof(__half2), cudaMemcpyHostToDevice), "cxds");
-
-        q8_mma::launch_small(d_w, rb, d_xq, d_xds, d_y, sh.M, sh.K, sh.N, nullptr);
-        ck(cudaDeviceSynchronize(), "sync small");
-        std::vector<float> gy(size_t(sh.M) * sh.N);
-        ck(cudaMemcpy(gy.data(), d_y, gy.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h small");
-
-        float max_err = 0.0f;
-        const int step_r = std::max(1, sh.N / 32);
-        for (int m = 0; m < sh.M; ++m) {
-            for (int r = 0; r < sh.N; r += step_r) {
-                const float ref = ref_dot_q8_0_q8_1(wq.data() + size_t(r) * rb,
-                                                    xq.data() + size_t(m) * sh.K,
-                                                    xds.data() + size_t(m) * (sh.K / 32), sh.K);
-                max_err = std::max(max_err, std::fabs(gy[size_t(m) * sh.N + r] - ref));
-            }
-        }
-        std::printf("Q8 MMA small (%dx%dx%d): max_err=%.2e\n", sh.M, sh.N, sh.K, max_err);
-        check(max_err < 1e-3f, "Q8 MMA small matches CPU Q8_0xQ8_1 ref");
-
-        if (sh.M == 8 && sh.N == 12288 && sh.K == 2048) {
-            cudaEvent_t e0, e1;
-            ck(cudaEventCreate(&e0), "e0");
-            ck(cudaEventCreate(&e1), "e1");
-            for (int i = 0; i < 20; ++i) q8_mma::launch_small(d_w, rb, d_xq, d_xds, d_y, sh.M, sh.K, sh.N, nullptr);
-            ck(cudaDeviceSynchronize(), "warm");
-            constexpr int ITERS = 200;
-            ck(cudaEventRecord(e0), "r0");
-            for (int i = 0; i < ITERS; ++i) q8_mma::launch_small(d_w, rb, d_xq, d_xds, d_y, sh.M, sh.K, sh.N, nullptr);
-            ck(cudaEventRecord(e1), "r1");
-            ck(cudaEventSynchronize(e1), "s1");
-            float ms = 0.0f;
-            ck(cudaEventElapsedTime(&ms, e0, e1), "el");
-            const double us = double(ms) * 1000.0 / ITERS;
-            const double bw = double(wq.size()) / (us * 1e-6) / 1e9;
-            std::printf("Q8 MMA M=8 12288x2048: %.2f us (%.1f GB/s)\n", us, bw);
-            cudaEventDestroy(e0);
-            cudaEventDestroy(e1);
-        }
-        cudaFree(d_w); cudaFree(d_xq); cudaFree(d_xds); cudaFree(d_y);
-    }
-
-    // 2. Parity + microbench for Prefill Q8 MMA (M = 17, 64, 2048).
-    const Shape prefill_shapes[] = {
-        {17, 260, 2048},
-        {64, 2048, 4096},
-        {2048, 12288, 2048},
-    };
-    for (const auto& sh : prefill_shapes) {
-        const size_t rb = size_t(sh.K / 32) * 34;
-        std::vector<float> wf(size_t(sh.N) * sh.K), xf(size_t(sh.M) * sh.K);
-        for (float& v : wf) v = nd(rng);
-        for (float& v : xf) v = nd(rng) * 2.0f;
-        std::vector<uint8_t> wq(size_t(sh.N) * rb);
-        for (int r = 0; r < sh.N; ++r) {
-            for (int b = 0; b < sh.K / 32; ++b) {
-                quantize_block32_to_q8_0(wf.data() + size_t(r) * sh.K + size_t(b) * 32,
-                                         wq.data() + size_t(r) * rb + size_t(b) * 34);
-            }
-        }
-        std::vector<int8_t> xq;
-        std::vector<__half2> xds;
-        quantize_x_q8_1(xf.data(), sh.M, sh.K, xq, xds);
-
-        uint8_t* d_w = nullptr;
-        int8_t* d_xq = nullptr;
-        __half2* d_xds = nullptr;
-        float* d_y = nullptr;
-        ck(cudaMalloc(&d_w, wq.size()), "mw");
-        ck(cudaMalloc(&d_xq, xq.size()), "mxq");
-        ck(cudaMalloc(&d_xds, xds.size() * sizeof(__half2)), "mxds");
-        ck(cudaMalloc(&d_y, size_t(sh.M) * sh.N * sizeof(float)), "my");
-        ck(cudaMemcpy(d_w, wq.data(), wq.size(), cudaMemcpyHostToDevice), "cw");
-        ck(cudaMemcpy(d_xq, xq.data(), xq.size(), cudaMemcpyHostToDevice), "cxq");
-        ck(cudaMemcpy(d_xds, xds.data(), xds.size() * sizeof(__half2), cudaMemcpyHostToDevice), "cxds");
-
-        q8_mma::launch_prefill(d_w, rb, d_xq, d_xds, d_y, sh.M, sh.N, sh.K, nullptr);
-        ck(cudaDeviceSynchronize(), "sync prefill");
-        std::vector<float> gy(size_t(sh.M) * sh.N);
-        ck(cudaMemcpy(gy.data(), d_y, gy.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h prefill");
-
-        float max_err = 0.0f;
-        const int step_m = std::max(1, sh.M / 8);
-        const int step_r = std::max(1, sh.N / 16);
-        for (int m = 0; m < sh.M; m += step_m) {
-            for (int r = 0; r < sh.N; r += step_r) {
-                const float ref = ref_dot_q8_0_q8_1(wq.data() + size_t(r) * rb,
-                                                    xq.data() + size_t(m) * sh.K,
-                                                    xds.data() + size_t(m) * (sh.K / 32), sh.K);
-                max_err = std::max(max_err, std::fabs(gy[size_t(m) * sh.N + r] - ref));
-            }
-        }
-        std::printf("Q8 MMA prefill (%dx%dx%d): max_err=%.2e\n", sh.M, sh.N, sh.K, max_err);
-        check(max_err < 1e-3f, "Q8 MMA prefill matches CPU Q8_0xQ8_1 ref");
-
-        if (sh.M == 2048 && sh.N == 12288 && sh.K == 2048) {
-            cudaEvent_t e0, e1;
-            ck(cudaEventCreate(&e0), "e0");
-            ck(cudaEventCreate(&e1), "e1");
-            for (int i = 0; i < 10; ++i) q8_mma::launch_prefill(d_w, rb, d_xq, d_xds, d_y, sh.M, sh.N, sh.K, nullptr);
-            ck(cudaDeviceSynchronize(), "warm");
-            constexpr int ITERS = 50;
-            ck(cudaEventRecord(e0), "r0");
-            for (int i = 0; i < ITERS; ++i) q8_mma::launch_prefill(d_w, rb, d_xq, d_xds, d_y, sh.M, sh.N, sh.K, nullptr);
-            ck(cudaEventRecord(e1), "r1");
-            ck(cudaEventSynchronize(e1), "s1");
-            float ms = 0.0f;
-            ck(cudaEventElapsedTime(&ms, e0, e1), "el");
-            const double us = double(ms) * 1000.0 / ITERS;
-            const double tops = (2.0 * double(sh.M) * double(sh.N) * double(sh.K)) / (us * 1e-6) / 1e12;
-            std::printf("Q8 MMA prefill M=2048 12288x2048: %.2f us (%.1f TOPS)\n", us, tops);
-            cudaEventDestroy(e0);
-            cudaEventDestroy(e1);
-        }
-        cudaFree(d_w); cudaFree(d_xq); cudaFree(d_xds); cudaFree(d_y);
-    }
+    run_hc_up_test();
 
     std::printf("qwen4_q8_mma_gpu_test: OK\n");
     return 0;

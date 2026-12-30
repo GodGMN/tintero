@@ -47,6 +47,9 @@
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 
 #include "../ik2/ik2_cuda_mma.cuh"
 #include "device_arch.cuh"
@@ -15463,6 +15466,16 @@ struct GpuModel::Impl {
             }
         }
 #endif
+        // Doorbell verify/decode does not support planar NVFP4 expert slabs; disable doorbell for NVFP4 cache mode
+        // so capture takes the standard cache_graph path instead of trying to sync route_d2h during capture.
+        if (cache.total_rows > 0) {
+            for (const GpuLayer& L : layers) {
+                if (!L.moe_fused && L.down_exps.type == QUANT_NVFP4) {
+                    use_doorbell_opt = false;
+                    break;
+                }
+            }
+        }
         // Doorbell verify/decode supports both full-RAM and cooperative partial-RAM tiers with D2H demotes and DMA fences.
         can_use_cached_verify_graph = all_gpu && split_hit_overlap &&
                                       (cache.total_rows > 0) && use_doorbell_opt && use_verify_graph_opt &&
@@ -17873,6 +17886,15 @@ struct GpuModel::Impl {
 #ifndef STRATA_USE_HIP
                         const bool u4_ok = ((reinterpret_cast<uintptr_t>(mx.up.data) & 15) == 0) && ((mx.up.row_bytes & 15) == 0);
                         if (width == 2048 && streams == 4 && u4_ok) {
+                            if constexpr (decltype(nt)::value >= 2) {
+                                if (dense_opt_q8_mma(is_sm89_plus())) {
+                                    q8_mma::launch_hc_up_reduce_fused_small(
+                                        mx.up.data, mx.up.row_bytes, d_low.as<float>(), d_norm.as<float>(),
+                                        d_hidden.as<float>(), d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                                        M, width, stream);
+                                    return;
+                                }
+                            }
                             hc_up_reduce_q8_fused_hidden_kernel<decltype(nt)::value, 16, true, true><<<width / 32, dim3(32, 16), 0, stream>>>(
                                 mx.up.data, mx.up.row_bytes, d_low.as<float>(), d_norm.as<float>(), d_hidden.as<float>(),
                                 d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(), width, streams);
@@ -18028,6 +18050,9 @@ struct GpuModel::Impl {
                                     ram.avail >= ple_table.total_bytes + (size_t(8) << 30);
             if (mmap_tristate > 0 || plenty_ram) {
                 ple_mmap_direct = true;
+#ifndef _WIN32
+                (void)madvise(const_cast<uint8_t*>(ple_table.host), ple_table.total_bytes, MADV_WILLNEED);
+#endif
                 const unsigned hw = std::thread::hardware_concurrency();
                 ple_io.start(static_cast<int>(std::clamp<unsigned>(hw * 2, 4u, 16u)));
                 std::fprintf(stderr, "tintero: Qwen4 PLE using parallel mmap on the host (zero-sync host hash)\n");

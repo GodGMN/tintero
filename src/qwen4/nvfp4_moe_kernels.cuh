@@ -277,26 +277,60 @@ __global__ void moe_nvfp4_m1_down_reduce_kernel(const uint8_t* __restrict__ down
     const size_t meta_off = nvfp4::meta_offset(width, ff_dim);
     const int n512 = ff_dim >> 9;
 
-    float acc = 0.0f;
-    for (int slot = 0; slot < k_used; ++slot) {
-        const int exp = exp_ids[slot];
-        const size_t e_idx = size_t(slot_of ? slot_of[exp] : exp);
-        const uint8_t* d_slab = down_exps + e_idx * d_eb;
-        const uint8_t* d_fp4 = d_slab + size_t(row) * fp4_rb;
-        const uint8_t* d_sf  = d_slab + sf_off + size_t(row) * sf_rb;
-        const float d_s2 = *reinterpret_cast<const float*>(d_slab + meta_off);
-        const float* mid_slot = moe_mid + size_t(slot) * ff_dim;
-
-        float sum = 0.0f;
-        for (int g = 0; g < n512; ++g) {
-            const int b = (g << 5) + lane;
-            const uint2 dw = __ldg(reinterpret_cast<const uint2*>(d_fp4 + size_t(b) * 8));
-            const float ds = decode_f8_e4m3_one(__ldg(d_sf + b));
-            sum = fmaf(dot16_e2m1_f32(dw.x, dw.y, mid_slot + size_t(b) * 16), ds, sum);
+    // Accumulate weighted per-lane partials across all experts so we run a single warp_reduce_sum
+    // instead of k_used serialized reductions; unroll pairs when ff_dim == 512 to double global MLP.
+    float acc_lane = 0.0f;
+    if (n512 == 1) {
+        int slot = 0;
+        for (; slot + 1 < k_used; slot += 2) {
+            const int exp0 = exp_ids[slot];
+            const int exp1 = exp_ids[slot + 1];
+            const size_t e0 = size_t(slot_of ? slot_of[exp0] : exp0);
+            const size_t e1 = size_t(slot_of ? slot_of[exp1] : exp1);
+            const uint8_t* s0 = down_exps + e0 * d_eb;
+            const uint8_t* s1 = down_exps + e1 * d_eb;
+            const uint2 dw0 = __ldg(reinterpret_cast<const uint2*>(s0 + size_t(row) * fp4_rb) + lane);
+            const uint2 dw1 = __ldg(reinterpret_cast<const uint2*>(s1 + size_t(row) * fp4_rb) + lane);
+            const float ds0 = decode_f8_e4m3_one(__ldg(s0 + sf_off + size_t(row) * sf_rb + lane));
+            const float ds1 = decode_f8_e4m3_one(__ldg(s1 + sf_off + size_t(row) * sf_rb + lane));
+            const float w0 = (*reinterpret_cast<const float*>(s0 + meta_off)) * exp_weights[slot] * ds0;
+            const float w1 = (*reinterpret_cast<const float*>(s1 + meta_off)) * exp_weights[slot + 1] * ds1;
+            const float d0 = dot16_e2m1_f32(dw0.x, dw0.y, moe_mid + size_t(slot) * ff_dim + size_t(lane) * 16);
+            const float d1 = dot16_e2m1_f32(dw1.x, dw1.y, moe_mid + size_t(slot + 1) * ff_dim + size_t(lane) * 16);
+            acc_lane = fmaf(d0, w0, acc_lane);
+            acc_lane = fmaf(d1, w1, acc_lane);
         }
-        const float v = warp_reduce_sum(sum) * d_s2;
-        if (lane == 0) acc = fmaf(v, exp_weights[slot], acc);
+        if (slot < k_used) {
+            const int exp0 = exp_ids[slot];
+            const size_t e0 = size_t(slot_of ? slot_of[exp0] : exp0);
+            const uint8_t* s0 = down_exps + e0 * d_eb;
+            const uint2 dw0 = __ldg(reinterpret_cast<const uint2*>(s0 + size_t(row) * fp4_rb) + lane);
+            const float ds0 = decode_f8_e4m3_one(__ldg(s0 + sf_off + size_t(row) * sf_rb + lane));
+            const float w0 = (*reinterpret_cast<const float*>(s0 + meta_off)) * exp_weights[slot] * ds0;
+            const float d0 = dot16_e2m1_f32(dw0.x, dw0.y, moe_mid + size_t(slot) * ff_dim + size_t(lane) * 16);
+            acc_lane = fmaf(d0, w0, acc_lane);
+        }
+    } else {
+        for (int slot = 0; slot < k_used; ++slot) {
+            const int exp = exp_ids[slot];
+            const size_t e_idx = size_t(slot_of ? slot_of[exp] : exp);
+            const uint8_t* d_slab = down_exps + e_idx * d_eb;
+            const uint8_t* d_fp4 = d_slab + size_t(row) * fp4_rb;
+            const uint8_t* d_sf  = d_slab + sf_off + size_t(row) * sf_rb;
+            const float d_w = (*reinterpret_cast<const float*>(d_slab + meta_off)) * exp_weights[slot];
+            const float* mid_slot = moe_mid + size_t(slot) * ff_dim;
+
+            float sum = 0.0f;
+            for (int g = 0; g < n512; ++g) {
+                const int b = (g << 5) + lane;
+                const uint2 dw = __ldg(reinterpret_cast<const uint2*>(d_fp4 + size_t(b) * 8));
+                const float ds = decode_f8_e4m3_one(__ldg(d_sf + b));
+                sum = fmaf(dot16_e2m1_f32(dw.x, dw.y, mid_slot + size_t(b) * 16), ds, sum);
+            }
+            acc_lane = fmaf(sum, d_w, acc_lane);
+        }
     }
+    const float acc = warp_reduce_sum(acc_lane);
     if (lane == 0) {
         out[row] = fmaf(shexp_out[row], sigmoid_f(shexp_logit[0]), acc);
     }
