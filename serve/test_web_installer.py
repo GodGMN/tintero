@@ -27,6 +27,29 @@ class WebInstallerTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def test_windows_validation_stops_by_eof_before_saving_profile(self):
+        candidate = self.root / "candidate.json"
+        saved = self.root / "config.json"
+        candidate.write_text(json.dumps({"model_name": "test"}))
+        with (
+            patch.object(setup, "CONFIG", saved),
+            patch.object(setup.sys, "platform", "win32"),
+            patch.object(setup.subprocess, "CREATE_NEW_PROCESS_GROUP", 512, create=True),
+            patch.object(setup.subprocess, "Popen") as start,
+            patch.object(setup.doctor, "_wait_server_ready"),
+            patch.object(setup.doctor, "TinteroClient") as client,
+        ):
+            proc = start.return_value
+            proc.poll.return_value = None
+            client.return_value.stream_chat.return_value = {"stream_error": False, "delta_chunks": 1}
+            self.assertEqual(setup.launch(candidate, 8085, False), 0)
+            self.assertIn("--parent-pipe", start.call_args.args[0])
+            self.assertEqual(start.call_args.kwargs["stdin"], setup.subprocess.PIPE)
+            self.assertEqual(start.call_args.kwargs["creationflags"], setup.subprocess.CREATE_NEW_PROCESS_GROUP)
+            proc.stdin.close.assert_called_once()
+            proc.send_signal.assert_not_called()
+            self.assertTrue(saved.exists())
+
     def test_checkout_lock_released_after_exception(self):
         with (
             self.assertRaisesRegex(RuntimeError, "another installation"),

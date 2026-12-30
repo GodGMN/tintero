@@ -165,6 +165,14 @@ for line in sys.stdin:
             self.assertEqual(service._completion_budget(14, None), 131050)
             self.assertEqual(service._completion_budget(14, 256), 256)
 
+    def test_iq3_code_256k_preset_only_adds_context_and_parking(self):
+        presets = ROOT / "docs/qwen4"
+        coding = json.loads((presets / "native-iq3-xxs-code.json").read_text())
+        long = json.loads((presets / "native-iq3-xxs-code-256k.json").read_text())
+        coding["args"][coding["args"].index("--max-context") + 1] = "262144"
+        coding["env"].update(TINTERO_QWEN4_CACHE_SLOTS="4", TINTERO_QWEN4_SLOT_PARK_MIB="12288")
+        self.assertEqual(long, coding)
+
     def test_iq3_code_preset_keeps_model_and_sampling(self):
         presets = ROOT / "docs/qwen4"
         stock = json.loads((presets / "native-iq3-xxs.json").read_text())
