@@ -912,17 +912,17 @@ class SystemOneTransportTest(unittest.TestCase):
             engine = _spawn_fake_engine(Path(tmp), extra_args=["--fake-delay", "0.4"])
             try:
                 writes = []
-                original_write = engine.write_command
+                original_write = engine.write_command_deadline
 
-                def counting_write(line):
+                def counting_write(line, deadline):
                     writes.append(line)
-                    return original_write(line)
+                    return original_write(line, deadline)
 
                 request = ScoreRequest(
                     prefix_ids=[1],
                     rows=[ScoreRow(suffix_ids=[2], slots=[1], candidate_ids=[[1, 2]])],
                 )
-                with mock.patch.object(engine, "write_command", side_effect=counting_write):
+                with mock.patch.object(engine, "write_command_deadline", side_effect=counting_write):
                     fast = ServerScoreTransport(engine, timeout_s=0.1)
                     rid = fast.next_rid()
                     with self.assertRaises(TimeoutError):
@@ -944,6 +944,67 @@ class SystemOneTransportTest(unittest.TestCase):
                 self.assertTrue(fast.wait_for_drains(2.0))
                 self.assertNotIn(int(rid), engine._routes)
             finally:
+                _reap_engine(engine)
+
+    def test_score_write_respects_deadline_and_retires_stalled_engine(self):
+        with tempfile.TemporaryDirectory(prefix="systemone-stall-write-") as tmp:
+            engine = _spawn_fake_engine(Path(tmp), extra_args=["--fake-stdin-stall"])
+            try:
+                transport = ServerScoreTransport(engine, timeout_s=0.2)
+                rid = transport.next_rid()
+                # Larger than the pipe capacity: write_command blocks once the pipe fills.
+                request = ScoreRequest(
+                    prefix_ids=[1] * 60000,
+                    rows=[ScoreRow(suffix_ids=[2], slots=[0], candidate_ids=[[1]])],
+                )
+                line = encode_score(rid, request)
+                self.assertGreater(len(line), 65536)
+                started = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    _bounded_call(
+                        lambda: list(transport.score_lines(rid, line)),
+                        timeout=3.0, label="stalled-write")
+                self.assertLess(time.monotonic() - started, 1.0)
+                # A timed-out or partially written SCORE must retire/break the stalled engine.
+                self.assertTrue(_wait_until(lambda: not engine.alive(), timeout=2.0),
+                                "stalled engine was not retired after write timeout")
+                self.assertTrue(engine.ended)
+                # The engine's stdin lock must be released, not held forever by the SCORE writer.
+                acquired = engine._stdin_lock.acquire(timeout=0.5)
+                if acquired:
+                    engine._stdin_lock.release()
+                self.assertTrue(acquired, "engine _stdin_lock stayed held after the write timeout")
+                self.assertTrue(transport.wait_for_drains(2.0))
+                self.assertNotIn(int(rid), engine._routes)
+            finally:
+                _kill_engine(engine)
+                _reap_engine(engine)
+
+    def test_score_write_lock_held_by_other_writer_times_out_without_killing_engine(self):
+        # A chat/GEN writer holding the stdin lock past the SCORE deadline must not make
+        # SCORE kill the engine: nothing of the SCORE line was written, so it is intact.
+        with tempfile.TemporaryDirectory(prefix="systemone-lock-held-") as tmp:
+            engine = _spawn_fake_engine(Path(tmp))
+            try:
+                transport = ServerScoreTransport(engine, timeout_s=0.2)
+                rid = transport.next_rid()
+                request = ScoreRequest(
+                    prefix_ids=[1],
+                    rows=[ScoreRow(suffix_ids=[2], slots=[0], candidate_ids=[[1]])],
+                )
+                self.assertTrue(engine._stdin_lock.acquire(timeout=1.0))
+                try:
+                    with self.assertRaises(TimeoutError):
+                        _bounded_call(
+                            lambda: list(transport.score_lines(rid, encode_score(rid, request))),
+                            timeout=3.0, label="lock-held-write")
+                finally:
+                    engine._stdin_lock.release()
+                self.assertTrue(engine.alive(), "engine was killed although nothing was written")
+                self.assertFalse(engine.ended)
+                self.assertNotIn(int(rid), engine._routes)
+            finally:
+                _kill_engine(engine)
                 _reap_engine(engine)
 
     def test_client_giving_up_mid_response_is_drained(self):
@@ -2031,6 +2092,85 @@ class RoutePreservationTest(unittest.TestCase):
                 _reap_engine(engine)
 
 
+class RetiredReaderEofTest(unittest.TestCase):
+    def test_retired_reader_eof_does_not_end_the_starting_engine(self):
+        # restart() resets `ended` before the new process replaces self.proc; the old
+        # reader's EOF in that window must not mark the starting engine as ended.
+        import io
+        from serve.server import StrataEngine
+
+        engine = object.__new__(StrataEngine)
+        old = mock.Mock()
+        old.stdout = io.StringIO("")
+        engine.proc = old
+        engine._supervisor = None
+        engine.multi = 0
+        engine.lines = queue.Queue()
+        engine._lora_replies = queue.Queue()
+        engine._routes, engine._routes_lock = {}, threading.Lock()
+        with StrataEngine._END_LOCK:          # what restart() does before spawning
+            engine._retired_proc = engine.proc
+            engine.ended, engine.end_reason = False, ""
+        engine._pump(old, engine.lines)
+        self.assertFalse(engine.ended)
+        # A live (not retired) engine's EOF still marks it ended.
+        engine._retired_proc = None
+        old.stdout = io.StringIO("")
+        engine._pump(old, engine.lines)
+        self.assertTrue(engine.ended)
+
+
+class ReaderEofAfterCheckTest(unittest.TestCase):
+    def test_reader_past_eof_check_does_not_notify_routes_of_the_next_engine(self):
+        # The old reader passes its EOF check (sets ended) before restart(); restart()
+        # then retires it and the new engine opens a route.  The old reader's EOF
+        # notification must reach only who was waiting on the old engine.
+        import io
+        from serve.server import StrataEngine
+
+        engine = object.__new__(StrataEngine)
+        old = mock.Mock()
+        old.stdout = io.StringIO("")
+        engine.proc = old
+        engine._supervisor = None
+        engine.multi = 0
+        engine._retired_proc = None
+        engine.ended = False
+        old_route = queue.Queue()
+        engine._routes, engine._routes_lock = {"7": old_route}, threading.Lock()
+        engine._lora_replies = queue.Queue()
+        old_lora = engine._lora_replies
+        entered, release = threading.Event(), threading.Event()
+
+        class PausingQueue(queue.Queue):
+            def put(self, item, *a, **k):
+                entered.set()
+                release.wait(5.0)
+                super().put(item, *a, **k)
+
+        reader = threading.Thread(target=engine._pump, args=(old, PausingQueue()), daemon=True)
+        reader.start()
+        self.assertTrue(entered.wait(5.0))       # reader is past the check: ended is set
+        self.assertTrue(engine.ended)
+        with StrataEngine._END_LOCK:             # restart(): retire, reset, the next engine
+            engine._retired_proc = engine.proc
+            engine.ended = False
+        engine.proc = mock.Mock()
+        engine._lora_replies = queue.Queue()
+        new_route = queue.Queue()
+        with engine._routes_lock:
+            del engine._routes["7"]
+            engine._routes["23"] = new_route
+        release.set()
+        reader.join(5.0)
+        self.assertFalse(reader.is_alive())
+        self.assertTrue(new_route.empty(), "the next engine's route got the old engine's EOF")
+        self.assertTrue(engine._lora_replies.empty())
+        self.assertIsNone(old_route.get_nowait())
+        self.assertIsNone(old_lora.get_nowait())
+        self.assertFalse(engine.ended)
+
+
 class DrainThreadStartFailureTest(unittest.TestCase):
     def test_start_drain_cleans_up_when_thread_start_raises(self):
         class Stub:
@@ -2235,6 +2375,59 @@ class StartFailureCleanupTest(unittest.TestCase):
                         mock.patch.object(S.StrataEngine, "_read_ready", fake_read_ready):
                     with self.assertRaises(TimeoutError):
                         engine.restart(start_timeout_s=0.05)
+                proc = seen["proc"]
+                self.assertTrue(engine.ended)
+                self.assertIsNotNone(proc.poll())
+                self.assertTrue(proc.stdin.closed)
+                self.assertTrue(proc.stdout.closed)
+                self.assertTrue(engine.log.closed)
+            finally:
+                _kill_engine(engine)
+                _reap_engine(engine)
+                if hasattr(engine, "log") and hasattr(engine.log, "close"):
+                    with contextlib.suppress(Exception):
+                        engine.log.close()
+
+    def test_timer_firing_after_last_recheck_is_reported_as_timeout(self):
+        import serve.server as S
+        with tempfile.TemporaryDirectory(prefix="systemone-timeout-postcheck-") as tmp:
+            tmpdir = Path(tmp)
+            exe = _script_exe(tmpdir, "fake_engine")
+            log_path = tmpdir / "engine.log"
+            engine = S.StrataEngine(exe, ["--model", "fake.gguf", "--decision"],
+                                    log=str(log_path), start=False)
+            seen = {}
+            timers = []
+
+            class ManualTimer:
+                def __init__(self, interval, function):
+                    self.function = function
+                    self.daemon = False
+                    timers.append(self)
+
+                def start(self):
+                    pass
+
+                def cancel(self):
+                    pass
+
+            class ReadyAfterTimer:
+                def __iter__(self):
+                    # _read_ready has returned the READY tuple and the last
+                    # timed_out re-check has passed; fire the start timer now.
+                    timers[0].function()
+                    yield from ({}, 4096, 1, True, False)
+
+            def fake_read_ready(this, *args, **kwargs):
+                seen["proc"] = this.proc
+                return ReadyAfterTimer()
+
+            try:
+                with mock.patch.object(S.threading, "Timer", ManualTimer), \
+                        mock.patch.object(S.StrataEngine, "_read_ready", fake_read_ready):
+                    with self.assertRaises(TimeoutError) as cm:
+                        engine.restart(start_timeout_s=0.05)
+                self.assertIn("did not become ready within 0.05 s", str(cm.exception))
                 proc = seen["proc"]
                 self.assertTrue(engine.ended)
                 self.assertIsNotNone(proc.poll())

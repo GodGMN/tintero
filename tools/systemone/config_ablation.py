@@ -49,12 +49,6 @@ def field_diff(a: dict, b: dict):
     return rows
 
 
-def tempmap(cfg: dict):
-    T = float(cfg.get("temperature", 1.0))
-    m = cfg.get("temperature_by_type") or {}
-    return T, {k: float(v) for k, v in m.items()}
-
-
 def softmax(z: np.ndarray) -> np.ndarray:
     z = np.asarray(z, dtype=np.float64)
     z = z - np.max(z)
@@ -66,6 +60,7 @@ def config_sig(cfg: dict):
     return {
         "temperature": cfg.get("temperature"),
         "temperature_by_type": cfg.get("temperature_by_type"),
+        "temperature_by_options": cfg.get("temperature_by_options"),
         "isolated_levels": cfg.get("isolated_levels"),
         "neutralize_none": cfg.get("neutralize_none"),
         "layout": cfg.get("layout"),
@@ -73,9 +68,13 @@ def config_sig(cfg: dict):
     }
 
 
-def row_T(cfg: dict, typ: str) -> float:
-    T, m = tempmap(cfg)
-    return m.get(typ, T)
+def slot_temperatures(cfg: dict, items: list[dict]):
+    """Per-slot temperatures via decider-ai's temperature resolver (by_options/by_type/schema-first)."""
+    from decider import temperature as TT
+    (T, m), (T_schema, m_schema) = TT.from_config(cfg or {})
+    if bool(cfg.get("schema_first")) or (cfg.get("layout") == "schema_first") or (cfg.get("system_one_layout") == "schema_first"):
+        T, m = T_schema, m_schema
+    return TT.slot_temperatures(TT.for_items(T, m, items), items)
 
 
 def recompute_case(rec: dict, cfg: dict):
@@ -87,15 +86,25 @@ def recompute_case(rec: dict, cfg: dict):
     flat_logits = []
     flat_nopts = []
     flat_types = []
+    items = []
     for row in rec["rows"]:
         logits = row.get("logits", [])
         nopts = row.get("nopts", [])
         types = row.get("types", [])
         n_slots = len(row.get("slots", []))
+        items.append({"slots": row.get("slots", []), "nopts": nopts,
+                      "types": types if isinstance(types, list) else None})
         for k in range(n_slots):
             flat_logits.append(logits[k])
             flat_nopts.append(int(nopts[k]))
             flat_types.append(types[k] if k < len(types) else None)
+    slot_temps = slot_temperatures(cfg, items)
+
+    def temp_at(slot: int) -> float:
+        if isinstance(slot_temps, (list, tuple)):
+            return float(slot_temps[slot])
+        return float(slot_temps)
+
     qtypes = rec.get("question_types", {})
     dists = {}
     isolated = bool(cfg.get("isolated_levels", True))
@@ -108,19 +117,17 @@ def recompute_case(rec: dict, cfg: dict):
         if kind == "iso":
             if not isolated:
                 raise ValueError(f"{qid}: result used isolated rows but config has isolated_levels=false; cannot recompute listwise without prompt rows")
-            T = row_T(cfg, "score")
             fits = []
             for j in range(n):
                 lg = flat_logits[s + j]
-                p = softmax(np.asarray(lg, dtype=np.float64) / T)
+                p = softmax(np.asarray(lg, dtype=np.float64) / temp_at(s + j))
                 fits.append(float(p[1]))
             tot = sum(fits) or 1e-9
             p = [x / tot for x in fits]
             dists[qid] = {"type": typ, "p": p, "argmax": int(np.argmax(p)), "isolated": True}
         else:
             lg = flat_logits[s]
-            T = row_T(cfg, typ)
-            p = softmax(np.asarray(lg, dtype=np.float64) / T)
+            p = softmax(np.asarray(lg, dtype=np.float64) / temp_at(s))
             dists[qid] = {"type": typ, "p": [float(x) for x in p], "argmax": int(np.argmax(p)), "isolated": False}
     return dists
 

@@ -78,7 +78,17 @@ struct ServedExperts {
         return largest * kStageBatch * kStageRing;
     }
     int experts = 0;
-    // IK2_SERVED_OVERLAP (on): a visit's experts in VRAM compute while its missed ones are copied on side
+    static bool overlap_enabled() {
+        const char* value = getenv("IK2_SERVED_OVERLAP");
+#ifdef STRATA_USE_HIP
+        // Default to single-stream hipGraph capture.
+        return value && std::atoi(value) != 0;
+#else
+        return !value || std::atoi(value) != 0;
+#endif
+    }
+
+    // IK2_SERVED_OVERLAP: a visit's experts in VRAM compute while its missed ones are copied on side
     bool overlap = true;
     cudaStream_t side = nullptr;
     cudaEvent_t fork = nullptr, join = nullptr;
@@ -250,7 +260,7 @@ struct ServedExperts {
                         sb / 1073741824.0);
         }
 
-        overlap = !(getenv("IK2_SERVED_OVERLAP") && !std::atoi(getenv("IK2_SERVED_OVERLAP")));
+        overlap = overlap_enabled();
         if (overlap) {
             int lo = 0, hi = 0;
             CU(cudaDeviceGetStreamPriorityRange(&lo, &hi));

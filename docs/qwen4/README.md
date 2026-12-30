@@ -629,6 +629,18 @@ export TINTERO_QWEN4_PREFIX=1 TINTERO_QWEN4_CACHE_SLOTS=2 TINTERO_QWEN4_SLOT_PAR
 export TINTERO_QWEN4_PREFILL_CHUNK=1024 TINTERO_QWEN4_PREFILL_WINDOW=32768
 ```
 
+The [256K coding preset](native-iq3-xxs-code-256k.json) is the coding preset with a 262,144-token context, four prefix slots and up to 12 GiB of RAM for parked prompts. Use it when an agent leaves a long conversation for a short one, such as a subagent, and then returns.
+
+It was measured on an RTX 5060 Ti 16 GB (`sm_120`) with Windows 10, driver 621.47 and 96 GB of RAM, using nightly `20e07c2e`. Each run read a long document, answered a separate 15,653-token request, returned to the document, answered three short requests and returned again. The baseline is the same preset without its two parking settings, run once. The parking column is one run too.
+
+| Request | Prompt tokens | Prompt read, no parking | Prompt read, parking |
+| --- | ---: | ---: | ---: |
+| First read | 232,936 | 94.6 s | 91.2 s |
+| Return after the 15,653-token request | 233,187 | 95.2 s | 1.2 s |
+| Return after three short requests | 233,287 | 97.2 s | 1.3 s |
+
+With parking, both returns reused 232,448 tokens. Peak process memory rose from 13.1 to 16.2 GiB, mostly the parked conversation. Lower `TINTERO_QWEN4_SLOT_PARK_MIB` on machines with less RAM.
+
 For more conversations than fit in RAM, set `TINTERO_QWEN4_SLOT_DISK_MIB` and increase `TINTERO_QWEN4_CACHE_SLOTS`. The [disk parking guide](../SETTINGS.md#parking-inactive-conversations-on-disk) covers storage, temporary RAM and a three-conversation benchmark.
 
 With a fresh log directory, the native benchmark uses the GGUF's tokenizer, compares generated token IDs to serial with embedded MTP disabled, and reports admitted widths, overlapping streams, targeted cancellation, slot reuse, time to first token, throughput and sampled memory. Run this with the HTTP server stopped so that both processes do not compete for VRAM:

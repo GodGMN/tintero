@@ -33,6 +33,7 @@ import json
 import math
 import os
 import queue
+import select
 import shutil
 import signal
 import socket
@@ -914,6 +915,7 @@ class StrataEngine:
     (`temperature=F top_p=F top_k=N seed=N`, the engine's own spelling).  An absent temperature keeps the
     engine's default. The server sends `temperature=0` for an explicit greedy request.
     """
+    _END_LOCK = threading.Lock()                        # orders a reader's EOF against restart()'s reset
 
     gpu_busy = None   # () -> bool: the engine's GPUs are working (the service's telemetry); kept across restarts
     multi = 0         # READY ... multi=<n> (set per start; the class default for engines built without __init__)
@@ -1126,6 +1128,9 @@ class StrataEngine:
                 timer_done.set()
             if timer is not None:
                 timer.cancel()
+        if timed_out.is_set():
+            cleanup_failed_worker()
+            raise TimeoutError(f"the engine did not become ready within {start_timeout_s:g} s")
         if ctx <= 0:
             raise RuntimeError("the engine exited before it was ready" + (f" (see {log})" if log else ""))
         return ready
@@ -1219,14 +1224,24 @@ class StrataEngine:
             proc.stdout.close()
         if proc is not self.proc:                       # an engine already replaced: the running one is not ended
             return
-        self.ended = True                               # its output closed: it is gone, even before the OS says so
+        with StrataEngine._END_LOCK:
+            # restart() may have reset `ended` for the next engine between the check above and here
+            # (the new process is not in self.proc until it is spawned): a retired engine's late EOF
+            # must not mark the engine that is starting as ended.
+            if proc is not self.proc or proc is getattr(self, "_retired_proc", None):
+                return
+            self.ended = True                           # its output closed: it is gone, even before the OS says so
+            # Who was waiting on THIS engine, taken now: once the lock is released restart() can retire it and
+            # the next engine can open routes (the route table goes on across a restart), which must not get
+            # this engine's EOF.
+            lora_replies = getattr(self, "_lora_replies", None)
+            with self._routes_lock:
+                waiting = list(self._routes.values())
         lines.put(None)
-        lora_replies = getattr(self, "_lora_replies", None)
         if lora_replies is not None:
             lora_replies.put(None)
-        with self._routes_lock:
-            for q in self._routes.values():
-                q.put(None)
+        for q in waiting:
+            q.put(None)
 
     _TAGGED = ("T ", "PP ", "DONE ", "ERR ")
     _SCORE_TAGGED = ("SL ", "SDONE ", "SERR ")
@@ -1296,6 +1311,79 @@ class StrataEngine:
                 raise OSError("the engine stdin is closed")
             self.proc.stdin.write(line.rstrip("\r\n") + "\n")
             self.proc.stdin.flush()
+
+    def _break_stdin(self, reason: str) -> None:
+        """Break the engine after an incomplete stdin write so the next request restarts it.
+
+        Caller holds ``_stdin_lock`` (or timed out trying to get it): marking ended and
+        killing the process closes the pipe read end, so any writer blocked on the broken
+        command unblocks with EPIPE instead of holding the lock forever."""
+        print(f"[tintero] {reason}", flush=True)
+        self.ended = True
+        try:
+            if self.proc.poll() is None:
+                self.proc.kill()
+        except (AttributeError, OSError):
+            pass
+
+    def write_command_deadline(self, line: str, deadline: float) -> None:
+        """Write one complete protocol line on stdin within ``deadline`` (monotonic seconds).
+
+        Used by System One SCORE, whose line can exceed the pipe buffer.  Wait on select()
+        with the remaining time and write at most PIPE_BUF bytes so a stalled engine cannot
+        hold ``_stdin_lock`` past the deadline.  On timeout, partial write or error the
+        engine is broken (``_break_stdin``); write_command (chat/GEN) is unchanged."""
+        data = (line.rstrip("\r\n") + "\n").encode("utf-8")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out before writing to the engine stdin")
+        if not self._stdin_lock.acquire(timeout=remaining):
+            # Another writer (chat/GEN) still holds the lock.  Nothing of this line was
+            # written, so the stream is intact: give up on this request only and leave
+            # the engine, and whoever holds the lock, alone.
+            exc = TimeoutError("timed out waiting for the engine stdin lock")
+            exc.engine_intact = True
+            raise exc
+        try:
+            if self.proc.stdin is None:
+                raise OSError("the engine stdin is closed")
+            try:
+                fd = self.proc.stdin.fileno()
+            except (AttributeError, OSError, ValueError) as exc:
+                raise OSError(f"the engine stdin is closed: {exc}") from None
+            view = memoryview(data)
+            total = 0
+            chunk = getattr(select, "PIPE_BUF", 4096)
+            while view:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._break_stdin(f"SCORE write timed out after {total} of {len(data)} bytes "
+                                      "(partial line on stdin)")
+                    raise TimeoutError("timed out writing the SCORE request to the engine stdin")
+                try:
+                    _, writable, _ = select.select([], [fd], [], remaining)
+                except (OSError, ValueError) as exc:
+                    self._break_stdin(f"SCORE write failed after {total} of {len(data)} bytes: {exc}")
+                    raise OSError(f"the engine stdin failed: {exc}") from None
+                if not writable:
+                    self._break_stdin(f"SCORE write timed out after {total} of {len(data)} bytes "
+                                      "(partial line on stdin)")
+                    raise TimeoutError("timed out writing the SCORE request to the engine stdin")
+                try:
+                    written = os.write(fd, view[:chunk])
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except (BrokenPipeError, OSError, ValueError) as exc:
+                    self._break_stdin(f"SCORE write failed after {total} of {len(data)} bytes: {exc}")
+                    raise OSError(f"the engine stdin failed: {exc}") from None
+                if written <= 0:
+                    self._break_stdin(f"SCORE write failed after {total} of {len(data)} bytes "
+                                      "(stdin write made no progress)")
+                    raise OSError("the engine stdin failed: write made no progress")
+                total += written
+                view = view[written:]
+        finally:
+            self._stdin_lock.release()
 
     def death_note(self) -> str:
         """Why the engine most likely ended, from the end of its log: its own watchdog (issue #29), a GPU's fault it
@@ -1433,7 +1521,9 @@ class StrataEngine:
         # and its route instead of seeing a temporary fresh table/counter.
         rids, routes, routes_lock = self._rids, self._routes, self._routes_lock
         ctx, width = self.max_context, self.multi
-        self.ended, self.end_reason = False, ""
+        with StrataEngine._END_LOCK:                    # (see _pump: the old reader may be at its EOF right now)
+            self._retired_proc = self.proc
+            self.ended, self.end_reason = False, ""
         self._preserve_routing = (rids, routes, routes_lock)
         try:
             self.__init__(*self.spawn, start_timeout_s=start_timeout_s,

@@ -134,7 +134,7 @@ def decode_score(rid: str, request: ScoreRequest, lines: Iterable[str]) -> tuple
                 raise WireError("engine_error", f"unexpected SL row={r} slot={s} at position {seen}")
             try:
                 values = [float.fromhex(v) for v in fields[3].split(",")]
-            except ValueError as e:
+            except (ValueError, OverflowError) as e:
                 raise WireError("engine_error", f"malformed SL line: {line[:200]!r}") from e
             want = len(request.rows[r].candidate_ids[s])
             if len(values) != want:
