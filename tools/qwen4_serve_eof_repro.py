@@ -31,6 +31,16 @@ def _cpu_seconds():
     return usage.ru_utime + usage.ru_stime
 
 
+def _process_cpu_seconds(pid: int) -> float:
+    """CPU seconds a live child has used so far (Linux /proc; 0.0 elsewhere)."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
+
 class ServeProcess:
     def __init__(self, engine: Path, model: Path, *, batch: int = 2,
                  extra_env: dict[str, str] | None = None):
@@ -147,10 +157,13 @@ def parse_replies(lines: list[str]):
 def run_eof(engine: Path, model: Path, *, timeout: float = 10.0, batch: int = 2,
             requests: list[str] | None = None, extra_env: dict[str, str] | None = None):
     """Send requests, close stdin, and return timing plus parsed replies."""
+    cpu0 = _cpu_seconds()
     proc = ServeProcess(engine, model, batch=batch, extra_env=extra_env)
     try:
         proc.wait_ready()
-        cpu0 = _cpu_seconds()
+        # RUSAGE_CHILDREN only counts the engine once reaped, so its startup
+        # CPU is taken from /proc at READY and excluded from the budget.
+        startup_cpu = _process_cpu_seconds(proc.proc.pid)
         start = time.monotonic()
         proc.send(requests or REQUESTS, close=True)
     except Exception:
@@ -159,7 +172,7 @@ def run_eof(engine: Path, model: Path, *, timeout: float = 10.0, batch: int = 2,
         raise
     timed_out, stderr = proc.finish(timeout)
     wall = time.monotonic() - start
-    cpu = _cpu_seconds() - cpu0
+    cpu = max(0.0, _cpu_seconds() - cpu0 - startup_cpu)
     tokens, done, errors = parse_replies(proc.lines)
     return {
         "returncode": proc.proc.returncode,
@@ -179,10 +192,13 @@ def run_control(engine: Path, model: Path, *, timeout: float = 30.0, batch: int 
     """Keep stdin open until both requests finish, then send QUIT."""
     request_lines = requests or REQUESTS
     rids = {line.split("rid=", 1)[1].split()[0] for line in request_lines if "rid=" in line}
+    cpu0 = _cpu_seconds()
     proc = ServeProcess(engine, model, batch=batch, extra_env=extra_env)
     try:
         proc.wait_ready()
-        cpu0 = _cpu_seconds()
+        # RUSAGE_CHILDREN only counts the engine once reaped, so its startup
+        # CPU is taken from /proc at READY and excluded from the budget.
+        startup_cpu = _process_cpu_seconds(proc.proc.pid)
         start = time.monotonic()
         proc.send(request_lines)
         proc.wait_done(rids, timeout)
@@ -193,7 +209,7 @@ def run_control(engine: Path, model: Path, *, timeout: float = 30.0, batch: int 
         raise
     timed_out, stderr = proc.finish(timeout)
     wall = time.monotonic() - start
-    cpu = _cpu_seconds() - cpu0
+    cpu = max(0.0, _cpu_seconds() - cpu0 - startup_cpu)
     tokens, done, errors = parse_replies(proc.lines)
     return {
         "returncode": proc.proc.returncode,
@@ -219,12 +235,10 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         if args.model is not None:
             model = args.model
-            status = 0
         else:
             sys.path.insert(0, str(ROOT))
             from tools.qwen4_gpu_parity import build_mini_qwen4
             model, _, _ = build_mini_qwen4(Path(tmp))
-            status = 0
         result = run_eof(args.engine, model, timeout=args.timeout, batch=args.batch)
         print(f"timed_out={result['timed_out']} returncode={result['returncode']} "
               f"wall_s={result['wall_s']:.3f} cpu_s={result['cpu_s']:.3f} "
@@ -240,7 +254,7 @@ def main() -> int:
         if set(result["done"]) != expected or any(d["reason"] == "cancel" for d in result["done"].values()):
             print("FAIL: batched serve did not finish all queued requests", file=sys.stderr)
             return 1
-    return status
+    return 0
 
 
 if __name__ == "__main__":

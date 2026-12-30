@@ -1714,6 +1714,12 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             std::fprintf(stderr, "qwen4: batch input failed\n");
             cancel = true;
         }
+        // getline also stops on a read error reported only through the stream
+        // state (badbit); that is not EOF and must cancel like QUIT.
+        if (!cancel && input.bad()) {
+            std::fprintf(stderr, "qwen4: batch input failed\n");
+            cancel = true;
+        }
         std::lock_guard lock(mutex);
         closed = true;
         // EOF drains queued and in-flight requests; only QUIT/read errors cancel them.
