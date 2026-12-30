@@ -20941,7 +20941,7 @@ struct GpuModel::Impl {
                         d_nvfp4_x_outer.alloc(max_nv_rows * sizeof(float));
                     }
                     ensure_hidden_nvfp4(M);
-                    nvfp4_k::moe_nvfp4_mma_gate_up_kernel<<<dim3((ff_dim + 63) / 64, max_active), dim3(32, 8), 0, stream>>>(
+                    nvfp4_k::moe_nvfp4_mma_gate_up_kernel<<<dim3((ff_dim + 31) / 32, max_active), dim3(32, 4), 0, stream>>>(
                         gate_tv.data, gate_tv.expert_bytes,
                         up_tv.data, up_tv.expert_bytes,
                         d_hidden_nvfp4_fp4.as<uint8_t>(), d_hidden_nvfp4_sf.as<uint8_t>(), d_hidden_nvfp4_outer.as<float>(),
@@ -20952,7 +20952,7 @@ struct GpuModel::Impl {
                     nvfp4_k::launch_quantize_rows_nvfp4(
                         d_moe_mid.as<float>(), d_nvfp4_x_fp4.as<uint8_t>(),
                         d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(), m_rows, ff_dim, stream);
-                    nvfp4_k::moe_nvfp4_mma_down_slot_kernel<<<dim3((width + 127) / 128, max_active), dim3(32, 8), 0, stream>>>(
+                    nvfp4_k::moe_nvfp4_mma_down_slot_kernel<<<dim3((width + 63) / 64, max_active), dim3(32, 4), 0, stream>>>(
                         L.down_exps.data, L.down_exps.expert_bytes,
                         d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(),
                         d_exp_offsets.as<int>(), slot_buf.as<float>(),
