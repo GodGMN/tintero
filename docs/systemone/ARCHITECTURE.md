@@ -43,9 +43,11 @@ decision engine, with a separate error mapping (`CONTRACT.md` §4/§6,
 ### Separation of generic core and Decider-specific code
 
 The generic layers (`api.py`, `types.py`, `backend.py`, `wire.py`,
-`limits.py`, `errors.py`, `transport.py`, `registry.py`, `http.py`) do not name
-Decider, prompts, letters, temperatures or a model family. Decider-specific
-prompt planning/tokenization/temperature/readout lives only in
+`limits.py`, `errors.py`, `transport.py`, `registry.py`, `http.py`) do not
+implement Decider prompts, letters, temperatures or a model family;
+`registry.py` only maps names (`decider-2b` / adapter `decider`) to adapter
+modules/classes (`MODEL_ADAPTERS`, `ADAPTERS`). Decider-specific prompt
+planning/tokenization/temperature/readout lives only in
 `serve/systemone/adapters/decider.py` and is selected through
 `registry.py:ADAPTERS` by the `"decision.adapter"` config name (`CONTRACT.md`
 §1, `API.md` §Configuration, `DESIGN.md` §3). The native engine receives only
@@ -154,14 +156,14 @@ Engine fidelity and quantization quality are kept strictly separate (`M04.md`;
 4. **Q4_K_M dequant-F32 oracle:** Q4_K_M is accepted against the pinned
    dequantized-F32 oracle (`tests/fixtures/systemone/dequant-oracles.json`) on
    both SYCL B50 and HIP R9700 under unchanged `calibrated-v2` (`Q4KM.md`
-   Status/§4, `M04.md` §1, `REFERENCES.md` §4/§15). The dequantization path is
+   Status/§4, `M04.md` §1, `REFERENCES.md` §4/§A.5). The dequantization path is
    verified against `gguf.quants.dequantize` (`max |Δ| = 0`; only sign-of-zero
    differences in the test's `q6_block` accumulator extraction, `Q4KM.md` §1);
    HIP Q4_K_M gate results are 677/677, 260/260 and 300/300 with gate PASS
    (`M04.md` §1).
 5. **Quality cost reported separately:** Q4_K_M vs Q8_0 agreement is 89.1% /
    88.8% / 97.7% on cases-v1 / options / teacher300 (`Q4KM.md` §4,
-   `M04.md` §2, `REFERENCES.md` §15.6); passing the dequant gate proves
+   `M04.md` §2, `REFERENCES.md` §4/§A.5); passing the dequant gate proves
    arithmetic on Q4_K_M weights, not Q8_0-equivalent quality. **Q8_0 is the
    preferred configuration** (`Q4KM.md`, `M04.md`).
 6. **Cross-engine and performance validation:** HIP vs SYCL discrepancies are
@@ -193,4 +195,4 @@ Engine fidelity and quantization quality are kept strictly separate (`M04.md`;
 - [USER_GUIDE.md](USER_GUIDE.md) — user-facing setup, API usage, models,
   hardware, performance summary, limits and diagnostic knobs.
 - [INTEGRATION.md](INTEGRATION.md) and [PR-PLAN.md](PR-PLAN.md) — integration
-  conflict record and the stacked PR plan.
+  conflict record and the stacked PR plan (links resolve once PR0 is merged).

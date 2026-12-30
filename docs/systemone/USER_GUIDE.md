@@ -57,9 +57,58 @@ Add a separate `"decision"` object to the server config JSON (`API.md`
 ```
 
 Required fields are `model`, `adapter` (`"decider"`), `model_dir` for the
-Decider adapter, and either `gguf` or `args`. The server appends `--decision`
-to the decision engine's args if absent; it never adds it to the generative
-engine's args (`API.md` §Configuration).
+Decider adapter, and either `gguf` or `args`. Other `decision` fields are
+documented in `API.md` §Configuration: `max_response_timeouts` (default 2
+consecutive SCORE timeouts before the engine is killed/restarted), `env`
+(explicit decision-engine environment; the generative top-level `env` is not
+inherited and worker/IK2 identity variables are stripped), `log` (engine log
+path; defaults to top-level `log`), `backend` (decision-engine backend
+override; defaults to top-level `backend`), and `model_sha256` (64 hex chars,
+verified against the GGUF once before spawn; a mismatch refuses startup).
+`decision.timeout_s` defaults to 600 s and can be overridden by
+`TINTERO_SYSTEMONE_SCORE_TIMEOUT_S`; the server body limit is controlled by
+`TINTERO_MAX_BODY_MIB` (legacy `MAYA_MAX_BODY_MIB`) and the effective System
+One body limit is the minimum of that and `decision.limits.max_request_bytes`
+(`API.md` §Configuration). The server appends `--decision` to the decision
+engine's args if absent; it never adds it to the generative engine's args
+(`API.md` §Configuration).
+
+### B50 / SYCL config example
+
+The recorded B50 concurrency configuration
+(`/mnt/pny/Modelos/systemone-ref/m06-sycl-bench-out/configs/sycl-q8_0-concurrency.json`)
+uses the SYCL engine, explicit Level Zero selection and longer timeouts:
+
+```json
+{
+  "exe": "build-sycl/tintero-qwen4-sycl",
+  "backend": "sycl",
+  "args": [],
+  "decision": {
+    "model": "decider-2b",
+    "adapter": "decider",
+    "model_dir": "models/decider-2b-v12",
+    "gguf": "models/decider-2b-v12-Q8_0.gguf",
+    "exe": "build-sycl/tintero-qwen4-sycl",
+    "args": ["--max-context", "32768", "--cache-mib", "4096", "--preload-projections"],
+    "backend": "sycl",
+    "model_sha256": "b89b9bed14dc889075de93136e9a9e3cd859c26b008bfb4bb0211ca0d7357c27",
+    "timeout_s": 3600,
+    "start_timeout_s": 600,
+    "max_requests": 16,
+    "log": "logs/server-sycl-q8_0-concurrency.engine.log"
+  }
+}
+```
+
+Run the server with `ONEAPI_DEVICE_SELECTOR=level_zero:gpu` (and wrap B50
+runs in `flock /tmp/tintero-b50.lock` when the card is shared). SYCL
+`SCORE` recomputes each row, so the Q8_0 long-state 32q p50 is **44383.52 ms
+(≈44.4 s)** on the B50 (`BENCHMARKS.md` Q8_0 like-for-like table). Requests
+are serialized, so raise `decision.timeout_s` (default 600 s; the recorded
+B50 config uses 3600 s) for queued or multi-client workloads, and keep
+`start_timeout_s` generous (600 s in the recorded config) for the initial
+SYCL model load (`API.md` §Configuration).
 
 At startup the server validates the config before spawning anything: the
 adapter name must be registered (`serve/systemone/registry.py:ADAPTERS`), the
@@ -94,15 +143,27 @@ Send JSON with `Content-Type: application/json` (`API.md` §Request):
 - `model`: optional only when exactly one decision model is registered;
   otherwise it must name a configured decision model.
 - `state`: required string, JSON object or JSON array.
-- `questions`: non-empty map keyed by question id. Supported types are
-  `choice` (criteria map of 2..255 options), `score` (ordered list of 2..10
-  level descriptions) and `noul` (optionally with `criteria` strings). Field
-  aliases `question`/`options` are accepted by the Decider adapter.
+- `questions`: non-empty map keyed by question id. `type` defaults to
+  `choice` (`caps.default_question_type`; `api.py` `_parse_request`). Supported
+  types are:
+  - `choice`: `criteria` is a map of 2..255 named options (or a list, which
+    is accepted as names with no descriptions);
+  - `score`: `criteria` is an ordered list of 2..10 level descriptions, or a
+    legend dict keyed by finite numeric strings (sorted numerically);
+  - `noul` (alias `bool`): optional `criteria` map with `"true"`/`"false"`
+    descriptions (`{"true": …, "false": …}`).
+  Field aliases `question`/`options` map to `instructions`/`criteria`
+  (`serve/systemone/api.py`, `serve/systemone/adapters/decider.py`).
 - `options`: optional map; keys include `independent` (default `true`;
   `false` packs questions into one row), `abstain_below` (Decider accepts only
   `0.0`), `max_state_tokens` (default 32768; truncation is reported in
-  `x_tintero`), `layout` (`state_first`, alias `plain`), and per-question
-  `isolated`.
+  `x_tintero`), `layout` (`state_first`, alias `plain`), and `isolated`.
+  Top-level `independent` and `layout` are also accepted alongside `options`
+  (conflicting values are rejected; `api.py` `_resolve_bool`/`_resolve_layout`).
+  `isolated` is accepted both as a request option (enables isolated score
+  levels; applied only with `independent: true`) and as a per-question field
+  (default `true`; an individual score question can opt out when that is on)
+  (`api.py` `_parse_request`, `adapters/decider.py`).
 
 ### Multi-question request example
 
@@ -219,8 +280,14 @@ apply in plain and worker-domain modes (`serve/test_systemone_http.py`
 `SystemOneAuthParityTest` compares `/v1/systemone` with
 `/v1/chat/completions`).
 
-Every error response has the shape `{"error": {"code": "...", "message":
-"..."}}` (`API.md` §Errors):
+System One's own error responses have the shape `{"error": {"code": "...",
+"message": "..."}}` (`API.md` §Errors). The earlier auth/CORS checks performed
+by `serve/server.py` (authentication and foreign-origin rejection) instead
+return `{"error": {"type": "authentication_error" | "permission_error",
+"message": "..."}}` with HTTP 401/403 (`serve/server.py` `_authorized`,
+`_foreign_page`).
+
+The System One errors are:
 
 | HTTP | `code` | When (from `API.md` §Errors) |
 |---:|---|---|
@@ -263,7 +330,7 @@ configured decision entries when loaded, with `capabilities`, adapter
 - **Quality cost of Q4_K_M vs Q8_0** (reported separately from engine
   fidelity): agreement is **89.1%** on cases-v1, **88.8%** on options and
   **97.7%** on teacher300 (`Q4KM.md` Status/§4, `M04.md` §2,
-  `REFERENCES.md` §15.6). Q8_0 remains the preferred configuration.
+  `REFERENCES.md` §4/§A.5). Q8_0 remains the preferred configuration.
 
 ## 5. Hardware support
 
@@ -346,4 +413,4 @@ the production contract or acceptance configuration:
 |---|---|---|
 | `TINTERO_SCORE_NO_SNAPSHOT=1` | Benchmark-only: disables HIP/CUDA prefix snapshot reuse so every row recomputes from `reset()`, like SYCL; with `--decision` INFO appends `score_snapshot=0`. Read once at engine startup; default off. | `SCORE.md` §3 "Benchmark-only knob" |
 | `TINTERO_SYSTEMONE_INCLUDE_LOGITS=1` | Server-side test diagnostic: adds `x_tintero.logits` (raw `rows -> slots -> candidates` FP32 logits) to the response. No request field can enable it; default off. | `API.md` §Response |
-| `TINTERO_SCORE_PROFILE=1` | Host-side profiling: emits `SPROF ...` timing lines on **stderr only** (request windows, phases, backend sub-phases; optional ROCTx ranges when built with `TINTERO_HAVE_ROCTX`). Default off: no timers, no device syncs, no output; stdout/wire responses unchanged. Used by `score_profile_driver.py`. | `M06_PROFILING.md` §2, `src/systemone/score_profile.hpp` |
+| `TINTERO_SCORE_PROFILE=1` | Host-side profiling: emits `SPROF ...` timing lines on **stderr only** (request windows, phases, backend sub-phases; optional ROCTx ranges only with `-DTINTERO_ENABLE_ROCTX=ON`, default OFF). Default off: no timers, no device syncs, no output; stdout/wire responses unchanged. When enabled it is process-global and also instruments `GEN` (extra syncs, `SPROF` lines with `req=0`); never set it in production. Used by `score_profile_driver.py`. | `M06_PROFILING.md` §2, `src/systemone/score_profile.hpp` |
