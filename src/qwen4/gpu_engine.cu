@@ -17025,7 +17025,7 @@ struct GpuModel::Impl {
     }
 
     void profile_sync() {
-        if (stream) cudaStreamSynchronize(stream);
+        if (stream) check_cuda(cudaStreamSynchronize(stream), "profile_sync");
     }
 
     void reset() {

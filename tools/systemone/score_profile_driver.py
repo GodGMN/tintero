@@ -16,8 +16,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -30,6 +32,35 @@ for p in (ROOT, ROOT / "tools", TOOLS):
 from serve.systemone.adapters.decider import DeciderAdapter  # noqa: E402
 from serve.systemone.wire import encode_score  # noqa: E402
 import measure_score as m  # noqa: E402
+
+
+class _LineReader:
+    """Read a text stream on a helper thread so callers can apply a deadline."""
+
+    def __init__(self, stream):
+        self._queue: queue.Queue[str | None] = queue.Queue()
+        self._error: BaseException | None = None
+        threading.Thread(target=self._pump, args=(stream,), daemon=True).start()
+
+    def _pump(self, stream) -> None:
+        try:
+            for line in stream:
+                self._queue.put(line)
+        except BaseException as exc:  # noqa: BLE001 - forwarded to the reader
+            self._error = exc
+        finally:
+            self._queue.put(None)
+
+    def readline(self, timeout: float) -> str:
+        try:
+            item = self._queue.get(timeout=max(0.0, timeout))
+        except queue.Empty:
+            raise TimeoutError("readline deadline exceeded") from None
+        if item is None:
+            if self._error is not None:
+                raise RuntimeError(f"reading engine stdout failed: {self._error}") from self._error
+            return ""
+        return item
 
 
 def parse_scenario(name: str) -> tuple[str, int]:
@@ -117,8 +148,15 @@ def main() -> int:
     ap.add_argument("--out-lines", type=Path, default=None)
     ap.add_argument("--out-log", type=Path, default=None)
     ap.add_argument("--manifest", type=Path, required=True)
-    ap.add_argument("--timeout", type=float, default=3600.0)
+    ap.add_argument("--timeout", type=float, default=3600.0,
+                    help="deadline for the engine to exit after QUIT (default 3600 s)")
+    ap.add_argument("--request-timeout", type=float, default=600.0,
+                    help="per-READY/per-SCORE stdout readline deadline (default 600 s)")
     args = ap.parse_args()
+    if args.request_timeout <= 0:
+        raise SystemExit("--request-timeout must be > 0")
+    if args.timeout <= 0:
+        raise SystemExit("--timeout must be > 0")
 
     env = os.environ.copy()
     for pair in args.env:
@@ -183,9 +221,23 @@ def main() -> int:
             text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
         )
         assert proc.stdin is not None and proc.stdout is not None
+        reader = _LineReader(proc.stdout)
+
+        def read_with_deadline(what: str) -> str:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"engine timeout waiting for {what} after {args.request_timeout:g}s "
+                                   f"(see {args.out_log})")
+            try:
+                return reader.readline(remaining)
+            except TimeoutError:
+                raise RuntimeError(f"engine timeout waiting for {what} after {args.request_timeout:g}s "
+                                   f"(see {args.out_log})") from None
+
+        deadline = time.monotonic() + args.request_timeout
         ready = False
         while True:
-            line = proc.stdout.readline()
+            line = read_with_deadline("READY")
             if not line:
                 raise RuntimeError(f"engine exited before READY (see {args.out_log})")
             if line.startswith("READY"):
@@ -196,11 +248,12 @@ def main() -> int:
         try:
             for item in requests:
                 t0 = time.perf_counter()
+                deadline = time.monotonic() + args.request_timeout
                 proc.stdin.write(item["line"] + "\n")
                 proc.stdin.flush()
                 got_done = False
                 while True:
-                    raw = proc.stdout.readline()
+                    raw = read_with_deadline(f"SDONE rid={item['rid']}")
                     if raw == "":
                         raise RuntimeError(f"engine EOF during SCORE rid={item['rid']}")
                     if raw.startswith(f"SDONE {item['rid']} "):

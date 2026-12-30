@@ -153,7 +153,7 @@ def load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def find_sycl_scenario_file(sycl_dir: Path, quant: str) -> Path:
+def find_sycl_scenario_file(sycl_dir: Path, quant: str) -> Path | None:
     candidates = [
         sycl_dir / "bench" / f"sycl-{quant}-snapshot-off.json",
         sycl_dir / "bench" / f"sycl-{quant}-recompute.json",
@@ -164,17 +164,17 @@ def find_sycl_scenario_file(sycl_dir: Path, quant: str) -> Path:
     for candidate in candidates:
         if candidate.exists():
             return candidate
-    raise FileNotFoundError(f"no SYCL scenario JSON for {quant} under {sycl_dir}")
+    return None
 
 
-def find_sycl_conc_file(sycl_dir: Path, quant: str) -> Path:
+def find_sycl_conc_file(sycl_dir: Path, quant: str) -> Path | None:
     for candidate in (
         sycl_dir / "bench" / f"sycl-{quant}-concurrency.json",
         sycl_dir / f"sycl-{quant}-concurrency.json",
     ):
         if candidate.exists():
             return candidate
-    raise FileNotFoundError(f"no SYCL concurrency JSON for {quant} under {sycl_dir}")
+    return None
 
 
 def scenario_order(scenarios: dict[str, Any]) -> list[str]:
@@ -198,9 +198,10 @@ def first_meta(files: list[dict[str, Any]], keys: tuple[str, ...]) -> dict[str, 
 
 def build(hip_dir: Path, sycl_dir: Path) -> str:
     hip_files: dict[str, dict[str, Path]] = {}
-    sycl_files: dict[str, dict[str, Path]] = {}
-    hip_docs: dict[str, dict[str, dict[str, Any]]] = {}
-    sycl_docs: dict[str, dict[str, dict[str, Any]]] = {}
+    sycl_files: dict[str, dict[str, Path | None]] = {}
+    hip_docs: dict[str, dict[str, dict[str, Any] | None]] = {}
+    sycl_docs: dict[str, dict[str, dict[str, Any] | None]] = {}
+    missing: dict[str, list[str]] = {}
     source_paths: list[Path] = []
     for q, _label in QUANTS:
         hip_files[q] = {
@@ -212,10 +213,15 @@ def build(hip_dir: Path, sycl_dir: Path) -> str:
             "scenarios": find_sycl_scenario_file(sycl_dir, q),
             "concurrency": find_sycl_conc_file(sycl_dir, q),
         }
-        hip_docs[q] = {k: load_json(p) for k, p in hip_files[q].items()}
-        sycl_docs[q] = {k: load_json(p) for k, p in sycl_files[q].items()}
-        source_paths.extend(hip_files[q].values())
-        source_paths.extend(sycl_files[q].values())
+        missing[q] = [str(p) for p in hip_files[q].values() if not p.exists()]
+        for kind, p in sycl_files[q].items():
+            if p is None or not p.exists():
+                missing[q].append(f"sycl-{q}-{kind} (not found under {sycl_dir})")
+        hip_docs[q] = {k: (load_json(p) if p.exists() else None) for k, p in hip_files[q].items()}
+        sycl_docs[q] = {k: (load_json(p) if p is not None and p.exists() else None)
+                        for k, p in sycl_files[q].items()}
+        source_paths.extend(p for p in hip_files[q].values() if p.exists())
+        source_paths.extend(p for p in sycl_files[q].values() if p is not None and p.exists())
     hip_summary_path = hip_dir / "summary.json"
     sycl_summary_path = sycl_dir / "summary.json"
     hip_summary = load_json(hip_summary_path) if hip_summary_path.exists() else {}
@@ -225,8 +231,8 @@ def build(hip_dir: Path, sycl_dir: Path) -> str:
     if sycl_summary_path.exists():
         source_paths.append(sycl_summary_path)
 
-    all_hip_docs = [doc for q in hip_docs for doc in hip_docs[q].values()]
-    all_sycl_docs = [doc for q in sycl_docs for doc in sycl_docs[q].values()]
+    all_hip_docs = [doc for q in hip_docs for doc in hip_docs[q].values() if doc is not None]
+    all_sycl_docs = [doc for q in sycl_docs for doc in sycl_docs[q].values() if doc is not None]
     hip_meta = first_meta(all_hip_docs, ("state_mode", "state_mode_label", "warmup", "repeats_1q",
                                          "repeats_other", "short_tokens", "long_tokens",
                                          "energy_method", "energy_label", "max_context",
@@ -239,21 +245,26 @@ def build(hip_dir: Path, sycl_dir: Path) -> str:
     sycl_device = sycl_summary.get("device_label") or "Intel(R) Arc(TM) Pro B50 Graphics"
     hip_engine_sha = (hip_summary.get("paths") or {}).get("engine_sha256")
     sycl_engine_sha = sycl_summary.get("engine_sha256")
-    hip_caps = sorted({power_cap(v, hip_docs[q][mode]) for q in hip_docs for mode in ("on", "off")
+    hip_caps = sorted({power_cap(v, hip_docs[q][mode])
+                       for q in hip_docs if hip_docs[q].get("on") and hip_docs[q].get("off")
+                       for mode in ("on", "off")
                        for v in hip_docs[q][mode].get("scenarios", {}).values()
                        if power_cap(v, hip_docs[q][mode]) is not None})
     sycl_caps = sorted({power_cap(v, sycl_docs[q]["scenarios"]) for q in sycl_docs
+                        if sycl_docs[q].get("scenarios")
                         for v in sycl_docs[q]["scenarios"].get("scenarios", {}).values()
                         if power_cap(v, sycl_docs[q]["scenarios"]) is not None})
     hip_idle_s = next(((d.get("idle_before") or {}).get("seconds")
-                       for q in hip_docs for d in (hip_docs[q]["on"], hip_docs[q]["off"])
-                       if (d.get("idle_before") or {}).get("seconds") is not None), None)
+                       for q in hip_docs for d in (hip_docs[q].get("on"), hip_docs[q].get("off"))
+                       if d and (d.get("idle_before") or {}).get("seconds") is not None), None)
     sycl_idle_s = next(((sycl_docs[q]["scenarios"].get("idle_before") or {}).get("seconds")
-                        for q in sycl_docs
+                        for q in sycl_docs if sycl_docs[q].get("scenarios")
                         if (sycl_docs[q]["scenarios"].get("idle_before") or {}).get("seconds") is not None), None)
-    hip_conc_requests = first_meta([hip_docs[q]["concurrency"] for q in hip_docs],
+    hip_conc_requests = first_meta([hip_docs[q]["concurrency"] for q in hip_docs
+                                    if hip_docs[q].get("concurrency")],
                                    ("concurrency_requests", "concurrency_questions"))
-    sycl_conc_requests = first_meta([sycl_docs[q]["concurrency"] for q in sycl_docs],
+    sycl_conc_requests = first_meta([sycl_docs[q]["concurrency"] for q in sycl_docs
+                                      if sycl_docs[q].get("concurrency")],
                                     ("concurrency_requests", "concurrency_questions"))
 
     lines: list[str] = []
@@ -310,6 +321,14 @@ def build(hip_dir: Path, sycl_dir: Path) -> str:
     ]
 
     for q, label in QUANTS:
+        if missing.get(q):
+            lines += [
+                f"## {label}",
+                "",
+                "Absent: missing recorded input(s): " + ", ".join(f"`{p}`" for p in missing[q]),
+                "",
+            ]
+            continue
         hip_on = hip_docs[q]["on"]
         hip_off = hip_docs[q]["off"]
         hip_conc = hip_docs[q]["concurrency"]

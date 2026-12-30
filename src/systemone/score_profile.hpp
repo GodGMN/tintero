@@ -24,7 +24,7 @@ namespace systemone::profile {
 inline bool enabled() {
     static const bool value = [] {
         const char* v = std::getenv("TINTERO_SCORE_PROFILE");
-        return v && v[0] != '\0' && std::string_view(v) != "0";
+        return v && std::string_view(v) == "1";
     }();
     return value;
 }
@@ -46,12 +46,20 @@ inline uint64_t& current_request_id() {
 
 inline void log_line(const char* format, ...) {
     if (!enabled()) return;
-    std::fprintf(stderr, "SPROF ");
+    char buffer[1024];
+    int pos = std::snprintf(buffer, sizeof(buffer), "SPROF ");
+    if (pos < 0 || static_cast<size_t>(pos) >= sizeof(buffer)) return;
     va_list args;
     va_start(args, format);
-    std::vfprintf(stderr, format, args);
+    const int n = std::vsnprintf(buffer + pos, sizeof(buffer) - static_cast<size_t>(pos), format, args);
     va_end(args);
-    std::fputc('\n', stderr);
+    size_t len = static_cast<size_t>(pos);
+    if (n > 0) {
+        const size_t room = sizeof(buffer) - len - 1;  // keep one byte for '\n'
+        len += static_cast<size_t>(n) < room ? static_cast<size_t>(n) : room;
+    }
+    buffer[len++] = '\n';
+    std::fwrite(buffer, 1, len, stderr);
     std::fflush(stderr);
 }
 

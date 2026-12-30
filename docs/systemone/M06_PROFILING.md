@@ -93,8 +93,8 @@ calls and host gaps.
 
 ## 2. Instrumentation (`TINTERO_SCORE_PROFILE=1`)
 
-- Enabled only when `TINTERO_SCORE_PROFILE` is a non-empty value other than
-  `0`; cached once per process.
+- Enabled only when `TINTERO_SCORE_PROFILE` is exactly `1`; unset, empty,
+  `0` or any other value disables profiling.  Cached once per process.
 - Default off: no device syncs, no timers, no stderr output; stdout wire
   responses and INFO/READY lines are unchanged.  The CTest
   `systemone_score_session_profile_test` checks that the
