@@ -29,8 +29,8 @@ diamond dependencies buildable on their own (not proposed PRs):
 | PR6b | `feat/systemone-pr6b-teacher` `4f6a8e90` | PR6a `7192a4cb` | PR6a (stack order) | 11 | +5997/-0 | `test_diff.py` inherited suite; py_compile OK; fixtures/tooling only | None |
 | PR6c | `feat/systemone-pr6c-dequant` `6b6e4c79` | PR6b `4f6a8e90` | PR6b | 7 | +1435/-0 | `test_diff.py` 49 tests OK (0 skipped) | None |
 | PR7 | `feat/systemone-pr7-bench` `e7e118a2` | `stack/pr7-base` `74ff2004` | PR3, PR5, PR6c | 6 | +4182/-0 | 2 native-records tests OK; tools `--help`/py_compile OK | None, tooling/docs |
-| PR8 | `feat/systemone-pr8-perf` `b4af9aeb` | `feat/systemone-pr7-bench` `e7e118a2` | PR7 (→ PR2, PR5; full chain PR1a/1b, PR2–PR7) | 23 | +2691/-32 | Integration rerun: serve 1120 OK (25 skipped); test_diff 49 OK; HIP compile OFF/ON ROCTX OK + CPU C++ pass; SYCL build + B50 ctest 7/7 + smoke ALL PASS; profile-unset default-path comparison bit-identical | None, env-gated default-off instrumentation + profiling tools/docs |
-| PR9 | `feat/systemone-pr9-docs` `e7a36951` | PR8 `b4af9aeb` | PR8 | 2 | +614/-0 | docs only (citations checked against merged docs) | None |
+| PR8 | `feat/systemone-pr8-perf` `3e443787` | `feat/systemone-pr7-bench` `e7e118a2` | PR7 (→ PR2, PR5; full chain PR1a/1b, PR2–PR7) | 24 | +2842/-32 | Integration rerun: serve 1120 OK (25 skipped); test_diff 49 OK; parser unit test OK; HIP compile OFF/ON ROCTX OK + CPU C++ pass; SYCL build + B50 ctest 7/7 + smoke ALL PASS (also profile=1); profile-unset default-path comparison bit-identical | None, env-gated default-off instrumentation + profiling tools/docs |
+| PR9 | `feat/systemone-pr9-docs` `0a2fa6ce` | PR8 `3e443787` | PR8 | 2 | +614/-0 | docs only (citations checked against merged docs) | None |
 
 Dependency DAG:
 
@@ -270,27 +270,28 @@ and plan record.
 
 ## PR8 — profiling instrumentation, benchmarks and profiling runbook
 
-- Branch: `feat/systemone-pr8-perf` `b4af9aeb` (full tip `b4af9aeb2b87b26468d271627abde19354393486`)
+- Branch: `feat/systemone-pr8-perf` `3e443787` (full tip `3e4437876c0ac47895431f6a2a101beaf3d46ee9`)
 - Base: `feat/systemone-pr7-bench` `e7e118a2`; depends on PR7 (which already
   contains PR2 + PR5; full stack also has PR1a/1b, PR3, PR4, PR6a–c)
-- Diff: +2691 / -32 (23 files)
+- Diff: +2842 / -32 (24 files)
 - Files:
   - instrumentation (`TINTERO_SCORE_PROFILE`, HIP+SYCL, env-gated default-off):
     `CMakeLists.txt` (+17; `TINTERO_ENABLE_ROCTX` default OFF),
     `cmake/sycl.cmake` (+4, profile CTest),
     `tests/systemone_score_session_profile_test.cmake` (+30),
-    `src/systemone/score_profile.hpp` (+79),
-    `src/systemone/score_session.cpp` (+90/-28),
+    `src/systemone/score_profile.hpp` (+87),
+    `src/systemone/score_session.cpp` (+95/-28),
     `src/systemone/score_session.hpp` (+3),
     `src/qwen4/gpu_engine.cu` (+61), `gpu_engine.hpp` (+2), `model.cpp` (+4),
     `model.hpp` (+1), `protocol.cpp` (+64/-2), `weights.hpp` (+1),
     `src/sycl/score_engine.cpp` (+30/-2), `score_engine.hpp` (+1),
     `weights.cpp` (+5), `tools/systemone/measure_score.py` (+4, xe energy
     label);
-  - tools: `tools/systemone/score_profile_driver.py` (+238),
-    `bench_compare.py` (+474), `parse_hip_score_profile.py` (+761;
+  - tools: `tools/systemone/score_profile_driver.py` (+291),
+    `bench_compare.py` (+493), `parse_hip_score_profile.py` (+779;
     `--title`/`--mode`), `profile_hip_score.sh` (+108; runbook helpers
-    referenced by M06_PROFILING.md);
+    referenced by M06_PROFILING.md),
+    `test_parse_hip_score_profile.py` (+48);
   - docs: `docs/systemone/BENCHMARKS.md` (+180), `M06_PROFILING.md` (+386),
     `FUTURE.md` (+148).
 - Description: brought the four commits from `feat/systemone-m06-perf`
@@ -303,21 +304,31 @@ and plan record.
   M06 retitled, measured kernel ranges qualified, 8bf137da ≡ afd5a9fc noted,
   GEN instrumentation/extra syncs/req=0 documented; `systemone_score_session_profile_test`
   CTest added; BENCHMARKS sentence moved into `bench_compare.py` template;
-  FUTURE gfx1036 fix; parser title/mode parameterized.
+  FUTURE gfx1036 fix; parser title/mode parameterized. SENTINEL fixes applied:
+  leading `cmd_phase capture_gen_state` buffered to following request (+parser
+  unit test with synthetic log and `path=error`), `req_end path=error` on
+  thrown SCORE paths, `check_cuda` on `profile_sync`, strict
+  `TINTERO_SCORE_PROFILE == "1"`, single-buffer atomic `SPROF` line write,
+  per-request readline deadline in the driver, missing quantization reported
+  `Absent` by `bench_compare.py`.
 - Verification: pre-PR8 vs PR8 SYCL binaries with `TINTERO_SCORE_PROFILE`
   unset produced identical CLI stdout (normalized timing), stderr and logits
   bytes, and identical serve INFO/READY/SL/SDONE structure (normalized timing,
   no `SPROF`); `=1` keeps stdout identical with `SPROF` only on stderr; `=0`
-  behaves as unset. Source audit confirms every added sync/allocation is inside
-  the profile-enabled guard. Default HIP build has no direct `libroctx64`
-  NEEDED entry; `-DTINTERO_ENABLE_ROCTX=ON` defines `TINTERO_HAVE_ROCTX` and
-  links it. B50 ctest includes the new profile test (7/7 pass).
+  and `true` behave as unset. Source audit confirms every added sync/allocation
+  is inside the profile-enabled guard. Default HIP build has no direct
+  `libroctx64` NEEDED entry; `-DTINTERO_ENABLE_ROCTX=ON` defines
+  `TINTERO_HAVE_ROCTX` and links it. Parser unit test passes; `req_end
+  path=error` confirmed with `TINTERO_SCORE_PROFILE=1`; B50 ctest includes the
+  new profile test (7/7 pass), and `sycl_score_smoke.py` passes both unset and
+  with `TINTERO_SCORE_PROFILE=1`; `bench_compare.py` reports a missing Q4_K_M
+  input set as `Absent` without aborting.
 - Risk: none by default; env-gated instrumentation and tools/docs only.
 
 ## PR9 — user guide and architecture docs
 
-- Branch: `feat/systemone-pr9-docs` `e7a36951` (full tip `e7a369517b897514db5faf38d7cb4b9f3ddcce09`)
-- Base: PR8 `b4af9aeb`; depends on PR8
+- Branch: `feat/systemone-pr9-docs` `0a2fa6ce` (full tip `0a2fa6ce1711b31c5fbd204ae495e0084c1757d9`)
+- Base: PR8 `3e443787`; depends on PR8
 - Diff: +614 / -0 (2 files)
 - Files: `docs/systemone/USER_GUIDE.md` (+416),
   `docs/systemone/ARCHITECTURE.md` (+198).
@@ -332,7 +343,7 @@ and plan record.
   the merged stack and PR8's benchmark/profiling docs. AUDITOR fixes applied
   (B50 example, corrected citations, server 401/403 error shape, request-field
   semantics, missing config fields/env vars, registry wording, GEN profiling
-  note, PR0 link note).
+  note, PR0 link note); SENTINEL strict-enablement wording applied (`0a2fa6ce`).
 - Risk: none.
 
 ## PR #340 and Memory Manager overlap / merge order
@@ -389,7 +400,8 @@ Recommended merge order (still **#340 before PR3 if #340 lands this cycle**):
   `INTEGRATION.md` (accurate `CMakeLists.txt` vs `cmake/sycl.cmake` claims).
 - PR8/PR9: perf instrumentation cherry-picked from four `m06-perf` commits
   (`test_diff.py` PR6 guards preserved); PR9 docs added on top of PR8;
-  AUDITOR fixes applied as new commits (`b4af9aeb`, `e7a36951`).
+  AUDITOR fixes applied as new commits (`b4af9aeb`, `e7a36951`), SENTINEL
+  fixes as `3e443787` (+ `0a2fa6ce` for strict-enablement docs).
 
 ## Pre-existing defects OUT of System One scope (not fixed)
 
