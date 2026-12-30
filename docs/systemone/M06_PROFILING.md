@@ -198,7 +198,8 @@ Kernel breakdown (snapshot-on, medians):
   rocBLAS FP16 GEMMs `Cijk_*` (MT64x64x64 16.11–16.51 ms + MT128x128x32
   8.09–9.08 ms), `q8_to_fp16` 3.81–3.91 ms, `recurrent_conv_silu`
   7.01–7.19 ms, `attn_flash_rdna4` 4.41–5.19 ms; `linear_tile_kernel<Q8>`
-  appears in only 2 timed long-prefix requests (8.87–9.05 ms), plus
+  is in the top-8 kernels of only 2 timed long-prefix requests (8.87–9.05 ms),
+  plus
   `float_to_half`, `swiglu`, WY scan and recurrent kernels.
 - **Per-row suffix (36 tokens), ~18–19 ms kernels**:
   `linear_tile_kernel<Q8>` **13.2–13.7 ms** (186 calls per row),
