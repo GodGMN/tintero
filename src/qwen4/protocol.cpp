@@ -2307,6 +2307,11 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         const bool live_lora = serve && env_flag("TINTERO_QWEN4_LIVE_LORA");
         if (live_lora && !lora_args.empty())
             throw std::invalid_argument("live LoRA requires a base model without startup --lora");
+        // Contract §5.9: SCORE must use base weights.  A startup adapter is
+        // loaded as Weights::startup_lora and selected by generation 0, so
+        // there is no unadapted binding to select around scoring.
+        if (decision && !lora_args.empty())
+            throw std::invalid_argument("--decision requires a base model without startup --lora (use live LoRA instead)");
         size_t lora_cache_budget = size_t(256) << 20;
         if (live_lora) {
             if (const char* value = std::getenv("TINTERO_QWEN4_LORA_CACHE_MIB")) {

@@ -297,6 +297,13 @@ while sys.stdin.read(1):
     pass
 """
 
+_STALLED_STDIN_ENGINE = r"""
+import sys, time
+sys.stdout.write("INFO engine=fake-native ctx=64 decision=1 score_v=2\nREADY 64 stop\n")
+sys.stdout.flush()
+time.sleep(1.0)
+"""
+
 
 class StdioTransportTest(unittest.TestCase):
     def test_spawns_serve_decision_next_rid_and_scores(self):
@@ -446,6 +453,35 @@ class StdioTransportTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     list(transport.score_lines("5", "SCORE rid=5 v=2 prefix=- row=0/1/1"))
                 self.assertLess(time.monotonic() - start, 0.5)
+
+    def test_large_request_to_stalled_stdin_times_out(self):
+        import time
+
+        # Larger than the pipe capacity, so a blocking write stalls on the
+        # child that stopped reading stdin.
+        line = "SCORE rid=5 v=2 prefix=" + ",".join(["1"] * 150000) + " row=0/1/1"
+        self.assertGreater(len(line), 1 << 17)
+        with StdioTransport(
+            [sys.executable, "-u", "-c", _STALLED_STDIN_ENGINE],
+            timeout=0.05,
+            startup_timeout=5.0,
+        ) as transport:
+            start = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                list(transport.score_lines("5", line))
+            elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 0.5)
+            self.assertIn("5", transport._abandoned)
+            self.assertTrue(transport._lock.acquire(timeout=0.1))
+            transport._lock.release()
+
+    def test_large_request_is_written_in_partial_chunks(self):
+        line = "SCORE rid=5 v=2 prefix=" + ",".join(["1"] * 150000) + " row=0/1/1"
+        with StdioTransport([sys.executable, "-u", "-c", _FAKE_ENGINE]) as transport:
+            lines = list(transport.score_lines("5", line))
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(lines[0].startswith("SL 5 "))
+            self.assertTrue(lines[1].startswith("SDONE 5 "))
 
 
 if __name__ == "__main__":

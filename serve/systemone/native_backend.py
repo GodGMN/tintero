@@ -13,6 +13,7 @@ from __future__ import annotations
 import itertools
 import os
 import queue
+import select
 import shlex
 import subprocess
 import threading
@@ -206,6 +207,11 @@ class StdioTransport:
             cwd=os.fspath(cwd) if cwd is not None else None,
             env=child_env,
         )
+        self._stdin_fd = self._proc.stdin.fileno() if self._proc.stdin is not None else None
+        if self._stdin_fd is not None:
+            # Request writes use os.write + select on this non-blocking fd so
+            # they share the score_lines() deadline (and partial writes work).
+            os.set_blocking(self._stdin_fd, False)
         self._stderr_thread = threading.Thread(target=self._drain_stderr, name="systemone-stderr", daemon=True)
         self._stdout_thread = threading.Thread(target=self._drain_stdout, name="systemone-stdout", daemon=True)
         self._stderr_thread.start()
@@ -364,6 +370,35 @@ class StdioTransport:
         with self._abandoned_lock:
             self._abandoned.add(rid)
 
+    def _write_all(self, data: bytes, deadline: float | None) -> None:
+        fd = self._stdin_fd
+        if fd is None:
+            raise RuntimeError("engine stdin is closed")
+        view = memoryview(data)
+        while view:
+            timeout = None
+            if deadline is not None:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    raise TimeoutError("timed out waiting for SCORE response")
+            try:
+                _, writable, _ = select.select([], [fd], [], timeout)
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f"engine stdin failed: {exc}\n{self.stderr_tail()}".rstrip()) from exc
+            if not writable:
+                raise TimeoutError("timed out waiting for SCORE response")
+            try:
+                written = os.write(fd, view)
+            except (BlockingIOError, InterruptedError):
+                continue
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                raise RuntimeError(f"engine stdin failed: {exc}\n{self.stderr_tail()}".rstrip()) from exc
+            if written <= 0:
+                raise RuntimeError(
+                    f"engine stdin failed: write returned {written}\n{self.stderr_tail()}".rstrip()
+                )
+            view = view[written:]
+
     def score_lines(self, rid: str, line: str) -> Iterator[str]:
         deadline = None if self._timeout is None else time.monotonic() + self._timeout
         if self._timeout is None:
@@ -383,11 +418,7 @@ class StdioTransport:
                 raise RuntimeError("engine stdin is closed")
             if not line.endswith("\n"):
                 line += "\n"
-            try:
-                self._proc.stdin.write(line)
-                self._proc.stdin.flush()
-            except (BrokenPipeError, OSError, ValueError) as exc:
-                raise RuntimeError(f"engine stdin failed: {exc}\n{self.stderr_tail()}".rstrip()) from exc
+            self._write_all(line.encode("utf-8"), deadline)
             while True:
                 try:
                     text = self._get_line(deadline)

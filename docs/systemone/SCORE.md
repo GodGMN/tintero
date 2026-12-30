@@ -25,7 +25,15 @@ is `docs/systemone/CONTRACT.md` and `serve/systemone/wire.py`.
 any architecture other than native `qwen4exp`/`qwen35` (e.g. `nemochonk`,
 `inkling2`), `--decision` is rejected at startup with
 `--decision is only supported for native qwen4exp/qwen35 models` instead of
-being silently ignored.
+being silently ignored.  `--decision` combined with a startup LoRA adapter
+(`--lora`) is also rejected at startup with
+`--decision requires a base model without startup --lora (use live LoRA instead)`:
+a startup adapter is loaded as `Weights::startup_lora` and selected by
+generation 0, so there is no genuine base-weights binding to select around
+SCORE (contract §5.9).  Without `--decision`, startup LoRA behaviour is
+unchanged.  Runtime LoRA (per-GEN adapters via `TINTERO_QWEN4_LIVE_LORA=1`)
+remains usable with `--decision`; SCORE selects generation 0 on the GPU path
+and restores the active generation afterwards.
 
 Limits (enforced before touching the model, `SERR invalid_request`):
 
@@ -76,7 +84,8 @@ other `WireError`, `TimeoutError`, `OSError` or `RuntimeError` →
 serialization and the whole-wait timeout.  `StdioTransport` spawns
 `<engine> --serve --decision ...`, serializes calls with a lock whose
 acquisition is bounded by the remaining deadline, bounds the whole score wait
-with `timeout` (default 600 s, raises `TimeoutError`), and abandons a
+(including the request write, using non-blocking `select` writes on stdin) with
+`timeout` (default 600 s, raises `TimeoutError`), and abandons a
 timed-out/given-up rid by draining and discarding its lines up to its
 `SDONE`/`SERR` so later calls cannot see stale responses.  A closed stdout
 sets a persistent end-of-stream marker so later calls fail immediately rather
