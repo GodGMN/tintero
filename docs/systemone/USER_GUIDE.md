@@ -405,6 +405,13 @@ has the confirmed R9700 kernel attribution. All numbers below are quoted from
   generation so GEN checkpoints/tokens/reuse counts are unaffected; it never
   touches the prefix store/archive (`SCORE.md` §4). SYCL has one command at a
   time and no conversation slots/prefix store (`SCORE.md` §7).
+- **Memory-manager interaction (`--experimental-memory apply`):** the memory
+  planner/lease applies only to the generative Mini worker
+  (`memory_launch_options`); the separate System One decision engine does not
+  take that lease, and its VRAM is only accounted for when the Mini worker
+  plans if the decision engine is already running at that time. Do not run the
+  apply worker and the decision engine on the same GPU without explicit VRAM
+  headroom (or use separate GPUs).
 
 ## 8. Diagnostic / benchmark environment knobs (non-production)
 
