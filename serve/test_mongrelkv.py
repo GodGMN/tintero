@@ -1183,6 +1183,115 @@ class TestTinteroMongrelKV(unittest.TestCase):
             self.assertEqual(cm.exception.code, 2)
             self.assertIn("--serve", err_buf.getvalue())
 
+    def test_multi_one_parked_slot_cache_salt_reasoning_isolation_fd_close_and_segment_budget(self):
+        """Regression tests for multi==1 cache_salt/mongrel_kv rejection, recent_reasoning isolation,
+        single-close confined dirfd error handling, and continuation segment room clamping."""
+        import itertools
+        import types
+        import serve.server as srv
+
+        tok = ByteTokenizer()
+        tmpl = ChatTemplate(Path(__file__).resolve().parent / "chat_template.jinja")
+
+        # 1. multi == 1 (Qwen4 parked-slot mode) rejects cache_salt and mongrel_kv + reports no formats
+        eng_m1 = MockEngine(tok, ["ok"])
+        eng_m1.max_context = 4096
+        eng_m1.multi = 1
+        eng_m1.info = {"engine_kind": "qwen4"}
+        svc_m1 = Service(eng_m1, tok, tmpl, model_name="qwen4-test")
+        self.assertEqual(srv._mongrel_kv_supported_formats(svc_m1), [])
+        with self.assertRaises(mk_srv.MongrelKVRequestError) as cm_cs:
+            svc_m1.validate_mongrelkv_request({"cache_salt": "tenant-a", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(cm_cs.exception.code, "unsupported_architecture")
+        with self.assertRaises(mk_srv.MongrelKVRequestError) as cm_mk:
+            svc_m1.validate_mongrelkv_request({"mongrel_kv_page_path": "a.mhsp", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(cm_mk.exception.code, "unsupported_architecture")
+
+        # _generate_multi rejects cache_salt and _mongrel_kv BEFORE inserting into _routes
+        fake_strata = srv.StrataEngine.__new__(srv.StrataEngine)
+        fake_strata._routes = {}
+        fake_strata._routes_lock = threading.Lock()
+        fake_strata._rids = itertools.count(1)
+        for bad_sampling in ({"cache_salt": "tenant-a"}, {"_mongrel_kv": object()}):
+            with self.assertRaises(mk_srv.MongrelKVRequestError):
+                list(fake_strata._generate_multi([1, 2], 8, bad_sampling, threading.Event()))
+            self.assertEqual(fake_strata._routes, {})
+
+        # 2. recent_reasoning is never restored or remembered across cache_salt or api_key tenants
+        eng_s = MockEngine(tok, ["ok"])
+        eng_s.max_context = 4096
+        eng_s.info = {"engine_kind": "qwen4"}
+        svc_s = Service(eng_s, tok, tmpl, model_name="qwen4-test")
+        svc_s._remember_reasoning([1, 2, 3], "Yes, done.", [], "SECRET_THOUGHT")
+        msgs_t = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "Yes, done."},
+            {"role": "user", "content": "next"},
+        ]
+        # Verify by capturing messages passed into render_ids
+        seen_msgs: list[list[dict]] = []
+        orig_render = svc_s.render_ids
+        def _capture_render(messages, *a, **kw):
+            seen_msgs.append(messages)
+            return orig_render(messages, *a, **kw)
+        with patch.object(svc_s, "render_ids", side_effect=_capture_render):
+            svc_s.prepare(
+                [dict(m) for m in msgs_t],
+                None,
+                {"cache_salt": "tenant-b"},
+                max_new=16,
+                cancel=threading.Event(),
+            )
+            self.assertNotIn("reasoning_content", seen_msgs[-1][1])
+            svc_s.api_key = "secret-key"
+            svc_s.prepare(
+                [dict(m) for m in msgs_t],
+                None,
+                {},
+                max_new=16,
+                cancel=threading.Event(),
+            )
+            self.assertNotIn("reasoning_content", seen_msgs[-1][1])
+
+        # 3. _open_confined_parent_dirfd closes cur_fd at most once on missing intermediate dir
+        with tempfile.TemporaryDirectory() as td:
+            closed_fds: list[int] = []
+            real_close = os.close
+            def _track_close(fd: int):
+                closed_fds.append(fd)
+                return real_close(fd)
+            with patch("serve.mongrelkv.os.close", side_effect=_track_close):
+                with self.assertRaises(mk_srv.MongrelKVRequestError):
+                    mk_srv._open_confined_parent_dirfd(td, "no_such_dir/page.mkkv", missing_ok=False)
+            self.assertEqual(len(closed_fds), len(set(closed_fds)), f"double close detected: {closed_fds}")
+
+        # 4. segments() accounts for mk_span when clamping continuation room
+        eng_ctx = MockEngine(tok, ["ok"])
+        eng_ctx.max_context = 256
+        eng_ctx.info = {"engine_kind": "qwen4"}
+        svc_ctx = Service(eng_ctx, tok, tmpl, model_name="qwen4-test")
+        seen_limits: list[int] = []
+        def _fake_sliced(prompt, left, *a, **kw):
+            seen_limits.append(left)
+            if False:
+                yield None
+            return
+        mk_dummy = types.SimpleNamespace(pos_offset=100, n_tokens=100)  # mk_span = 200
+        with patch.object(svc_ctx, "_sliced", side_effect=_fake_sliced):
+            list(
+                svc_ctx._run_events(
+                    [1] * 20,  # prompt = 20 => mk_span + prompt = 220, context_room(220) = 256 - 220 - CTX_SLACK
+                    False,
+                    None,
+                    128,
+                    {"_mongrel_kv": mk_dummy},
+                    threading.Event(),
+                )
+            )
+        expected_room = svc_ctx.context_room(220)
+        self.assertEqual(seen_limits, [expected_room])
+        self.assertLessEqual(200 + 20 + seen_limits[0], 256)
+
 
 if __name__ == "__main__":
     unittest.main()

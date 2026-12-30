@@ -825,6 +825,18 @@ void test_mhsp_qwen4_and_gpu_snapshot(const fs::path& conf) {
         T_CHECK(st.gdn_layers.size() == geom.n_gdn);
         T_CHECK(st.qsa_layers.size() == geom.n_qsa);
 
+        // Verify d_ple_prev ordering matches GpuModel (newest-first, right-padded with ple_eos).
+        if (opts.has_ple) {
+            const size_t n_prev = std::max<size_t>(1u, geom.ple_ngram > 1u ? (geom.ple_ngram - 1u) : 1u);
+            T_CHECK(st.ple_prev.size() == n_prev);
+            for (size_t i = 0; i < n_prev; ++i) {
+                const int64_t expected_tok = (i < st.tok_hist.size())
+                    ? static_cast<int64_t>(st.tok_hist[st.tok_hist.size() - 1u - i])
+                    : geom.ple_eos;
+                T_CHECK(st.ple_prev[i] == expected_tok);
+            }
+        }
+
         // Mismatched idx_kpool or ple_ngram MUST fail closed UnsupportedArchitecture!
         {
             Qwen4Geometry bad_g = geom;

@@ -426,11 +426,13 @@ def _open_confined_parent_dirfd(allowed_dir: str, rel_path: str, *, missing_ok: 
                 nxt_fd = os.open(comp, step_dir_flags, dir_fd=cur_fd)
             except FileNotFoundError:
                 os.close(cur_fd)
+                cur_fd = -1
                 if missing_ok:
                     return None
                 raise MongrelKVRequestError("io_error", f"path component not found: {rel_path}") from None
             except OSError as exc:
                 os.close(cur_fd)
+                cur_fd = -1
                 raise MongrelKVRequestError(
                     "security_violation", f"intermediate path component rejected ({exc.strerror})"
                 ) from None
@@ -438,10 +440,11 @@ def _open_confined_parent_dirfd(allowed_dir: str, rel_path: str, *, missing_ok: 
             cur_fd = nxt_fd
         return cur_fd, parts[-1]
     except Exception:
-        try:
-            os.close(cur_fd)
-        except OSError:
-            pass
+        if cur_fd >= 0:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
         raise
 
 

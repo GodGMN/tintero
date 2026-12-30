@@ -1459,14 +1459,13 @@ Status hydrate_qwen4_mhsp(const uint8_t* wire,
     staged.isolation_tag = isolation_tag(isolation_salt);
     staged.tok_hist.assign(mp.tok_hist, mp.tok_hist + n_pos);
 
-    // Populate Tintero PLE previous-token window: max(1, ple_ngram - 1) tokens, left-padded with ple_eos.
+    // Populate Tintero PLE previous-token window: max(1, ple_ngram - 1) tokens, newest-first, right-padded with ple_eos.
     if (opts.has_ple) {
         const size_t n_prev = std::max<size_t>(1u, geom.ple_ngram > 1u ? (geom.ple_ngram - 1u) : 1u);
         staged.ple_prev.assign(n_prev, geom.ple_eos);
         for (size_t i = 0; i < n_prev; ++i) {
-            const size_t back = n_prev - i;
-            if (back <= n_pos) {
-                staged.ple_prev[i] = static_cast<int64_t>(mp.tok_hist[n_pos - back]);
+            if (i < n_pos) {
+                staged.ple_prev[i] = static_cast<int64_t>(mp.tok_hist[n_pos - 1u - i]);
             }
         }
     }

@@ -1710,6 +1710,16 @@ class StrataEngine:
     def _generate_multi(self, ids, max_new, sampling, cancel, embeddings=None):
         """generate() on an engine that runs several conversations: this request's GEN carries rid=<id>, its lines come
         back through its own queue (_route), and STOP <id> ends it alone."""
+        if (sampling or {}).get("_mongrel_kv") is not None:
+            raise mongrelkv_api.MongrelKVRequestError(
+                "unsupported_architecture",
+                "MongrelKV requires single-slot engine mode (multi-slot --parallel is unsupported)",
+            )
+        if (sampling or {}).get("cache_salt"):
+            raise mongrelkv_api.MongrelKVRequestError(
+                "unsupported_architecture",
+                "cache_salt requires single-slot engine mode (multi-slot --parallel is unsupported)",
+            )
         adapter = (sampling or {}).get("_live_lora")
         if isinstance(adapter, Adapter):
             self.ensure_lora(adapter)
@@ -1728,11 +1738,6 @@ class StrataEngine:
             keys += f" ablate={int(ablate)}"
         if has_json_grammar(self):
             keys += self.grammar_keys(sampling or {})
-        if (sampling or {}).get("_mongrel_kv") is not None:
-            raise mongrelkv_api.MongrelKVRequestError(
-                "unsupported_architecture",
-                "MongrelKV requires single-slot engine mode (multi-slot --parallel is unsupported)",
-            )
         keys += f" rid={rid}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
@@ -2912,7 +2917,7 @@ class InklingThinkingBudget:
 
 def _mongrel_kv_supported_formats(svc) -> list[str]:
     """Return MongrelKV wire formats natively supported by the active single-slot engine."""
-    if int(getattr(svc.engine, "multi", 0) or 0) > 1:
+    if int(getattr(svc.engine, "multi", 0) or 0) > 0:
         return []
     if svc.live_lora is not None:
         return []
@@ -3085,7 +3090,7 @@ class Service:
                         raise mongrelkv_api.MongrelKVRequestError(
                             "invalid_request", "cache_salt cannot contain whitespace or control characters"
                         )
-                    if getattr(self.engine, "multi", 0) > 1:
+                    if int(getattr(self.engine, "multi", 0) or 0) > 0:
                         raise mongrelkv_api.MongrelKVRequestError(
                             "unsupported_architecture",
                             "cache_salt requires single-slot engine mode (multi-slot --parallel is unsupported)",
@@ -3101,7 +3106,7 @@ class Service:
                         escaped = f"owner:{owner_id[:16]}:{escaped}"
                     req["cache_salt"] = escaped
             return None
-        if getattr(self.engine, "multi", 0) > 1:
+        if int(getattr(self.engine, "multi", 0) or 0) > 0:
             raise mongrelkv_api.MongrelKVRequestError(
                 "unsupported_architecture",
                 "MongrelKV requires single-slot engine mode (multi-slot --parallel is unsupported)",
@@ -3915,7 +3920,8 @@ class Service:
             kwargs.pop("reasoning_effort", None)
             kwargs.pop("effort", None)
             kwargs.pop("effort_name", None)
-        messages = self._restore_reasoning(messages) if not mk_active else messages
+        isolate_reasoning = mk_active or bool(given.get("cache_salt")) or bool(self.api_key)
+        messages = self._restore_reasoning(messages) if not isolate_reasoning else messages
         ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
         if not media and not mk_active:
             hint = self._qwen4_system_prefix(messages, tools, kwargs, ids)
@@ -4812,7 +4818,11 @@ class Service:
             elif item[0] == "event" and item[1].kind == "tool_call" and item[1].call is not None:
                 tool_calls.append(item[1].call)
             elif item[0] == "done" and (item[1] or {}).get("finish") != "cancel":
-                if (sampling or {}).get("_mongrel_kv") is None:
+                if (
+                    (sampling or {}).get("_mongrel_kv") is None
+                    and not (sampling or {}).get("cache_salt")
+                    and not self.api_key
+                ):
                     self._remember_reasoning(ids, "".join(content_parts), tool_calls, "".join(reasoning_parts).strip())
             yield item
 
@@ -4994,8 +5004,12 @@ class Service:
                     also holds the server's own tokens (the call's result or KEEP_NOTE, a steer), which max_new - n
                     does not count: the context's room caps it too (with an unlimited max_new, prepare's room, the
                     engine rejected prompt + max_new + CTX_SLACK > context)."""
+                    mk_seg = (sampling or {}).get("_mongrel_kv")
+                    mk_span = (mk_seg.pos_offset + mk_seg.n_tokens) if mk_seg is not None else 0
                     while True:
-                        room = self.context_room(len(seg["prompt"]))
+                        room = self.context_room(mk_span + len(seg["prompt"]))
+                        if room < 1:
+                            return
                         yield from generate_segment(seg["prompt"], max(1, min(max_new - n, room)))
                         if seg["next"] is None or cancel.is_set() or self.stopping:
                             return
