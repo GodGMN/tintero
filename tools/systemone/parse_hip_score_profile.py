@@ -548,6 +548,11 @@ def main() -> int:
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--out-json", type=Path, default=None)
     ap.add_argument("--out-md", type=Path, default=None)
+    ap.add_argument("--title", default="HIP SCORE profile report",
+                    help="Markdown report title (default: HIP SCORE profile report)")
+    ap.add_argument("--mode", default=None,
+                    help="Override per-run mode label (default: snapshot=on/off from manifest; "
+                         "for SYCL use e.g. 'recompute, backend=sycl')")
     ap.add_argument("--run", action="append", default=[],
                     help="optional LABEL:LEAF_DIR[:ROCPROF_SUBDIR] instead of auto-discovery")
     args = ap.parse_args()
@@ -574,8 +579,8 @@ def main() -> int:
                 roc = None
             run_specs.append((child.name, child, roc))
 
-    report: dict[str, Any] = {"runs": {}, "summary": {}}
-    md_lines = ["# HIP SCORE profile report", ""]
+    report: dict[str, Any] = {"title": args.title, "mode": args.mode, "runs": {}, "summary": {}}
+    md_lines = [f"# {args.title}", ""]
     for label, leaf, roc_dir in run_specs:
         manifest = load_manifest(leaf / "manifest.json")
         events = parse_sp_events(leaf / "engine.log")
@@ -614,7 +619,9 @@ def main() -> int:
             ]
             summary = summarize_groups(groups, fields)
         report["summary"][label] = summary
-        md_lines += [f"## {label} ({kind}, snapshot={'on' if manifest.get('snapshot') else 'off'})", ""]
+        run_mode = args.mode if args.mode is not None else (
+            f"snapshot={'on' if manifest.get('snapshot') else 'off'}")
+        md_lines += [f"## {label} ({kind}, {run_mode})", ""]
         if kind == "rocprof":
             md_lines += [
                 f"- rocprof records: {analyzed.get('rocprof_counts')}; requests with matched kernels: "

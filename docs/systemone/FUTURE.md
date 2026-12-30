@@ -64,7 +64,7 @@ M=36–128; keep the change behind an env knob for A/B.
 from ~84 ms to ~25–40 ms and suffix rows from ~20 ms to ~8–12 ms, without
 changing the routing policy; it directly attacks the dominant kernel.
 **Risk.**  Medium–high: tiling/reduction changes can alter numerics and must
-keep parity; register/LDS pressure and gfx1201/gfx1032 differences; avoid
+keep parity; register/LDS pressure and gfx1201/gfx1036 differences; avoid
 regressing the large-M path.  **Validation needs.**  R9700 profile on
 M=36/65/128, Q8_0 fidelity gates + GEN parity, benchmark, and an env-gated
 A/B showing no regression on Q4_K_M.  This is the most non-invasive first

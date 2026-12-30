@@ -50,6 +50,10 @@ if(TINTERO_BUILD_TESTS)
   add_test(NAME sycl_projection COMMAND tintero-sycl-check ${sycl_test_args})
   add_executable(systemone_score_session_test tests/systemone_score_session_test.cpp src/systemone/score_session.cpp)
   add_test(NAME systemone_score_session_test COMMAND systemone_score_session_test)
+  add_test(NAME systemone_score_session_profile_test
+           COMMAND ${CMAKE_COMMAND}
+                   -DTEST_BINARY=$<TARGET_FILE:systemone_score_session_test>
+                   -P ${PROJECT_SOURCE_DIR}/tests/systemone_score_session_profile_test.cmake)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_test(NAME sycl_gguf COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/sycl_gguf_test.py
            $<TARGET_FILE:tintero-sycl-check> ${sycl_test_args})

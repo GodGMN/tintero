@@ -1,8 +1,10 @@
-# SO-M06b: profiling the HIP SCORE fixed per-request cost (preparation)
+# SO-M06b: profiling the HIP SCORE fixed per-request cost
 
-This document is preparation only.  The R9700 profiling window itself is run by
-`tools/systemone/profile_hip_score.sh`; it never starts, stops or restarts
-systemd units and refuses to run while the R9700 is occupied.
+This document records the profiling instrumentation, the R9700 profiling
+runbook and the confirmed R9700 fixed-cost attribution.  The R9700 profiling
+window itself is run by `tools/systemone/profile_hip_score.sh`; it never
+starts, stops or restarts systemd units and refuses to run while the R9700 is
+occupied.
 
 ## 1. Static analysis of the HIP SCORE request path
 
@@ -94,7 +96,13 @@ calls and host gaps.
 - Enabled only when `TINTERO_SCORE_PROFILE` is a non-empty value other than
   `0`; cached once per process.
 - Default off: no device syncs, no timers, no stderr output; stdout wire
-  responses and INFO/READY lines are unchanged.
+  responses and INFO/READY lines are unchanged.  The CTest
+  `systemone_score_session_profile_test` checks that the
+  `systemone_score_session_test` binary prints identical stdout with the knob
+  unset vs `=1` and has empty stderr when unset.
+- Instrumentation is process-global: when enabled, the instrumented GPU paths
+  also add extra syncs and emit `SPROF` lines for `GEN` work with `req=0`.
+  Never set `TINTERO_SCORE_PROFILE` in production.
 - When on, emits `SPROF ...` lines on stderr only:
   - `req_begin` / `req_end` with absolute `start_us`/`end_us` (steady clock)
     for correlation with rocprof timestamps;
@@ -107,9 +115,12 @@ calls and host gaps.
     `logits_download`), `gpu_chunk` (each `run_window` chunk),
     `cmd_phase` (`capture_gen_state`, `restore_gen_state`, `emit_lines`);
     SYCL `sycl_phase` (`prefill_batch`, `logits_step`);
-  - ROCTx ranges (`score_request`, phase names) guarded by
-    `TINTERO_HAVE_ROCTX` (found by CMake when `roctracer/roctx.h` and
-    `libroctx64` are available; the profile script adds `--marker-trace`).
+  - ROCTx ranges (`score_request`, phase names) are guarded by
+    `TINTERO_HAVE_ROCTX` and require an explicit
+    `-DTINTERO_ENABLE_ROCTX=ON` CMake build option (default `OFF`, so the
+    default production binary adds no `libroctx64` dependency); CMake then
+    uses `roctracer/roctx.h` and `libroctx64` when available.  The profile
+    script adds `--marker-trace`.
 
 ## 3. R9700 profiling window
 
@@ -146,13 +157,16 @@ The script:
 
 Expected duration: ~2–4 minutes on an exclusive R9700 (four engine loads,
 ~9 s of SCORE work per mode and the 16-request traces; the partial first
-window took ~1 minute, and the fixed rerun at 8bf137da completed in ~2
-minutes; no 30 s idle/energy phase).  Results are in §4.
+window took ~1 minute, and the fixed rerun at `8bf137da` (PR8 cherry-pick
+`afd5a9fc`, instrumentation/tools byte-identical) completed in ~2 minutes; no
+30 s idle/energy phase).  Results are in §4.
 
-## 4. R9700 results (confirmed attribution; rerun at 8bf137da)
+## 4. R9700 results (confirmed attribution; rerun at 8bf137da ≡ afd5a9fc)
 
-The second R9700 window ran `profile_hip_score.sh` at `8bf137da`
-(00:57–00:59; production restored afterwards).  Outputs:
+The second R9700 window ran `profile_hip_score.sh` at upstream `8bf137da`
+(00:57–00:59; production restored afterwards); in this PR that commit is the
+cherry-picked `afd5a9fc`, whose instrumentation/tools files are byte-identical
+to `8bf137da`.  Outputs:
 `/mnt/pny/Modelos/systemone-ref/m06-hip-profile-rerun/`; log
 `../m06-hip-profile-rerun.log`; `profile.json` sha256
 `0463526a5b27a21c7fa5ef014251baeafaf7ae77cec35ea4de3a91049947b992`,
@@ -181,9 +195,10 @@ Kernel breakdown (snapshot-on, medians):
   <1.5 ms total; 0 copies; host gap 3.5 ms.  Cost is device-bound in the
   small-M linear path.
 - **Long prefix (~1024 tokens), 57–71 ms**:
-  rocBLAS FP16 GEMMs `Cijk_*` (MT64x64x64 16.4–16.7 ms + MT128x128x32
-  8.8–9.1 ms), `q8_to_fp16` 3.8–3.9 ms, `linear_tile_kernel<Q8>` 9.0 ms,
-  `recurrent_conv_silu` 7.1–7.6 ms, `attn_flash_rdna4` 4.5–5.4 ms, plus
+  rocBLAS FP16 GEMMs `Cijk_*` (MT64x64x64 16.11–16.51 ms + MT128x128x32
+  8.09–9.08 ms), `q8_to_fp16` 3.81–3.91 ms, `recurrent_conv_silu`
+  7.01–7.19 ms, `attn_flash_rdna4` 4.41–5.19 ms; `linear_tile_kernel<Q8>`
+  appears in only 2 timed long-prefix requests (8.87–9.05 ms), plus
   `float_to_half`, `swiglu`, WY scan and recurrent kernels.
 - **Per-row suffix (36 tokens), ~18–19 ms kernels**:
   `linear_tile_kernel<Q8>` **13.2–13.7 ms** (186 calls per row),
