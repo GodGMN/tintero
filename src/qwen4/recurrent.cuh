@@ -5,6 +5,7 @@
 #include "mma_emulation.cuh"
 #include "mma_rdna3_wmma.cuh"
 #include "prefill_fp16.cuh"
+#include "recurrent_wmma.cuh"
 
 namespace qwen4 {
 

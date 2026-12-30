@@ -135,6 +135,19 @@ def run(args, engine, ids, width, concurrency, env, cancel_first=False, mixed=Fa
     return generated
 
 
+def build_env(preset_env, environ=None):
+    base = os.environ if environ is None else environ
+    env = {**base, **preset_env}
+    if "IK2_BATCH_GROUP_MOE" in base:
+        env["IK2_BATCH_GROUP_MOE"] = base["IK2_BATCH_GROUP_MOE"]
+    return env
+
+
+def parity_runs(width):
+    concurrencies = sorted({n for n in (1, 8, 32) if n <= width} | ({width} if width > 1 else set()))
+    return [(1, 1)] + [(width, n) for n in concurrencies]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", required=True, help="unmodified executable")
@@ -147,21 +160,27 @@ def main():
     parser.add_argument("--chunk", type=int, default=256)
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--width", type=int)
-    parser.add_argument("--benchmark", action="store_true", help="measure plain and draft throughput at --width")
+    parser.add_argument("--benchmark", action="store_true", help="measure plain or draft throughput at --width")
     parser.add_argument("--concurrency", type=int, help="simultaneous requests in benchmark mode")
     parser.add_argument("--count", type=int, default=len(TOPICS))
     args = parser.parse_args()
     ids = prompts(args.tokenizer)[:args.count]
-    env = {**os.environ, **json.loads(args.preset.read_text())["env"]}
+    env = build_env(json.loads(args.preset.read_text())["env"])
     if args.benchmark:
         width = args.width or 8
         concurrency = args.concurrency or width
-        if not args.draft or not 1 <= concurrency <= width <= 8 or len(ids) < concurrency:
-            parser.error("--benchmark needs --draft and 1 <= concurrency <= width <= 8 with enough prompts")
-        run(args, args.baseline, ids, width, concurrency, env, timed=True)
-        if concurrency == 1:
-            run(args, args.baseline, ids, 1, 1, env, draft=args.draft, timed=True)
-        run(args, args.engine, ids, width, concurrency, env, draft=args.draft, timed=True)
+        max_width = 8 if args.draft else 32
+        if not 1 <= concurrency <= width <= max_width or len(ids) < concurrency:
+            parser.error(f"--benchmark needs 1 <= concurrency <= width <= {max_width} with enough prompts")
+        if args.draft:
+            run(args, args.baseline, ids, width, concurrency, env, timed=True)
+            if concurrency == 1:
+                run(args, args.baseline, ids, 1, 1, env, draft=args.draft, timed=True)
+            run(args, args.engine, ids, width, concurrency, env, draft=args.draft, timed=True)
+        else:
+            if args.baseline != args.engine:
+                run(args, args.baseline, ids, width, concurrency, env, timed=True)
+            run(args, args.engine, ids, width, concurrency, env, timed=True)
         return
     if args.draft:
         if len(ids) < 8 or args.tokens < 16:
@@ -188,7 +207,7 @@ def main():
     args.width = args.width or 32
     reference = run(args, args.baseline, ids, 1, 1, env)
     failed = False
-    for width, concurrency in [(1, 1)] + [(args.width, n) for n in (1, 8, 32) if n <= args.width]:
+    for width, concurrency in parity_runs(args.width):
         result = run(args, args.engine, ids, width, concurrency, env)
         exact = sum(a == b for a, b in zip(reference, result))
         same = sum(sum(x == y for x, y in zip(a, b)) for a, b in zip(reference, result))

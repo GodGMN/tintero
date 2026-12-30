@@ -1073,18 +1073,19 @@ struct ExpertMappingFailure {
     int layer = -1;
 
     std::string message() const {
+#ifdef STRATA_USE_HIP
+        const char* backend = "HIP";
+#else
+        const char* backend = "CUDA";
+#endif
         return std::string(operation) + " failed for expert layer " + std::to_string(layer) + ": " +
-               cudaGetErrorString(status) + " (CUDA status " + std::to_string(status) + ")";
+               cudaGetErrorString(status) + " (" + backend + " status " + std::to_string(status) + ")";
     }
 
     bool can_use_mmap() const {
-#ifdef STRATA_USE_HIP
-        return false;
-#else
         return status == cudaErrorMemoryAllocation || status == cudaErrorNotSupported ||
                status == cudaErrorOperatingSystem ||
                (status == cudaErrorInvalidValue && std::strcmp(operation, "cudaHostGetDevicePointer") == 0);
-#endif
     }
 };
 
@@ -1719,6 +1720,7 @@ int main(int argc, char** argv) {
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     int cache_slots = getenv("IK2_CACHE_SLOTS") ? std::atoi(getenv("IK2_CACHE_SLOTS")) : 1;
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
+    bool decision = false;                    // --decision: enable System One SCORE (else unknown command)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
     size_t cache_limit = SIZE_MAX, vram_limit = SIZE_MAX, ram_limit = SIZE_MAX;
     bool ram_limit_set = false;
@@ -1772,6 +1774,7 @@ int main(int argc, char** argv) {
         else if (a == "--lora") lora_args.push_back(next());
         else if (a == "--serve") serve = true;
         else if (a == "--serve-ik2") serve = true, serve_maya = false;
+        else if (a == "--decision") decision = true;
         else if (a == "--eos") {
             const std::string v = next();
             for (const char* p = v.c_str(); *p;) {
@@ -1904,6 +1907,10 @@ int main(int argc, char** argv) {
     const double t_start = now();
     Shards S(model);
     const auto* arch = S.get("general.architecture");
+    if (decision && (!arch || (arch->s != "qwen4exp" && arch->s != "qwen35")))
+        die("--decision is only supported for native qwen4exp/qwen35 models");
+    if (decision && !lora_args.empty())
+        die("--decision requires a base model without startup --lora (use live LoRA instead)");
     if (arch && arch->s == "nemochonk") {
 #ifdef TINTERO_NEMOCHONK
         if (!serve_maya || n_gpu != 1 || cache_slots != 1 || batch_width != 1 || !dump.empty() ||
@@ -1922,7 +1929,7 @@ int main(int argc, char** argv) {
             die("native Qwen4 does not support IK2 serving options or layer dumps");
         if (n_gpu != 1 && !(n_gpu == 2 && arch->s == "qwen4exp"))
             die("only Qwen4 MoE supports --gpus 2, other Qwen models require --gpus 1");
-        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args, n_gpu);
+        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args, n_gpu, decision);
 #else
         die("native Qwen4 requires a CUDA build");
 #endif
@@ -2186,9 +2193,6 @@ int main(int argc, char** argv) {
         die("IK2_GPU_SERVED requires one GPU, pinned experts and a partial cache");
     if (gpu_served && batch_width > 1)
         die("IK2_GPU_SERVED requires IK2_BATCH=1 (batched serving requires resident experts)");
-#ifdef STRATA_USE_HIP
-    if (gpu_served) die("IK2_GPU_SERVED requires CUDA");
-#endif
     if (resident_only && n_gpu != 1) die("IK2_RESIDENT_ONLY requires one GPU");
     g_graph = !(getenv("IK2_GRAPH") && !std::atoi(getenv("IK2_GRAPH")));
     g_block = !(getenv("IK2_BLOCK") && !std::atoi(getenv("IK2_BLOCK")));
@@ -2287,7 +2291,7 @@ int main(int argc, char** argv) {
         return info;
     };
     const auto host_ram_info = ik2::tier::query_host_ram();
-    const size_t host_ram_budget = ram_limit_set ? ram_limit : ik2::tier::default_host_ram_budget(host_ram_info);
+    size_t host_ram_budget = ram_limit_set ? ram_limit : ik2::tier::default_host_ram_budget(host_ram_info);
     const bool force_tier_store = getenv("IK2_TIER_STORE") && std::atoi(getenv("IK2_TIER_STORE"));
     std::vector<ik2::memplan::DeviceMemoryInfo> initial_dev_mem(n_gpu);
     for (int d = 0; d < n_gpu; ++d) initial_dev_mem[d] = query_device_vram(d, d == 0);
@@ -2511,7 +2515,7 @@ int main(int argc, char** argv) {
     const bool flash_only = g_flash && (!getenv("IK2_RELB") || atoi(getenv("IK2_RELB")));
     const bool use_relb = !getenv("IK2_RELB") || std::atoi(getenv("IK2_RELB"));
     const bool served_arena = !(getenv("IK2_SERVED_ARENA") && !std::atoi(getenv("IK2_SERVED_ARENA")));
-    const bool served_overlap = !(getenv("IK2_SERVED_OVERLAP") && !std::atoi(getenv("IK2_SERVED_OVERLAP")));
+    const bool served_overlap = ServedExperts::overlap_enabled();
     const bool served_core_want = c.n_pass > 1 && getenv("IK2_SERVED_CORE") && std::atoi(getenv("IK2_SERVED_CORE"));
     const char* fast_load_env = getenv("IK2_FAST_LOAD");
 #ifdef STRATA_USE_HIP
@@ -2977,6 +2981,9 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
+            if (d == 0) {
+                host_ram_budget = ik2::memplan::clamp_auto_host_ram_budget(pin_in, initial_dev_mem[d], host_ram_info);
+            }
             const auto chk = ik2::memplan::check_memory_plan(pin_in, initial_dev_mem[d], host_ram_info, d == 0);
             std::printf("%s\n", chk.summary.c_str());
             std::fflush(stdout);
