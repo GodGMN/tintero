@@ -577,7 +577,24 @@ struct Session {
     }
 
     bool capture_gen_state(GenGpuState& st, std::string& err) {
-        if (!gpu_model) return true;
+        if (!gpu_model) {
+            // CPU reference path: no device state or checkpoints, but a live
+            // runtime adapter may still be bound in Weights.
+            st.saved_lora = cpu_lora_generation;
+            try {
+                if (st.saved_lora != 0) {
+                    select_lora(0);
+                    st.toggled_lora = true;
+                }
+            } catch (const std::exception& e) {
+                try {
+                    if (st.toggled_lora) select_lora(st.saved_lora);
+                } catch (...) {}
+                err = std::string("SCORE cannot select base weights: ") + e.what();
+                return false;
+            }
+            return true;
+        }
         st.live_pos = gpu_model->position();
         size_t boundary = 0;
         st.has_checkpoints = gen_has_device_checkpoints(boundary);
@@ -633,9 +650,12 @@ struct Session {
     }
 
     void restore_gen_state(const GenGpuState& st) {
-        if (!gpu_model) return;
         if (env_flag("TINTERO_QWEN4_SCORE_FAIL_RESTORE"))
             throw std::runtime_error("injected SCORE restore failure");
+        if (!gpu_model) {
+            if (st.toggled_lora) select_lora(st.saved_lora);
+            return;
+        }
         if (st.toggled_lora) select_lora(st.saved_lora);
         if (st.toggled_ablate) gpu_model->set_ablate(st.had_ablate);
         if (st.live_pos > 0) {

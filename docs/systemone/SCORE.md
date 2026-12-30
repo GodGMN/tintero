@@ -32,8 +32,9 @@ a startup adapter is loaded as `Weights::startup_lora` and selected by
 generation 0, so there is no genuine base-weights binding to select around
 SCORE (contract §5.9).  Without `--decision`, startup LoRA behaviour is
 unchanged.  Runtime LoRA (per-GEN adapters via `TINTERO_QWEN4_LIVE_LORA=1`)
-remains usable with `--decision`; SCORE selects generation 0 on the GPU path
-and restores the active generation afterwards.
+remains usable with `--decision`; on both the GPU and CPU-reference paths
+SCORE selects base generation 0 for scoring and restores the active generation
+afterwards.
 
 Limits (enforced before touching the model, `SERR invalid_request`):
 

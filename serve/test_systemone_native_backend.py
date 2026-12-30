@@ -454,11 +454,11 @@ class StdioTransportTest(unittest.TestCase):
                     list(transport.score_lines("5", "SCORE rid=5 v=2 prefix=- row=0/1/1"))
                 self.assertLess(time.monotonic() - start, 0.5)
 
-    def test_large_request_to_stalled_stdin_times_out(self):
+    def test_partial_request_write_timeout_breaks_transport(self):
         import time
 
-        # Larger than the pipe capacity, so a blocking write stalls on the
-        # child that stopped reading stdin.
+        # Larger than the pipe capacity, so the first os.write succeeds with
+        # part of the line and the remaining select() waits for the deadline.
         line = "SCORE rid=5 v=2 prefix=" + ",".join(["1"] * 150000) + " row=0/1/1"
         self.assertGreater(len(line), 1 << 17)
         with StdioTransport(
@@ -471,9 +471,60 @@ class StdioTransportTest(unittest.TestCase):
                 list(transport.score_lines("5", line))
             elapsed = time.monotonic() - start
             self.assertLess(elapsed, 0.5)
-            self.assertIn("5", transport._abandoned)
-            self.assertTrue(transport._lock.acquire(timeout=0.1))
-            transport._lock.release()
+            with self.assertRaises(RuntimeError) as ctx:
+                list(transport.score_lines("6", "SCORE rid=6 v=2 prefix=- row=0/1/1"))
+            self.assertIn("broken", str(ctx.exception))
+            transport._proc.wait(timeout=2)
+            self.assertIsNotNone(transport._proc.poll())
+
+    def test_write_timeout_before_any_byte_keeps_transport_usable(self):
+        from unittest import mock
+
+        line = "SCORE rid=7 v=2 prefix=- row=0/1/1"
+        with StdioTransport(
+            [sys.executable, "-u", "-c", _FAKE_ENGINE],
+            timeout=0.05,
+            startup_timeout=5.0,
+        ) as transport:
+            with mock.patch("serve.systemone.native_backend.select.select",
+                            return_value=([], [], [])):
+                with self.assertRaises(TimeoutError):
+                    list(transport.score_lines("7", line))
+            self.assertNotIn("7", transport._abandoned)
+            lines = list(transport.score_lines("8", "SCORE rid=8 v=2 prefix=- row=0/1/1"))
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(lines[0].startswith("SL 8 "))
+
+    def test_close_never_writes_through_stdin_wrapper(self):
+        class NoWriteStdin:
+            def __init__(self, inner):
+                self.inner = inner
+                self.close_calls = 0
+
+            def write(self, text):
+                raise AssertionError("close() must not write through the text wrapper")
+
+            def flush(self):
+                raise AssertionError("close() must not flush the text wrapper")
+
+            def close(self):
+                self.close_calls += 1
+                try:
+                    return self.inner.close()
+                except Exception:
+                    return None
+
+        transport = StdioTransport([sys.executable, "-u", "-c", _FAKE_ENGINE])
+        original = transport._proc.stdin
+        wrapper = NoWriteStdin(original)
+        transport._proc.stdin = wrapper
+        try:
+            transport.close()
+        finally:
+            transport._proc.stdin = original
+            transport.close()
+        self.assertGreaterEqual(wrapper.close_calls, 1)
+        self.assertIsNotNone(transport._proc.poll())
 
     def test_large_request_is_written_in_partial_chunks(self):
         line = "SCORE rid=5 v=2 prefix=" + ",".join(["1"] * 150000) + " row=0/1/1"
