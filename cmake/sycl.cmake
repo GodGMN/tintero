@@ -53,6 +53,11 @@ if(TINTERO_BUILD_TESTS)
   add_test(NAME sycl_qwen4 COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/sycl_qwen4_smoke.py
            $<TARGET_FILE:tintero-qwen4-sycl> ${sycl_test_args})
   set_tests_properties(sycl_qwen4 PROPERTIES TIMEOUT 300)
+  if(NOT TINTERO_SYCL_TEST_CPU)
+    add_test(NAME sycl_qwen35 COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/qwen35_sycl_parity.py
+             $<TARGET_FILE:tintero-qwen4-sycl> --weight-types F32 --prompt-lengths 6 --gen 2 --cache-mib 512)
+    set_tests_properties(sycl_qwen35 PROPERTIES TIMEOUT 600)
+  endif()
   if(TINTERO_SYCL_TEST_XMX)
     add_test(NAME sycl_qwen4_xmx COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/sycl_qwen4_smoke.py
              $<TARGET_FILE:tintero-qwen4-sycl> --xmx)
