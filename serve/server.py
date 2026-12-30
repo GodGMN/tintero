@@ -915,6 +915,7 @@ class StrataEngine:
     (`temperature=F top_p=F top_k=N seed=N`, the engine's own spelling).  An absent temperature keeps the
     engine's default. The server sends `temperature=0` for an explicit greedy request.
     """
+    _END_LOCK = threading.Lock()                        # orders a reader's EOF against restart()'s reset
 
     gpu_busy = None   # () -> bool: the engine's GPUs are working (the service's telemetry); kept across restarts
     multi = 0         # READY ... multi=<n> (set per start; the class default for engines built without __init__)
@@ -1223,7 +1224,13 @@ class StrataEngine:
             proc.stdout.close()
         if proc is not self.proc:                       # an engine already replaced: the running one is not ended
             return
-        self.ended = True                               # its output closed: it is gone, even before the OS says so
+        with StrataEngine._END_LOCK:
+            # restart() may have reset `ended` for the next engine between the check above and here
+            # (the new process is not in self.proc until it is spawned): a retired engine's late EOF
+            # must not mark the engine that is starting as ended.
+            if proc is not self.proc or proc is getattr(self, "_retired_proc", None):
+                return
+            self.ended = True                           # its output closed: it is gone, even before the OS says so
         lines.put(None)
         lora_replies = getattr(self, "_lora_replies", None)
         if lora_replies is not None:
@@ -1510,7 +1517,9 @@ class StrataEngine:
         # and its route instead of seeing a temporary fresh table/counter.
         rids, routes, routes_lock = self._rids, self._routes, self._routes_lock
         ctx, width = self.max_context, self.multi
-        self.ended, self.end_reason = False, ""
+        with StrataEngine._END_LOCK:                    # (see _pump: the old reader may be at its EOF right now)
+            self._retired_proc = self.proc
+            self.ended, self.end_reason = False, ""
         self._preserve_routing = (rids, routes, routes_lock)
         try:
             self.__init__(*self.spawn, start_timeout_s=start_timeout_s,
