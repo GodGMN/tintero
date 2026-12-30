@@ -2120,6 +2120,57 @@ class RetiredReaderEofTest(unittest.TestCase):
         self.assertTrue(engine.ended)
 
 
+class ReaderEofAfterCheckTest(unittest.TestCase):
+    def test_reader_past_eof_check_does_not_notify_routes_of_the_next_engine(self):
+        # The old reader passes its EOF check (sets ended) before restart(); restart()
+        # then retires it and the new engine opens a route.  The old reader's EOF
+        # notification must reach only who was waiting on the old engine.
+        import io
+        from serve.server import StrataEngine
+
+        engine = object.__new__(StrataEngine)
+        old = mock.Mock()
+        old.stdout = io.StringIO("")
+        engine.proc = old
+        engine._supervisor = None
+        engine.multi = 0
+        engine._retired_proc = None
+        engine.ended = False
+        old_route = queue.Queue()
+        engine._routes, engine._routes_lock = {"7": old_route}, threading.Lock()
+        engine._lora_replies = queue.Queue()
+        old_lora = engine._lora_replies
+        entered, release = threading.Event(), threading.Event()
+
+        class PausingQueue(queue.Queue):
+            def put(self, item, *a, **k):
+                entered.set()
+                release.wait(5.0)
+                super().put(item, *a, **k)
+
+        reader = threading.Thread(target=engine._pump, args=(old, PausingQueue()), daemon=True)
+        reader.start()
+        self.assertTrue(entered.wait(5.0))       # reader is past the check: ended is set
+        self.assertTrue(engine.ended)
+        with StrataEngine._END_LOCK:             # restart(): retire, reset, the next engine
+            engine._retired_proc = engine.proc
+            engine.ended = False
+        engine.proc = mock.Mock()
+        engine._lora_replies = queue.Queue()
+        new_route = queue.Queue()
+        with engine._routes_lock:
+            del engine._routes["7"]
+            engine._routes["23"] = new_route
+        release.set()
+        reader.join(5.0)
+        self.assertFalse(reader.is_alive())
+        self.assertTrue(new_route.empty(), "the next engine's route got the old engine's EOF")
+        self.assertTrue(engine._lora_replies.empty())
+        self.assertIsNone(old_route.get_nowait())
+        self.assertIsNone(old_lora.get_nowait())
+        self.assertFalse(engine.ended)
+
+
 class DrainThreadStartFailureTest(unittest.TestCase):
     def test_start_drain_cleans_up_when_thread_start_raises(self):
         class Stub:

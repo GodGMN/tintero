@@ -1231,13 +1231,17 @@ class StrataEngine:
             if proc is not self.proc or proc is getattr(self, "_retired_proc", None):
                 return
             self.ended = True                           # its output closed: it is gone, even before the OS says so
+            # Who was waiting on THIS engine, taken now: once the lock is released restart() can retire it and
+            # the next engine can open routes (the route table goes on across a restart), which must not get
+            # this engine's EOF.
+            lora_replies = getattr(self, "_lora_replies", None)
+            with self._routes_lock:
+                waiting = list(self._routes.values())
         lines.put(None)
-        lora_replies = getattr(self, "_lora_replies", None)
         if lora_replies is not None:
             lora_replies.put(None)
-        with self._routes_lock:
-            for q in self._routes.values():
-                q.put(None)
+        for q in waiting:
+            q.put(None)
 
     _TAGGED = ("T ", "PP ", "DONE ", "ERR ")
     _SCORE_TAGGED = ("SL ", "SDONE ", "SERR ")
