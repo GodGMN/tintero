@@ -98,8 +98,8 @@ void l2_normalize(float* x, size_t size, float eps) {
 Vec recurrent_batch(Weights& weights, int layer, Weights::PromptInput input, RecurrentState& state,
                     size_t n, bool verify) {
     // The initial single step has already checked the model dimensions.
-    if (!state.device_memory || weights.arch().silu_recurrent_gate ||
-        ssm_size(weights, "state_size") != 128 || ssm_size(weights, "conv_kernel") != 4) return {};
+    if (!state.device_memory || ssm_size(weights, "state_size") != 128 ||
+        ssm_size(weights, "conv_kernel") != 4) return {};
     Vec output;
     if (!weights.recurrent_block("blk." + std::to_string(layer) + ".", input,
                                  ssm_size(weights, "group_count"), ssm_size(weights, "time_step_rank"),
@@ -124,10 +124,11 @@ Vec recurrent(Weights& weights, int layer, const Vec& mixed_hidden, RecurrentSta
     const float eps = weights.number(weights.key("attention.layer_norm_rms_epsilon"));
 #ifdef TINTERO_SYCL
     Vec projected;
-    if (!weights.arch().silu_recurrent_gate && dim == 128 && ssm_size(weights, "conv_kernel") == 4 &&
+    if (dim == 128 && ssm_size(weights, "conv_kernel") == 4 &&
         weights.recurrent_block(prefix, mixed_hidden, key_heads, value_heads, eps,
                                 state.device_memory, projected))
         return projected;
+    weights.note_host_layer(prefix + "recurrent");
 #endif
     auto [qkv, z] = project_pair(weights, mixed_hidden, prefix, "attn_qkv_gate", "attn_qkv",
                                  "attn_gate", channels, value_width);
