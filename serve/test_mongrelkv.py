@@ -7,10 +7,13 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -899,6 +902,286 @@ class TestTinteroMongrelKV(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_multi_api_key_page_ownership_isolation(self) -> None:
+        """Two distinct API keys using the same tenant_id and page_id cannot list, overwrite, delete, or hydrate each other's pages."""
+        bytes_a = (self.conf / "positive" / "mhsp_v1.mhsp").read_bytes()
+        bytes_b = (self.conf / "positive" / "mhsp_v2_int8_g32.mhsp").read_bytes()
+        sha_a = hashlib.sha256(bytes_a).hexdigest()
+        sha_b = hashlib.sha256(bytes_b).hexdigest()
+        self.assertNotEqual(sha_a, sha_b)
+
+        with tempfile.TemporaryDirectory() as td:
+            pages = Path(td) / "pages"
+            pages.mkdir()
+            (pages / "shared.mhsp").write_bytes(bytes_a)
+            pol = mk_srv.MongrelKVPolicy(allowed_dirs=[str(pages)], allow_inline=True)
+            httpd, port, svc, eng = _start_test_server(policy=pol)
+            svc.api_key = ["key-alpha", "key-beta"]
+            hdr_a = {"Authorization": "Bearer key-alpha"}
+            hdr_a_xapi = {"x-api-key": "key-alpha"}
+            hdr_b = {"Authorization": "Bearer key-beta"}
+            try:
+                # 1. Key A uploads page1 under tenant "shared"
+                st, meta_a = _http_req(port, "PUT", "/v1/mongrelkv/pages/page1?tenant_id=shared", bytes_a, headers=hdr_a)
+                self.assertEqual(st, 200)
+                self.assertEqual(meta_a["sha256"], sha_a)
+
+                # Same key via x-api-key sees the exact same page store
+                st, list_a = _http_req(port, "GET", "/v1/mongrelkv/pages?tenant_id=shared", headers=hdr_a_xapi)
+                self.assertEqual(st, 200)
+                self.assertEqual([m["sha256"] for m in list_a["data"]], [sha_a])
+
+                # 2. Key B cannot list Key A's page metadata
+                st, list_b = _http_req(port, "GET", "/v1/mongrelkv/pages?tenant_id=shared", headers=hdr_b)
+                self.assertEqual(st, 200)
+                self.assertEqual(list_b["data"], [])
+
+                # 3. Key B cannot hydrate Key A's page across Chat, Responses, or Anthropic Messages
+                for path, payload in (
+                    (
+                        "/v1/chat/completions",
+                        {
+                            "model": "qwen4-test",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "max_tokens": 8,
+                            "mongrel_kv_tenant_id": "shared",
+                            "mongrel_kv_page_id": "page1",
+                        },
+                    ),
+                    (
+                        "/v1/responses",
+                        {
+                            "model": "qwen4-test",
+                            "input": "hi",
+                            "max_output_tokens": 8,
+                            "mongrel_kv_tenant_id": "shared",
+                            "mongrel_kv_page_id": "page1",
+                        },
+                    ),
+                    (
+                        "/v1/messages",
+                        {
+                            "model": "qwen4-test",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "max_tokens": 8,
+                            "mongrel_kv_tenant_id": "shared",
+                            "mongrel_kv_page_id": "page1",
+                        },
+                    ),
+                ):
+                    st, err = _http_req(port, "POST", path, payload, headers=hdr_b)
+                    self.assertEqual(st, 400, f"Key B must not hydrate Key A page on {path}: {err}")
+
+                # 4. Key B cannot delete Key A's page
+                st, _ = _http_req(port, "DELETE", "/v1/mongrelkv/pages/page1?tenant_id=shared", headers=hdr_b)
+                self.assertEqual(st, 404)
+
+                # 5. Key B uploading identical (tenant_id, page_id) writes to Key B's own namespace and never overwrites Key A
+                st, meta_b = _http_req(port, "PUT", "/v1/mongrelkv/pages/page1?tenant_id=shared", bytes_b, headers=hdr_b)
+                self.assertEqual(st, 200)
+                self.assertEqual(meta_b["sha256"], sha_b)
+
+                st, list_a2 = _http_req(port, "GET", "/v1/mongrelkv/pages?tenant_id=shared", headers=hdr_a)
+                self.assertEqual(st, 200)
+                self.assertEqual([m["sha256"] for m in list_a2["data"]], [sha_a])
+
+                st, list_b2 = _http_req(port, "GET", "/v1/mongrelkv/pages?tenant_id=shared", headers=hdr_b)
+                self.assertEqual(st, 200)
+                self.assertEqual([m["sha256"] for m in list_b2["data"]], [sha_b])
+
+                # Both keys hydrate their own respective page1 payloads with distinct isolation salts
+                st, _ = _http_req(
+                    port,
+                    "POST",
+                    "/v1/chat/completions",
+                    {
+                        "model": "qwen4-test",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 8,
+                        "mongrel_kv_tenant_id": "shared",
+                        "mongrel_kv_page_id": "page1",
+                    },
+                    headers=hdr_a,
+                )
+                self.assertEqual(st, 200)
+                mk_a = eng.seen_samplings[-1]["_mongrel_kv"]
+                self.assertEqual(mk_a.sha256_hex, sha_a)
+
+                st, _ = _http_req(
+                    port,
+                    "POST",
+                    "/v1/chat/completions",
+                    {
+                        "model": "qwen4-test",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 8,
+                        "mongrel_kv_tenant_id": "shared",
+                        "mongrel_kv_page_id": "page1",
+                    },
+                    headers=hdr_b,
+                )
+                self.assertEqual(st, 200)
+                mk_b = eng.seen_samplings[-1]["_mongrel_kv"]
+                self.assertEqual(mk_b.sha256_hex, sha_b)
+                self.assertNotEqual(mk_a.isolation_salt, mk_b.isolation_salt)
+
+                # Even when both keys reference the exact same allowlisted disk page + tenant_id, isolation salts stay distinct
+                for hdr in (hdr_a, hdr_b):
+                    st, _ = _http_req(
+                        port,
+                        "POST",
+                        "/v1/chat/completions",
+                        {
+                            "model": "qwen4-test",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "max_tokens": 8,
+                            "mongrel_kv_tenant_id": "shared",
+                            "mongrel_kv_page_path": "shared.mhsp",
+                        },
+                        headers=hdr,
+                    )
+                    self.assertEqual(st, 200)
+                salt_disk_a = eng.seen_samplings[-2]["_mongrel_kv"].isolation_salt
+                salt_disk_b = eng.seen_samplings[-1]["_mongrel_kv"].isolation_salt
+                self.assertNotEqual(salt_disk_a, salt_disk_b)
+
+                # Deleting Key B's page leaves Key A's page intact
+                st, _ = _http_req(port, "DELETE", "/v1/mongrelkv/pages/page1?tenant_id=shared", headers=hdr_b)
+                self.assertEqual(st, 200)
+                st, list_a3 = _http_req(port, "GET", "/v1/mongrelkv/pages?tenant_id=shared", headers=hdr_a)
+                self.assertEqual([m["sha256"] for m in list_a3["data"]], [sha_a])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_inline_store_aggregate_byte_limit(self) -> None:
+        """Aggregate max_store_bytes caps total retained payloads across tenants/keys and accounts for overwrite/delete."""
+        bytes_a = (self.conf / "positive" / "mhsp_v1.mhsp").read_bytes()
+        cap = len(bytes_a) + len(bytes_a) // 2
+        pol = mk_srv.MongrelKVPolicy(allow_inline=True, max_store_pages=64, max_store_bytes=cap)
+        httpd, port, svc, _ = _start_test_server(policy=pol)
+        svc.api_key = ["key-1", "key-2"]
+        try:
+            st, _ = _http_req(
+                port, "PUT", "/v1/mongrelkv/pages/p1?tenant_id=t1", bytes_a, headers={"Authorization": "Bearer key-1"}
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(svc.mongrel_kv_store.total_bytes, len(bytes_a))
+
+            # Second upload (even under a different key and tenant) exceeds aggregate store cap
+            st, err = _http_req(
+                port, "PUT", "/v1/mongrelkv/pages/p2?tenant_id=t2", bytes_a, headers={"Authorization": "Bearer key-2"}
+            )
+            self.assertEqual(st, 400)
+            self.assertEqual(err["error"]["code"], "capacity_exceeded")
+            self.assertEqual(svc.mongrel_kv_store.total_bytes, len(bytes_a))
+
+            # Overwriting p1 in-place replaces old bytes instead of double-counting
+            st, _ = _http_req(
+                port, "PUT", "/v1/mongrelkv/pages/p1?tenant_id=t1", bytes_a, headers={"Authorization": "Bearer key-1"}
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(svc.mongrel_kv_store.total_bytes, len(bytes_a))
+
+            # Deleting p1 reclaims aggregate bytes so key-2's upload succeeds
+            st, _ = _http_req(
+                port, "DELETE", "/v1/mongrelkv/pages/p1?tenant_id=t1", headers={"Authorization": "Bearer key-1"}
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(svc.mongrel_kv_store.total_bytes, 0)
+
+            st, _ = _http_req(
+                port, "PUT", "/v1/mongrelkv/pages/p2?tenant_id=t2", bytes_a, headers={"Authorization": "Bearer key-2"}
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(svc.mongrel_kv_store.total_bytes, len(bytes_a))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_glimmer_cli_public_entrypoint_accepts_mongrelkv_flags(self) -> None:
+        """Public `tintero.py glimmer ... --serve --enable-mongrel-kv-dir ...` registers and forwards all MongrelKV flags."""
+        import contextlib
+        import importlib.util
+        import io
+        import types
+        import tintero as tintero_cli
+
+        repo_root = Path(__file__).resolve().parents[1]
+        if importlib.util.find_spec("regex") is not None:
+            help_res = subprocess.run(
+                [sys.executable, str(repo_root / "tintero.py"), "glimmer", "--help"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(help_res.returncode, 0, help_res.stderr)
+            self.assertIn("--enable-mongrel-kv-dir", help_res.stdout)
+            self.assertIn("--mongrel-kv-max-store-bytes", help_res.stdout)
+
+        stub_mods: dict[str, object] = {}
+        if importlib.util.find_spec("regex") is None and "tools.strata_tokenizer" not in sys.modules:
+            fake_tok_mod = types.ModuleType("tools.strata_tokenizer")
+            fake_tok_mod.Tokenizer = type("Tokenizer", (), {"from_metadata": staticmethod(lambda m: ByteTokenizer())})
+            stub_mods["tools.strata_tokenizer"] = fake_tok_mod
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(sys.modules, stub_mods):
+            help_buf = io.StringIO()
+            with contextlib.redirect_stdout(help_buf), self.assertRaises(SystemExit) as help_cm:
+                tintero_cli._main(["glimmer", "--help"])
+            self.assertEqual(help_cm.exception.code, 0)
+            self.assertIn("--enable-mongrel-kv-dir", help_buf.getvalue())
+            self.assertIn("--mongrel-kv-max-store-bytes", help_buf.getvalue())
+
+            captured: dict[str, object] = {}
+
+            def fake_run_server(args, tokenizer, template):
+                captured["args"] = args
+                captured["policy"] = mk_srv.policy_from_args(args)
+
+            class FakeGGUF:
+                def __init__(self, path):
+                    self.metadata = {
+                        "general.architecture": "muse-glimmer",
+                        "tokenizer.chat_template": "{{ bos_token }}{{ messages[-1].content }}",
+                        "tokenizer.ggml.bos_token_id": 0,
+                    }
+
+            with (
+                patch("tools.glimmer.GGUFFile", FakeGGUF),
+                patch("tools.glimmer.Tokenizer.from_metadata", return_value=ByteTokenizer()),
+                patch("tools.glimmer.GlimmerTemplate", return_value=object()),
+                patch("tools.glimmer.run_server", side_effect=fake_run_server),
+            ):
+                rc = tintero_cli._main(
+                    [
+                        "glimmer",
+                        "dummy.gguf",
+                        "--serve",
+                        "--enable-mongrel-kv-dir",
+                        td,
+                        "--mongrel-kv-allow-inline",
+                        "--mongrel-kv-max-store-bytes",
+                        "1048576",
+                        "--mongrel-kv-max-store-pages",
+                        "8",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            pol = captured["policy"]
+            self.assertIsInstance(pol, mk_srv.MongrelKVPolicy)
+            self.assertEqual(pol.allowed_dirs, [td])
+            self.assertTrue(pol.allow_inline)
+            self.assertEqual(pol.max_store_bytes, 1048576)
+            self.assertEqual(pol.max_store_pages, 8)
+
+            # Passing MongrelKV flags without --serve is rejected before model loading
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf), self.assertRaises(SystemExit) as cm:
+                tintero_cli._main(["glimmer", "dummy.gguf", "--prompt", "hi", "--enable-mongrel-kv-dir", td])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("--serve", err_buf.getvalue())
 
 
 if __name__ == "__main__":

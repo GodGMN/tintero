@@ -143,6 +143,40 @@ jobs:
       - name: Decode comparison
         run: '"$RUNNER_TEMP/venv/bin/python" tests/ik2_compare_decode_test.py'
 
+  mongrelkv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch pinned MongrelKV v1.0.0 SDK, C header and conformance vectors
+        run: |
+          mkdir -p "$RUNNER_TEMP/mongrelkv"
+          git -C "$RUNNER_TEMP/mongrelkv" init -q
+          git -C "$RUNNER_TEMP/mongrelkv" fetch -q --depth 1 https://github.com/visorcraft/MongrelKV.git 32055651dee1cbd1549d876656e5ef5a449c1d42
+          git -C "$RUNNER_TEMP/mongrelkv" checkout -q --detach FETCH_HEAD
+      - name: Python packages
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet -r docker/requirements.txt
+      - name: Build and run C++ MongrelKV conformance and adapter tests
+        run: |
+          cmake -S . -B build-mongrelkv \
+            -DTINTERO_ENABLE_CUDA=OFF -DTINTERO_ENABLE_HIP=OFF \
+            -DTINTERO_BUILD_MONGRELKV=ON -DTINTERO_BUILD_TESTS=ON \
+            -DMONGRELKV_INCLUDE_DIR="$RUNNER_TEMP/mongrelkv/c"
+          cmake --build build-mongrelkv --target mongrelkv_test --parallel 2
+          ./build-mongrelkv/mongrelkv_test --conformance "$RUNNER_TEMP/mongrelkv/conformance"
+      - name: Run Python MongrelKV and Glimmer server tests
+        env:
+          MONGRELKV_PYTHON_DIR: ${{ runner.temp }}/mongrelkv/python
+          MONGRELKV_CONFORMANCE_DIR: ${{ runner.temp }}/mongrelkv/conformance
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -c "from serve import mongrelkv; assert mongrelkv.MONGRELKV_SDK_AVAILABLE"
+          "$RUNNER_TEMP/venv/bin/python" -m unittest -v serve.test_mongrelkv serve.test_glimmer
+
   cuda-compile:
     runs-on: ubuntu-latest
     timeout-minutes: 35

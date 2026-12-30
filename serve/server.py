@@ -3073,7 +3073,7 @@ class Service:
             return "glimmer"
         return kind or "unknown"
 
-    def validate_mongrelkv_request(self, req: dict, *, endpoint: str = "chat"):
+    def validate_mongrelkv_request(self, req: dict, *, endpoint: str = "chat", owner_id: str = "public"):
         """O(1) zero-overhead pass-through when no MongrelKV fields are present; fail-closed otherwise."""
         if not mongrelkv_api.has_mongrel_kv_fields(req):
             cs = req.get("cache_salt")
@@ -3096,7 +3096,10 @@ class Service:
                             "unsupported_architecture",
                             f"cache_salt is unsupported on Tintero '{arch}' engine",
                         )
-                    req["cache_salt"] = mongrelkv_api.escape_untrusted_cache_salt(cs)
+                    escaped = mongrelkv_api.escape_untrusted_cache_salt(cs)
+                    if owner_id != "public":
+                        escaped = f"owner:{owner_id[:16]}:{escaped}"
+                    req["cache_salt"] = escaped
             return None
         if getattr(self.engine, "multi", 0) > 1:
             raise mongrelkv_api.MongrelKVRequestError(
@@ -3115,6 +3118,7 @@ class Service:
             endpoint=endpoint,
             model_arch=self.mongrel_kv_model_arch(),
             is_mock=isinstance(self.engine, MockEngine),
+            owner_id=owner_id,
         )
 
     def check_after_load(self, req: dict) -> None:
@@ -6140,7 +6144,9 @@ def make_handler(svc: Service):
                 raw = self.rfile.read(n)
                 if len(raw) != n:
                     raise mongrelkv_api.MongrelKVRequestError("invalid_request", "truncated upload body")
-                meta = svc.mongrel_kv_store.put(self._mongrelkv_tenant(), page_id, raw)
+                meta = svc.mongrel_kv_store.put(
+                    self._mongrelkv_tenant(), page_id, raw, owner_id=self._response_owner()
+                )
                 self._json(200, meta)
             except mongrelkv_api.MongrelKVRequestError as e:
                 self._json(e.status_code, e.to_error_body())
@@ -6167,7 +6173,9 @@ def make_handler(svc: Service):
                             "security_violation", "inline MongrelKV page store is disabled"
                         )
                     page_id = path[len("/v1/mongrelkv/pages/"):]
-                    deleted = svc.mongrel_kv_store.delete(self._mongrelkv_tenant(), page_id)
+                    deleted = svc.mongrel_kv_store.delete(
+                        self._mongrelkv_tenant(), page_id, owner_id=self._response_owner()
+                    )
                     if not deleted:
                         self._json(404, {"error": {"type": "invalid_request_error", "message": "page not found"}})
                     else:
@@ -6338,7 +6346,15 @@ def make_handler(svc: Service):
                             raise mongrelkv_api.MongrelKVRequestError(
                                 "security_violation", "inline MongrelKV page store is disabled"
                             )
-                        self._json(200, {"object": "list", "data": svc.mongrel_kv_store.list_meta(self._mongrelkv_tenant())})
+                        self._json(
+                            200,
+                            {
+                                "object": "list",
+                                "data": svc.mongrel_kv_store.list_meta(
+                                    self._mongrelkv_tenant(), owner_id=self._response_owner()
+                                ),
+                            },
+                        )
                     except mongrelkv_api.MongrelKVRequestError as e:
                         self._json(e.status_code, e.to_error_body())
             else:
@@ -6574,8 +6590,8 @@ def make_handler(svc: Service):
             self.end_headers()
 
         def _responses(self, req):
-            mk_req = svc.validate_mongrelkv_request(req, endpoint="responses")
             owner = self._response_owner()
+            mk_req = svc.validate_mongrelkv_request(req, endpoint="responses", owner_id=owner)
             try:
                 previous = req.get("previous_response_id")
                 if previous is not None:
@@ -6684,7 +6700,7 @@ def make_handler(svc: Service):
                 svc.clear_embeddings()
 
         def _openai(self, req):
-            mk_req = svc.validate_mongrelkv_request(req, endpoint="chat")
+            mk_req = svc.validate_mongrelkv_request(req, endpoint="chat", owner_id=self._response_owner())
             if svc.live_lora is not None:
                 req["_live_lora"] = self._resolve_lora(req)
             req["_api"] = "openai"
@@ -6712,7 +6728,7 @@ def make_handler(svc: Service):
             self._chat(req, messages, tools, kw, max_new, {t["name"] for t in extra} if use_mcp else None)
 
         def _anthropic(self, req):
-            mk_req = svc.validate_mongrelkv_request(req, endpoint="anthropic")
+            mk_req = svc.validate_mongrelkv_request(req, endpoint="anthropic", owner_id=self._response_owner())
             if svc.live_lora is not None:
                 req["_live_lora"] = self._resolve_lora(req)
             req["_api"] = "anthropic"

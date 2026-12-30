@@ -94,6 +94,7 @@ MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 DEFAULT_MAX_PAGE_BYTES = 256 * 1024 * 1024
 DEFAULT_MAX_INLINE_BYTES = 256 * 1024 * 1024
 DEFAULT_MAX_STORE_PAGES = 64
+DEFAULT_MAX_STORE_BYTES = 512 * 1024 * 1024
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEX8_RE = re.compile(r"^[0-9a-f]{8}$")
@@ -179,6 +180,7 @@ class MongrelKVPolicy:
     max_inline_bytes: int = DEFAULT_MAX_INLINE_BYTES
     max_page_bytes: int = DEFAULT_MAX_PAGE_BYTES
     max_store_pages: int = DEFAULT_MAX_STORE_PAGES
+    max_store_bytes: int = DEFAULT_MAX_STORE_BYTES
 
     hmac_key: bytes | None = None
     hmac_key_file: str | None = None
@@ -919,19 +921,26 @@ def _reject_thinking_and_multimodal(req: dict[str, Any], endpoint: str) -> None:
 
 
 class MongrelKVPageStore:
-    """Tenant-scoped in-memory page store backing `PUT/GET/DELETE /v1/mongrelkv/pages`."""
+    """Owner- and tenant-scoped in-memory page store backing `PUT/GET/DELETE /v1/mongrelkv/pages`."""
 
     def __init__(self, policy: MongrelKVPolicy):
         self.policy = policy
         self._lock = threading.Lock()
-        self._pages: dict[tuple[str, str], dict[str, Any]] = {}
+        self._pages: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._total_bytes: int = 0
 
-    def put(self, tenant_id: str, page_id: str, raw_bytes: bytes) -> dict[str, Any]:
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._total_bytes
+
+    def put(self, tenant_id: str, page_id: str, raw_bytes: bytes, *, owner_id: str = "public") -> dict[str, Any]:
         if not self.policy.allow_inline:
             raise MongrelKVRequestError(
                 "security_violation",
                 "inline MongrelKV page store is disabled (start server with --mongrel-kv-allow-inline)",
             )
+        oid = _norm_id(owner_id, "owner_id")
         tid = _norm_id(tenant_id, "tenant_id")
         pid = _norm_id(page_id, "page_id")
         if not raw_bytes:
@@ -957,32 +966,51 @@ class MongrelKVPageStore:
             "created_at": int(time.time()),
         }
         with self._lock:
-            key = (tid, pid)
-            if key not in self._pages and len(self._pages) >= self.policy.max_store_pages:
-                raise MongrelKVRequestError("capacity_exceeded", "MongrelKV page store full")
+            key = (oid, tid, pid)
+            existing = self._pages.get(key)
+            old_size = existing["size_bytes"] if existing is not None else 0
+            if existing is None and len(self._pages) >= self.policy.max_store_pages:
+                raise MongrelKVRequestError(
+                    "capacity_exceeded",
+                    f"MongrelKV page store full (max_store_pages={self.policy.max_store_pages})",
+                )
+            new_total = self._total_bytes - old_size + len(raw_bytes)
+            if new_total > self.policy.max_store_bytes:
+                raise MongrelKVRequestError(
+                    "capacity_exceeded",
+                    f"MongrelKV page store byte budget exceeded ({new_total} > max_store_bytes={self.policy.max_store_bytes})",
+                )
             self._pages[key] = entry
+            self._total_bytes = new_total
         return {k: v for k, v in entry.items() if k != "bytes"}
 
-    def get_bytes(self, tenant_id: str, page_id: str) -> bytes:
+    def get_bytes(self, tenant_id: str, page_id: str, *, owner_id: str = "public") -> bytes:
+        oid = _norm_id(owner_id, "owner_id")
         tid = _norm_id(tenant_id, "tenant_id")
         pid = _norm_id(page_id, "page_id")
         with self._lock:
-            entry = self._pages.get((tid, pid))
+            entry = self._pages.get((oid, tid, pid))
         if entry is None:
             raise MongrelKVRequestError("invalid_request", f"unknown MongrelKV page handle '{pid}' for tenant '{tid}'")
         return entry["bytes"]
 
-    def list_meta(self, tenant_id: str) -> list[dict[str, Any]]:
+    def list_meta(self, tenant_id: str, *, owner_id: str = "public") -> list[dict[str, Any]]:
+        oid = _norm_id(owner_id, "owner_id")
         tid = _norm_id(tenant_id, "tenant_id")
         with self._lock:
             return [{k: v for k, v in e.items() if k != "bytes"}
-                    for (t, _), e in self._pages.items() if t == tid]
+                    for (o, t, _), e in self._pages.items() if o == oid and t == tid]
 
-    def delete(self, tenant_id: str, page_id: str) -> bool:
+    def delete(self, tenant_id: str, page_id: str, *, owner_id: str = "public") -> bool:
+        oid = _norm_id(owner_id, "owner_id")
         tid = _norm_id(tenant_id, "tenant_id")
         pid = _norm_id(page_id, "page_id")
         with self._lock:
-            return self._pages.pop((tid, pid), None) is not None
+            removed = self._pages.pop((oid, tid, pid), None)
+            if removed is None:
+                return False
+            self._total_bytes = max(0, self._total_bytes - removed["size_bytes"])
+            return True
 
 
 def _strip_ext(path_s: str) -> str:
@@ -1045,6 +1073,7 @@ def validate_and_prepare_request(
     endpoint: str = "chat",
     model_arch: str = "qwen4",
     is_mock: bool = False,
+    owner_id: str = "public",
 ) -> PreparedMongrelKVRequest | None:
     """Validate and prepare a MongrelKV-enabled HTTP request.
     Returns None (O(1) fast path) when no MongrelKV fields are present."""
@@ -1087,7 +1116,13 @@ def validate_and_prepare_request(
         raise MongrelKVRequestError("invalid_request", "mongrel_kv_pos_offset must be a non-negative uint32 integer")
     pos_offset = raw_po
 
+    oid = _norm_id(owner_id, "owner_id")
     tenant_id = _norm_id(src.get("mongrel_kv_tenant_id") or "default", "mongrel_kv_tenant_id")
+    effective_tenant_id = (
+        tenant_id
+        if oid == "public"
+        else hashlib.sha256(f"owner:{oid}:tenant:{tenant_id}".encode("utf-8")).hexdigest()
+    )
     exp_crc = _norm_crc32(src["mongrel_kv_crc32"]) if src.get("mongrel_kv_crc32") is not None else None
     exp_sha = _norm_hex64(src["mongrel_kv_sha256"], "mongrel_kv_sha256", code="invalid_request") \
         if src.get("mongrel_kv_sha256") is not None else None
@@ -1112,7 +1147,7 @@ def validate_and_prepare_request(
         if page_id is not None:
             if store is None:
                 raise MongrelKVRequestError("security_violation", "MongrelKV page store is unavailable")
-            page_bytes = store.get_bytes(tenant_id, page_id)
+            page_bytes = store.get_bytes(tenant_id, page_id, owner_id=oid)
             inline_b64_out = base64.b64encode(page_bytes).decode("ascii")
         else:
             if not isinstance(page_b64, str) or not page_b64:
@@ -1403,14 +1438,14 @@ def validate_and_prepare_request(
                 )
         n_tokens = int(mp_kv.n_tokens)
 
-    salt = compute_cache_salt(tenant_id, pos_offset, observed_sp, observed_vo, [actual_sha])
+    salt = compute_cache_salt(effective_tenant_id, pos_offset, observed_sp, observed_vo, [actual_sha])
     return PreparedMongrelKVRequest(
         fmt=fmt,
         is_inline=is_inline,
         page_path=page_path_out,
         inline_b64=inline_b64_out,
         pos_offset=pos_offset,
-        tenant_id=tenant_id,
+        tenant_id=effective_tenant_id,
         sha256_hex=actual_sha,
         crc32=actual_crc,
         isolation_salt=salt,
@@ -1432,6 +1467,10 @@ def add_cli_arguments(ap: Any) -> None:
                      help="Maximum decoded bytes for inline MongrelKV pages (default 256 MiB)")
     grp.add_argument("--mongrel-kv-max-page-bytes", type=int, default=DEFAULT_MAX_PAGE_BYTES,
                      help="Maximum bytes read from allowlisted page files (default 256 MiB)")
+    grp.add_argument("--mongrel-kv-max-store-pages", type=int, default=DEFAULT_MAX_STORE_PAGES,
+                     help="Maximum number of retained inline pages in the in-memory store (default 64)")
+    grp.add_argument("--mongrel-kv-max-store-bytes", type=int, default=DEFAULT_MAX_STORE_BYTES,
+                     help="Aggregate byte limit across all retained pages in the inline store (default 512 MiB)")
     grp.add_argument("--mongrel-kv-hmac-key-file", default=None,
                      help="Path to chmod-0600 HMAC-SHA256 key file for manifest verification")
     grp.add_argument("--mongrel-kv-require-hmac", action="store_true",
@@ -1456,11 +1495,25 @@ def add_cli_arguments(ap: Any) -> None:
 
 def policy_from_args(args: Any) -> MongrelKVPolicy:
     """Build a fail-closed MongrelKVPolicy from parsed CLI arguments."""
+    max_inline_bytes = int(getattr(args, "mongrel_kv_max_inline_bytes", DEFAULT_MAX_INLINE_BYTES))
+    max_page_bytes = int(getattr(args, "mongrel_kv_max_page_bytes", DEFAULT_MAX_PAGE_BYTES))
+    max_store_pages = int(getattr(args, "mongrel_kv_max_store_pages", DEFAULT_MAX_STORE_PAGES))
+    max_store_bytes = int(getattr(args, "mongrel_kv_max_store_bytes", DEFAULT_MAX_STORE_BYTES))
+    for label, val in (
+        ("--mongrel-kv-max-inline-bytes", max_inline_bytes),
+        ("--mongrel-kv-max-page-bytes", max_page_bytes),
+        ("--mongrel-kv-max-store-pages", max_store_pages),
+        ("--mongrel-kv-max-store-bytes", max_store_bytes),
+    ):
+        if val <= 0:
+            raise MongrelKVRequestError("invalid_request", f"{label} must be a positive integer")
     pol = MongrelKVPolicy(
         allowed_dirs=list(getattr(args, "enable_mongrel_kv_dir", None) or []),
         allow_inline=bool(getattr(args, "mongrel_kv_allow_inline", False)),
-        max_inline_bytes=int(getattr(args, "mongrel_kv_max_inline_bytes", DEFAULT_MAX_INLINE_BYTES)),
-        max_page_bytes=int(getattr(args, "mongrel_kv_max_page_bytes", DEFAULT_MAX_PAGE_BYTES)),
+        max_inline_bytes=max_inline_bytes,
+        max_page_bytes=max_page_bytes,
+        max_store_pages=max_store_pages,
+        max_store_bytes=max_store_bytes,
         require_hmac=bool(getattr(args, "mongrel_kv_require_hmac", False)),
         require_system_prompt_sha256=bool(getattr(args, "mongrel_kv_require_system_prompt_sha256", False)),
         expected_system_prompt_sha256=getattr(args, "mongrel_kv_system_prompt_sha256", None) or None,
