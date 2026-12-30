@@ -80,6 +80,7 @@ class DecodeTest(unittest.TestCase):
             "junk": ["T 7 5"] + good,
             "bad_row": ["SL 7 x 0 0x0p+0,0x0p+0,0x0p+0"] + good[1:],
             "bad_logit": ["SL 7 0 0 oops,0x0p+0,0x0p+0"] + good[1:],
+            "overflow_logit": ["SL 7 0 0 0x1p+1024,0x0p+0,0x0p+0"] + good[1:],
             "bad_done": good[:-1] + ["SDONE 7 rows=x"],
             "after_serr": good[:1] + ["SERR 7 engine_error boom"] + good[1:],
             "rows": good[:-1] + ["SDONE 7 rows=1 prefix_tokens=3 row_tokens=5 prefill_ms=1 rows_ms=1"],
