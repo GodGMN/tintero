@@ -19546,23 +19546,24 @@ struct GpuModel::Impl {
         const bool mixed_types = mixed_gate_up(L);
         const bool per_tensor_experts = L.gate_up_exps.lora || L.gate_exps.lora || L.up_exps.lora || L.down_exps.lora ||
                                         mixed_types;
+        const bool is_nvfp4_layer = !L.moe_fused && L.down_exps.type == QUANT_NVFP4;
         const bool cold_prune = use_cache && !graph_mode && cold_prune_for_layer(L.id, M);
-        const bool use_slab = zero_copy_slabs_ready && !slab_ptrs_dirty && use_cache && !per_tensor_experts && !cold_prune && !batch_decode && !batch_verify &&
+        const bool use_slab = !is_nvfp4_layer && zero_copy_slabs_ready && !slab_ptrs_dirty && use_cache && !per_tensor_experts && !cold_prune && !batch_decode && !batch_verify &&
                               (M <= kMaxVerifyTokens) && (d_moe_plan.ptr != nullptr) && (k_used <= kMaxTopExperts) &&
                               (L.id < kMaxDoorbellLayers) &&
                               (L.moe_fused || L.gate_exps.type == L.up_exps.type);
-        const bool use_doorbell = !use_slab && doorbell_active_pass && use_cache && !per_tensor_experts && !cold_prune && !batch_verify &&
+        const bool use_doorbell = !is_nvfp4_layer && !use_slab && doorbell_active_pass && use_cache && !per_tensor_experts && !cold_prune && !batch_verify &&
                                   (M <= kMaxVerifyTokens) && (h_doorbell != nullptr) && (L.id < kMaxDoorbellLayers);
         // A cache-mode graph runs the hit pass alone, so its arithmetic is that of a step
         // without misses on the host-driven path.
         // The split hit/miss path uses GEMV. Keep the resident prefill arithmetic
         // when a short chunk is already large enough for tensor cores.
-        const bool prefill_mma = !verifying && !batch_decode && !batch_verify && !cold_prune &&
+        const bool prefill_mma = !is_nvfp4_layer && !verifying && !batch_decode && !batch_verify && !cold_prune &&
                                  tensor_cores && M >= moe_mma_min_m(L.down_exps.type);
         // Mixed gate/up types stay per tensor for the slab, doorbell and overlap paths; a prompt
         // chunk can still run them through run_moe_mma (see mixed_gate_up_tiles).
         const bool mixed_tiles = mixed_types && prefill_mma && mixed_gate_up_tiles(L);
-        const bool use_overlap = !prefill_mma && !use_slab && !use_doorbell && cached && !per_tensor_experts && !batch_verify && (M <= kMaxVerifyTokens) &&
+        const bool use_overlap = !is_nvfp4_layer && !prefill_mma && !use_slab && !use_doorbell && cached && !per_tensor_experts && !batch_verify && (M <= kMaxVerifyTokens) &&
                                  (graph_rows ? split_hit_overlap
                                              : (!graph_mode && (cold_prune || (split_hit_overlap && !batch_decode))));
         const bool use_grouped_overlap = grouped_moe && !batch_decode && !batch_verify && !graph_rows && !cold_prune && (M >= 2) && (M <= kMaxVerifyTokens) &&
@@ -23816,21 +23817,34 @@ struct GpuModel::Impl {
                         constexpr size_t kPiece = size_t(256) << 10;
                         const size_t pieces = (exact_bytes + kPiece - 1) / kPiece;
                         uint8_t* stage_base = static_cast<uint8_t*>(cache.staging[buf_id]);
-                        cache.copiers.run(n * pieces, [&](size_t job) {
-                            const size_t i = job / pieces;
-                            const size_t begin = (job % pieces) * kPiece, end = std::min(begin + kPiece, exact_bytes);
-                            uint8_t* staging = stage_base + i * P.row_bytes;
-                            size_t offset = 0;
-                            for (size_t t = 0; t < tensors.size(); ++t) {
-                                const size_t bytes = L.expert_host_bytes[t];
-                                const size_t from = std::max(begin, offset), to = std::min(end, offset + bytes);
-                                if (from < to) {
-                                    const uint8_t* source = tensors[t]->host + size_t(cache.missed[first + i].expert) * bytes;
-                                    std::memcpy(staging + from, source + (from - offset), to - from);
+                        const bool is_nvfp4_grp = !tensors.empty() && tensors[0]->nvfp4_group != nullptr;
+                        if (is_nvfp4_grp) {
+                            cache.copiers.run(n, [&](size_t i) {
+                                uint8_t* staging = stage_base + i * P.row_bytes;
+                                const int exp = cache.missed[first + i].expert;
+                                size_t offset = 0;
+                                for (size_t t = 0; t < tensors.size(); ++t) {
+                                    tensors[t]->nvfp4_group->pack_expert(exp, staging + offset);
+                                    offset += L.expert_host_bytes[t];
                                 }
-                                offset += bytes;
-                            }
-                        });
+                            });
+                        } else {
+                            cache.copiers.run(n * pieces, [&](size_t job) {
+                                const size_t i = job / pieces;
+                                const size_t begin = (job % pieces) * kPiece, end = std::min(begin + kPiece, exact_bytes);
+                                uint8_t* staging = stage_base + i * P.row_bytes;
+                                size_t offset = 0;
+                                for (size_t t = 0; t < tensors.size(); ++t) {
+                                    const size_t bytes = L.expert_host_bytes[t];
+                                    const size_t from = std::max(begin, offset), to = std::min(end, offset + bytes);
+                                    if (from < to) {
+                                        const uint8_t* source = tensors[t]->host + size_t(cache.missed[first + i].expert) * bytes;
+                                        std::memcpy(staging + from, source + (from - offset), to - from);
+                                    }
+                                    offset += bytes;
+                                }
+                            });
+                        }
                         for (size_t i = 0; i < n; ++i) {
                             check_cuda(cudaMemcpyAsync(P.pool.as<uint8_t>() + size_t(cache.missed[first + i].row) * P.row_bytes,
                                                        stage_base + i * P.row_bytes, exact_bytes,
@@ -24452,21 +24466,34 @@ struct GpuModel::Impl {
                         constexpr size_t kPiece = size_t(256) << 10;
                         const size_t pieces = (exact_bytes + kPiece - 1) / kPiece;
                         uint8_t* stage_base = static_cast<uint8_t*>(cache.staging[buf_id]);
-                        cache.copiers.run(n * pieces, [&](size_t job) {
-                            const size_t i = job / pieces;
-                            const size_t begin = (job % pieces) * kPiece, end = std::min(begin + kPiece, exact_bytes);
-                            uint8_t* staging = stage_base + i * P.row_bytes;
-                            size_t offset = 0;
-                            for (size_t t = 0; t < tensors.size(); ++t) {
-                                const size_t bytes = L.expert_host_bytes[t];
-                                const size_t from = std::max(begin, offset), to = std::min(end, offset + bytes);
-                                if (from < to) {
-                                    const uint8_t* source = tensors[t]->host + size_t(cache.missed[first + i].expert) * bytes;
-                                    std::memcpy(staging + from, source + (from - offset), to - from);
+                        const bool is_nvfp4_grp = !tensors.empty() && tensors[0]->nvfp4_group != nullptr;
+                        if (is_nvfp4_grp) {
+                            cache.copiers.run(n, [&](size_t i) {
+                                uint8_t* staging = stage_base + i * P.row_bytes;
+                                const int exp = cache.missed[first + i].expert;
+                                size_t offset = 0;
+                                for (size_t t = 0; t < tensors.size(); ++t) {
+                                    tensors[t]->nvfp4_group->pack_expert(exp, staging + offset);
+                                    offset += L.expert_host_bytes[t];
                                 }
-                                offset += bytes;
-                            }
-                        });
+                            });
+                        } else {
+                            cache.copiers.run(n * pieces, [&](size_t job) {
+                                const size_t i = job / pieces;
+                                const size_t begin = (job % pieces) * kPiece, end = std::min(begin + kPiece, exact_bytes);
+                                uint8_t* staging = stage_base + i * P.row_bytes;
+                                size_t offset = 0;
+                                for (size_t t = 0; t < tensors.size(); ++t) {
+                                    const size_t bytes = L.expert_host_bytes[t];
+                                    const size_t from = std::max(begin, offset), to = std::min(end, offset + bytes);
+                                    if (from < to) {
+                                        const uint8_t* source = tensors[t]->host + size_t(cache.missed[first + i].expert) * bytes;
+                                        std::memcpy(staging + from, source + (from - offset), to - from);
+                                    }
+                                    offset += bytes;
+                                }
+                            });
+                        }
                         for (size_t i = 0; i < n; ++i) {
                             check_cuda(cudaMemcpyAsync(P.pool.as<uint8_t>() + size_t(cache.missed[first + i].row) * P.row_bytes,
                                                        stage_base + i * P.row_bytes, exact_bytes,
