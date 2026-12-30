@@ -85,10 +85,10 @@ class PersistentVision(unittest.TestCase):
         self.assertEqual(self.encodes(), ["A"])
 
     @contextlib.contextmanager
-    def server(self, limit=1024, **options):
+    def server(self, limit=1024, env=None, **options):
         cfg = {"exe": self.exe, "mmproj": str(self.projector), "model": str(self.model),
                "cache": {"directory": str(self.disk), "max_bytes": limit}, **options}
-        vision = Vision(cfg)
+        vision = Vision(cfg, env=env)
         try:
             tok = ByteTokenizer()
             template = ChatTemplate(Path(__file__).with_name("chat_template.jinja"))
@@ -127,6 +127,21 @@ class PersistentVision(unittest.TestCase):
 
     def entries(self):
         return list(self.disk.glob("*.projection"))
+
+    @unittest.skipUnless(os.name == "posix", "private POSIX directory")
+    def test_persistent_projections_are_scoped_to_the_worker(self):
+        from serve.server import worker_env
+
+        self.disk.mkdir(mode=0o700)
+        for key, name in (("one", "same"), ("two", "same"), ("two", "other"), ("one", "same")):
+            env = worker_env({"env": {"TINTERO_WORKER_DOMAIN": "same-domain"}}, key, None, None)
+            with self.server(limit=ENTRY_BYTES, env=env) as instance:
+                self.request(instance, name)
+        self.assertEqual(self.encodes(), ["same", "same", "other"])
+        self.assertEqual(self.entries(), [])
+        entries = list(self.disk.glob("vision-*/*.projection"))
+        self.assertEqual(len(entries), 2)
+        self.assertNotEqual(entries[0].parent, entries[1].parent)
 
     def test_projection_survives_engine_unload_and_server_restart(self):
         with self.server() as first:

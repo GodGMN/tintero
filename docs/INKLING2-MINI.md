@@ -53,6 +53,10 @@ python serve/server.py --engine tintero --config docs/inkling2-mini/ik2-mini.jso
 
 The paths in the config are relative to the checkout, so start the server from there. It is ready in about 10 s.
 
+Before testing shared prompts on HIP, choose [one trust boundary per
+worker](PREFIX-REPLAY.md#one-trust-boundary-per-worker). The matching source
+checkout includes the four-slot example in `docs/BATCH-PREFIX.md`.
+
 ```bash
 curl -s http://127.0.0.1:8085/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "model": "inkling-2-mini", "max_tokens": 300, "reasoning_effort": "none",

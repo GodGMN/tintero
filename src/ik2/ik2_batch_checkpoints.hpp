@@ -12,6 +12,7 @@ namespace ik2::batch_prefix {
 template<class Chunk>
 class Directory<Chunk>::Store {
 public:
+    class Queue;
     using Bytes = std::span<const uint8_t>;
     using Buffer = std::unique_ptr<uint8_t[], void (*)(uint8_t*)>;
     enum class Start { WaitForProducer, UseAvailable };

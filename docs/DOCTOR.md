@@ -273,6 +273,60 @@ format stays unchanged. The server never loads this record. Transfer
 rates alone cannot predict model speed or authorize allocation. Remove
 the record and probe to discard the calibration.
 
+### Check a proposed Mini launch offline
+
+The [profile helper](../serve/memory/profile.py) combines the two Mini
+workloads above with a saved link calibration and a fresh capacity sample.
+The default server and `doctor` do not call it. The optional
+[experimental memory planning](ADAPTIVE-MEMORY.md) supplies a verified worker binding.
+Offline forecasts and `shadow` cannot reserve memory, share a prefix or
+change the launch. Only explicit `apply` can act on an eligible forecast
+after checking the worker's permissions and capacity.
+
+Use it only for a dedicated Linux HIP worker on the reference Ryzen 9
+9900X and gfx1201 card at 250 W. The caller must authenticate the operator
+and supply the worker's pre-established scope separately. A configured
+label, a file path or a matching token count grants no access.
+
+```python
+from serve.memory.policy import trace
+from serve.memory.profile import Profile
+
+profile = Profile.load(declaration, authenticated=authorized, worker_scope=bound_scope)
+request = profile.prepare((exe, args, cwd, log, child_env))
+forecast = trace(request)
+```
+
+- `declaration` describes `backend="hip"`, `model_name="inkling-2-mini"`,
+  greedy sampling (`temperature=0`, `top_p=1`) and a nonempty
+  `TINTERO_PREFIX_SCOPE` in `env` or the inherited environment. Use the
+  declared token counts for the forecast. The helper does not examine
+  individual requests or predict when generation will stop.
+- Its `memory_policy` dictionary requires the absolute `calibration` path
+  and a `workload` dictionary with the fields of [Workload](../serve/memory/mini.py).
+  Optional fields are `quality` (`original` by default, or `evaluated`),
+  `latency_ms` (zero disables the limit), `limit_mib` (lower observed
+  `ram` or `gpu` capacity) and a private four-reader `catalog` path.
+- The proposed command uses an explicit executable path and only
+  `--model FILE --max-context TOTAL --chunk ROWS`. Use 32768/4096 for
+  one editor or 40960/1024 for four readers. The effective environment
+  must include the [prefill preset](inkling2-mini/ik2-mini-gfx1201-prefill.json)
+  settings **and** the helper's `CONTROLS`, matching `IK2_BATCH` and
+  `IK2_CACHE_SLOTS`, an explicitly empty `IK2_WARM`, the device selection
+  used for calibration and the bound 64-character lowercase hex scope.
+  The preset alone is insufficient. Unsupported overrides refuse the
+  forecast and remain untouched.
+
+The optional catalog is an absolute, owner-only file of up to 8 MiB with
+1–128 distinct lines of comma-separated decimal token IDs (0–200057,
+no padding). Each line contains 1024–9216 IDs in multiples of 1024.
+The helper rechecks its contents and permissions at each preparation.
+Only lengths enter the cost model. Treat the declaration, calibration
+and catalog as private. A replay trace includes pool names and counts.
+Prepare a fresh forecast for each evaluation. An old trace is for replay
+only. Run `python3 -m unittest serve.test_memory_profile` to exercise
+both cases with synthetic data and no GPU.
+
 ## RDNA 4 WMMA startup probe
 
 HIP builds of `tintero` and `tintero-glimmer` verify the Wave32 WMMA lane mapping on `gfx12*` GPUs before loading weights. The probe runs 6 single-1 basis products `A[r][k] * B[c][k]` on both `wmma_f32_16x16x16_f16_w32_gfx12` and `wmma_i32_16x16x16_iu8_w32_gfx12` and confirms each 1 lands at the expected `(lane, component)` slot. If a ROCm toolchain or target mismatch alters the layout, startup stops immediately with the expected and observed coordinates.

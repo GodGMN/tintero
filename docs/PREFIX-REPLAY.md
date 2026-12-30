@@ -1,9 +1,13 @@
-# Reusing edited prompts on Inkling-2-Mini
+# Reusing edited prompts and isolating prefix caches
 
-This experimental setting defaults to off. Use a dedicated worker for requests
+Interior checkpoints and worker scoping are independent and off by default. Use a dedicated worker for requests
 in one trust domain. A cache slot is not an authorization boundary. For RAM
 only, leave `TINTERO_PREFIX_PERSIST_DIR` unset. To disable checkpoints, restart with
 `IK2_PREFIX_STEP=0` or remove it from the environment.
+
+For simultaneous text requests on a dedicated Linux HIP worker, see
+`docs/BATCH-PREFIX.md` in the source checkout for your release. The
+Windows CUDA package does not support this experiment.
 
 ## Interior checkpoints on Inkling-2-Mini
 
@@ -117,3 +121,81 @@ and a retry after STOP. Use the same KV setting throughout.
 IK2_BATCH=1 IK2_KV=fp8 python3 tests/ik2_prefix_cache.py --prefix-points \
     --engine build/tintero --model "$MODEL" --tokens "$IDS" --chunk 1024
 ```
+
+## One trust boundary per worker
+
+For the native engine behind `serve/server.py`, enable the experimental
+`TINTERO_WORKER_DOMAIN` option only on a server dedicated to one operator-approved
+identity. Choose a stable, nonsecret label. Provision a different, strong random
+API key for every domain. In a private copy of the server config, set the
+top-level `api_key` to one printable ASCII string. Use a single-item list if the
+key contains a comma. Keep this file readable only by the server account.
+Never check it into version control. Add the label to the config's `env` or
+set it in the server process, for example on a trusted host.
+
+```sh
+TINTERO_WORKER_DOMAIN=assistant-a python3 serve/server.py --engine tintero \
+    --config /private/worker-a.json --host 127.0.0.1
+```
+
+Do not combine a dedicated worker with `--api-key`, API key environment
+settings or `TINTERO_PREFIX_SCOPE`. The server derives the native compatibility
+label at startup. A legacy `TINTERO_PREFIX_SCOPE` alone keeps its old meaning.
+An empty domain, an ambiguous credential or conflicting labels stop startup.
+Use uppercase names. Configure credentials separately from child settings.
+In containers, provision private config and data mounts per worker.
+Use administrator-controlled paths with trusted ancestors. Keep the roots
+stable. Symlinks at a root or worker directory are rejected.
+
+All sessions, slots, parked state and in-memory caches of one worker belong
+to that worker. Run distinct workers with distinct credentials for users or
+sessions that must be isolated. Clients cannot select another worker's label
+through a header or message. The native protocol alone does not authenticate
+clients. Never expose it as a shared service. Give separate trust domains
+separate cache and log directories, including vision and other optional
+stores. A cache identity alone cannot isolate storage quotas or eviction.
+A server using several keys cannot enable this option. Treat cache reuse on
+such a server as shared.
+
+An authenticated worker is one permission set. Use ordinary replay only for
+a dedicated editor whose operator authorizes its complete history. It cannot
+enforce public cuts across sessions. A scoped batch worker refuses unrestricted
+host replay. The legacy slot disk store is unavailable in scoped mode.
+
+For scoped disk and vision caching, provision separate absolute POSIX roots
+with mode `0700`. Each worker uses private subdirectories for its checkpoints
+and projections, including their locks and eviction budgets. An invalid
+directory stops startup. Never fall back to another tenant's cache.
+
+Use exactly one credential per HTTP request, either a Bearer token or
+a single `x-api-key` header. A scoped listener rejects missing, repeated
+or conflicting credentials. To revoke access, stop admission and drain
+requests before restarting the **entire** server with a new credential,
+label and private storage. A child reload cannot change the identity.
+Explicitly stored Responses and server state belong to this identity.
+Two sessions with the same credential are not isolated tenants.
+
+The server derives a directory name from the label and credential. A changed
+credential or label starts a new namespace. The native store also binds the
+profile to a compatibility label derived by the launcher from the tokenizer,
+template, backend and worker identity. Keep the same credentials,
+label, binary, files and settings to resume. Each namespace has a separate
+budget. Rotating a key leaves old data on disk. Retire obsolete directories
+under your normal retention policy after stopping their workers. Prefix files
+can contain prompt data in clear text. Isolation assumes a trusted host and
+does not protect against local administrators, forensic recovery or timing
+side channels.
+
+On gfx1201, a scoped looped Inkling worker skips disk snapshots unless
+`ROCBLAS_USE_HIPBLASLT=0` is set on both runs. RAM reuse is unaffected.
+This protects against observed differences in prefill arithmetic across
+processes. Test other devices and profiles separately.
+
+## Rollback
+
+Stop the affected worker. Remove `IK2_PREFIX_STEP` or set it to zero to use
+the original snapshot path. Unset the persistence directory and budget to
+disable disk replay. Keep the API key. Removing `TINTERO_WORKER_DOMAIN`
+returns the worker to shared cache semantics, so give it a fresh private
+directory before serving any other principal. Rebuild cold from authorized
+messages. Never copy a checkpoint between profiles to force a hit.
