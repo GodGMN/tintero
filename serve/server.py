@@ -1101,9 +1101,10 @@ class StrataEngine:
                         raise TimeoutError(f"the engine did not become ready within {start_timeout_s:g} s")
                 elif not candidate and info.get("batch_prefix") not in (None, "off", 0):
                     raise ValueError("unexpected batch prefix policy")
-            except TimeoutError:
-                raise
-            except Exception:
+            except Exception as exc:
+                # Only a real start-timer expiry gets the timeout cleanup path.
+                if isinstance(exc, TimeoutError) and timed_out.is_set():
+                    raise
                 # The transaction drains a failed child, including an original
                 # fallback. A manual grant still owns its own cleanup.
                 if supervisor is not None or (not self._batch_grant and "batch_prefix" not in info):
@@ -1117,7 +1118,8 @@ class StrataEngine:
                     self.proc.stdout.close()
                 raise RuntimeError("engine did not confirm the requested batch prefix policy") from None
         except TimeoutError:
-            cleanup_failed_worker()
+            if timed_out.is_set():
+                cleanup_failed_worker()
             raise
         finally:
             with timer_guard:
