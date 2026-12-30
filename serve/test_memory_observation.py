@@ -11,21 +11,23 @@ from unittest.mock import patch
 from serve.memory import calibration, profile
 from serve.memory.observation import Observer
 from serve.memory.policy import replay
+from serve.test_memory_mini import TEAM
 from serve.test_memory_profile import BW, CARD, fake_inventory, fixture as offline_fixture
 
 
-def fixture(root):
+def fixture(root, work=TEAM):
     import os
     from serve.server import worker_env
 
-    cfg, spawn = offline_fixture(root)
+    cfg, spawn = offline_fixture(root, work)
     cfg["env"]["TINTERO_WORKER_DOMAIN"] = cfg["env"].pop("TINTERO_PREFIX_SCOPE")
     with patch.dict(os.environ, {}, clear=True):
         env = worker_env(cfg, "fixture", None, None)
-    worker = root / ("scope-" + env["TINTERO_PREFIX_SCOPE"])
-    worker.mkdir(mode=0o700)
-    path = Path(cfg["memory_policy"]["catalog"])
-    cfg["memory_policy"]["catalog"] = str(path.rename(worker / path.name))
+    if "catalog" in cfg["memory_policy"]:
+        worker = root / ("scope-" + env["TINTERO_PREFIX_SCOPE"])
+        worker.mkdir(mode=0o700, exist_ok=True)
+        path = Path(cfg["memory_policy"]["catalog"])
+        cfg["memory_policy"]["catalog"] = str(path.replace(worker / path.name))
     return cfg, (*spawn[:4], env)
 
 

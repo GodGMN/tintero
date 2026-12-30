@@ -544,8 +544,9 @@ def handle_systemone(
         score_request, plan_state = adapter.plan(request)
         plan_ms = (time.perf_counter() - t_plan) * 1000.0
 
-        total_slots = sum(len(row.slots) for row in score_request.rows)
-        limit_utils.check_row_count(max(len(score_request.rows), total_slots), caps.limits)
+        # max_rows bounds rows; slots per row are bounded by the engine's
+        # score_max_slots (SERR too_long -> 413).
+        limit_utils.check_row_count(len(score_request.rows), caps.limits)
 
         backend = _get_backend(backends, model_id)
         try:

@@ -297,6 +297,13 @@ while sys.stdin.read(1):
     pass
 """
 
+_STALLED_STDIN_ENGINE = r"""
+import sys, time
+sys.stdout.write("INFO engine=fake-native ctx=64 decision=1 score_v=2\nREADY 64 stop\n")
+sys.stdout.flush()
+time.sleep(1.0)
+"""
+
 
 class StdioTransportTest(unittest.TestCase):
     def test_spawns_serve_decision_next_rid_and_scores(self):
@@ -446,6 +453,86 @@ class StdioTransportTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     list(transport.score_lines("5", "SCORE rid=5 v=2 prefix=- row=0/1/1"))
                 self.assertLess(time.monotonic() - start, 0.5)
+
+    def test_partial_request_write_timeout_breaks_transport(self):
+        import time
+
+        # Larger than the pipe capacity, so the first os.write succeeds with
+        # part of the line and the remaining select() waits for the deadline.
+        line = "SCORE rid=5 v=2 prefix=" + ",".join(["1"] * 150000) + " row=0/1/1"
+        self.assertGreater(len(line), 1 << 17)
+        with StdioTransport(
+            [sys.executable, "-u", "-c", _STALLED_STDIN_ENGINE],
+            timeout=0.05,
+            startup_timeout=5.0,
+        ) as transport:
+            start = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                list(transport.score_lines("5", line))
+            elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 0.5)
+            with self.assertRaises(RuntimeError) as ctx:
+                list(transport.score_lines("6", "SCORE rid=6 v=2 prefix=- row=0/1/1"))
+            self.assertIn("broken", str(ctx.exception))
+            transport._proc.wait(timeout=2)
+            self.assertIsNotNone(transport._proc.poll())
+
+    def test_write_timeout_before_any_byte_keeps_transport_usable(self):
+        from unittest import mock
+
+        line = "SCORE rid=7 v=2 prefix=- row=0/1/1"
+        with StdioTransport(
+            [sys.executable, "-u", "-c", _FAKE_ENGINE],
+            timeout=0.05,
+            startup_timeout=5.0,
+        ) as transport:
+            with mock.patch("serve.systemone.native_backend.select.select",
+                            return_value=([], [], [])):
+                with self.assertRaises(TimeoutError):
+                    list(transport.score_lines("7", line))
+            self.assertNotIn("7", transport._abandoned)
+            lines = list(transport.score_lines("8", "SCORE rid=8 v=2 prefix=- row=0/1/1"))
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(lines[0].startswith("SL 8 "))
+
+    def test_close_never_writes_through_stdin_wrapper(self):
+        class NoWriteStdin:
+            def __init__(self, inner):
+                self.inner = inner
+                self.close_calls = 0
+
+            def write(self, text):
+                raise AssertionError("close() must not write through the text wrapper")
+
+            def flush(self):
+                raise AssertionError("close() must not flush the text wrapper")
+
+            def close(self):
+                self.close_calls += 1
+                try:
+                    return self.inner.close()
+                except Exception:
+                    return None
+
+        transport = StdioTransport([sys.executable, "-u", "-c", _FAKE_ENGINE])
+        original = transport._proc.stdin
+        wrapper = NoWriteStdin(original)
+        transport._proc.stdin = wrapper
+        try:
+            transport.close()
+        finally:
+            transport._proc.stdin = original
+            transport.close()
+        self.assertGreaterEqual(wrapper.close_calls, 1)
+        self.assertIsNotNone(transport._proc.poll())
+
+    def test_large_request_is_written_in_partial_chunks(self):
+        line = "SCORE rid=5 v=2 prefix=" + ",".join(["1"] * 150000) + " row=0/1/1"
+        with StdioTransport([sys.executable, "-u", "-c", _FAKE_ENGINE]) as transport:
+            lines = list(transport.score_lines("5", line))
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(lines[0].startswith("SL 5 "))
+            self.assertTrue(lines[1].startswith("SDONE 5 "))
 
 
 if __name__ == "__main__":
