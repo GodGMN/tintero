@@ -5,7 +5,8 @@ Current base: `origin/main` at `bb66ed0ebed36838d90c1c41fae53c40104d48af`
 (Memory Manager series PRs #325–#339 plus PR #340 `feat/mini-memory-apply`).
 The initial System One integration was on `e7c127d8` (merge
 `45441805b90fca1bab53f4fd999453bfaef6e665`); `bb66ed0e` was merged into PR3
-at `420c8b1f` and propagated up the stack/integration.
+at `420c8b1f` (followed by timer-expiry cleanup fix `445e47cd`) and propagated
+up the stack/integration.
 Integrated source: `feat/systemone-m04-hip` at
 `a350d60ca26c29a3ffd3c93abc26f4b0d274c149`.
 
@@ -79,12 +80,17 @@ one conflict, in `serve/server.py`. `origin/main` (`bb66ed0e`, containing
 
 Merge-tree checks against `origin/main` `bb66ed0e`: **PR1a, PR1b, PR2, PR4,
 PR5, PR6a, PR6b, PR6c are CLEAN** and were deliberately left on `e7c127d8`
-(no conflicting files). PR3 `420c8b1f` carries `bb66ed0e`; the merge was
-propagated via `stack/pr7-base` `226fbf6f`, PR7 `ef2c13a3`, PR8 `33667204`,
-PR9 `9c046463`, and integration merges `4649feaa` (PR8) / `086a9fb7` (PR9).
-Validation after the merge: PR3 HTTP tests `76 OK`; full serve suite
-`1145 tests OK (skipped=25)`; memory tests `-p 'test_memory*.py'`
-`126 tests OK`.
+(no conflicting files). PR3 `445e47cd` carries `bb66ed0e` (merge `420c8b1f`)
+plus the timeout-cleanup restriction; propagated via `stack/pr7-base`
+`af5756a8`, PR7 `b2c96783`, PR8 `1009ea7a`, PR9 `760b77ce`, and integration
+merges `1f6a19d8` (PR8) / `b2fa3ff2` (PR9) / `c6f10f71` (PR0 docs).
+Validation after the merge: PR3 HTTP tests `77 OK`; #340 memory tests
+(`test_memory_launch`, `test_memory_observation`) `37 OK`; full serve suite
+`1146 tests OK (skipped=25)`.
+Follow-up fix `445e47cd`: `except TimeoutError` cleanup in `_start_worker`
+runs only when `timed_out.is_set()`; a non-timer `TimeoutError` follows the
+generic #340 exception path (including manual-grant wrapping), covered by a
+new non-decision generic-path test.
 
 **Memory apply + System One:** `--experimental-memory apply` applies only to
 the generative Mini worker through `memory_launch_options`; the separate
@@ -140,19 +146,22 @@ API.md, and `INTEGRATION.md`/`PR-PLAN.md` live in the tiny docs PR
 ## PR8/PR9 follow-up
 
 PR8 (`feat/systemone-pr8-perf`, current tip
-`33667204921e22442dce12b2a7c544749dc7720c`) was cherry-picked from the four
+`1009ea7abbb9d2740c6987dcb34af08060732e95`) was cherry-picked from the four
 `feat/systemone-m06-perf` commits, then received AUDITOR fixes in `b4af9aeb`,
-SENTINEL fixes in `3e443787`, doc nit `ddbccd30`, and the `bb66ed0e`
-propagation merge `33667204`. PR9 (`feat/systemone-pr9-docs`, current tip
-`9c0464637365b636121569907c39cd0ae37817dd`) adds `USER_GUIDE.md` +
+SENTINEL fixes in `3e443787`, doc nit `ddbccd30`, the `bb66ed0e` propagation
+merge `33667204`, and the PR3 timer-expiry fix propagation merge `1009ea7a`.
+PR9 (`feat/systemone-pr9-docs`, current tip
+`760b77ce622921c556a883e4d597fe9067f78f8f`) adds `USER_GUIDE.md` +
 `ARCHITECTURE.md`, AUDITOR fixes (`e7a36951`), strict-enablement docs
-(`0a2fa6ce`), doc nits (`64630ec5`) and the `bb66ed0e` propagation merge
-`9c046463`. PR6c's Q4KM citation fix (`8e42185a`) was propagated through
-`stack/pr7-base` (`226fbf6f`), PR7 (`ef2c13a3`), PR8, PR9 and integration.
+(`0a2fa6ce`), doc nits (`64630ec5`), the `bb66ed0e` propagation merge
+`9c046463` and memory-lease warning `760b77ce`. PR6c's Q4KM citation fix
+(`8e42185a`) was propagated through `stack/pr7-base` (`226fbf6f`), PR7
+(`ef2c13a3`), PR8, PR9 and integration.
 PR0's `PR-PLAN.md` marks PR8/PR9 created.
-Final rerun on the combined branch (after the `bb66ed0e` merge): serve suite
-`1145 tests OK (skipped=25)`, memory suite `-p 'test_memory*.py'`
-`126 tests OK`, PR3 HTTP tests `76 OK`. Earlier profiling checks remain:
+Final rerun on the combined branch (after the `bb66ed0e` merge and PR3
+timer-expiry fix): serve suite `1146 tests OK (skipped=25)`, #340 memory
+tests (`test_memory_launch`, `test_memory_observation`) `37 OK`, PR3 HTTP
+tests `77 OK`. Earlier profiling checks remain:
 `test_diff.py` `49 tests OK`, parser unit test OK, HIP gfx1201 compile with
 ROCTx OFF and ON succeed (`systemone_score_session_test` CPU pass; default
 binary has no direct `libroctx64` NEEDED entry), SYCL build succeeded, B50
