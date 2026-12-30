@@ -40,6 +40,9 @@ enum Quant : uint32_t {
     QUANT_IQ1_M   = 29,
     QUANT_BF16    = 30,
     QUANT_TQ1_0   = 34,
+    // Internal Tintero tensor formats for native safetensors / Blackwell NVFP4 checkpoints.
+    QUANT_F8_E4M3 = 100,
+    QUANT_NVFP4   = 101,
 };
 
 struct TensorView {
@@ -56,6 +59,7 @@ struct TensorView {
     uint64_t file_offset = 0;      // absolute byte offset inside shard_paths()[file_idx]
     bool on_gpu = false;
     const std::vector<LoraPair>* lora = nullptr;
+    const void* nvfp4_group = nullptr; // qwen4::st::Nvfp4ExpertGroup* when type == QUANT_NVFP4
 };
 
 // GGUF dimensions are returned in file order. Dimension zero varies fastest.

@@ -4,6 +4,8 @@
 #include "device_arch.cuh"
 #include "draft_vocab.hpp"
 #include "hadamard.hpp"
+#include "nvfp4.cuh"
+#include "safetensors_loader.hpp"
 #include "weight_file.hpp"
 #include "lora.hpp"
 #include "prefill_defaults.hpp"
@@ -168,6 +170,58 @@ bool env_flag_on(const char* name) {
 
 struct Weights::Impl {
     Impl(const std::string& path, const std::string& draft_path, const std::vector<std::string>& lora_args) {
+        if (st::is_safetensors_model_path(path)) {
+            st_model = st::load_qwen4_safetensors(path);
+            this->arch = st_model->arch;
+            file_paths = st_model->shard_paths;
+            for (const auto& [name, lt] : st_model->tensors) {
+                tensors.emplace(name, Tensor{lt.info, lt.data, lt.width, lt.rows, lt.row_bytes,
+                                             lt.shape1, lt.shape2, lt.total_bytes, lt.file_idx, lt.file_offset, nullptr});
+            }
+            if (!draft_path.empty()) {
+                files.push_back(std::make_unique<strata::GgufFile>(draft_path));
+                const strata::GgufFile* draft_file = files.back().get();
+                const auto* draft_arch = draft_file->get("general.architecture");
+                if (draft_arch && draft_arch->s == "dflash") {
+                    dflash_file = draft_file;
+                } else {
+                    throw std::runtime_error("Qwen4: safetensors checkpoints currently support DFlash2 GGUF drafters");
+                }
+                const int fi = static_cast<int>(file_paths.size());
+                file_paths.push_back(draft_file->path());
+                const size_t available = draft_file->file_size() - draft_file->data_start();
+                for (const auto& t : draft_file->tensors()) {
+                    int block_elems = 0, block_bytes = 0;
+                    if (!strata::block_geometry(t.type, block_elems, block_bytes)) {
+                        throw std::runtime_error("Qwen4: unsupported draft type for " + t.name + ": " + t.type_name());
+                    }
+                    const auto width = t.shape.front();
+                    const auto row_bytes = product(width / block_elems, block_bytes, t.name);
+                    size_t rows = 1;
+                    for (size_t i = 1; i < t.shape.size(); ++i) rows = product(rows, t.shape[i], t.name);
+                    const auto bytes = product(row_bytes, rows, t.name);
+                    if (t.offset > available || bytes > available - t.offset) {
+                        throw std::runtime_error("Qwen4: draft tensor extends past end of GGUF: " + t.name);
+                    }
+                    const int s1 = t.shape.size() > 1 ? static_cast<int>(t.shape[1]) : 1;
+                    const int s2 = t.shape.size() > 2 ? static_cast<int>(t.shape[2]) : 1;
+                    const std::string name = "dflash." + t.name;
+                    const uint64_t f_off = draft_file->data_start() + t.offset;
+                    tensors.emplace(name, Tensor{&t, draft_file->tensor_data(t), static_cast<int>(width), rows,
+                                                 row_bytes, s1, s2, bytes, fi, f_off, nullptr});
+                }
+                if (tensors.count("dflash.selector_hidden.weight") == 0) {
+                    throw std::runtime_error("Qwen4: DFlash drafter is missing selector_hidden.weight (DFlash2 required)");
+                }
+            }
+            if (!lora_args.empty()) {
+                throw std::runtime_error("Qwen4: LoRA adapters are not yet supported on NVFP4 safetensors checkpoints");
+            }
+            cudaFuncAttributes attributes{};
+            check(cudaFuncGetAttributes(&attributes, matvec<QUANT_F32>), "load native CUDA kernel for this GPU");
+            return;
+        }
+
         files.push_back(std::make_unique<strata::GgufFile>(path));
         const auto* arch = files[0]->get("general.architecture");
         if (!arch || (arch->s != "qwen4exp" && arch->s != "qwen35"))
@@ -263,7 +317,7 @@ struct Weights::Impl {
     };
 
     LoraAdapters read_lora(const std::vector<std::string>& lora_args) const {
-        const auto* auxiliary = files[0]->get(arch.key("nextn_predict_layers"));
+        const auto* auxiliary = meta_get(arch.key("nextn_predict_layers"));
         const int64_t blocks = as_integer(metadata(arch.key("block_count")), arch.key("block_count"));
         const int64_t draft = auxiliary ? as_integer(*auxiliary, arch.key("nextn_predict_layers")) : 0;
         if (draft < 0 || draft >= blocks) throw std::runtime_error("Qwen4: invalid number of prediction layers");
@@ -288,8 +342,15 @@ struct Weights::Impl {
         if (it == tensors.end()) throw std::runtime_error("Qwen4: missing tensor " + name);
         return it->second;
     }
+    const strata::MetaValue* meta_get(const std::string& key) const {
+        if (st_model) {
+            auto it = st_model->meta.find(key);
+            return it == st_model->meta.end() ? nullptr : &it->second;
+        }
+        return files.empty() ? nullptr : files[0]->get(key);
+    }
     const strata::MetaValue& metadata(const std::string& key) const {
-        const auto* value = files[0]->get(key);
+        const auto* value = meta_get(key);
         if (!value) throw std::runtime_error("Qwen4: missing metadata " + key);
         return *value;
     }
@@ -315,7 +376,7 @@ struct Weights::Impl {
         if (!warm_env || warm_env[0] == '\0' || std::strcmp(warm_env, "0") == 0) return;
         std::vector<const Tensor*> experts;
         for (const auto& [name, t] : tensors) {
-            if (t.gpu_data) continue;
+            if (t.gpu_data || !t.data) continue;
             const int blk = parse_block_index(name);
             if (blk >= total_exp_layers || (size_t(blk) < remote.size() && remote[blk])) continue;
             if (is_routed_expert_tensor(name)) experts.push_back(&t);
@@ -347,7 +408,13 @@ struct Weights::Impl {
         int file_idx;
         uint64_t file_offset;
     };
+    struct Nvfp4Upload {
+        uint8_t* dst;
+        const st::Nvfp4ExpertGroup* group;
+    };
     std::vector<Upload> uploads;
+    std::vector<Nvfp4Upload> nvfp4_uploads;
+    std::unique_ptr<st::LoadedModel> st_model;
     size_t expert_cache = 0;
     std::vector<bool> remote;
     Arch arch;
@@ -430,6 +497,58 @@ struct Weights::Impl {
         work();
         for (auto& t : pool) t.join();
         check(static_cast<cudaError_t>(failed.load()), "upload Qwen4 tensors to GPU");
+
+        if (!nvfp4_uploads.empty()) {
+            struct ExpBatch {
+                uint8_t* dst;
+                const st::Nvfp4ExpertGroup* grp;
+                int e0;
+                int count;
+            };
+            constexpr int kBatch = 16;
+            size_t max_eb = 0;
+            std::vector<ExpBatch> batches;
+            for (const auto& u : nvfp4_uploads) {
+                max_eb = std::max(max_eb, u.group->expert_bytes);
+                const int ne = static_cast<int>(u.group->experts.size());
+                for (int e0 = 0; e0 < ne; e0 += kBatch) {
+                    const int cnt = std::min(kBatch, ne - e0);
+                    batches.push_back({u.dst + size_t(e0) * u.group->expert_bytes, u.group, e0, cnt});
+                }
+            }
+            nvfp4_uploads.clear();
+            const unsigned hw2 = std::thread::hardware_concurrency();
+            const size_t n_workers = std::min<size_t>(batches.size(), std::clamp<unsigned>(hw2, 2, 8));
+            const size_t stage_bytes = size_t(kBatch) * max_eb;
+            std::atomic<size_t> next_b{0};
+            std::atomic<int> fail2{cudaSuccess};
+            auto nv_work = [&] {
+                void* staging = nullptr;
+                cudaStream_t stream = nullptr;
+                cudaError_t st = cudaMallocHost(&staging, stage_bytes);
+                if (st == cudaSuccess) st = cudaStreamCreate(&stream);
+                while (st == cudaSuccess && fail2.load() == cudaSuccess) {
+                    const size_t bi = next_b.fetch_add(1);
+                    if (bi >= batches.size()) break;
+                    const ExpBatch& b = batches[bi];
+                    const size_t eb = b.grp->expert_bytes;
+                    auto* dst_h = static_cast<uint8_t*>(staging);
+                    for (int j = 0; j < b.count; ++j) {
+                        b.grp->pack_expert(b.e0 + j, dst_h + size_t(j) * eb);
+                    }
+                    st = cudaMemcpyAsync(b.dst, staging, size_t(b.count) * eb, cudaMemcpyHostToDevice, stream);
+                    if (st == cudaSuccess) st = cudaStreamSynchronize(stream);
+                }
+                if (st != cudaSuccess) fail2.store(st);
+                if (stream) cudaStreamDestroy(stream);
+                if (staging) cudaFreeHost(staging);
+            };
+            std::vector<std::thread> nv_pool;
+            for (size_t i = 1; i < n_workers; ++i) nv_pool.emplace_back(nv_work);
+            nv_work();
+            for (auto& t : nv_pool) t.join();
+            check(static_cast<cudaError_t>(fail2.load()), "upload Qwen4 NVFP4 experts to GPU");
+        }
     }
 
     struct GpuOverride {
@@ -464,12 +583,16 @@ struct Weights::Impl {
         return true;
     }
 
-    bool try_upload_tensor(Tensor& t, size_t& budget) {
+    bool try_upload_tensor(const std::string& name, Tensor& t, size_t& budget) {
         if (t.gpu_data != nullptr) return true;
         if (t.total_bytes > budget) return false;
         auto buf = std::make_unique<DeviceBuffer>();
         buf->reserve(t.total_bytes);
-        uploads.push_back({static_cast<uint8_t*>(buf->data), t.data, t.total_bytes, t.file_idx, t.file_offset});
+        if (st_model && t.info->type == QUANT_NVFP4) {
+            nvfp4_uploads.push_back({static_cast<uint8_t*>(buf->data), &st_model->nvfp4_groups.at(name)});
+        } else {
+            uploads.push_back({static_cast<uint8_t*>(buf->data), t.data, t.total_bytes, t.file_idx, t.file_offset});
+        }
         t.gpu_data = static_cast<const uint8_t*>(buf->data);
         gpu_bytes += t.total_bytes;
         budget -= t.total_bytes;
@@ -514,7 +637,7 @@ struct Weights::Impl {
             }
         }
 
-        const auto* nextn = files[0]->get(arch.key("nextn_predict_layers"));
+        const auto* nextn = meta_get(arch.key("nextn_predict_layers"));
         const int embedded_draft = (nextn && nextn->is_num()) ? static_cast<int>(nextn->u) : 0;
         const int total_blocks_in_file = static_cast<int>(as_integer(metadata(arch.key("block_count")), arch.key("block_count")));
         const int n_blocks = total_blocks_in_file + draft_blocks;
@@ -720,7 +843,10 @@ struct Weights::Impl {
             const DenseQuantClass cls = classify_dense_q8_tensor(name, t.info->type, t.shape1, t.width, t.shape2);
             const bool is_legacy_kv_bf16 = quant_kv_q8 && t.info->type == QUANT_BF16 && t.shape2 == 1 && (t.width % 32 == 0) &&
                 (name.ends_with(".attn_k.weight") || name.ends_with(".attn_v.weight"));
-            if (((quant_dense_q8 && cls != DenseQuantClass::None) || is_legacy_kv_bf16) &&
+            const bool is_st_bf16_head = st_model && quant_dense_q8 && name == "output.weight" &&
+                t.info->type == QUANT_BF16 && t.shape2 == 1 && (t.width % 32 == 0) &&
+                !env_flag_on("TINTERO_QWEN4_KEEP_BF16_HEAD");
+            if (((quant_dense_q8 && cls != DenseQuantClass::None) || is_legacy_kv_bf16 || is_st_bf16_head) &&
                 try_upload_quantized_tensor(name, t, QUANT_Q8_0, budget)) {
                 if (cls == DenseQuantClass::HyperConnection) ++n_hc_q8;
                 else if (cls == DenseQuantClass::AttnKv || is_legacy_kv_bf16) ++n_kv_q8;
@@ -728,7 +854,7 @@ struct Weights::Impl {
                 quant_saved_bytes += t.total_bytes - gpu_overrides[name].total_bytes;
                 continue;
             }
-            try_upload_tensor(t, budget);
+            try_upload_tensor(name, t, budget);
         }
         if (n_hc_q8 > 0 || n_kv_q8 > 0 || n_dense_q8 > 0 || n_mtp_iq4 > 0) {
             std::fprintf(stderr, "tintero: Qwen4 load-time quant: %d HC, %d attn_kv, %d dense BF16/F16->Q8_0, %d MTP dense->IQ4_NL (saved %.1f MiB VRAM)\n",
@@ -745,7 +871,7 @@ struct Weights::Impl {
         const size_t resident_budget = budget > resident_extra ? budget - resident_extra : 0;
         if (expert_bytes <= std::min(resident_budget, cache_limit)) {
             for (int blk = 0; blk < active_blocks; ++blk) {
-                for (const auto& name : expert_by_layer[blk]) try_upload_tensor(get_mut(name), budget);
+                for (const auto& name : expert_by_layer[blk]) try_upload_tensor(name, get_mut(name), budget);
                 if (!expert_by_layer[blk].empty()) ++gpu_exp_layers;
             }
         } else {
@@ -777,7 +903,7 @@ struct Weights::Impl {
             const size_t ple_bytes = get(ple_embd_name).total_bytes;
             const size_t min_headroom = ple_vram_on ? (size_t(1) << 30) : (size_t(3) << 30);
             if (!ple_vram_off && !expert_cache && budget > ple_bytes + min_headroom) {
-                try_upload_tensor(get_mut(ple_embd_name), budget);
+                try_upload_tensor(ple_embd_name, get_mut(ple_embd_name), budget);
             }
         }
 
@@ -868,6 +994,7 @@ const HadamardPlan& Weights::hadamard() const {
 #include "weight_accessors.inc"
 
 void Weights::check_draft_tokenizer() const {
+    if (impl_->st_model) return;
     const auto& tokens = impl_->metadata("tokenizer.ggml.tokens");
     if (impl_->metadata("tokenizer.ggml.pre").s != "qwen4" ||
         tokens.type != strata::MetaType::ARRAY || tokens.elem != strata::MetaType::STRING ||
@@ -888,6 +1015,7 @@ void Weights::check_draft_tokenizer() const {
 
 Weights::TokenizerMetadata Weights::tokenizer_metadata() const {
     TokenizerMetadata out;
+    if (impl_->st_model || impl_->files.empty()) return out;
     if (const auto* m = impl_->files[0]->get("tokenizer.ggml.model")) {
         out.model = m->s;
     }
@@ -963,6 +1091,17 @@ Vec Weights::mul(const std::string& name, const Vec& input, int expert) {
     }
     const auto rows = shape.size() > 1 ? shape[1] : 1;
     if (rows > uint64_t(INT32_MAX)) throw std::runtime_error("Qwen4: too many output rows for " + name);
+    if (t.info->type == QUANT_NVFP4) {
+        if (expert < 0 || !impl_->st_model) throw std::runtime_error("Qwen4: NVFP4 mul requires expert index");
+        const auto& grp = impl_->st_model->nvfp4_groups.at(name);
+        std::vector<uint8_t> slab(grp.expert_bytes);
+        grp.pack_expert(expert, slab.data());
+        Vec result(rows);
+        for (size_t r = 0; r < rows; ++r) {
+            result[r] = nvfp4::dot_nvfp4_f32_ref(slab.data(), static_cast<int>(rows), t.width, static_cast<int>(r), x.data());
+        }
+        return result;
+    }
     const size_t bytes = rows * t.row_bytes;
     const auto* host = t.data + (expert < 0 ? 0 : size_t(expert) * bytes);
     const auto* device = impl_->on_device_legacy(t, host, bytes, expert == -1);
@@ -1016,8 +1155,13 @@ TensorView Weights::view(const std::string& name) const {
     tv.rows = t.shape1;
     tv.experts = t.shape2;
     tv.row_bytes = t.row_bytes;
-    tv.expert_bytes = static_cast<size_t>(t.shape1) * t.row_bytes;
+    tv.expert_bytes = (tv.type == QUANT_NVFP4) ? nvfp4::expert_bytes(tv.rows, tv.width)
+                                               : static_cast<size_t>(t.shape1) * t.row_bytes;
     tv.total_bytes = t.total_bytes;
+    if (impl_->st_model && tv.type == QUANT_NVFP4) {
+        auto git = impl_->st_model->nvfp4_groups.find(name);
+        if (git != impl_->st_model->nvfp4_groups.end()) tv.nvfp4_group = &git->second;
+    }
     if (const auto ov = impl_->gpu_overrides.find(name); ov != impl_->gpu_overrides.end() && t.gpu_data != nullptr) {
         tv.type = ov->second.type;
         tv.row_bytes = ov->second.row_bytes;

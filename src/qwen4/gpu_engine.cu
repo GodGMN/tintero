@@ -1,7 +1,9 @@
 #include "draft_vocab.hpp"
 #include "gpu_engine.hpp"
+#include "nvfp4.cuh"
 #ifndef STRATA_USE_HIP
 #include "expert_device.cuh"
+#include "nvfp4_moe_kernels.cuh"
 #endif
 #include "block_projection.hpp"
 #include "hadamard.cuh"
@@ -333,6 +335,10 @@ void unpack_host_row(uint32_t type, const uint8_t* row, int width, float scale, 
                 std::memcpy(&v, &bits, sizeof(v));
                 dst[i] = v * scale;
             }
+            return;
+        }
+        case QUANT_F8_E4M3: {
+            for (int i = 0; i < width; ++i) dst[i] = nvfp4::f8_e4m3_to_f32(row[i]) * scale;
             return;
         }
         case QUANT_Q8_0: {
@@ -4052,6 +4058,8 @@ __global__ void ple_gather_kernel(const uint8_t* __restrict__ table, size_t row_
         for (int i = threadIdx.x; i < head_dim; i += blockDim.x) dst[i] = __half2float(wh[i]) * table_scale;
     } else if constexpr (Q == QUANT_BF16) {
         for (int i = threadIdx.x; i < head_dim; i += blockDim.x) dst[i] = load_bf16_u8(src + size_t(i) * 2) * table_scale;
+    } else if constexpr (Q == QUANT_F8_E4M3) {
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x) dst[i] = nvfp4::f8_e4m3_to_f32(src[i]) * table_scale;
     } else if constexpr (Q == QUANT_F32) {
         const float* wf = reinterpret_cast<const float*>(src);
         for (int i = threadIdx.x; i < head_dim; i += blockDim.x) dst[i] = wf[i] * table_scale;
@@ -13996,6 +14004,8 @@ struct GpuModel::Impl {
     bool cuda_m1_dense_q8 = false;
     bool cuda_pdl = false;
     bool cuda_iq_down_dp4a = false;
+    bool cuda_sm120a_fp4_mma = false;
+    int cuda_nvfp4_mma_min_m = 16;
 #ifndef STRATA_USE_HIP
     const bool iq3_down_q8 = env_flag("TINTERO_QWEN4_IQ3_DOWN_Q8");
     const bool side_gate = env_flag("TINTERO_QWEN4_SIDE_GATE");
@@ -14364,6 +14374,11 @@ struct GpuModel::Impl {
         cuda_m1_dense_q8 = (cc_major >= 8) && env_flag_default_on("TINTERO_QWEN4_M1_DENSE_Q8");
         cuda_pdl = (cc_major >= 9) && env_flag_default_on("TINTERO_QWEN4_PDL");
         cuda_iq_down_dp4a = (cc_major >= 8) && env_flag_default_on("TINTERO_QWEN4_IQ_DOWN_Q8");
+        cuda_sm120a_fp4_mma = (cc_major >= 12) && env_flag_default_on("TINTERO_QWEN4_NVFP4_MMA") &&
+                              nvfp4_k::sm120a_fp4_mma_compiled(stream);
+        if (const char* v = std::getenv("TINTERO_QWEN4_NVFP4_MMA_MIN_M"); v && *v) {
+            cuda_nvfp4_mma_min_m = std::max(2, std::atoi(v));
+        }
 #endif
         {
             const int hhs = env_tristate("TINTERO_QWEN4_RDNA2_HHS");
@@ -15157,12 +15172,18 @@ struct GpuModel::Impl {
             build_proxy_for(decode_proxy, output_w, decode_proxy_bits, decode_proxy_k, "decode");
         }
 #ifndef STRATA_USE_HIP
-        if (bitplane_eligible && output_w.on_gpu && head_bitplane_mode != 0) {
+        const bool post_bp_eligible =
+            tintero::bitplane::HeadBitplane::supported() && (width % 256 == 0) &&
+            tintero::bitplane::is_supported_type(static_cast<int>(output_w.type));
+        const size_t post_bp_est_bytes = post_bp_eligible
+            ? tintero::bitplane::estimate_bitplane_bytes(static_cast<int>(output_w.type), width, vocab, false).total
+            : 0u;
+        if (post_bp_eligible && output_w.on_gpu && head_bitplane_mode != 0) {
             bool build_bp = (head_bitplane_mode == 1);
             if (head_bitplane_mode == 2 && !want_decode_proxy && experts_gpu) {
                 size_t free_b = 0, total_b = 0;
                 if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-                    build_bp = (free_b >= bitplane_est_bytes + vram_headroom + (size_t(512) << 20));
+                    build_bp = (free_b >= post_bp_est_bytes + vram_headroom + (size_t(512) << 20));
                 }
             }
             if (build_bp && head_bitplane.init_attached_raw(static_cast<int>(output_w.type), output_w.data,
@@ -17879,7 +17900,8 @@ struct GpuModel::Impl {
     void init_ple_gather() {
         const bool supported = ple_table.type == QUANT_Q5_0 || ple_table.type == QUANT_IQ4_NL ||
                                ple_table.type == QUANT_Q8_0 || ple_table.type == QUANT_F16 ||
-                               ple_table.type == QUANT_BF16 || ple_table.type == QUANT_F32;
+                               ple_table.type == QUANT_BF16 || ple_table.type == QUANT_F32 ||
+                               ple_table.type == QUANT_F8_E4M3;
         if (supported && ple_table.on_gpu) {
             d_ple_table = ple_table.data;
             return;
@@ -18026,6 +18048,12 @@ struct GpuModel::Impl {
     }
 
     void gather_ple_table(const uint8_t* table, int M) {
+        if (ple_table.type == QUANT_F8_E4M3) {
+            ple_gather_kernel<QUANT_F8_E4M3><<<dim3(ple_n_heads, M), 128, 0, stream>>>(
+                table, ple_table.row_bytes, d_ple_indices.as<int64_t>(),
+                d_ple_emb.as<float>(), ple_head_dim, ple_n_heads, width, ple_table_scale);
+            return;
+        }
         dispatch_quant(ple_table.type, [&](auto tag) {
             ple_gather_kernel<decltype(tag)::value><<<dim3(ple_n_heads, M), 128, 0, stream>>>(
                 table, ple_table.row_bytes, d_ple_indices.as<int64_t>(),
@@ -20339,13 +20367,28 @@ struct GpuModel::Impl {
             // Completed routing plan + gate/up + SwiGLU->Q8_1 + down + combine in one cooperative launch.
         } else if (M == 1) {
 #ifndef STRATA_USE_HIP
+            const bool use_m1_nvfp4 = !L.moe_fused &&
+                                      gate_tv.type == QUANT_NVFP4 && up_tv.type == QUANT_NVFP4 &&
+                                      L.down_exps.type == QUANT_NVFP4 &&
+                                      (width % 512 == 0) && (ff_dim % 512 == 0);
             const bool use_m1_q4k_q8 = cuda_m1_moe_q8 && !exact_rows && allow_moe_q8 && allow_adapter_q8() &&
                                        tensor_cores && (cc_major >= 8) &&
                                        gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K &&
                                        L.down_exps.type == QUANT_Q4_K &&
                                        (width % 256 == 0) && (ff_dim % 256 == 0) &&
                                        d_moe_mid_q8.ptr != nullptr && d_moe_mid_ds.ptr != nullptr;
-            if (use_m1_q4k_q8) {
+            if (use_m1_nvfp4) {
+                nvfp4_k::moe_nvfp4_m1_gate_up_kernel<<<dim3((ff_dim + 3) / 4, k_used), dim3(32, 4), 0, stream>>>(
+                    gate_tv.data, gate_tv.expert_bytes,
+                    up_tv.data, up_tv.expert_bytes,
+                    d_hidden.as<float>(), d_exp_ids.as<int>(), d_moe_mid.as<float>(),
+                    width, ff_dim, slots_of);
+                nvfp4_k::moe_nvfp4_m1_down_reduce_kernel<<<dim3(decode_grid().rows(width, 4)), dim3(32, 4), 0, stream>>>(
+                    L.down_exps.data, L.down_exps.expert_bytes,
+                    d_moe_mid.as<float>(), d_exp_ids.as<int>(), d_exp_w.as<float>(),
+                    d_shexp_out.as<float>(), d_shexp_logit.as<float>(),
+                    d_block_out.as<float>(), ff_dim, width, k_used, slots_of);
+            } else if (use_m1_q4k_q8) {
                 ensure_hidden_q8(1);
                 launch_pdl(cuda_pdl, dim3((ff_dim + 3) / 4, k_used), dim3(32, 4), 0, stream,
                            moe_m1_gate_up_q4k_q8_kernel,
@@ -20461,6 +20504,63 @@ struct GpuModel::Impl {
                                              gate_tv.type == up_tv.type &&
                                              (gate_tv.type == QUANT_Q4_K || is_iq_dp4a_type(gate_tv.type)) &&
                                              (L.down_exps.type == QUANT_Q4_K || is_iq_dp4a_type(L.down_exps.type));
+#ifndef STRATA_USE_HIP
+            const bool use_nvfp4_grouped = !L.moe_fused &&
+                                           gate_tv.type == QUANT_NVFP4 && up_tv.type == QUANT_NVFP4 &&
+                                           L.down_exps.type == QUANT_NVFP4 &&
+                                           (width % 512 == 0) && (ff_dim % 512 == 0);
+            if (use_nvfp4_grouped) {
+                if (cuda_sm120a_fp4_mma && !exact_rows && M >= cuda_nvfp4_mma_min_m) {
+                    nvfp4_k::moe_nvfp4_mma_gate_up_kernel<<<dim3((ff_dim + 31) / 32, max_active), dim3(32, 4), 0, stream>>>(
+                        gate_tv.data, gate_tv.expert_bytes,
+                        up_tv.data, up_tv.expert_bytes,
+                        d_hidden.as<float>(), d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
+                        d_moe_mid.as<float>(), width, ff_dim, slots_of,
+                        d_active_experts.as<int>(), d_n_active.as<int>());
+                    nvfp4_k::moe_nvfp4_mma_down_slot_kernel<<<dim3((width + 63) / 64, max_active), dim3(32, 4), 0, stream>>>(
+                        L.down_exps.data, L.down_exps.expert_bytes,
+                        d_moe_mid.as<float>(), d_exp_offsets.as<int>(), slot_buf.as<float>(),
+                        ff_dim, width, slots_of,
+                        d_active_experts.as<int>(), d_n_active.as<int>());
+                } else if (M == 2) {
+                    nvfp4_k::moe_nvfp4_grouped_gate_up_kernel<2><<<dim3((ff_dim + 3) / 4, max_active), dim3(32, 4), 0, stream>>>(
+                        gate_tv.data, gate_tv.expert_bytes,
+                        up_tv.data, up_tv.expert_bytes,
+                        d_hidden.as<float>(), d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
+                        d_moe_mid.as<float>(), width, ff_dim, slots_of,
+                        d_active_experts.as<int>(), d_n_active.as<int>());
+                    nvfp4_k::moe_nvfp4_grouped_down_slot_kernel<2><<<dim3((width + 3) / 4, max_active), dim3(32, 4), 0, stream>>>(
+                        L.down_exps.data, L.down_exps.expert_bytes,
+                        d_moe_mid.as<float>(), d_exp_offsets.as<int>(), slot_buf.as<float>(),
+                        ff_dim, width, slots_of,
+                        d_active_experts.as<int>(), d_n_active.as<int>());
+                } else if (M <= 8) {
+                    nvfp4_k::moe_nvfp4_grouped_gate_up_kernel<4><<<dim3((ff_dim + 3) / 4, max_active), dim3(32, 4), 0, stream>>>(
+                        gate_tv.data, gate_tv.expert_bytes,
+                        up_tv.data, up_tv.expert_bytes,
+                        d_hidden.as<float>(), d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
+                        d_moe_mid.as<float>(), width, ff_dim, slots_of,
+                        d_active_experts.as<int>(), d_n_active.as<int>());
+                    nvfp4_k::moe_nvfp4_grouped_down_slot_kernel<4><<<dim3((width + 3) / 4, max_active), dim3(32, 4), 0, stream>>>(
+                        L.down_exps.data, L.down_exps.expert_bytes,
+                        d_moe_mid.as<float>(), d_exp_offsets.as<int>(), slot_buf.as<float>(),
+                        ff_dim, width, slots_of,
+                        d_active_experts.as<int>(), d_n_active.as<int>());
+                } else {
+                    nvfp4_k::moe_nvfp4_grouped_gate_up_kernel<8><<<dim3((ff_dim + 3) / 4, max_active), dim3(32, 4), 0, stream>>>(
+                        gate_tv.data, gate_tv.expert_bytes,
+                        up_tv.data, up_tv.expert_bytes,
+                        d_hidden.as<float>(), d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
+                        d_moe_mid.as<float>(), width, ff_dim, slots_of,
+                        d_active_experts.as<int>(), d_n_active.as<int>());
+                    nvfp4_k::moe_nvfp4_grouped_down_slot_kernel<8><<<dim3((width + 3) / 4, max_active), dim3(32, 4), 0, stream>>>(
+                        L.down_exps.data, L.down_exps.expert_bytes,
+                        d_moe_mid.as<float>(), d_exp_offsets.as<int>(), slot_buf.as<float>(),
+                        ff_dim, width, slots_of,
+                        d_active_experts.as<int>(), d_n_active.as<int>());
+                }
+            } else
+#endif
             if (use_fused_dp4a_pair) {
                 ensure_hidden_q8(M);
                 const int m_blks = static_cast<int>(pairs) * (ff_dim >> 5);
@@ -24789,6 +24889,7 @@ struct GpuModel::Impl {
         const TensorView& gate = L.moe_fused ? L.gate_up_exps : L.gate_exps;
         const TensorView& up = L.moe_fused ? L.gate_up_exps : L.up_exps;
         const TensorView& down = L.down_exps;
+        if (gate.type == QUANT_NVFP4 || up.type == QUANT_NVFP4 || down.type == QUANT_NVFP4) return false;
         const bool mixed = mixed_gate_up(L);
         if (!tensor_cores || M < moe_mma_min_m(down.type) || width % kTileColumns || ff_dim % kTileColumns ||
             (mixed && !mixed_gate_up_tiles(L))) {
@@ -25375,6 +25476,7 @@ struct GpuModel::Impl {
         const TensorView& gate = L.moe_fused ? L.gate_up_exps : L.gate_exps;
         const TensorView& up = L.moe_fused ? L.gate_up_exps : L.up_exps;
         const TensorView& down = L.down_exps;
+        if (gate.type == QUANT_NVFP4 || up.type == QUANT_NVFP4 || down.type == QUANT_NVFP4) return false;
         const bool any_lora = L.gate_up_exps.lora || L.gate_exps.lora || L.up_exps.lora || L.down_exps.lora ||
                               L.gate_inp.lora || L.gate_inp_shexp.lora ||
                               L.gate_shexp.lora || L.up_shexp.lora || L.down_shexp.lora;

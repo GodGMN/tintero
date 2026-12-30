@@ -1,0 +1,770 @@
+#pragma once
+
+// Blackwell (sm_120a) hardware-accelerated NVFP4 MoE kernels with fast sm_80/sm_89 fallback.
+//
+// Operates directly on Tintero's 128-byte-aligned planar NVFP4 expert slabs (nvfp4.cuh):
+//   [0,          fp4_bytes) : packed E2M1 [rows, K / 2] (lo=even, hi=odd)
+//   [sf_offset,  meta_off)  : OCP FP8 E4M3FN block-16 scales [rows, K / 16]
+//   [meta_off,   +16)       : Nvfp4Meta { float weight_scale_2; float input_scale; uint64_t pad; }
+//
+// On Blackwell (sm_120a / sm_121a):
+//   - M=1 & small-M decode: hardware `cvt.rn.f16x2.e2m1x2` + `cvt.rn.f16x2.e4m3x2` with
+//     coalesced 128-bit/64-bit loads and exact FP32 activation accumulation (W4A32).
+//   - Prefill & grouped decode (opt-in/auto): native Blackwell FP4 Tensor Cores via
+//     `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3`
+//     with zero weight bit-shuffling (ModelOpt packs positions 0..7 contiguously per uint32).
+
+#include "nvfp4.cuh"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+#define QWEN4_HAS_SM120A_FP4 1
+#endif
+#endif
+
+namespace qwen4::nvfp4_k {
+
+__device__ __forceinline__ float sigmoid_f(float x) {
+    return 1.0f / (1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ float warp_reduce_sum(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+// Fast 2-cycle __byte_perm E2M1 pair decode for sm_80/sm_89 (returns exact {0, 0.5, 1, 1.5, 2, 3, 4, 6} in __half2).
+// FP16 bit patterns for {0, 0.5, 1, 1.5, 2, 3, 4, 6} all have low byte 0x00 and high bytes:
+//   {0x00, 0x38, 0x3c, 0x3e, 0x40, 0x42, 0x44, 0x46}.
+__device__ __forceinline__ __half2 decode_e2m1_pair_sw(uint32_t byte_val) {
+    // Expand 2 nibbles (lo=bits[3:0], hi=bits[7:4]) into two FP16 lanes via __byte_perm.
+    const uint32_t lo_mag = byte_val & 7u;
+    const uint32_t hi_mag = (byte_val >> 4) & 7u;
+    const uint32_t sel = (lo_mag << 4) | (hi_mag << 12);
+    // Low byte of each half = 0x00 (byte 0 of 0x3e3c3800 is 0x00!).
+    // Wait: select byte 0 for low bytes of both halves, and mag-indexed high bytes from LUT!
+    // Byte indices in {0x3e3c3800, 0x46444240}: 0=0x00, 1=0x38, 2=0x3c, 3=0x3e, 4=0x40, 5=0x42, 6=0x44, 7=0x46.
+    const uint32_t h2 = __byte_perm(0x3e3c3800u, 0x46444240u, sel);
+    const uint32_t sgn = ((byte_val & 8u) << 12) | ((byte_val & 0x80u) << 24);
+    const uint32_t bits = h2 | sgn;
+    return *reinterpret_cast<const __half2*>(&bits);
+}
+
+// Unpack 4 packed FP4 bytes (8 E2M1 values: byte0.lo, byte0.hi, ..., byte3.hi) into 4 __half2 pairs.
+__device__ __forceinline__ void decode_e2m1x8(uint32_t w4, __half2& h0, __half2& h1, __half2& h2, __half2& h3) {
+#ifdef QWEN4_HAS_SM120A_FP4
+    uint32_t r0, r1, r2, r3;
+    asm("{\n\t"
+        "  .reg .b8 b0, b1, b2, b3;\n\t"
+        "  mov.b32 {b0, b1, b2, b3}, %4;\n\t"
+        "  cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
+        "  cvt.rn.f16x2.e2m1x2 %1, b1;\n\t"
+        "  cvt.rn.f16x2.e2m1x2 %2, b2;\n\t"
+        "  cvt.rn.f16x2.e2m1x2 %3, b3;\n\t"
+        "}\n\t"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(w4));
+    h0 = *reinterpret_cast<const __half2*>(&r0);
+    h1 = *reinterpret_cast<const __half2*>(&r1);
+    h2 = *reinterpret_cast<const __half2*>(&r2);
+    h3 = *reinterpret_cast<const __half2*>(&r3);
+#else
+    h0 = decode_e2m1_pair_sw(w4 & 0xFFu);
+    h1 = decode_e2m1_pair_sw((w4 >> 8) & 0xFFu);
+    h2 = decode_e2m1_pair_sw((w4 >> 16) & 0xFFu);
+    h3 = decode_e2m1_pair_sw((w4 >> 24) & 0xFFu);
+#endif
+}
+
+// Unpack 2 OCP FP8 E4M3FN bytes packed in low 16 bits of `s2` into 2 floats.
+__device__ __forceinline__ void decode_f8_e4m3x2(uint16_t s2, float& f0, float& f1) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    uint32_t h2_bits = 0;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_bits) : "h"(s2));
+    const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&h2_bits));
+    f0 = v.x;
+    f1 = v.y;
+#else
+    f0 = nvfp4::f8_e4m3_to_f32(static_cast<uint8_t>(s2 & 0xFFu));
+    f1 = nvfp4::f8_e4m3_to_f32(static_cast<uint8_t>(s2 >> 8));
+#endif
+}
+
+__device__ __forceinline__ float decode_f8_e4m3_one(uint8_t b) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    uint32_t h2_bits = 0;
+    const uint16_t pair = static_cast<uint16_t>(b);
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_bits) : "h"(pair));
+    return __low2float(*reinterpret_cast<const __half2*>(&h2_bits));
+#else
+    return nvfp4::f8_e4m3_to_f32(b);
+#endif
+}
+
+// Dot 16 packed E2M1 weights (two uint32 words w_lo, w_hi) with 16 FP32 activations at `xp`.
+__device__ __forceinline__ float dot16_e2m1_f32(uint32_t w_lo, uint32_t w_hi, const float* __restrict__ xp) {
+    __half2 h0, h1, h2, h3, h4, h5, h6, h7;
+    decode_e2m1x8(w_lo, h0, h1, h2, h3);
+    decode_e2m1x8(w_hi, h4, h5, h6, h7);
+    const float4 x0 = *reinterpret_cast<const float4*>(xp);
+    const float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
+    const float4 x2 = *reinterpret_cast<const float4*>(xp + 8);
+    const float4 x3 = *reinterpret_cast<const float4*>(xp + 12);
+    const float2 f0 = __half22float2(h0);
+    const float2 f1 = __half22float2(h1);
+    const float2 f2 = __half22float2(h2);
+    const float2 f3 = __half22float2(h3);
+    const float2 f4 = __half22float2(h4);
+    const float2 f5 = __half22float2(h5);
+    const float2 f6 = __half22float2(h6);
+    const float2 f7 = __half22float2(h7);
+    float s = f0.x * x0.x;
+    s = fmaf(f0.y, x0.y, s);
+    s = fmaf(f1.x, x0.z, s);
+    s = fmaf(f1.y, x0.w, s);
+    s = fmaf(f2.x, x1.x, s);
+    s = fmaf(f2.y, x1.y, s);
+    s = fmaf(f3.x, x1.z, s);
+    s = fmaf(f3.y, x1.w, s);
+    s = fmaf(f4.x, x2.x, s);
+    s = fmaf(f4.y, x2.y, s);
+    s = fmaf(f5.x, x2.z, s);
+    s = fmaf(f5.y, x2.w, s);
+    s = fmaf(f6.x, x3.x, s);
+    s = fmaf(f6.y, x3.y, s);
+    s = fmaf(f7.x, x3.z, s);
+    s = fmaf(f7.y, x3.w, s);
+    return s;
+}
+
+__device__ __forceinline__ float dot16_unpacked_f32(const float2 w[8], const float* __restrict__ xp) {
+    const float4 x0 = *reinterpret_cast<const float4*>(xp);
+    const float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
+    const float4 x2 = *reinterpret_cast<const float4*>(xp + 8);
+    const float4 x3 = *reinterpret_cast<const float4*>(xp + 12);
+    float s = w[0].x * x0.x;
+    s = fmaf(w[0].y, x0.y, s);
+    s = fmaf(w[1].x, x0.z, s);
+    s = fmaf(w[1].y, x0.w, s);
+    s = fmaf(w[2].x, x1.x, s);
+    s = fmaf(w[2].y, x1.y, s);
+    s = fmaf(w[3].x, x1.z, s);
+    s = fmaf(w[3].y, x1.w, s);
+    s = fmaf(w[4].x, x2.x, s);
+    s = fmaf(w[4].y, x2.y, s);
+    s = fmaf(w[5].x, x2.z, s);
+    s = fmaf(w[5].y, x2.w, s);
+    s = fmaf(w[6].x, x3.x, s);
+    s = fmaf(w[6].y, x3.y, s);
+    s = fmaf(w[7].x, x3.z, s);
+    s = fmaf(w[7].y, x3.w, s);
+    return s;
+}
+
+__device__ __forceinline__ void unpack16_e2m1(uint32_t w_lo, uint32_t w_hi, float2 out[8]) {
+    __half2 h0, h1, h2, h3, h4, h5, h6, h7;
+    decode_e2m1x8(w_lo, h0, h1, h2, h3);
+    decode_e2m1x8(w_hi, h4, h5, h6, h7);
+    out[0] = __half22float2(h0);
+    out[1] = __half22float2(h1);
+    out[2] = __half22float2(h2);
+    out[3] = __half22float2(h3);
+    out[4] = __half22float2(h4);
+    out[5] = __half22float2(h5);
+    out[6] = __half22float2(h6);
+    out[7] = __half22float2(h7);
+}
+
+// ============================================================================
+// 1. M=1 Fused Gate + Up + SwiGLU (NVFP4 planar slabs, W4A32)
+// Grid: ((ff_dim + 3) / 4, k_used), Block: (32, 4). Requires K % 512 == 0.
+// ============================================================================
+__global__ void moe_nvfp4_m1_gate_up_kernel(const uint8_t* __restrict__ gate_exps, size_t g_eb,
+                                            const uint8_t* __restrict__ up_exps, size_t u_eb,
+                                            const float* __restrict__ hidden,
+                                            const int* __restrict__ exp_ids,
+                                            float* __restrict__ moe_mid,
+                                            int K, int ff_dim,
+                                            const int* __restrict__ slot_of) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int slot = blockIdx.y;
+    if (row >= ff_dim) return;
+    const int lane = threadIdx.x;
+    const int exp = exp_ids[slot];
+    const size_t e_idx = size_t(slot_of ? slot_of[exp] : exp);
+    const uint8_t* g_slab = gate_exps + e_idx * g_eb;
+    const uint8_t* u_slab = up_exps + e_idx * u_eb;
+
+    const size_t fp4_rb = nvfp4::fp4_row_bytes(K);
+    const size_t sf_off = nvfp4::sf_offset(ff_dim, K);
+    const size_t sf_rb = nvfp4::sf_row_bytes(K);
+    const size_t meta_off = nvfp4::meta_offset(ff_dim, K);
+
+    const uint8_t* g_fp4 = g_slab + size_t(row) * fp4_rb;
+    const uint8_t* g_sf  = g_slab + sf_off + size_t(row) * sf_rb;
+    const uint8_t* u_fp4 = u_slab + size_t(row) * fp4_rb;
+    const uint8_t* u_sf  = u_slab + sf_off + size_t(row) * sf_rb;
+    const float g_s2 = *reinterpret_cast<const float*>(g_slab + meta_off);
+    const float u_s2 = *reinterpret_cast<const float*>(u_slab + meta_off);
+
+    float sum_g = 0.0f;
+    float sum_u = 0.0f;
+    if ((K & 1023) == 0) {
+        const int n1024 = K >> 10;
+        for (int g = 0; g < n1024; ++g) {
+            const int b0 = (g << 6) + (lane << 1);
+            const uint4 gw = __ldg(reinterpret_cast<const uint4*>(g_fp4 + size_t(b0) * 8));
+            const uint4 uw = __ldg(reinterpret_cast<const uint4*>(u_fp4 + size_t(b0) * 8));
+            const uint16_t gs2 = __ldg(reinterpret_cast<const uint16_t*>(g_sf + b0));
+            const uint16_t us2 = __ldg(reinterpret_cast<const uint16_t*>(u_sf + b0));
+            float gs0, gs1, us0, us1;
+            decode_f8_e4m3x2(gs2, gs0, gs1);
+            decode_f8_e4m3x2(us2, us0, us1);
+            const float* xp0 = hidden + size_t(b0) * 16;
+            const float* xp1 = xp0 + 16;
+            sum_g = fmaf(dot16_e2m1_f32(gw.x, gw.y, xp0), gs0, sum_g);
+            sum_g = fmaf(dot16_e2m1_f32(gw.z, gw.w, xp1), gs1, sum_g);
+            sum_u = fmaf(dot16_e2m1_f32(uw.x, uw.y, xp0), us0, sum_u);
+            sum_u = fmaf(dot16_e2m1_f32(uw.z, uw.w, xp1), us1, sum_u);
+        }
+    } else {
+        const int n512 = K >> 9;
+        for (int g = 0; g < n512; ++g) {
+            const int b = (g << 5) + lane;
+            const uint2 gw = __ldg(reinterpret_cast<const uint2*>(g_fp4 + size_t(b) * 8));
+            const uint2 uw = __ldg(reinterpret_cast<const uint2*>(u_fp4 + size_t(b) * 8));
+            const float gs = decode_f8_e4m3_one(__ldg(g_sf + b));
+            const float us = decode_f8_e4m3_one(__ldg(u_sf + b));
+            const float* xp = hidden + size_t(b) * 16;
+            sum_g = fmaf(dot16_e2m1_f32(gw.x, gw.y, xp), gs, sum_g);
+            sum_u = fmaf(dot16_e2m1_f32(uw.x, uw.y, xp), us, sum_u);
+        }
+    }
+    const float g_val = warp_reduce_sum(sum_g) * g_s2;
+    const float u_val = warp_reduce_sum(sum_u) * u_s2;
+    if (lane == 0) {
+        moe_mid[size_t(slot) * ff_dim + row] = (g_val * sigmoid_f(g_val)) * u_val;
+    }
+}
+
+// ============================================================================
+// 2. M=1 Down Projection + Weighted Expert Reduction + Shared Expert Combine
+// Grid: ((width + 3) / 4, 1), Block: (32, 4). Requires ff_dim % 512 == 0.
+// ============================================================================
+__global__ void moe_nvfp4_m1_down_reduce_kernel(const uint8_t* __restrict__ down_exps, size_t d_eb,
+                                                const float* __restrict__ moe_mid,
+                                                const int* __restrict__ exp_ids,
+                                                const float* __restrict__ exp_weights,
+                                                const float* __restrict__ shexp_out,
+                                                const float* __restrict__ shexp_logit,
+                                                float* __restrict__ out,
+                                                int ff_dim, int width, int k_used,
+                                                const int* __restrict__ slot_of) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= width) return;
+    const int lane = threadIdx.x;
+    const size_t fp4_rb = nvfp4::fp4_row_bytes(ff_dim);
+    const size_t sf_off = nvfp4::sf_offset(width, ff_dim);
+    const size_t sf_rb = nvfp4::sf_row_bytes(ff_dim);
+    const size_t meta_off = nvfp4::meta_offset(width, ff_dim);
+    const int n512 = ff_dim >> 9;
+
+    float acc = 0.0f;
+    for (int slot = 0; slot < k_used; ++slot) {
+        const int exp = exp_ids[slot];
+        const size_t e_idx = size_t(slot_of ? slot_of[exp] : exp);
+        const uint8_t* d_slab = down_exps + e_idx * d_eb;
+        const uint8_t* d_fp4 = d_slab + size_t(row) * fp4_rb;
+        const uint8_t* d_sf  = d_slab + sf_off + size_t(row) * sf_rb;
+        const float d_s2 = *reinterpret_cast<const float*>(d_slab + meta_off);
+        const float* mid_slot = moe_mid + size_t(slot) * ff_dim;
+
+        float sum = 0.0f;
+        for (int g = 0; g < n512; ++g) {
+            const int b = (g << 5) + lane;
+            const uint2 dw = __ldg(reinterpret_cast<const uint2*>(d_fp4 + size_t(b) * 8));
+            const float ds = decode_f8_e4m3_one(__ldg(d_sf + b));
+            sum = fmaf(dot16_e2m1_f32(dw.x, dw.y, mid_slot + size_t(b) * 16), ds, sum);
+        }
+        const float v = warp_reduce_sum(sum) * d_s2;
+        if (lane == 0) acc = fmaf(v, exp_weights[slot], acc);
+    }
+    if (lane == 0) {
+        out[row] = fmaf(shexp_out[row], sigmoid_f(shexp_logit[0]), acc);
+    }
+}
+
+// ============================================================================
+// 3. Bucketed Grouped Gate + Up + SwiGLU (W4A32, M = 2..2048)
+// Grid: ((ff_dim + 3) / 4, grid_y), Block: (32, 4).
+// ============================================================================
+template <int NT>
+__device__ __forceinline__ void nvfp4_grouped_gate_up_chunk(
+    const uint8_t* __restrict__ g_fp4, const uint8_t* __restrict__ g_sf, float g_s2,
+    const uint8_t* __restrict__ u_fp4, const uint8_t* __restrict__ u_sf, float u_s2,
+    const float* __restrict__ hidden, const int* __restrict__ bucket_tok,
+    float* __restrict__ moe_mid, int t, int row, int K, int ff_dim, int lane) {
+    int tids[NT];
+    #pragma unroll
+    for (int k = 0; k < NT; ++k) tids[k] = bucket_tok[t + k];
+    float sum_g[NT], sum_u[NT];
+    #pragma unroll
+    for (int k = 0; k < NT; ++k) { sum_g[k] = 0.0f; sum_u[k] = 0.0f; }
+
+    const int n512 = K >> 9;
+    for (int g = 0; g < n512; ++g) {
+        const int b = (g << 5) + lane;
+        const uint2 gw = __ldg(reinterpret_cast<const uint2*>(g_fp4 + size_t(b) * 8));
+        const uint2 uw = __ldg(reinterpret_cast<const uint2*>(u_fp4 + size_t(b) * 8));
+        const float gs = decode_f8_e4m3_one(__ldg(g_sf + b));
+        const float us = decode_f8_e4m3_one(__ldg(u_sf + b));
+        float2 wg[8], wu[8];
+        unpack16_e2m1(gw.x, gw.y, wg);
+        unpack16_e2m1(uw.x, uw.y, wu);
+        const size_t x_off = size_t(b) * 16;
+        #pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            const float* xp = hidden + size_t(tids[k]) * K + x_off;
+            sum_g[k] = fmaf(dot16_unpacked_f32(wg, xp), gs, sum_g[k]);
+            sum_u[k] = fmaf(dot16_unpacked_f32(wu, xp), us, sum_u[k]);
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < NT; ++k) {
+        const float gv = warp_reduce_sum(sum_g[k]) * g_s2;
+        const float uv = warp_reduce_sum(sum_u[k]) * u_s2;
+        if (lane == 0) {
+            moe_mid[size_t(t + k) * ff_dim + row] = (gv * sigmoid_f(gv)) * uv;
+        }
+    }
+}
+
+template <int MAX_NT>
+__global__ void moe_nvfp4_grouped_gate_up_kernel(const uint8_t* __restrict__ gate_exps, size_t g_eb,
+                                                 const uint8_t* __restrict__ up_exps, size_t u_eb,
+                                                 const float* __restrict__ hidden,
+                                                 const int* __restrict__ exp_offsets,
+                                                 const int* __restrict__ bucket_tok,
+                                                 float* __restrict__ moe_mid,
+                                                 int K, int ff_dim,
+                                                 const int* __restrict__ slot_of,
+                                                 const int* __restrict__ active_experts,
+                                                 const int* __restrict__ n_active) {
+    const int exp = active_experts ? ((blockIdx.y < *n_active) ? active_experts[blockIdx.y] : -1)
+                                   : static_cast<int>(blockIdx.y);
+    if (exp < 0) return;
+    const int start = exp_offsets[exp];
+    const int end = exp_offsets[exp + 1];
+    if (start == end) return;
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= ff_dim) return;
+    const int lane = threadIdx.x;
+
+    const size_t e_idx = size_t(slot_of ? slot_of[exp] : exp);
+    const uint8_t* g_slab = gate_exps + e_idx * g_eb;
+    const uint8_t* u_slab = up_exps + e_idx * u_eb;
+    const size_t fp4_rb = nvfp4::fp4_row_bytes(K);
+    const size_t sf_off = nvfp4::sf_offset(ff_dim, K);
+    const size_t sf_rb = nvfp4::sf_row_bytes(K);
+    const size_t meta_off = nvfp4::meta_offset(ff_dim, K);
+
+    const uint8_t* g_fp4 = g_slab + size_t(row) * fp4_rb;
+    const uint8_t* g_sf  = g_slab + sf_off + size_t(row) * sf_rb;
+    const uint8_t* u_fp4 = u_slab + size_t(row) * fp4_rb;
+    const uint8_t* u_sf  = u_slab + sf_off + size_t(row) * sf_rb;
+    const float g_s2 = *reinterpret_cast<const float*>(g_slab + meta_off);
+    const float u_s2 = *reinterpret_cast<const float*>(u_slab + meta_off);
+
+    for (int t = start; t < end; ) {
+        const int rem = end - t;
+        if constexpr (MAX_NT >= 8) {
+            if (rem >= 8) {
+                nvfp4_grouped_gate_up_chunk<8>(g_fp4, g_sf, g_s2, u_fp4, u_sf, u_s2, hidden, bucket_tok, moe_mid, t, row, K, ff_dim, lane);
+                t += 8;
+                continue;
+            }
+        }
+        if constexpr (MAX_NT >= 4) {
+            if (rem >= 4) {
+                nvfp4_grouped_gate_up_chunk<4>(g_fp4, g_sf, g_s2, u_fp4, u_sf, u_s2, hidden, bucket_tok, moe_mid, t, row, K, ff_dim, lane);
+                t += 4;
+                continue;
+            }
+            if (rem == 3) {
+                nvfp4_grouped_gate_up_chunk<3>(g_fp4, g_sf, g_s2, u_fp4, u_sf, u_s2, hidden, bucket_tok, moe_mid, t, row, K, ff_dim, lane);
+                t += 3;
+                continue;
+            }
+        }
+        if constexpr (MAX_NT >= 2) {
+            if (rem >= 2) {
+                nvfp4_grouped_gate_up_chunk<2>(g_fp4, g_sf, g_s2, u_fp4, u_sf, u_s2, hidden, bucket_tok, moe_mid, t, row, K, ff_dim, lane);
+                t += 2;
+                continue;
+            }
+        }
+        nvfp4_grouped_gate_up_chunk<1>(g_fp4, g_sf, g_s2, u_fp4, u_sf, u_s2, hidden, bucket_tok, moe_mid, t, row, K, ff_dim, lane);
+        t += 1;
+    }
+}
+
+// ============================================================================
+// 4. Bucketed Grouped Down Projection -> slot_buf (W4A32, M = 2..2048)
+// Grid: ((width + 3) / 4, grid_y), Block: (32, 4).
+// ============================================================================
+template <int NT>
+__device__ __forceinline__ void nvfp4_grouped_down_chunk(
+    const uint8_t* __restrict__ d_fp4, const uint8_t* __restrict__ d_sf, float d_s2,
+    const float* __restrict__ moe_mid, float* __restrict__ slot_out,
+    int t, int row, int ff_dim, int width, int lane) {
+    float sum[NT];
+    #pragma unroll
+    for (int k = 0; k < NT; ++k) sum[k] = 0.0f;
+
+    const int n512 = ff_dim >> 9;
+    for (int g = 0; g < n512; ++g) {
+        const int b = (g << 5) + lane;
+        const uint2 dw = __ldg(reinterpret_cast<const uint2*>(d_fp4 + size_t(b) * 8));
+        const float ds = decode_f8_e4m3_one(__ldg(d_sf + b));
+        float2 wd[8];
+        unpack16_e2m1(dw.x, dw.y, wd);
+        const size_t x_off = size_t(b) * 16;
+        #pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            const float* xp = moe_mid + size_t(t + k) * ff_dim + x_off;
+            sum[k] = fmaf(dot16_unpacked_f32(wd, xp), ds, sum[k]);
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < NT; ++k) {
+        const float v = warp_reduce_sum(sum[k]) * d_s2;
+        if (lane == 0) slot_out[size_t(t + k) * width + row] = v;
+    }
+}
+
+template <int MAX_NT>
+__global__ void moe_nvfp4_grouped_down_slot_kernel(const uint8_t* __restrict__ down_exps, size_t d_eb,
+                                                   const float* __restrict__ moe_mid,
+                                                   const int* __restrict__ exp_offsets,
+                                                   float* __restrict__ slot_out,
+                                                   int ff_dim, int width,
+                                                   const int* __restrict__ slot_of,
+                                                   const int* __restrict__ active_experts,
+                                                   const int* __restrict__ n_active) {
+    const int exp = active_experts ? ((blockIdx.y < *n_active) ? active_experts[blockIdx.y] : -1)
+                                   : static_cast<int>(blockIdx.y);
+    if (exp < 0) return;
+    const int start = exp_offsets[exp];
+    const int end = exp_offsets[exp + 1];
+    if (start == end) return;
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= width) return;
+    const int lane = threadIdx.x;
+
+    const size_t e_idx = size_t(slot_of ? slot_of[exp] : exp);
+    const uint8_t* d_slab = down_exps + e_idx * d_eb;
+    const size_t fp4_rb = nvfp4::fp4_row_bytes(ff_dim);
+    const size_t sf_off = nvfp4::sf_offset(width, ff_dim);
+    const size_t sf_rb = nvfp4::sf_row_bytes(ff_dim);
+    const size_t meta_off = nvfp4::meta_offset(width, ff_dim);
+
+    const uint8_t* d_fp4 = d_slab + size_t(row) * fp4_rb;
+    const uint8_t* d_sf  = d_slab + sf_off + size_t(row) * sf_rb;
+    const float d_s2 = *reinterpret_cast<const float*>(d_slab + meta_off);
+
+    for (int t = start; t < end; ) {
+        const int rem = end - t;
+        if constexpr (MAX_NT >= 8) {
+            if (rem >= 8) {
+                nvfp4_grouped_down_chunk<8>(d_fp4, d_sf, d_s2, moe_mid, slot_out, t, row, ff_dim, width, lane);
+                t += 8;
+                continue;
+            }
+        }
+        if constexpr (MAX_NT >= 4) {
+            if (rem >= 4) {
+                nvfp4_grouped_down_chunk<4>(d_fp4, d_sf, d_s2, moe_mid, slot_out, t, row, ff_dim, width, lane);
+                t += 4;
+                continue;
+            }
+            if (rem == 3) {
+                nvfp4_grouped_down_chunk<3>(d_fp4, d_sf, d_s2, moe_mid, slot_out, t, row, ff_dim, width, lane);
+                t += 3;
+                continue;
+            }
+        }
+        if constexpr (MAX_NT >= 2) {
+            if (rem >= 2) {
+                nvfp4_grouped_down_chunk<2>(d_fp4, d_sf, d_s2, moe_mid, slot_out, t, row, ff_dim, width, lane);
+                t += 2;
+                continue;
+            }
+        }
+        nvfp4_grouped_down_chunk<1>(d_fp4, d_sf, d_s2, moe_mid, slot_out, t, row, ff_dim, width, lane);
+        t += 1;
+    }
+}
+
+// ============================================================================
+// 5. Blackwell sm_120a Native FP4 Tensor Core Grouped MoE (W4A4 m16n8k64!)
+//
+// Each warp computes 8 gate rows + 8 up rows (packed as A[16x64]) x up to 8 tokens (B[8x64])
+// in a single `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` op!
+// Zero bit-shuffling on ModelOpt NVFP4 weights (positions 0..7 are already packed per uint32).
+// ============================================================================
+#ifdef QWEN4_HAS_SM120A_FP4
+
+struct Sm120ActFrag {
+    uint32_t q[2];
+    uint32_t scales;
+    float outer;
+};
+
+// Dynamically quantize 64 FP32 activations of one token (owned by a 4-lane group `lane >> 2`)
+// into the exact B-operand layout of m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3.
+__device__ __forceinline__ Sm120ActFrag quantize_act64_f32(const float* __restrict__ row_ptr) {
+    const int t = threadIdx.x & 3;
+    float x[2][8], peak[2];
+    Sm120ActFrag frag{};
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int start = j * 32 + 8 * t;
+        const float4 v0 = *reinterpret_cast<const float4*>(row_ptr + start);
+        const float4 v1 = *reinterpret_cast<const float4*>(row_ptr + start + 4);
+        x[j][0] = v0.x; x[j][1] = v0.y; x[j][2] = v0.z; x[j][3] = v0.w;
+        x[j][4] = v1.x; x[j][5] = v1.y; x[j][6] = v1.z; x[j][7] = v1.w;
+        float m = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) m = fmaxf(m, fabsf(x[j][i]));
+        peak[j] = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+    }
+    float m = fmaxf(peak[0], peak[1]);
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+    // Power-of-two outer scale keeps UE4M3 scales cleanly in [1..448] for any activation magnitude.
+    const float outer = frag.outer = (m > 0.0f) ? (0.25f * __uint_as_float(__float_as_uint(m) & 0x7f800000u)) : 1.0f;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const float scale = peak[j] / (6.0f * outer);
+        uint16_t enc = 0;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;" : "=h"(enc) : "f"(scale));
+        const uint32_t sf = max(1u, static_cast<uint32_t>(enc & 0x7Fu));
+        frag.scales |= __shfl_sync(0xffffffffu, sf, 0, 4) << (16 * j);
+        frag.scales |= __shfl_sync(0xffffffffu, sf, 2, 4) << (16 * j + 8);
+        const float sf_f32 = decode_f8_e4m3_one(static_cast<uint8_t>(sf));
+        const float inv = (sf_f32 > 0.0f) ? (1.0f / (sf_f32 * outer)) : 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; i += 2) {
+            uint16_t pair = 0;
+            asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; mov.b16 %0, {q, 0}; }"
+                : "=h"(pair) : "f"(x[j][i] * inv), "f"(x[j][i + 1] * inv));
+            frag.q[j] |= static_cast<uint32_t>(pair) << (4 * i);
+        }
+    }
+    return frag;
+}
+
+__device__ __forceinline__ void mma_m16n8k64_planar(
+    float (&sum)[4],
+    const uint8_t* a_fp4, const uint8_t* a_sf,
+    const uint8_t* b_fp4, const uint8_t* b_sf,
+    const Sm120ActFrag& x) {
+    const int t = threadIdx.x & 3;
+    const uint32_t q0 = __ldg(reinterpret_cast<const uint32_t*>(a_fp4 + 4 * t));
+    const uint32_t q1 = __ldg(reinterpret_cast<const uint32_t*>(b_fp4 + 4 * t));
+    const uint32_t q2 = __ldg(reinterpret_cast<const uint32_t*>(a_fp4 + 16 + 4 * t));
+    const uint32_t q3 = __ldg(reinterpret_cast<const uint32_t*>(b_fp4 + 16 + 4 * t));
+    const uint32_t raw_sf = __ldg(reinterpret_cast<const uint32_t*>((t & 1) ? b_sf : a_sf));
+    const uint32_t w_scales = (raw_sf & 0x7f7f7f7fu) & ~__vcmpeq4(raw_sf, 0x7f7f7f7fu);
+
+    float d[4] = {};
+    const uint16_t zero = 0;
+    asm("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%12,%12}, {%11}, {%12,%12};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(q0), "r"(q1), "r"(q2), "r"(q3), "r"(x.q[0]), "r"(x.q[1]),
+          "r"(w_scales), "r"(x.scales), "h"(zero));
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        sum[i] += d[i] * __shfl_sync(0xffffffffu, x.outer, 4 * (2 * t + (i & 1)));
+    }
+}
+#endif // QWEN4_HAS_SM120A_FP4
+
+// Blackwell sm_120a FP4 Tensor Core Gate + Up + SwiGLU (8 output rows/warp: rows 0..7 = gate, 8..15 = up).
+// Grid: ((ff_dim + 31) / 32, grid_y), Block: (32, 4).
+// Always declared for host + device compilation; sm_120a emits native m16n8k64 FP4 MMA.
+__global__ void moe_nvfp4_mma_gate_up_kernel(const uint8_t* __restrict__ gate_exps, size_t g_eb,
+                                             const uint8_t* __restrict__ up_exps, size_t u_eb,
+                                             const float* __restrict__ hidden,
+                                             const int* __restrict__ exp_offsets,
+                                             const int* __restrict__ bucket_tok,
+                                             float* __restrict__ moe_mid,
+                                             int K, int ff_dim,
+                                             const int* __restrict__ slot_of,
+                                             const int* __restrict__ active_experts,
+                                             const int* __restrict__ n_active) {
+#ifdef QWEN4_HAS_SM120A_FP4
+    const int exp = active_experts ? ((blockIdx.y < *n_active) ? active_experts[blockIdx.y] : -1)
+                                   : static_cast<int>(blockIdx.y);
+    if (exp < 0) return;
+    const int start = exp_offsets[exp];
+    const int end = exp_offsets[exp + 1];
+    if (start == end) return;
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int row_base = (blockIdx.x * blockDim.y + warp) * 8;
+    const int r_in_warp = lane >> 2; // 0..7
+    const int row = row_base + r_in_warp;
+    if (row_base >= ff_dim) return;
+    const int safe_row = (row < ff_dim) ? row : (ff_dim - 1);
+
+    const size_t e_idx = size_t(slot_of ? slot_of[exp] : exp);
+    const uint8_t* g_slab = gate_exps + e_idx * g_eb;
+    const uint8_t* u_slab = up_exps + e_idx * u_eb;
+    const size_t fp4_rb = nvfp4::fp4_row_bytes(K);
+    const size_t sf_off = nvfp4::sf_offset(ff_dim, K);
+    const size_t sf_rb = nvfp4::sf_row_bytes(K);
+    const size_t meta_off = nvfp4::meta_offset(ff_dim, K);
+
+    const uint8_t* g_fp4_row = g_slab + size_t(safe_row) * fp4_rb;
+    const uint8_t* g_sf_row  = g_slab + sf_off + size_t(safe_row) * sf_rb;
+    const uint8_t* u_fp4_row = u_slab + size_t(safe_row) * fp4_rb;
+    const uint8_t* u_sf_row  = u_slab + sf_off + size_t(safe_row) * sf_rb;
+    const float g_s2 = *reinterpret_cast<const float*>(g_slab + meta_off);
+    const float u_s2 = *reinterpret_cast<const float*>(u_slab + meta_off);
+
+    const int t_sub = lane & 3;
+    const int n64 = K >> 6;
+    for (int t0 = start; t0 < end; t0 += 8) {
+        const int cnt = min(8, end - t0);
+        const int tok_slot = (r_in_warp < cnt) ? (t0 + r_in_warp) : t0;
+        const int tid = bucket_tok[tok_slot];
+        const float* x_row = hidden + size_t(tid) * K;
+        float acc[4] = {};
+        for (int k64 = 0; k64 < n64; ++k64) {
+            const Sm120ActFrag xf = quantize_act64_f32(x_row + size_t(k64) * 64);
+            mma_m16n8k64_planar(acc,
+                                g_fp4_row + size_t(k64) * 32, g_sf_row + size_t(k64) * 4,
+                                u_fp4_row + size_t(k64) * 32, u_sf_row + size_t(k64) * 4,
+                                xf);
+        }
+        if (row < ff_dim) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int local_t = t_sub * 2 + j;
+                if (local_t < cnt) {
+                    const float gv = (j ? acc[1] : acc[0]) * g_s2;
+                    const float uv = (j ? acc[3] : acc[2]) * u_s2;
+                    moe_mid[size_t(t0 + local_t) * ff_dim + row] = (gv * sigmoid_f(gv)) * uv;
+                }
+            }
+        }
+    }
+#else
+    (void)gate_exps; (void)g_eb; (void)up_exps; (void)u_eb; (void)hidden;
+    (void)exp_offsets; (void)bucket_tok; (void)moe_mid; (void)K; (void)ff_dim;
+    (void)slot_of; (void)active_experts; (void)n_active;
+#endif
+}
+
+// Blackwell sm_120a FP4 Tensor Core Down Projection -> slot_buf (16 output rows/warp).
+// Grid: ((width + 63) / 64, grid_y), Block: (32, 4).
+__global__ void moe_nvfp4_mma_down_slot_kernel(const uint8_t* __restrict__ down_exps, size_t d_eb,
+                                               const float* __restrict__ moe_mid,
+                                               const int* __restrict__ exp_offsets,
+                                               float* __restrict__ slot_out,
+                                               int ff_dim, int width,
+                                               const int* __restrict__ slot_of,
+                                               const int* __restrict__ active_experts,
+                                               const int* __restrict__ n_active) {
+#ifdef QWEN4_HAS_SM120A_FP4
+    const int exp = active_experts ? ((blockIdx.y < *n_active) ? active_experts[blockIdx.y] : -1)
+                                   : static_cast<int>(blockIdx.y);
+    if (exp < 0) return;
+    const int start = exp_offsets[exp];
+    const int end = exp_offsets[exp + 1];
+    if (start == end) return;
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int row_base = (blockIdx.x * blockDim.y + warp) * 16;
+    const int r_in_warp = lane >> 2; // 0..7
+    const int row0 = row_base + r_in_warp;
+    const int row1 = row0 + 8;
+    if (row_base >= width) return;
+    const int safe_r0 = (row0 < width) ? row0 : (width - 1);
+    const int safe_r1 = (row1 < width) ? row1 : (width - 1);
+
+    const size_t e_idx = size_t(slot_of ? slot_of[exp] : exp);
+    const uint8_t* d_slab = down_exps + e_idx * d_eb;
+    const size_t fp4_rb = nvfp4::fp4_row_bytes(ff_dim);
+    const size_t sf_off = nvfp4::sf_offset(width, ff_dim);
+    const size_t sf_rb = nvfp4::sf_row_bytes(ff_dim);
+    const size_t meta_off = nvfp4::meta_offset(width, ff_dim);
+
+    const uint8_t* a_fp4_row = d_slab + size_t(safe_r0) * fp4_rb;
+    const uint8_t* a_sf_row  = d_slab + sf_off + size_t(safe_r0) * sf_rb;
+    const uint8_t* b_fp4_row = d_slab + size_t(safe_r1) * fp4_rb;
+    const uint8_t* b_sf_row  = d_slab + sf_off + size_t(safe_r1) * sf_rb;
+    const float d_s2 = *reinterpret_cast<const float*>(d_slab + meta_off);
+
+    const int t_sub = lane & 3;
+    const int n64 = ff_dim >> 6;
+    for (int t0 = start; t0 < end; t0 += 8) {
+        const int cnt = min(8, end - t0);
+        const int tok_slot = (r_in_warp < cnt) ? (t0 + r_in_warp) : t0;
+        const float* x_row = moe_mid + size_t(tok_slot) * ff_dim;
+        float acc[4] = {};
+        for (int k64 = 0; k64 < n64; ++k64) {
+            const Sm120ActFrag xf = quantize_act64_f32(x_row + size_t(k64) * 64);
+            mma_m16n8k64_planar(acc,
+                                a_fp4_row + size_t(k64) * 32, a_sf_row + size_t(k64) * 4,
+                                b_fp4_row + size_t(k64) * 32, b_sf_row + size_t(k64) * 4,
+                                xf);
+        }
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int local_t = t_sub * 2 + j;
+            if (local_t < cnt) {
+                if (row0 < width) slot_out[size_t(t0 + local_t) * width + row0] = (j ? acc[1] : acc[0]) * d_s2;
+                if (row1 < width) slot_out[size_t(t0 + local_t) * width + row1] = (j ? acc[3] : acc[2]) * d_s2;
+            }
+        }
+    }
+#else
+    (void)down_exps; (void)d_eb; (void)moe_mid; (void)exp_offsets; (void)slot_out;
+    (void)ff_dim; (void)width; (void)slot_of; (void)active_experts; (void)n_active;
+#endif
+}
+
+// Runtime probe: returns true only when compiled with sm_120a/sm_121a FP4 MMA PTX.
+__global__ void probe_sm120a_fp4_kernel(int* out) {
+#ifdef QWEN4_HAS_SM120A_FP4
+    *out = 1;
+#else
+    *out = 0;
+#endif
+}
+
+inline bool sm120a_fp4_mma_compiled(cudaStream_t stream = nullptr) {
+    int* d_flag = nullptr;
+    int h_flag = 0;
+    if (cudaMalloc(&d_flag, sizeof(int)) != cudaSuccess) return false;
+    probe_sm120a_fp4_kernel<<<1, 1, 0, stream>>>(d_flag);
+    if (cudaMemcpyAsync(&h_flag, d_flag, sizeof(int), cudaMemcpyDeviceToHost, stream) == cudaSuccess) {
+        cudaStreamSynchronize(stream);
+    }
+    cudaFree(d_flag);
+    return h_flag != 0;
+}
+
+} // namespace qwen4::nvfp4_k
