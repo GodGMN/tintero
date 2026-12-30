@@ -30,6 +30,7 @@ import json
 import math
 import os
 import re
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
@@ -487,8 +488,10 @@ class DeciderAdapter(DecisionAdapter):
             self.tokenizer_sha256 = _sha256_file(tok_path)
             self._tokenizer = self._load_tokenizer(tok_path)
         self._labels: tuple[list[str], list[int], list[int]] | None = None
-        # Option text comes from requests, so the cache is bounded (LRU).
+        # Option text comes from requests, so the cache is bounded (LRU).  Adapters
+        # are shared by concurrent HTTP requests, so cache operations are locked.
         self._opt_cache: OrderedDict[str, list[int]] = OrderedDict()
+        self._opt_lock = threading.Lock()
 
     @staticmethod
     def _load_tokenizer(tok_path: str) -> Any:
@@ -543,38 +546,47 @@ class DeciderAdapter(DecisionAdapter):
         return list(ids)
 
     def _enc_opt(self, text: str) -> list[int]:
-        cache = self._opt_cache
-        v = cache.get(text)
-        if v is None:
-            v = self._encode(") " + text)
-            cache[text] = v
-            if len(cache) > OPT_CACHE_MAX:
-                cache.popitem(last=False)
-        else:
-            cache.move_to_end(text)
+        # get+move_to_end must be atomic: another request's insert/evict must not
+        # remove the key between the lookup and the LRU touch.  Encoding runs outside
+        # the lock; the insert re-checks for a concurrent insert of the same text.
+        with self._opt_lock:
+            v = self._opt_cache.get(text)
+            if v is not None:
+                self._opt_cache.move_to_end(text)
+                return v
+        v = self._encode(") " + text)
+        with self._opt_lock:
+            cached = self._opt_cache.get(text)
+            if cached is not None:
+                self._opt_cache.move_to_end(text)
+                return cached
+            self._opt_cache[text] = v
+            while len(self._opt_cache) > OPT_CACHE_MAX:
+                self._opt_cache.popitem(last=False)
         return v
 
     def _label_table(self) -> tuple[list[str], list[int], list[int]]:
-        if self._labels is None:
-            import string
+        with self._opt_lock:
+            if self._labels is None:
+                import string
 
-            U = string.ascii_uppercase
-            names = list(U) + [a + b for a in U for b in U]
-            out: list[tuple[str, int]] = []
-            for n in names:
-                t = self._encode(n)
-                if len(t) == 1:
-                    out.append((n, t[0]))
-                if len(out) == MAX_OPTIONS:
-                    break
-            if len(out) != MAX_OPTIONS or len({i for _, i in out}) != MAX_OPTIONS:
-                raise ValueError("tokenizer does not provide 255 single-token option labels")
-            self._labels = (
-                [n for n, _ in out],
-                [i for _, i in out],
-                self._encode("\n("),
-            )
-        return self._labels
+                U = string.ascii_uppercase
+                names = list(U) + [a + b for a in U for b in U]
+                out: list[tuple[str, int]] = []
+                for n in names:
+                    t = self._encode(n)
+                    if len(t) == 1:
+                        out.append((n, t[0]))
+                    if len(out) == MAX_OPTIONS:
+                        break
+                if len(out) != MAX_OPTIONS or len({i for _, i in out}) != MAX_OPTIONS:
+                    raise ValueError("tokenizer does not provide 255 single-token option labels")
+                self._labels = (
+                    [n for n, _ in out],
+                    [i for _, i in out],
+                    self._encode("\n("),
+                )
+            return self._labels
 
     def _build_row_suffix(
         self, row_rqs: list[dict[str, Any]]
