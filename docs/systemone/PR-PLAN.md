@@ -1,36 +1,40 @@
 # System One PR stack proposal (SO-M06a, post-review v2)
 
-All branches are **local only** (no push, no PR; `main` untouched). They are
-built on `origin/main` at `e7c127d8fbe75c0f1d474468938475b26d40477e` (Memory
-Manager series #325–#339 already merged there). Review fixes were applied as
-new commits on the owning PR branches (no amended commits). The union of the
-active PR branches equals the integration branch `feat/systemone-m06-onmain`
-tree exactly (verified with `git diff`).
+All branches are **local only** (no push, no PR; `main` untouched). Current
+`origin/main` is `bb66ed0ebed36838d90c1c41fae53c40104d48af` (Memory Manager
+series #325–#339 plus PR #340 `feat/mini-memory-apply`). PR1a/PR1b/PR2/PR4/
+PR5/PR6a–c remain on the earlier base `e7c127d8` and are merge-tree CLEAN
+against `bb66ed0e`; PR3 merged `origin/main` `bb66ed0e` at `420c8b1f`, and
+that merge was propagated through `stack/pr7-base`, PR7, PR8, PR9 and
+integration. Review fixes were applied as new commits on the owning PR
+branches (no amended commits). The union of the active PR branches equals the
+integration branch `feat/systemone-m06-onmain` tree exactly (verified with
+`git diff`).
 
 The earlier `feat/systemone-pr1-contract-core` and
 `feat/systemone-pr6-references` branches are superseded by the splits below
 and are NOT part of the active stack. Two local integration bases make the
 diamond dependencies buildable on their own (not proposed PRs):
 - `stack/pr5-base` `35f61ec0ec69ddb16874dd0e21ffa5a9ae4cb814` = merge(PR2, PR4)
-- `stack/pr7-base` `2211787299cbd412033c3f561e1cbc7d7cc64b04` = merge(PR3, PR5, PR6c)
+- `stack/pr7-base` `226fbf6fb92f42d926b8a1494c32696c91b6c061` = merge(PR3, PR5, PR6c), updated with origin/main `bb66ed0e` via PR3
 
 ## Summary table
 
 | PR | Branch @ tip | Base | Depends on | Files | +/- | Main tests | Risk to default behaviour |
 | --- | --- | --- | --- | ---: | ---: | --- | --- |
-| PR0 | `feat/systemone-pr0-docs` (this commit) | `origin/main` `e7c127d8` | — | 2 | +docs | none (docs only) | None |
-| PR1a | `feat/systemone-pr1a-contract-core` `6096a227` | `origin/main` `e7c127d8` | — | 16 | +2137/-0 | wire tests 5 OK | None, new pure-Python package/docs |
+| PR0 | `feat/systemone-pr0-docs` (this commit) | `origin/main` `bb66ed0e` | — | 2 | +docs | none (docs only; branch docs sit on e7c, merge-tree CLEAN vs bb66ed0e) | None |
+| PR1a | `feat/systemone-pr1a-contract-core` `6096a227` | `origin/main` `e7c127d8` (CLEAN vs `bb66ed0e`) | — | 16 | +2137/-0 | wire tests 5 OK | None, new pure-Python package/docs |
 | PR1b | `feat/systemone-pr1b-decider-adapter` `335f844d` | PR1a `6096a227` | PR1a | 6 | +2917/-0 | 44 adapter/core tests OK (2 skipped) | None, new adapter/tests only |
 | PR2 | `feat/systemone-pr2-native-score` `2a944845` | PR1b `335f844d` | PR1b | 16 | +4080/-17 | 29 Python tests OK (13 skipped); HIP gfx1201 compile OK; CPU C++ test pass | Low, opt-in `--decision`; without it INFO/READY/GEN unchanged |
-| PR3 | `feat/systemone-pr3-endpoint` `a9a7258c` | PR2 `2a944845` | PR1a, PR1b, PR2 | 7 | +4566/-32 | 76 HTTP/fake-engine tests OK (incl. new hardening/auth); full suite on integration | Low, gated by `decision` config block; auth/CORS identical to `/v1/chat/completions` |
-| PR4 | `feat/systemone-pr4-sycl-dense` `1223b7c9` | `origin/main` `e7c127d8` | — | 13 | +1234/-51 | SYCL build OK; B50 `sycl_qwen35` + dense ctests pass | Medium, SYCL-only dense qwen35 |
-| PR5 | `feat/systemone-pr5-sycl-score` `a3084a94` | `stack/pr5-base` `35f61ec0` | PR2, PR4 | 8 | +1005/-5 | SYCL build OK; CPU C++ test pass; B50 `sycl_score` + smoke ALL PASS | Low, opt-in `--decision`; SYCL GEN unchanged |
-| PR6a | `feat/systemone-pr6a-gate` `7192a4cb` | `origin/main` `e7c127d8` | — | 16 | +4899/-0 | `test_diff.py` 49 tests OK (5 tooling skipped on 6a) | None, tools/fixtures/docs |
+| PR3 | `feat/systemone-pr3-endpoint` `420c8b1f` | PR2 `2a944845` + merged `origin/main` `bb66ed0e` | PR1a, PR1b, PR2 | 7 | +4570/-37 | 76 HTTP/fake-engine tests OK; full integration suite 1145 OK (25 skipped) / memory 126 OK | Low, gated by `decision` config block; #340 supervisor/apply and System One auth/admission preserved |
+| PR4 | `feat/systemone-pr4-sycl-dense` `1223b7c9` | `origin/main` `e7c127d8` (CLEAN vs `bb66ed0e`) | — | 13 | +1234/-51 | SYCL build OK; B50 `sycl_qwen35` + dense ctests pass | Medium, SYCL-only dense qwen35 |
+| PR5 | `feat/systemone-pr5-sycl-score` `a3084a94` | `stack/pr5-base` `35f61ec0` (CLEAN vs `bb66ed0e`) | PR2, PR4 | 8 | +1005/-5 | SYCL build OK; CPU C++ test pass; B50 `sycl_score` + smoke ALL PASS | Low, opt-in `--decision`; SYCL GEN unchanged |
+| PR6a | `feat/systemone-pr6a-gate` `7192a4cb` | `origin/main` `e7c127d8` (CLEAN vs `bb66ed0e`) | — | 16 | +4899/-0 | `test_diff.py` 49 tests OK (5 tooling skipped on 6a) | None, tools/fixtures/docs |
 | PR6b | `feat/systemone-pr6b-teacher` `4f6a8e90` | PR6a `7192a4cb` | PR6a (stack order) | 11 | +5997/-0 | `test_diff.py` inherited suite; py_compile OK; fixtures/tooling only | None |
 | PR6c | `feat/systemone-pr6c-dequant` `8e42185a` | PR6b `4f6a8e90` | PR6b | 7 | +1435/-0 | `test_diff.py` 49 tests OK (0 skipped) | None |
-| PR7 | `feat/systemone-pr7-bench` `2e68e23b` | `stack/pr7-base` `22117872` | PR3, PR5, PR6c | 6 | +4182/-0 | 2 native-records tests OK; tools `--help`/py_compile OK | None, tooling/docs |
-| PR8 | `feat/systemone-pr8-perf` `ddbccd30` | `feat/systemone-pr7-bench` `2e68e23b` | PR7 (→ PR2, PR5; full chain PR1a/1b, PR2–PR7) | 24 | +2843/-32 | Integration rerun: serve 1120 OK (25 skipped); test_diff 49 OK; parser unit test OK; HIP compile OFF/ON ROCTX OK + CPU C++ pass; SYCL build + B50 ctest 7/7 + smoke ALL PASS (also profile=1); profile-unset default-path comparison bit-identical | None, env-gated default-off instrumentation + profiling tools/docs |
-| PR9 | `feat/systemone-pr9-docs` `64630ec5` | PR8 `ddbccd30` | PR8 | 2 | +616/-0 | docs only (citations checked against merged docs) | None |
+| PR7 | `feat/systemone-pr7-bench` `ef2c13a3` | `stack/pr7-base` `226fbf6f` | PR3, PR5, PR6c | 6 | +4182/-0 | 2 native-records tests OK; tools `--help`/py_compile OK | None, tooling/docs |
+| PR8 | `feat/systemone-pr8-perf` `33667204` | `feat/systemone-pr7-bench` `ef2c13a3` | PR7 (→ PR2, PR5; full chain PR1a/1b, PR2–PR7) | 24 | +2843/-32 | Integration rerun: serve 1145 OK (25 skipped); memory 126 OK; parser unit test OK; HIP compile OFF/ON ROCTX OK; SYCL build + B50 ctest 7/7 + smoke ALL PASS | None, env-gated default-off instrumentation + profiling tools/docs |
+| PR9 | `feat/systemone-pr9-docs` `9c046463` | PR8 `33667204` | PR8 | 2 | +616/-0 | docs only (citations checked against merged docs) | None |
 
 Dependency DAG:
 
@@ -131,16 +135,19 @@ and plan record.
 
 ## PR3 — `/v1/systemone` endpoint and server integration
 
-- Branch: `feat/systemone-pr3-endpoint` `a9a7258c`
-- Base: PR2 `2a944845`; depends on PR1a, PR1b, PR2
-- Diff: +4566 / -32 (7 files)
+- Branch: `feat/systemone-pr3-endpoint` `420c8b1f` (merge of `origin/main`
+  `bb66ed0e` into PR3)
+- Base: PR2 `2a944845` + merged `origin/main` `bb66ed0e`; depends on PR1a,
+  PR1b, PR2
+- Diff against `origin/main`: +4570 / -37 (7 files)
 - Files: `docs/API.md` (+5), `docs/systemone/API.md` (+358),
-  `serve/server.py` (+471/-32), `serve/systemone/http.py` (+270),
+  `serve/server.py` (+475/-37), `serve/systemone/http.py` (+270),
   `serve/systemone/server_transport.py` (+699),
   `serve/test_systemone_http.py` (+2483),
   `serve/test_systemone_http_fake_engine.py` (+280).
-- Tests run: HTTP + fake-engine tests 76 OK (including new hardening/auth
-  tests); full combined serve suite on integration (see validation section).
+- Tests run: HTTP + fake-engine tests 76 OK on PR3 (`420c8b1f`); full
+  combined serve suite on integration 1145 OK (skipped=25) and memory tests
+  126 OK.
 - Description: additive `POST /v1/systemone` route + `decision` config block,
   `ServerScoreTransport`/`DecisionEngineManager`, `/v1/models` entries,
   shutdown handling, HTTP layer, API docs and tests.
@@ -152,7 +159,15 @@ and plan record.
   L2 request body read+validated with 5 s timeout before admission; L3
   generic `engine_error` client message, details logged server-side only;
   auth parity tests for plain and worker-domain modes; N3 stale API.md text
-  refreshed; N4 dead abort-log close removed.
+  refreshed; N4 dead abort-log close removed. Merge of `origin/main`
+  `bb66ed0e` (#340): conflict only in `serve/server.py`; `_start_worker`/
+  `_publish_ready`/supervisor/apply behavior and System One
+  `start_timeout_s`/abort timer/recheck/cleanup are combined; `main()` keeps
+  `memory_launch_options` apply validation beside `decision` parsing;
+  `StrataEngine` keeps `route_score_lines`, `supervisor`/`managed_batch`,
+  `memory`, `start_timeout_s` and abort/preserve-routing state. Auto-merged
+  #340 docs/memory files untouched. `merge-tree` for PR1a/1b/2/4/5/6a–c vs
+  `bb66ed0e` is CLEAN; they remain on `e7c127d8`.
 - Risk: low; everything is gated by an explicit `decision` block and main's
   Memory Manager/worker-domain/auth paths are preserved (integration merge
   `45441805`).
@@ -254,9 +269,10 @@ and plan record.
 
 ## PR7 — SO-M04 benchmark runner, measurement and provenance tooling
 
-- Branch: `feat/systemone-pr7-bench` `2e68e23b`
-- Base: `stack/pr7-base` `22117872` (merge of PR3+PR5+PR6c; after those land,
-  rebase onto `origin/main`); depends on PR3, PR5, PR6c
+- Branch: `feat/systemone-pr7-bench` `ef2c13a3` (includes `bb66ed0e`)
+- Base: `stack/pr7-base` `226fbf6f` (merge of PR3+PR5+PR6c, including
+  `origin/main` `bb66ed0e` via PR3; after those land, rebase onto
+  `origin/main`); depends on PR3, PR5, PR6c
 - Diff: +4182 / -0 (6 files)
 - Files: `docs/systemone/M04.md` (+325),
   `serve/test_systemone_native_records.py` (+112),
@@ -270,9 +286,10 @@ and plan record.
 
 ## PR8 — profiling instrumentation, benchmarks and profiling runbook
 
-- Branch: `feat/systemone-pr8-perf` `ddbccd30` (full tip `ddbccd300edb718aea66a80a3a091aa4018ba5da`)
-- Base: `feat/systemone-pr7-bench` `2e68e23b`; depends on PR7 (which already
-  contains PR2 + PR5; full stack also has PR1a/1b, PR3, PR4, PR6a–c)
+- Branch: `feat/systemone-pr8-perf` `33667204` (full tip `33667204921e22442dce12b2a7c544749dc7720c`)
+- Base: `feat/systemone-pr7-bench` `ef2c13a3`; depends on PR7 (which already
+  contains PR2 + PR5 and `origin/main` `bb66ed0e`; full stack also has
+  PR1a/1b, PR3, PR4, PR6a–c)
 - Diff: +2843 / -32 (24 files)
 - Files:
   - instrumentation (`TINTERO_SCORE_PROFILE`, HIP+SYCL, env-gated default-off):
@@ -327,8 +344,8 @@ and plan record.
 
 ## PR9 — user guide and architecture docs
 
-- Branch: `feat/systemone-pr9-docs` `64630ec5` (full tip `64630ec5361d05993e4e9b1153ae527b91935ffd`)
-- Base: PR8 `ddbccd30`; depends on PR8
+- Branch: `feat/systemone-pr9-docs` `9c046463` (full tip `9c0464637365b636121569907c39cd0ae37817dd`)
+- Base: PR8 `33667204`; depends on PR8 (includes `bb66ed0e`)
 - Diff: +616 / -0 (2 files)
 - Files: `docs/systemone/USER_GUIDE.md` (+416),
   `docs/systemone/ARCHITECTURE.md` (+198).
@@ -352,36 +369,36 @@ and plan record.
 
 - **Memory Manager series #325–#339** (already on `origin/main`): touches
   `serve/server.py`, `serve/memory/*`, `src/qwen4/*`, `src/ik2/*`, tests/docs.
-  Only **PR3** touches `serve/server.py` (now +471/-32); no PR touches
-  `serve/memory/*`. PR3's `serve/server.py` is resolved on `e7c127d8` with
-  main's `memory.observe`, `WorkerEnvironment`, `BatchGrant`, worker-domain/auth
-  and shadow-memory paths preserved; System One hooks are additive/gated.
-- **Draft PR #340** (`refs/pull/340/head` `d8f94087`, base `e7c127d8`,
+  Only **PR3** touches `serve/server.py`; no PR touches `serve/memory/*`.
+  PR3's `serve/server.py` preserves main's `memory.observe`,
+  `WorkerEnvironment`, `BatchGrant`, worker-domain/auth and shadow-memory
+  paths; System One hooks are additive/gated.
+- **PR #340** (`d8f94087`/`d970f535`, merged as `origin/main` `bb66ed0e`,
   `feat/mini-memory-apply`): touches `serve/server.py`,
   `serve/memory/launch.py`, `serve/memory/profile.py`,
   `docs/ADAPTIVE-MEMORY.md`, `docs/DOCTOR.md`,
   `serve/test_memory_launch.py`, `serve/test_memory_observation.py`. Only
-  **PR3** overlaps (`serve/server.py`); it refactors
-  `StrataEngine` start/READY/restart and `main()` memory launch options — the
-  same regions PR3 touches for timeout/abort/decision config.
+  **PR3** overlapped (`serve/server.py`); it refactors `StrataEngine`
+  start/READY/restart (`_start_worker`/`_publish_ready`/`cleanup_start`) and
+  `main()` memory launch options. PR3 merged `bb66ed0e` at `420c8b1f`,
+  resolving the five `serve/server.py` hunks while preserving both #340's
+  supervisor/apply behavior and System One's endpoint/auth/admission and
+  start-timeout/abort behavior; the merge was propagated through
+  `stack/pr7-base` `226fbf6f`, PR7 `ef2c13a3`, PR8 `33667204`,
+  PR9 `9c046463` and integration. PR1a/1b/2/4/5/6a–c remain on `e7c127d8`
+  (merge-tree CLEAN against `bb66ed0e`; no changes needed). PR0's docs branch
+  is docs-only and merged cleanly into integration.
 
-Recommended merge order (still **#340 before PR3 if #340 lands this cycle**):
+Recommended merge order (PR #340 is already merged on main):
 
 1. **PR1a** then **PR1b** (core + adapter).
 2. **PR4** (SYCL dense) and **PR6a → PR6b → PR6c** (references) in parallel with
    PR1a/1b; they are independent of System One.
 3. **PR2** (depends PR1b).
 4. **PR5** (after PR2 + PR4).
-5. **#340 first** if it is landing this cycle; then rebase **PR3** onto updated
-   `origin/main`, carrying the System One timeout/abort hooks into #340's
-   `_start_worker`/`_publish_ready`/`restart` structure and keeping `decision`
-   parsing beside `memory_launch_options`. If #340 remains draft and must not
-   block the endpoint, merge PR3 first on current main and rebase #340
-   afterwards. Only PR3 is affected either way.
+5. **PR3** (merged `origin/main` `bb66ed0e`; ready on current main).
 6. **PR7** (depends PR3, PR5, PR6c); **PR0 docs** can land anytime.
 7. **PR8** after PR7 (which includes PR2 + PR5); **PR9** after PR8.
-   (PR8/PR9 are now created and folded into the integration branch; #340 still
-   precedes PR3 if it lands this cycle.)
 
 ## Review-fix mapping
 

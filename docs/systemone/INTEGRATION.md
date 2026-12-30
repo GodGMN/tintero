@@ -1,12 +1,13 @@
 # System One integration onto current main (SO-M06a)
 
 Local integration branch: `feat/systemone-m06-onmain`.
-Base: `origin/main` at `e7c127d8fbe75c0f1d474468938475b26d40477e`
-(Memory Manager series PRs #325–#339 already merged).
+Current base: `origin/main` at `bb66ed0ebed36838d90c1c41fae53c40104d48af`
+(Memory Manager series PRs #325–#339 plus PR #340 `feat/mini-memory-apply`).
+The initial System One integration was on `e7c127d8` (merge
+`45441805b90fca1bab53f4fd999453bfaef6e665`); `bb66ed0e` was merged into PR3
+at `420c8b1f` and propagated up the stack/integration.
 Integrated source: `feat/systemone-m04-hip` at
 `a350d60ca26c29a3ffd3c93abc26f4b0d274c149`.
-Merge commit: `45441805b90fca1bab53f4fd999453bfaef6e665` (initial merge;
-documentation commit follows).
 
 `git merge-tree --write-tree origin/main feat/systemone-m04-hip` predicted
 content conflicts in exactly two files: `serve/server.py` and
@@ -56,6 +57,35 @@ through the `decision` config block / `--decision` engine flag.
   `--decision` flag and `ablate_enabled()` / `active_lora_generation()`
   getters; no main behaviour was removed.
 
+## Origin/main `bb66ed0e` (PR #340 mini-memory-apply) merge into PR3
+
+`git merge-tree --write-tree origin/main feat/systemone-pr3-endpoint` predicted
+one conflict, in `serve/server.py`. `origin/main` (`bb66ed0e`, containing
+#340 commits `d8f94087` and `d970f535`) was merged into PR3 by
+`420c8b1f`; no rebase/amend was used. Auto-merged #340 files:
+`docs/ADAPTIVE-MEMORY.md`, `docs/DOCTOR.md`, `serve/memory/launch.py`,
+`serve/memory/profile.py`, `serve/test_memory_launch.py`,
+`serve/test_memory_observation.py`.
+
+| File | Hunk | #340 side | System One side | Resolution / rationale |
+| --- | --- | --- | --- | --- |
+| `serve/server.py` | class attrs / `__init__` signature | `_supervisor`, `_managed_batch`, keyword-only `memory=None, supervisor=None` | `route_score_lines`, `start_timeout_s`, `_abort_start_requested` guard | Combined: `start_timeout_s` before `*`, keyword-only `memory`/`supervisor`; class attrs and all instance state initialized. |
+| `serve/server.py` | `__init__` setup | `self._supervisor = supervisor`, supervisor validation (`_worker_env`/`_batch_grant`) | pre-Popen abort check, `_abort_start_requested` default | Kept both; supervisor validation unchanged, abort flag set safely. |
+| `serve/server.py` | startup/READY wait | `_start_worker(env)` with supervisor.start/publish, `_publish_ready`, `_read_ready(source, info, candidate)` tuple return | post-Popen abort check, `threading.Timer` `start_timeout_s`, recheck after `BatchGrant.confirm`, `TimeoutError` kill/close cleanup | Kept #340 `_start_worker`/`_publish_ready`/supervisor path; moved System One timer/abort/recheck/cleanup into `_start_worker`, preserving #340 batch/ambiguity checks and supervisor handshake. `start_timeout_s` now stored per launch and applied around the READY/confirm window. |
+| `serve/server.py` | `abort_start`/`cleanup_start` | supervisor lifecycle cancel + `cleanup_start()` | `_abort_start_requested = True` and kill/wait | Combined: sets `_abort_start_requested`, keeps supervisor cancel/state reset, then calls `cleanup_start()`; #340 cleanup_start retained. |
+| `serve/server.py` | `restart` | `self.__init__(*self.spawn, memory=self._memory, supervisor=self._supervisor)`; supervisor restart geometry/reader handling | `start_timeout_s=start_timeout_s`; preserve routing and abort reset | Combined to pass `start_timeout_s`, `memory` and `supervisor`; preserved routing, supervisor geometry/reader rollback and failure cleanup. |
+| `serve/server.py` | `main()` startup | `memory_launch_options` (`apply`/`shadow`/`off`), apply domain validation, launch_options passed to StrataEngine | `decision` config parsing, separate decision stack startup/shutdown | Kept #340 apply validation and launch_options beside `decision_config`; generative engine gets #340 launch_options, decision engine remains separate with System One env/limits; both shutdown paths retained. |
+| `serve/test_systemone_http.py` | start-failure tests | `_read_ready` now takes `(source, info, candidate)` and returns metadata tuple | tests patched old `(self)` signature/return int | Updated fake `_read_ready` shims to accept `*args, **kwargs` and return `({}, ctx, multi, stop, wrap)`; all 76 PR3 HTTP tests pass. |
+
+Merge-tree checks against `origin/main` `bb66ed0e`: **PR1a, PR1b, PR2, PR4,
+PR5, PR6a, PR6b, PR6c are CLEAN** and were deliberately left on `e7c127d8`
+(no conflicting files). PR3 `420c8b1f` carries `bb66ed0e`; the merge was
+propagated via `stack/pr7-base` `226fbf6f`, PR7 `ef2c13a3`, PR8 `33667204`,
+PR9 `9c046463`, and integration merges `4649feaa` (PR8) / `086a9fb7` (PR9).
+Validation after the merge: PR3 HTTP tests `76 OK`; full serve suite
+`1145 tests OK (skipped=25)`; memory tests `-p 'test_memory*.py'`
+`126 tests OK`.
+
 ## Review fixes and stack (SO-M06a follow-up)
 
 The architecture review fixes were applied as new commits on the owning PR
@@ -103,22 +133,21 @@ API.md, and `INTEGRATION.md`/`PR-PLAN.md` live in the tiny docs PR
 ## PR8/PR9 follow-up
 
 PR8 (`feat/systemone-pr8-perf`, current tip
-`ddbccd300edb718aea66a80a3a091aa4018ba5da`) was cherry-picked from the four
+`33667204921e22442dce12b2a7c544749dc7720c`) was cherry-picked from the four
 `feat/systemone-m06-perf` commits, then received AUDITOR fixes in `b4af9aeb`,
-SENTINEL fixes in `3e443787`, and doc nit `ddbccd30`, and was folded into
-`feat/systemone-m06-onmain` (initial merge `62e0c8cd`, auditor merge
-`4b65b513`, SENTINEL merge `91192d42`, doc-nit merge `24005d57`). PR9
-(`feat/systemone-pr9-docs`, current tip
-`64630ec5361d05993e4e9b1153ae527b91935ffd`) adds `USER_GUIDE.md` +
+SENTINEL fixes in `3e443787`, doc nit `ddbccd30`, and the `bb66ed0e`
+propagation merge `33667204`. PR9 (`feat/systemone-pr9-docs`, current tip
+`9c0464637365b636121569907c39cd0ae37817dd`) adds `USER_GUIDE.md` +
 `ARCHITECTURE.md`, AUDITOR fixes (`e7a36951`), strict-enablement docs
-(`0a2fa6ce`) and doc nits (`64630ec5`), folded by merge `92f60b00`, auditor
-merge `de3bbd3b`, SENTINEL merge `9e42910d` and doc-nit merge `87741b62`.
-PR6c's Q4KM citation fix (`8e42185a`) was propagated through
-`stack/pr7-base` (`22117872`), PR7 (`2e68e23b`), PR8, PR9 and integration.
+(`0a2fa6ce`), doc nits (`64630ec5`) and the `bb66ed0e` propagation merge
+`9c046463`. PR6c's Q4KM citation fix (`8e42185a`) was propagated through
+`stack/pr7-base` (`226fbf6f`), PR7 (`ef2c13a3`), PR8, PR9 and integration.
 PR0's `PR-PLAN.md` marks PR8/PR9 created.
-Final rerun on the combined branch: serve suite `1120 tests OK (skipped=25)`,
+Final rerun on the combined branch (after the `bb66ed0e` merge): serve suite
+`1145 tests OK (skipped=25)`, memory suite `-p 'test_memory*.py'`
+`126 tests OK`, PR3 HTTP tests `76 OK`. Earlier profiling checks remain:
 `test_diff.py` `49 tests OK`, parser unit test OK, HIP gfx1201 compile with
-ROCTx OFF and ON both succeed (`systemone_score_session_test` CPU pass; default
+ROCTx OFF and ON succeed (`systemone_score_session_test` CPU pass; default
 binary has no direct `libroctx64` NEEDED entry), SYCL build succeeded, B50
 ctest `7/7 passed` (including `systemone_score_session_profile_test`; 28.23 s),
 `sycl_score_smoke.py` `ALL PASS` both unset and with `TINTERO_SCORE_PROFILE=1`.
