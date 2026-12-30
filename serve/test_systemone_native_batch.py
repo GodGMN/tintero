@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 for p in (ROOT, ROOT / "tools"):
@@ -22,6 +23,19 @@ def _score_line(rid: int, prefix: list[int], suffix: list[int]) -> str:
         f"SCORE rid={rid} v=2 prefix={','.join(map(str, prefix))} "
         f"row={total - 1}/0,1,2/{','.join(map(str, suffix))}"
     )
+
+
+class ScoreCheckEnvironmentTest(unittest.TestCase):
+    def test_reference_stays_serial_with_parked_slots(self):
+        from tools.systemone.score_check import clean_env
+
+        for parking in ("TINTERO_QWEN4_SLOT_PARK_MIB", "TINTERO_QWEN4_SLOT_DISK_MIB"):
+            settings = {"TINTERO_QWEN4_BATCH": "2", "TINTERO_QWEN4_CACHE_SLOTS": "4", parking: "12288"}
+            with self.subTest(parking=parking), patch.dict(os.environ, settings):
+                for env in (clean_env(), clean_env(settings)):
+                    self.assertEqual(env["TINTERO_QWEN4_BATCH"], "1")
+                    self.assertEqual(env["TINTERO_QWEN4_CACHE_SLOTS"], "1")
+                    self.assertEqual(env[parking], "0")
 
 
 @unittest.skipIf(ENGINE is None, "no native engine (set TINTERO_SYSTEMONE_ENGINE)")
