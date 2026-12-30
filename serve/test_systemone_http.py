@@ -2149,7 +2149,7 @@ class StartFailureCleanupTest(unittest.TestCase):
                                     log=str(log_path), start=False)
             seen = {}
 
-            def fake_read_ready(this):
+            def fake_read_ready(this, *args, **kwargs):
                 seen["proc"] = this.proc
                 raise TimeoutError("forced _read_ready timeout")
 
@@ -2184,9 +2184,9 @@ class StartFailureCleanupTest(unittest.TestCase):
                 def confirm(self, env, info, ctx, width, stops):
                     raise TimeoutError("forced confirm timeout")
 
-            def fake_read_ready(this):
+            def fake_read_ready(this, *args, **kwargs):
                 seen["proc"] = this.proc
-                return 4096
+                return {}, 4096, 1, True, False
 
             try:
                 with mock.patch.object(S.BatchGrant, "bind", return_value=RaisingGrant()), \
@@ -2220,9 +2220,9 @@ class StartFailureCleanupTest(unittest.TestCase):
                 def confirm(self, env, info, ctx, width, stops):
                     time.sleep(0.35)
 
-            def fake_read_ready(this):
+            def fake_read_ready(this, *args, **kwargs):
                 seen["proc"] = this.proc
-                return 4096
+                return {}, 4096, 1, True, False
 
             try:
                 with mock.patch.object(S.BatchGrant, "bind", return_value=SlowGrant()), \
