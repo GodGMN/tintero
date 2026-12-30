@@ -13,6 +13,7 @@ from __future__ import annotations
 import itertools
 import os
 import queue
+import select
 import shlex
 import subprocess
 import threading
@@ -87,7 +88,15 @@ class NativeBackend(DecisionBackend):
             raise EngineError(f"engine INFO ctx= must be positive, got {ctx}")
         self.info = info
         self.max_context = ctx
-        self.last_timings: dict[str, Any] | None = None
+        # Timings are a per-request snapshot: concurrent scores on the shared
+        # backend must not attach another request's SDONE timings (api.py reads
+        # last_timings after score() returns, on the same worker thread).
+        self._timings_tls = threading.local()
+
+    @property
+    def last_timings(self) -> dict[str, Any] | None:
+        """The calling thread's timings from its last score (None before one)."""
+        return getattr(self._timings_tls, "last_timings", None)
 
     def describe(self) -> dict[str, Any]:
         info = self.info
@@ -114,6 +123,7 @@ class NativeBackend(DecisionBackend):
 
     def score(self, request: ScoreRequest) -> list[list[list[float]]]:
         # The transport owns serialization and the whole-wait timeout.
+        self._timings_tls.last_timings = None
         try:
             rid = self.transport.next_rid()
         except Exception as exc:
@@ -136,7 +146,7 @@ class NativeBackend(DecisionBackend):
             raise _map_wire_error(exc) from exc
         except Exception as exc:  # defensive; decode_score promises WireError only
             raise EngineError(f"malformed SCORE response: {exc}") from exc
-        self.last_timings = {
+        self._timings_tls.last_timings = {
             "prefill_ms": float(timings.prefill_ms),
             "rows_ms": float(timings.rows_ms),
             "prefix_tokens": int(timings.prefix_tokens),
@@ -193,6 +203,8 @@ class StdioTransport:
         self._discarded_lines = 0
         self._eof_error: str | None = None
         self._eof_lock = threading.Lock()
+        self._broken_error: str | None = None
+        self._broken_lock = threading.Lock()
         self._lines: queue.Queue = queue.Queue()
         self._proc = subprocess.Popen(
             self.argv,
@@ -206,6 +218,11 @@ class StdioTransport:
             cwd=os.fspath(cwd) if cwd is not None else None,
             env=child_env,
         )
+        self._stdin_fd = self._proc.stdin.fileno() if self._proc.stdin is not None else None
+        if self._stdin_fd is not None:
+            # Request writes use os.write + select on this non-blocking fd so
+            # they share the score_lines() deadline (and partial writes work).
+            os.set_blocking(self._stdin_fd, False)
         self._stderr_thread = threading.Thread(target=self._drain_stderr, name="systemone-stderr", daemon=True)
         self._stdout_thread = threading.Thread(target=self._drain_stdout, name="systemone-stdout", daemon=True)
         self._stderr_thread.start()
@@ -364,6 +381,84 @@ class StdioTransport:
         with self._abandoned_lock:
             self._abandoned.add(rid)
 
+    def _broken_message(self) -> str | None:
+        with self._broken_lock:
+            return self._broken_error
+
+    def _break_transport(self, reason: str) -> None:
+        message = f"engine transport is broken: {reason}"
+        with self._broken_lock:
+            if self._broken_error is None:
+                self._broken_error = message
+            else:
+                message = self._broken_error
+        proc = getattr(self, "_proc", None)
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except Exception:
+            pass
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except Exception:
+            pass
+
+    def _write_all(self, data: bytes, deadline: float | None) -> None:
+        fd = self._stdin_fd
+        if fd is None:
+            raise RuntimeError("engine stdin is closed")
+        view = memoryview(data)
+        total = 0
+        while view:
+            timeout = None
+            if deadline is not None:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    if total:
+                        self._break_transport(
+                            f"write timed out after {total} of {len(data)} bytes "
+                            "(partial line on stdin)"
+                        )
+                    raise TimeoutError("timed out waiting for SCORE response")
+            try:
+                _, writable, _ = select.select([], [fd], [], timeout)
+            except (OSError, ValueError) as exc:
+                if total:
+                    self._break_transport(
+                        f"write failed after {total} of {len(data)} bytes: {exc}"
+                    )
+                raise RuntimeError(f"engine stdin failed: {exc}\n{self.stderr_tail()}".rstrip()) from exc
+            if not writable:
+                if total:
+                    self._break_transport(
+                        f"write timed out after {total} of {len(data)} bytes "
+                        "(partial line on stdin)"
+                    )
+                raise TimeoutError("timed out waiting for SCORE response")
+            try:
+                written = os.write(fd, view)
+            except (BlockingIOError, InterruptedError):
+                continue
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                if total:
+                    self._break_transport(
+                        f"write failed after {total} of {len(data)} bytes: {exc}"
+                    )
+                raise RuntimeError(f"engine stdin failed: {exc}\n{self.stderr_tail()}".rstrip()) from exc
+            if written <= 0:
+                if total:
+                    self._break_transport(
+                        f"write failed after {total} of {len(data)} bytes: write returned {written}"
+                    )
+                raise RuntimeError(
+                    f"engine stdin failed: write returned {written}\n{self.stderr_tail()}".rstrip()
+                )
+            total += written
+            view = view[written:]
+
     def score_lines(self, rid: str, line: str) -> Iterator[str]:
         deadline = None if self._timeout is None else time.monotonic() + self._timeout
         if self._timeout is None:
@@ -374,7 +469,11 @@ class StdioTransport:
             self._lock.release()
             raise TimeoutError("timed out before sending SCORE request")
         finished = False
+        sent_any = False
         try:
+            broken = self._broken_message()
+            if broken is not None:
+                raise RuntimeError(broken)
             if self._proc.poll() is not None:
                 raise RuntimeError(
                     f"engine exited with code {self._proc.returncode}\n{self.stderr_tail()}".rstrip()
@@ -383,11 +482,8 @@ class StdioTransport:
                 raise RuntimeError("engine stdin is closed")
             if not line.endswith("\n"):
                 line += "\n"
-            try:
-                self._proc.stdin.write(line)
-                self._proc.stdin.flush()
-            except (BrokenPipeError, OSError, ValueError) as exc:
-                raise RuntimeError(f"engine stdin failed: {exc}\n{self.stderr_tail()}".rstrip()) from exc
+            self._write_all(line.encode("utf-8"), deadline)
+            sent_any = True
             while True:
                 try:
                     text = self._get_line(deadline)
@@ -407,7 +503,7 @@ class StdioTransport:
                 if kind in ("SDONE", "SERR"):
                     return
         finally:
-            if not finished:
+            if not finished and sent_any:
                 self._abandon(rid)
             self._lock.release()
 
@@ -415,36 +511,50 @@ class StdioTransport:
         proc = getattr(self, "_proc", None)
         if proc is None:
             return
-        if proc.poll() is None:
-            try:
-                if proc.stdin is not None:
-                    proc.stdin.write("QUIT\n")
-                    proc.stdin.flush()
-            except (BrokenPipeError, OSError, ValueError):
-                pass
-            try:
-                if proc.stdin is not None:
-                    proc.stdin.close()
-            except (OSError, ValueError):
-                pass
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
+        try:
+            if proc.poll() is None:
+                if self._broken_message() is None:
+                    try:
+                        self._write_all(b"QUIT\n", time.monotonic() + 0.5)
+                    except Exception:
+                        pass
                 try:
-                    proc.wait(timeout=5)
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
         for pipe in (proc.stdin, proc.stdout, proc.stderr):
             if pipe is not None:
                 try:
                     pipe.close()
-                except (OSError, ValueError):
+                except Exception:
                     pass
         for thread in (getattr(self, "_stderr_thread", None), getattr(self, "_stdout_thread", None)):
             if thread is not None and thread.is_alive():
-                thread.join(timeout=1.0)
+                try:
+                    thread.join(timeout=1.0)
+                except Exception:
+                    pass
 
     def __enter__(self) -> "StdioTransport":
         return self

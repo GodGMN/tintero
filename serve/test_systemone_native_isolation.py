@@ -429,6 +429,44 @@ class GenIsolationTest(unittest.TestCase):
         self.assertEqual(sl_loaded, sl_base)
         self.assertEqual(sl_last, sl_base)
 
+    def test_lora_base_weights_cpu_reference(self):
+        from qwen4_gpu_parity import build_mini_qwen4
+
+        lora_dir = self.tmp / "lora-cpu"
+        lora_dir.mkdir()
+        model, _, _ = build_mini_qwen4(lora_dir, with_ple=False, vocab=128)
+        adapter = lora_dir / "adapter.gguf"
+        _write_adapter(adapter, "blk.0.ssm_out.weight", (512, 2), (2, 256))
+        P = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        base_line = (
+            "SCORE rid=6200 v=2 prefix=1,2,3,4,5 row=0,4/0,1,2,3;0,1,2,3/- "
+        )
+        env, _ = self._env("lora-cpu.f32", {
+            "TINTERO_QWEN4_CPU_REF": "1",
+            "TINTERO_QWEN4_PREFIX": "1",
+            "TINTERO_QWEN4_LIVE_LORA": "1",
+            "TINTERO_QWEN4_LORA_CACHE_MIB": "32",
+            "TINTERO_QWEN4_EXPERT_CACHE_MIB": "32",
+            "TINTERO_QWEN4_ELASTIC": "0",
+        })
+        with Engine(["--model", str(model), "--max-context", "64", "--serve", "--decision",
+                     "--eos", "100000"], env, self.tmp / "lora-cpu.log") as eng:
+            base = [l.split(" ", 2)[2] for l in eng.score(base_line) if l.startswith("SL ")]
+            hexpath = str(adapter).encode().hex()
+            eng.write(f"LORA_LOAD 5 {hexpath}")
+            resp = eng.control("LORA_")
+            if not resp.startswith("LORA_OK"):
+                self.skipTest(f"build/model refused live LoRA load: {resp}")
+            gen1 = eng.gen("GEN 4 lora_generation=5 " + ",".join(map(str, P)))
+            active = [l.split(" ", 2)[2]
+                      for l in eng.score(base_line.replace("rid=6200", "rid=6201"))
+                      if l.startswith("SL ")]
+            self.assertEqual(active, base)
+            gen2 = eng.gen("GEN 4 lora_generation=5 " + ",".join(map(str, P)))
+            self.assertEqual(gen2, gen1)
+            eng.write("LORA_UNLOAD 5")
+            self.assertTrue(eng.control("LORA_").startswith("LORA_OK "))
+
     def test_failed_restore_invalidates_gen_reuse(self):
         P = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         env, _ = self._env("fault.f32", {

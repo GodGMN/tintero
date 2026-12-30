@@ -196,6 +196,64 @@ class NativeBackendUnitTest(unittest.TestCase):
                 backend.score(_request())
             self.assertEqual(cm.exception.code, "engine_error")
 
+    def test_last_timings_is_a_per_thread_snapshot(self):
+        class TimedTransport(FakeTransport):
+            def __init__(self):
+                super().__init__()
+                self._lock = threading.Lock()
+
+            def next_rid(self):
+                with self._lock:
+                    return super().next_rid()
+
+            def score_lines(self, rid, line):
+                lines = list(super().score_lines(rid, line))
+                lines[-1] = (
+                    f"SDONE {rid} rows=2 prefix_tokens=3 row_tokens=5 "
+                    f"prefill_ms={float(rid)} rows_ms={2.0 * float(rid)}"
+                )
+                yield from lines
+
+        backend = NativeBackend(TimedTransport())
+        first_scored = threading.Event()
+        second_scored = threading.Event()
+        seen = {}
+        errors = []
+
+        def first():
+            try:
+                backend.score(_request())
+                first_scored.set()
+                second_scored.wait(timeout=5.0)
+                seen["first"] = backend.last_timings
+            except BaseException as exc:  # noqa: BLE001 - forwarded to the assertion
+                errors.append(exc)
+
+        def second():
+            try:
+                first_scored.wait(timeout=5.0)
+                backend.score(_request())
+                second_scored.set()
+            except BaseException as exc:  # noqa: BLE001 - forwarded to the assertion
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=first, name="score-first"),
+            threading.Thread(target=second, name="score-second"),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5.0)
+        self.assertFalse(any(thread.is_alive() for thread in threads),
+                         "watchdog: overlapping scores did not finish")
+        self.assertEqual(errors, [])
+        # The first request must keep its own timings even after the second scored.
+        self.assertEqual(seen["first"]["prefill_ms"], 1.0)
+        self.assertEqual(seen["first"]["rows_ms"], 2.0)
+        self.assertEqual(seen["first"]["prefix_tokens"], 3)
+        self.assertEqual(seen["first"]["row_tokens"], 5)
+
     def test_backend_does_not_serialize_calls(self):
         # The transport owns serialization; both concurrent calls must reach it.
         barrier = threading.Barrier(2, timeout=3.0)
@@ -295,6 +353,13 @@ sys.stdout.flush()
 os.close(1)
 while sys.stdin.read(1):
     pass
+"""
+
+_STALLED_STDIN_ENGINE = r"""
+import sys, time
+sys.stdout.write("INFO engine=fake-native ctx=64 decision=1 score_v=2\nREADY 64 stop\n")
+sys.stdout.flush()
+time.sleep(1.0)
 """
 
 
@@ -446,6 +511,86 @@ class StdioTransportTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     list(transport.score_lines("5", "SCORE rid=5 v=2 prefix=- row=0/1/1"))
                 self.assertLess(time.monotonic() - start, 0.5)
+
+    def test_partial_request_write_timeout_breaks_transport(self):
+        import time
+
+        # Larger than the pipe capacity, so the first os.write succeeds with
+        # part of the line and the remaining select() waits for the deadline.
+        line = "SCORE rid=5 v=2 prefix=" + ",".join(["1"] * 150000) + " row=0/1/1"
+        self.assertGreater(len(line), 1 << 17)
+        with StdioTransport(
+            [sys.executable, "-u", "-c", _STALLED_STDIN_ENGINE],
+            timeout=0.05,
+            startup_timeout=5.0,
+        ) as transport:
+            start = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                list(transport.score_lines("5", line))
+            elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 0.5)
+            with self.assertRaises(RuntimeError) as ctx:
+                list(transport.score_lines("6", "SCORE rid=6 v=2 prefix=- row=0/1/1"))
+            self.assertIn("broken", str(ctx.exception))
+            transport._proc.wait(timeout=2)
+            self.assertIsNotNone(transport._proc.poll())
+
+    def test_write_timeout_before_any_byte_keeps_transport_usable(self):
+        from unittest import mock
+
+        line = "SCORE rid=7 v=2 prefix=- row=0/1/1"
+        with StdioTransport(
+            [sys.executable, "-u", "-c", _FAKE_ENGINE],
+            timeout=0.05,
+            startup_timeout=5.0,
+        ) as transport:
+            with mock.patch("serve.systemone.native_backend.select.select",
+                            return_value=([], [], [])):
+                with self.assertRaises(TimeoutError):
+                    list(transport.score_lines("7", line))
+            self.assertNotIn("7", transport._abandoned)
+            lines = list(transport.score_lines("8", "SCORE rid=8 v=2 prefix=- row=0/1/1"))
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(lines[0].startswith("SL 8 "))
+
+    def test_close_never_writes_through_stdin_wrapper(self):
+        class NoWriteStdin:
+            def __init__(self, inner):
+                self.inner = inner
+                self.close_calls = 0
+
+            def write(self, text):
+                raise AssertionError("close() must not write through the text wrapper")
+
+            def flush(self):
+                raise AssertionError("close() must not flush the text wrapper")
+
+            def close(self):
+                self.close_calls += 1
+                try:
+                    return self.inner.close()
+                except Exception:
+                    return None
+
+        transport = StdioTransport([sys.executable, "-u", "-c", _FAKE_ENGINE])
+        original = transport._proc.stdin
+        wrapper = NoWriteStdin(original)
+        transport._proc.stdin = wrapper
+        try:
+            transport.close()
+        finally:
+            transport._proc.stdin = original
+            transport.close()
+        self.assertGreaterEqual(wrapper.close_calls, 1)
+        self.assertIsNotNone(transport._proc.poll())
+
+    def test_large_request_is_written_in_partial_chunks(self):
+        line = "SCORE rid=5 v=2 prefix=" + ",".join(["1"] * 150000) + " row=0/1/1"
+        with StdioTransport([sys.executable, "-u", "-c", _FAKE_ENGINE]) as transport:
+            lines = list(transport.score_lines("5", line))
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(lines[0].startswith("SL 5 "))
+            self.assertTrue(lines[1].startswith("SDONE 5 "))
 
 
 if __name__ == "__main__":

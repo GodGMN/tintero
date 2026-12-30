@@ -610,7 +610,24 @@ struct Session {
     }
 
     bool capture_gen_state(GenGpuState& st, std::string& err) {
-        if (!gpu_model) return true;
+        if (!gpu_model) {
+            // CPU reference path: no device state or checkpoints, but a live
+            // runtime adapter may still be bound in Weights.
+            st.saved_lora = cpu_lora_generation;
+            try {
+                if (st.saved_lora != 0) {
+                    select_lora(0);
+                    st.toggled_lora = true;
+                }
+            } catch (const std::exception& e) {
+                try {
+                    if (st.toggled_lora) select_lora(st.saved_lora);
+                } catch (...) {}
+                err = std::string("SCORE cannot select base weights: ") + e.what();
+                return false;
+            }
+            return true;
+        }
         st.live_pos = gpu_model->position();
         size_t boundary = 0;
         st.has_checkpoints = gen_has_device_checkpoints(boundary);
@@ -666,9 +683,12 @@ struct Session {
     }
 
     void restore_gen_state(const GenGpuState& st) {
-        if (!gpu_model) return;
         if (env_flag("TINTERO_QWEN4_SCORE_FAIL_RESTORE"))
             throw std::runtime_error("injected SCORE restore failure");
+        if (!gpu_model) {
+            if (st.toggled_lora) select_lora(st.saved_lora);
+            return;
+        }
         if (st.toggled_lora) select_lora(st.saved_lora);
         if (st.toggled_ablate) gpu_model->set_ablate(st.had_ablate);
         if (st.live_pos > 0) {
@@ -2089,6 +2109,7 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
     verify_rows.reserve(active);
     prototype.ready(active, cached, park_mib, true, disk_mib);
     std::thread reader([&] {
+        bool cancel = false;
         try {
             std::string line;
             while (std::getline(input, line)) {
@@ -2096,7 +2117,10 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                 std::string op, rid, word;
                 words >> op;
                 std::lock_guard lock(mutex);
-                if (op == "QUIT") break;
+                if (op == "QUIT") {
+                    cancel = true;
+                    break;
+                }
                 if (op == "STOP") {
                     if (words >> rid) {
                         auto found = stops.find(rid);
@@ -2137,10 +2161,19 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             }
         } catch (...) {
             std::fprintf(stderr, "qwen4: batch input failed\n");
+            cancel = true;
+        }
+        // getline also stops on a read error reported only through the stream
+        // state (badbit); that is not EOF and must cancel like QUIT.
+        if (!cancel && input.bad()) {
+            std::fprintf(stderr, "qwen4: batch input failed\n");
+            cancel = true;
         }
         std::lock_guard lock(mutex);
         closed = true;
-        for (auto& [id, stop] : stops) stop->store(true);
+        // EOF drains queued and in-flight requests; only QUIT/read errors cancel them.
+        if (cancel)
+            for (auto& [id, stop] : stops) stop->store(true);
         changed.notify_one();
     });
 
@@ -2215,7 +2248,9 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             Command cmd;
             {
                 std::unique_lock lock(mutex);
-                if (closed || pending.empty()) break;
+                // EOF closes input after setting closed, but queued GENs must
+                // still be admitted and drained; only QUIT/read errors cancel.
+                if (pending.empty()) break;
                 // Do not admit new GENs ahead of a due SCORE; only after this
                 // outer iteration already ran one SCORE do queued GENs get in.
                 if (!score_pending.empty() && !score_ran) break;
@@ -2354,6 +2389,11 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         const bool live_lora = serve && env_flag("TINTERO_QWEN4_LIVE_LORA");
         if (live_lora && !lora_args.empty())
             throw std::invalid_argument("live LoRA requires a base model without startup --lora");
+        // Contract §5.9: SCORE must use base weights.  A startup adapter is
+        // loaded as Weights::startup_lora and selected by generation 0, so
+        // there is no unadapted binding to select around scoring.
+        if (decision && !lora_args.empty())
+            throw std::invalid_argument("--decision requires a base model without startup --lora (use live LoRA instead)");
         size_t lora_cache_budget = size_t(256) << 20;
         if (live_lora) {
             if (const char* value = std::getenv("TINTERO_QWEN4_LORA_CACHE_MIB")) {

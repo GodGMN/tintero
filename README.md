@@ -49,7 +49,7 @@ On an **RTX 4070 with 12 GB of VRAM**, Qwen4 generated **190.6 tokens/s** across
 
 - **Install** · [Terminal and unattended setup](docs/INSTALLER.md) · [Releases](https://github.com/GodGMN/tintero/releases) · [Docker for Qwen4](docs/qwen4/README.md#run-a-cuda-release) · [Docker for Inkling](docs/INKLING-SETUP.md#docker-on-linux)
 - **Qwen4** · [CUDA build](docs/qwen4/README.md#build-the-native-cuda-engine) · [AMD build](docs/qwen4/HIP.md#build) · [Coding preset](docs/qwen4/README.md#ista-gsq-rco-iq3_xxs-on-cuda) · [Vision](docs/qwen4/README.md#still-images)
-- **Inkling** · [Build from source](docs/INKLING-SETUP.md#build-from-source) · [Hardware presets](docs/PRESETS.md) · [Vision](docs/HIP-PORT.md#image-encoder)
+- **Inkling** · [Build from source](docs/INKLING-SETUP.md#build-from-source) · [Hardware presets](docs/PRESETS.md) · [Experimental 12–16 GB HIP tiering](docs/PRESETS.md#12-gb-cuda-cards) · [Vision](docs/HIP-PORT.md#image-encoder)
 - **Reference** · [Runtime settings](docs/SETTINGS.md) · [HTTP API](docs/API.md) · [All documentation](docs/README.md)
 
 ## Related models

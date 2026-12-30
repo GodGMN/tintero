@@ -17,9 +17,13 @@ Strict comparison by default (no silent drops):
   * distributions are bound to the logits: every test (and reference) question's p is
     recomputed from its own row logits with the reference config temperatures and
     decider-ai's `combine_isolated` for isolated levels; mismatch > 1e-6 is exit 2;
-  * served answers are bound under `--gate`: served pick equals lowest-index argmax of the
-    recomputed p, choice names map through the reference option order, and served
-    probability values match recomputed p within format_answer's 4-dp rounding;
+  * each record's `dists` keys exactly cover its indexed questions;
+  * served answers are bound under `--gate` (validation error without `--gate`):
+    answer `type` matches `question_types[qid]` (with the `bool` alias normalised to
+    `noul`) before dispatch, served pick equals lowest-index argmax of the recomputed p,
+    choice names map through the reference option order, served probability values match
+    recomputed p within format_answer's 4-dp rounding, and score answers carry a finite
+    `score` matching the distribution expectation within format_answer's 2-dp rounding;
   * fatal validation errors skip shape and binding checks for that case; unexpected
     exceptions exit 2 with a one-line error (`--debug` adds traceback);
   * binding temperatures use `TT.slot_temperatures(TT.for_items(T, m, items), items)`
@@ -339,13 +343,28 @@ def choice_option_order(rec: dict, qid: str):
     return list(probs.keys()) if isinstance(probs, dict) else None
 
 
-def served_pick(rec: dict, qid: str, option_order=None):
+def _normalise_qtype(typ):
+    return "noul" if typ == "bool" else typ
+
+
+def _answer_type(ans: dict):
+    typ = ans.get("type")
+    if typ is None and "choice" in ans and ("probs" in ans or "probabilities" in ans):
+        typ = "choice"
+    return _normalise_qtype(typ)
+
+
+def served_pick(rec: dict, qid: str, option_order=None, expected_type=None):
     """The decision actually served in `answers`: -> (option/level index or None, reason)."""
     ans = _answer_entry(rec, qid)
     if not isinstance(ans, dict):
         return None, "answer missing or not object"
-    typ = ans.get("type")
-    if typ == "choice" or (typ is None and "choice" in ans and ("probs" in ans or "probabilities" in ans)):
+    typ = _answer_type(ans)
+    if expected_type is not None:
+        exp = _normalise_qtype(expected_type)
+        if typ != exp:
+            return None, f"answer type {typ!r} != question type {exp!r}"
+    if typ == "choice":
         probs = ans.get("probabilities") if ans.get("probabilities") is not None else ans.get("probs")
         choice = ans.get("choice")
         if not isinstance(probs, dict) or not isinstance(choice, str) or choice not in probs:
@@ -399,9 +418,12 @@ def served_answer_binding_errors(ci, qid, rec, p_recomputed, ref_rec):
     if p.size == 0:
         return []
     argmax_p = int(np.argmax(p))
-    typ = ans.get("type")
-    if typ is None and "choice" in ans and ("probs" in ans or "probabilities" in ans):
-        typ = "choice"
+    qtypes = rec.get("question_types") if isinstance(rec.get("question_types"), dict) else {}
+    expected_type = qtypes.get(str(qid))
+    typ = _answer_type(ans)
+    if expected_type is not None and typ != _normalise_qtype(expected_type):
+        return [f"test case {ci} question {qid}: served answers not bound to logits: "
+                f"answer type {typ!r} != question type {_normalise_qtype(expected_type)!r}"]
     details = []
     if typ == "choice":
         ref_order = choice_option_order(ref_rec, qid)
@@ -424,7 +446,7 @@ def served_answer_binding_errors(ci, qid, rec, p_recomputed, ref_rec):
             extra = set(test_probs) - set(ref_order)
             if extra:
                 details.append(f"extra served choice probability keys {sorted(extra)!r}")
-        pick, why = served_pick(rec, qid, option_order=ref_order)
+        pick, why = served_pick(rec, qid, option_order=ref_order, expected_type=expected_type)
         if pick is None:
             details.append(f"invalid served choice answer: {why}")
         elif pick != argmax_p:
@@ -455,7 +477,15 @@ def served_answer_binding_errors(ci, qid, rec, p_recomputed, ref_rec):
                     details.append(
                         f"score probability for level {i}={probs[key]!r} != recomputed {float(p[i]):.8g} "
                         "within format_answer 4-dp rounding")
-        pick, why = served_pick(rec, qid)
+        expected_score = float(sum(i * float(p[i]) for i in range(len(p))))
+        score = ans.get("score")
+        if not _finite(score):
+            details.append("invalid or missing score value")
+        elif not _within_rounding(score, expected_score, 2):
+            details.append(
+                f"score {score!r} != recomputed expectation {expected_score:.8g} "
+                "within format_answer 2-dp rounding")
+        pick, why = served_pick(rec, qid, expected_type=expected_type)
         if pick is None:
             details.append(f"invalid served score answer: {why}")
         elif pick != argmax_p:
@@ -629,6 +659,13 @@ def validate_pair(ref: dict, test: dict, allow_cross_model: bool = False, dequan
                 if abs(ssum - 1.0) > 1e-6:
                     errs.append(f"{role} case {ci} question {qid}: dists.p sum {ssum:.9f} != 1 +- 1e-6")
                     index_bad = True
+            if isinstance(index, list):
+                indexed = {str(entry[0]) for entry in index
+                           if isinstance(entry, list) and len(entry) == 4}
+                for qid in sorted(indexed - set(dists)):
+                    errs.append(f"{role} case {ci}: dists missing indexed question {qid!r}")
+                for qid in sorted(set(dists) - indexed):
+                    errs.append(f"{role} case {ci}: dists extra question {qid!r} not in index")
         fatal = (index_bad
                  or any(("row" in e or "rows missing" in e or "config missing" in e or "question_types missing" in e)
                         for e in errs))
@@ -705,12 +742,12 @@ def validate_pair(ref: dict, test: dict, allow_cross_model: bool = False, dequan
             for qid in sorted(set(r_qt) | set(rd)):
                 order = choice_option_order(r, qid)
                 ref_orders[str(qid)] = order
-                pick, why = served_pick(r, qid, option_order=order)
+                pick, why = served_pick(r, qid, option_order=order, expected_type=r_qt.get(str(qid)))
                 if pick is None:
                     bind_err(f"ref case {ci} question {qid}: invalid answers: {why}", ci)
             for qid in sorted(set(t_qt) | set(td)):
                 order = ref_orders.get(str(qid), choice_option_order(r, qid))
-                pick, why = served_pick(t, qid, option_order=order)
+                pick, why = served_pick(t, qid, option_order=order, expected_type=t_qt.get(str(qid)))
                 if pick is None:
                     bind_err(f"case {ci} question {qid}: test invalid answers: {why}", ci)
         # Bind test dists and served answers to test logits using the reference config/order.
@@ -719,6 +756,26 @@ def validate_pair(ref: dict, test: dict, allow_cross_model: bool = False, dequan
             if not isinstance(ref_cfg, dict):
                 errors.append(f"case {ci}: reference config missing or not object")
             else:
+                try:
+                    recomputed_ref, why_ref = recompute_distributions(r, ref_cfg)
+                except Exception as e:
+                    recomputed_ref, why_ref = None, f"{type(e).__name__}: {e}"
+                if recomputed_ref is None:
+                    errors.append(f"case {ci}: reference dists cannot be recomputed from logits: {why_ref}")
+                else:
+                    rdists = r.get("dists") if isinstance(r.get("dists"), dict) else {}
+                    for qid, p_stored in rdists.items():
+                        if str(qid) not in recomputed_ref:
+                            errors.append(f"case {ci}: reference dists question {qid} not in index")
+                            continue
+                        pa = np.asarray(p_stored.get("p"), dtype=np.float64)
+                        pr = np.asarray(recomputed_ref[str(qid)], dtype=np.float64)
+                        if pa.shape != pr.shape:
+                            errors.append(f"case {ci}: reference question {qid}: dists shape {pa.shape} != logits {pr.shape}")
+                            continue
+                        md = float(np.max(np.abs(pa - pr))) if pa.size else 0.0
+                        if md > 1e-6:
+                            bind_err(f"case {ci}: reference question {qid}: dists not bound to logits (max |Δp|={md:.3g} > 1e-6)", ci)
                 try:
                     recomputed, why = recompute_distributions(t, ref_cfg)
                 except Exception as e:
@@ -912,8 +969,9 @@ def compare_pair(ref, test, validation=None):
             eps = bf16_ulp(pmax) if ref_torch else 0.0
             top_set = {int(i) for i, v in enumerate(pra) if (v == pmax if eps == 0 else v >= pmax - eps)}
             ref_order = choice_option_order(rr, str(qid))
-            pick_r, why_r = served_pick(rr, qid, option_order=ref_order)
-            pick_t, why_t = served_pick(tr, qid, option_order=ref_order)
+            qtype = qtypes.get(str(qid))
+            pick_r, why_r = served_pick(rr, qid, option_order=ref_order, expected_type=qtype)
+            pick_t, why_t = served_pick(tr, qid, option_order=ref_order, expected_type=qtype)
             tie_agree = pick_t is not None and pick_t in top_set
             strict_agree = pick_t is not None and pick_r is not None and pick_t == pick_r
             if not ref_torch and pick_t is not None and len(top_set) > 1:
@@ -1554,6 +1612,8 @@ def _run_main(argv=None):
             ap.error("give --ref and at least one --test, or positional ref test [...]")
         ref_path = a.files[0]
         test_specs += a.files[1:]
+    if not test_specs:
+        ap.error("at least one test candidate is required (use --test or positional ref test [...])")
 
     try:
         ref, ref_label = load_results(ref_path)
