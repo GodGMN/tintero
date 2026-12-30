@@ -102,17 +102,20 @@ API.md, and `INTEGRATION.md`/`PR-PLAN.md` live in the tiny docs PR
 
 ## PR8/PR9 follow-up
 
-PR8 (`feat/systemone-pr8-perf`, tip `158e63029d7618f96d689348eaee066fcf7a0e4a`)
-was cherry-picked from the four `feat/systemone-m06-perf` commits and folded
-into `feat/systemone-m06-onmain` by merge commit
-`62e0c8cd`; PR9 (`feat/systemone-pr9-docs`,
-tip `6ca50cea91a677555d8c069397e19aed228704aa`) adds
-`USER_GUIDE.md` + `ARCHITECTURE.md` and was folded by merge commit `92f60b00`.
-PR0's `PR-PLAN.md` marks PR8/PR9 created. Final rerun on the combined branch:
-serve suite `1120 tests OK (skipped=25)`, `test_diff.py` `49 tests OK`,
-HIP gfx1201 compile + CPU `systemone_score_session_test` pass, SYCL build
-succeeded, B50 ctest `6/6 passed` (27.65 s), `sycl_score_smoke.py` `ALL PASS`.
-With `TINTERO_SCORE_PROFILE` unset, pre-PR8 vs PR8 SYCL binaries produced
-identical CLI/serve output (timings normalized), stderr and logits bytes with
-no `SPROF`; `=1` keeps stdout identical and emits `SPROF` only on stderr;
-`=0` behaves as unset.
+PR8 (`feat/systemone-pr8-perf`, current tip
+`b4af9aeb2b87b26468d271627abde19354393486`) was cherry-picked from the four
+`feat/systemone-m06-perf` commits, then received AUDITOR fixes in `b4af9aeb`,
+and was folded into `feat/systemone-m06-onmain` (initial merge `62e0c8cd`,
+audit-fix merge `4b65b513`). PR9 (`feat/systemone-pr9-docs`, current tip
+`e7a369517b897514db5faf38d7cb4b9f3ddcce09`) adds `USER_GUIDE.md` +
+`ARCHITECTURE.md` and AUDITOR fixes (`e7a36951`), folded by merge `92f60b00`
+and audit-fix merge `de3bbd3b`. PR0's `PR-PLAN.md` marks PR8/PR9 created.
+Final rerun on the combined branch: serve suite `1120 tests OK (skipped=25)`,
+`test_diff.py` `49 tests OK`, HIP gfx1201 compile with ROCTx OFF and ON both
+succeed (`systemone_score_session_test` CPU pass; default binary has no direct
+`libroctx64` NEEDED entry), SYCL build succeeded, B50 ctest `7/7 passed`
+(including `systemone_score_session_profile_test`; 25.45 s),
+`sycl_score_smoke.py` `ALL PASS`. With `TINTERO_SCORE_PROFILE` unset,
+pre-PR8 vs PR8 SYCL binaries produced identical CLI/serve output (timings
+normalized), stderr and logits bytes with no `SPROF`; `=1` keeps stdout
+identical and emits `SPROF` only on stderr; `=0` behaves as unset.

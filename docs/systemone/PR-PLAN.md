@@ -29,8 +29,8 @@ diamond dependencies buildable on their own (not proposed PRs):
 | PR6b | `feat/systemone-pr6b-teacher` `4f6a8e90` | PR6a `7192a4cb` | PR6a (stack order) | 11 | +5997/-0 | `test_diff.py` inherited suite; py_compile OK; fixtures/tooling only | None |
 | PR6c | `feat/systemone-pr6c-dequant` `6b6e4c79` | PR6b `4f6a8e90` | PR6b | 7 | +1435/-0 | `test_diff.py` 49 tests OK (0 skipped) | None |
 | PR7 | `feat/systemone-pr7-bench` `e7e118a2` | `stack/pr7-base` `74ff2004` | PR3, PR5, PR6c | 6 | +4182/-0 | 2 native-records tests OK; tools `--help`/py_compile OK | None, tooling/docs |
-| PR8 | `feat/systemone-pr8-perf` `158e6302` | `feat/systemone-pr7-bench` `e7e118a2` | PR7 (→ PR2, PR5; full chain PR1a/1b, PR2–PR7) | 21 | +2626/-32 | Integration rerun: serve 1120 OK (25 skipped); test_diff 49 OK; HIP compile OK + CPU C++ pass; SYCL build + B50 ctest 6/6 + smoke ALL PASS; profile-unset default-path comparison bit-identical | None, env-gated default-off instrumentation + profiling tools/docs |
-| PR9 | `feat/systemone-pr9-docs` `6ca50cea` | PR8 `158e6302` | PR8 | 2 | +545/-0 | docs only (citations checked against merged docs) | None |
+| PR8 | `feat/systemone-pr8-perf` `b4af9aeb` | `feat/systemone-pr7-bench` `e7e118a2` | PR7 (→ PR2, PR5; full chain PR1a/1b, PR2–PR7) | 23 | +2691/-32 | Integration rerun: serve 1120 OK (25 skipped); test_diff 49 OK; HIP compile OFF/ON ROCTX OK + CPU C++ pass; SYCL build + B50 ctest 7/7 + smoke ALL PASS; profile-unset default-path comparison bit-identical | None, env-gated default-off instrumentation + profiling tools/docs |
+| PR9 | `feat/systemone-pr9-docs` `e7a36951` | PR8 `b4af9aeb` | PR8 | 2 | +614/-0 | docs only (citations checked against merged docs) | None |
 
 Dependency DAG:
 
@@ -270,14 +270,17 @@ and plan record.
 
 ## PR8 — profiling instrumentation, benchmarks and profiling runbook
 
-- Branch: `feat/systemone-pr8-perf` `158e6302` (full tip `158e63029d7618f96d689348eaee066fcf7a0e4a`)
+- Branch: `feat/systemone-pr8-perf` `b4af9aeb` (full tip `b4af9aeb2b87b26468d271627abde19354393486`)
 - Base: `feat/systemone-pr7-bench` `e7e118a2`; depends on PR7 (which already
   contains PR2 + PR5; full stack also has PR1a/1b, PR3, PR4, PR6a–c)
-- Diff: +2626 / -32 (21 files)
+- Diff: +2691 / -32 (23 files)
 - Files:
   - instrumentation (`TINTERO_SCORE_PROFILE`, HIP+SYCL, env-gated default-off):
-    `CMakeLists.txt` (+10, optional ROCTx), `src/systemone/score_profile.hpp`
-    (+79), `src/systemone/score_session.cpp` (+90/-28),
+    `CMakeLists.txt` (+17; `TINTERO_ENABLE_ROCTX` default OFF),
+    `cmake/sycl.cmake` (+4, profile CTest),
+    `tests/systemone_score_session_profile_test.cmake` (+30),
+    `src/systemone/score_profile.hpp` (+79),
+    `src/systemone/score_session.cpp` (+90/-28),
     `src/systemone/score_session.hpp` (+3),
     `src/qwen4/gpu_engine.cu` (+61), `gpu_engine.hpp` (+2), `model.cpp` (+4),
     `model.hpp` (+1), `protocol.cpp` (+64/-2), `weights.hpp` (+1),
@@ -285,10 +288,10 @@ and plan record.
     `weights.cpp` (+5), `tools/systemone/measure_score.py` (+4, xe energy
     label);
   - tools: `tools/systemone/score_profile_driver.py` (+238),
-    `bench_compare.py` (+472), `parse_hip_score_profile.py` (+754),
-    `profile_hip_score.sh` (+108; runbook helpers referenced by
-    M06_PROFILING.md);
-  - docs: `docs/systemone/BENCHMARKS.md` (+180), `M06_PROFILING.md` (+371),
+    `bench_compare.py` (+474), `parse_hip_score_profile.py` (+761;
+    `--title`/`--mode`), `profile_hip_score.sh` (+108; runbook helpers
+    referenced by M06_PROFILING.md);
+  - docs: `docs/systemone/BENCHMARKS.md` (+180), `M06_PROFILING.md` (+386),
     `FUTURE.md` (+148).
 - Description: brought the four commits from `feat/systemone-m06-perf`
   (`53396644`, `e8d5ec77`, `8bf137da`, `89ae0977`) by cherry-pick, resolving
@@ -296,29 +299,40 @@ and plan record.
   version (not regressed). Adds default-off stderr-only `SPROF` profiling and
   optional ROCTx ranges, SYCL xe energy labels, benchmark comparison generator,
   R9700 profiling driver/parser/runbook and the benchmark/profiling/future docs.
+  AUDITOR fixes applied: ROCTx gated behind `TINTERO_ENABLE_ROCTX` default OFF;
+  M06 retitled, measured kernel ranges qualified, 8bf137da ≡ afd5a9fc noted,
+  GEN instrumentation/extra syncs/req=0 documented; `systemone_score_session_profile_test`
+  CTest added; BENCHMARKS sentence moved into `bench_compare.py` template;
+  FUTURE gfx1036 fix; parser title/mode parameterized.
 - Verification: pre-PR8 vs PR8 SYCL binaries with `TINTERO_SCORE_PROFILE`
   unset produced identical CLI stdout (normalized timing), stderr and logits
   bytes, and identical serve INFO/READY/SL/SDONE structure (normalized timing,
   no `SPROF`); `=1` keeps stdout identical with `SPROF` only on stderr; `=0`
   behaves as unset. Source audit confirms every added sync/allocation is inside
-  the profile-enabled guard.
+  the profile-enabled guard. Default HIP build has no direct `libroctx64`
+  NEEDED entry; `-DTINTERO_ENABLE_ROCTX=ON` defines `TINTERO_HAVE_ROCTX` and
+  links it. B50 ctest includes the new profile test (7/7 pass).
 - Risk: none by default; env-gated instrumentation and tools/docs only.
 
 ## PR9 — user guide and architecture docs
 
-- Branch: `feat/systemone-pr9-docs` `6ca50cea`
-- Base: PR8 `158e6302`; depends on PR8
-- Diff: +545 / -0 (2 files)
-- Files: `docs/systemone/USER_GUIDE.md` (+349),
-  `docs/systemone/ARCHITECTURE.md` (+196).
+- Branch: `feat/systemone-pr9-docs` `e7a36951` (full tip `e7a369517b897514db5faf38d7cb4b9f3ddcce09`)
+- Base: PR8 `b4af9aeb`; depends on PR8
+- Diff: +614 / -0 (2 files)
+- Files: `docs/systemone/USER_GUIDE.md` (+416),
+  `docs/systemone/ARCHITECTURE.md` (+198).
 - Tests: docs only; every numeric claim cites an existing committed doc
   (`API.md`, `CONTRACT.md`, `SCORE.md`, `REFERENCES.md`, `Q4KM.md`, `M04.md`,
   `BENCHMARKS.md`, `M06_PROFILING.md`, `FUTURE.md`, `DESIGN.md`).
 - Description: end-user setup/config/API/errors/auth/models/hardware/
   performance/limits/diagnostic-knobs guide and an architecture overview
   (request path, engine internals, generic-vs-Decider separation, validation
-  chain and documentation index). Placed on top of PR8 (instead of PR0) so it
-  documents only the merged stack and PR8's benchmark/profiling docs.
+  chain and documentation index), including the recorded B50/SYCL config and
+  timeout guidance. Placed on top of PR8 (instead of PR0) so it documents only
+  the merged stack and PR8's benchmark/profiling docs. AUDITOR fixes applied
+  (B50 example, corrected citations, server 401/403 error shape, request-field
+  semantics, missing config fields/env vars, registry wording, GEN profiling
+  note, PR0 link note).
 - Risk: none.
 
 ## PR #340 and Memory Manager overlap / merge order
@@ -374,7 +388,8 @@ Recommended merge order (still **#340 before PR3 if #340 lands this cycle**):
 - PR0 docs: N1 (`INTEGRATION.md`/`PR-PLAN.md` in tiny docs PR). N2 fixed in
   `INTEGRATION.md` (accurate `CMakeLists.txt` vs `cmake/sycl.cmake` claims).
 - PR8/PR9: perf instrumentation cherry-picked from four `m06-perf` commits
-  (`test_diff.py` PR6 guards preserved); PR9 docs added on top of PR8.
+  (`test_diff.py` PR6 guards preserved); PR9 docs added on top of PR8;
+  AUDITOR fixes applied as new commits (`b4af9aeb`, `e7a36951`).
 
 ## Pre-existing defects OUT of System One scope (not fixed)
 
