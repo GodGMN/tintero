@@ -215,6 +215,34 @@ void test_sparse_84pct_and_edge_cases() {
     }
 }
 
+// A decode step projects 10 experts and a verify window or prompt chunk many more, through different kernel splits.
+// The same expert and activations must give the same bits in all of them.
+void test_result_does_not_depend_on_batch_size() {
+    require(nemo::sparse_w2_warps(nemo::selected, nemo::hidden / 256) == 16 &&
+            nemo::sparse_w2_warps(8 * nemo::selected, nemo::hidden / 256) == 4, "expected two kernel splits");
+    std::mt19937 rng(264);
+    std::uniform_real_distribution<float> prob(0.0f, 1.0f), act(0.05f, 3.0f);
+    constexpr int rows = nemo::latent;
+    for (int cols : {512, 1024, nemo::hidden, 2 * nemo::hidden}) {
+        for (int type : {10, 16, 17, 18}) {
+            const auto raw = make_synthetic_weights(type, rows, cols, uint32_t(type * 31 + cols));
+            std::vector<uint8_t> col(nemo::sparse_w2_bytes(type, rows, cols));
+            nemo::repack_w2_col_major(type, raw.data(), col.data(), rows, cols);
+            for (float zeros : {0.0f, 0.84f, 0.995f, 1.0f}) {
+                std::vector<float> x(static_cast<size_t>(cols));
+                for (float& v : x) v = prob(rng) < zeros ? 0.0f : relu_squared_host(act(rng));
+                std::vector<float> serial(static_cast<size_t>(rows)), wide(static_cast<size_t>(rows));
+                nemo::sparse_w2_gemv_host(type, col.data(), rows, cols, x.data(), serial.data(), nemo::selected);
+                for (int tokens : {1, 20, 32, 33, 40, 80, 5120}) {
+                    nemo::sparse_w2_gemv_host(type, col.data(), rows, cols, x.data(), wide.data(), tokens);
+                    require(!std::memcmp(serial.data(), wide.data(), serial.size() * sizeof(float)),
+                            "result depends on the batch size");
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -227,6 +255,7 @@ int main() {
     test_ggml_golden_parity(18, {35.578857421875, -167.6884765625, 36.265625, 17.4365234375, -525.431640625, -226.208984375});
     test_elementwise_exact_repack();
     test_sparse_84pct_and_edge_cases();
+    test_result_does_not_depend_on_batch_size();
     std::cout << "NemoChonk sparse W2 host tests passed\n";
     return 0;
 }

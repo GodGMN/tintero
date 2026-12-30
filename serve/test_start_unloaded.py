@@ -253,6 +253,122 @@ class StartsUnloaded(Base):
         self.assertEqual((code, out["status"]["value"], self.svc.unloaded), (200, "unloaded", True))
 
 
+class ChecksThatNeedTheEngine(Base):
+    """What a request asks of the engine (INFO ablate, logit_bias, logprobs) is judged by the loaded engine's INFO, not
+    by the empty one before the first load."""
+    HAS = {"ablate": 1, "ablate_per_request": 1, "logit_bias": 1, "logprobs": 20}
+    ASKS = ({"ablate": True}, {"ablate": False}, {"logit_bias": {"65": 1}}, {"ignore_eos": True},
+            {"logprobs": True, "top_logprobs": 2})
+    ROUTES = {"/v1/chat/completions": CHAT, "/v1/messages": CHAT,
+              "/v1/responses": {"model": "m", "input": "hi", "max_output_tokens": 8}}
+
+    def fresh(self, info, saved=None):
+        """A server start: the model not loaded, `saved` the INFO kept from an earlier run, `info` what a load reads."""
+        engine = CountingEngine(self.tok)
+        engine.info = dict(saved or {})
+        load = engine.restart
+
+        def restart():
+            load()
+            engine.info = dict(info)
+        engine.restart = restart
+        self.engine = self.svc.engine = engine
+        self.svc._loaded_once, self.svc.unloaded = False, True
+
+    def test_the_first_request_loads_the_model_and_is_honoured(self):
+        for ask in self.ASKS:
+            for stream in (False, True):
+                for saved in ({}, {"ablate": 0, "logprobs": 0}):   # (a rebuilt engine: the saved INFO is out of date)
+                    with self.subTest(ask=ask, stream=stream, saved=saved):
+                        self.fresh(self.HAS, saved)
+                        code, out = self.call("POST", "/v1/chat/completions", {**CHAT, **ask, "stream": stream})
+                        self.assertEqual((code, self.engine.loads), (200, 1), out)
+                        self.assertIn(b"[DONE]" if stream else "choices", out)
+                        self.assertEqual(self.svc.status["queued"], 0)
+                        sent = self.engine.last_sampling
+                        if "ablate" in ask:
+                            self.assertIs(sent["ablate"], ask["ablate"])
+                        if "logit_bias" in ask:
+                            self.assertEqual(sent["logit_bias"], {65: 1.0})
+                        if "ignore_eos" in ask:
+                            self.assertEqual(set(sent["logit_bias"]), self.svc.stop_ids | self.svc.eos_ids)
+
+    def test_an_engine_without_it_is_the_same_400_as_when_loaded(self):
+        for info in ({}, {"engine_kind": "ik2"}, {"ablate": 1}):
+            for ask in self.ASKS:
+                for stream in (False, True):
+                    with self.subTest(info=info, ask=ask, stream=stream):
+                        self.fresh(info, self.HAS)
+                        body = {**CHAT, **ask, "stream": stream}
+                        first = self.call("POST", "/v1/chat/completions", body)
+                        self.assertEqual((self.engine.loads, self.engine.running), (1, True))
+                        again = self.call("POST", "/v1/chat/completions", body)
+                        self.assertEqual(first[0], again[0])
+                        if first[0] != 200:
+                            self.assertEqual(first, again)
+                        # (ablate needs a direction to turn on, and a per-request one to turn off)
+                        fine = "ablate" in ask and ask["ablate"] is ("ablate" in info)
+                        self.assertEqual((first[0], self.engine.loads), (200 if fine else 400, 1))
+
+    def test_every_generation_route(self):
+        for path, body in self.ROUTES.items():
+            for extra in ({}, {"stream": True}) + (({"background": True, "store": True},) if "input" in body else ()):
+                with self.subTest(path=path, extra=extra):
+                    self.fresh(self.HAS)
+                    code, out = self.call("POST", path, {**body, **extra, "ablate": True})
+                    self.assertEqual((code, self.engine.loads), (200, 1), out)
+                    self.fresh({"ablate": 0})
+                    code, out = self.call("POST", path, {**body, **extra, "ablate": True})
+                    self.assertEqual((code, self.engine.loads), (400, 1), out)
+                    self.assertIn("ablate: no refusal direction loaded", json.dumps(out))
+
+    def test_a_request_no_engine_takes_does_not_load_it(self):
+        for bad in ({"ablate": "yes"}, {"logit_bias": {"65": 500}}, {"logit_bias": [65]}, {"top_logprobs": 2},
+                    {"ignore_eos": 1, "max_tokens": 8}, {"ignore_eos": True, "max_tokens": 0},
+                    {"ablate": True, "temperature": "warm"}, {"ablate": True, "messages": "hi"}):
+            with self.subTest(bad=bad):
+                self.fresh(self.HAS)
+                self.assertEqual(self.call("POST", "/v1/chat/completions", {**CHAT, **bad})[0], 400)
+                self.assertEqual(self.engine.loads, 0)
+
+    def test_requests_during_the_load_wait_for_it(self):
+        """The first load, and one after an idle unload: its INFO is not read yet."""
+        self.fresh(self.HAS)
+        for loads in (1, 2):
+            self.engine.info, self.engine.load_s_wait = {}, 0.4
+            out = []
+            ts = [threading.Thread(target=lambda b=b: out.append(self.call("POST", "/v1/chat/completions", b)[0]))
+                  for b in (CHAT, {**CHAT, "ablate": True})]
+            ts[0].start()
+            time.sleep(0.15)
+            ts[1].start()
+            for t in ts:
+                t.join()
+            self.assertEqual((out, self.engine.loads), ([200, 200], loads))
+            self.assertEqual(self.svc.unload(), "unloaded")
+
+    def test_a_failed_load_is_a_503_and_the_next_request_tries_again(self):
+        self.fresh(self.HAS)
+        self.engine.fail = "no GPU found"
+        for stream in (False, True):
+            code, out = self.call("POST", "/v1/chat/completions", {**CHAT, "ablate": True, "stream": stream})
+            self.assertEqual(code, 503)
+            self.assertIn("no GPU found", out["error"]["message"])
+        self.assertEqual((self.svc.status["queued"], self.svc.unloaded), (0, True))
+        self.engine.fail = None
+        self.assertEqual(self.call("POST", "/v1/chat/completions", {**CHAT, "ablate": True})[0], 200)
+
+    def test_health_and_props_say_it_is_not_known_yet(self):
+        self.fresh({"ablate": 0})
+        for path in ("/health", "/props"):
+            self.assertEqual(self.call("GET", path)[1]["ablate"],
+                             {"available": False, "default": False, "why": "the model is not loaded yet"})
+        self.assertEqual(self.engine.loads, 0)
+        self.assertEqual(self.call("POST", "/v1/chat/completions", CHAT)[0], 200)
+        for path in ("/health", "/props"):
+            self.assertIn("no refusal direction", self.call("GET", path)[1]["ablate"]["why"])
+
+
 class VisionGoesWithTheModel(unittest.TestCase):
     def test_the_encoder_starts_with_the_load_and_ends_with_the_unload(self):
         tok = Tok()

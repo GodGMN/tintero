@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -17,6 +18,72 @@ class Text:
 
 
 class FourSessions(unittest.TestCase):
+    @patch.dict(os.environ, {"TINTERO_QWEN4_RDNA4_ADAPTIVE": "1"})
+    @patch.object(bench, "prompts", return_value=[[1]] * 4)
+    @patch.object(bench, "StrataEngine")
+    def test_adaptive_request_rejects_silent_fallback(self, engine_cls, *_):
+        engine = engine_cls.return_value
+        engine.info = {}
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = SimpleNamespace(agents=4, k=8, model=root, log=root / "log", engine=root, archive=root,
+                                   independent=True, reference=None)
+            with self.assertRaisesRegex(RuntimeError, "not enabled by engine"):
+                bench.run(args)
+        engine.close.assert_called_once()
+
+    def test_stagger_rechecks_cancelled_slot(self):
+        serial = {i: [i] * 193 for i in range(4)}
+        ids = [[i] for i in range(4)]
+        for fail in (False, True):
+            def generate(engine, prompt, tokens, first=None, cancel_at=None, *, signal_at=1):
+                if first:
+                    self.assertEqual(signal_at, 80)
+                    first.set()
+                count = cancel_at or tokens
+                reread = int(fail and prompt == ids[3] and not cancel_at)
+                return dict(start=0, events=[1, 2], end=3, reread=reread, tokens=count,
+                            ids=prompt * count, finish="cancel" if cancel_at else "length")
+
+            with patch.object(bench, "generate", generate), patch("builtins.print"):
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "agent 3 failed reuse"):
+                        bench.staggered(None, ids, serial, 193)
+                else:
+                    bench.staggered(None, ids, serial, 193)
+
+    def test_cycle_requires_four_serial_checked_inputs(self):
+        for n, serial, independent in [(1, True, True), (2, True, True), (4, False, True), (4, True, False)]:
+            with self.assertRaisesRegex(ValueError, "--cycle"):
+                bench.run(SimpleNamespace(agents=n, serial=serial, independent=independent, cycle=True))
+
+    @patch.object(bench, "prompts", return_value=[[i] for i in range(4)])
+    @patch.object(bench, "StrataEngine")
+    def test_cycle_checks_solo_after_group(self, engine_cls, *_):
+        engine = engine_cls.return_value
+        engine.multi = 4
+        engine.info = dict(max_prefill=120000, mtp=True, experts_total=1, experts_vram=1)
+        engine.last = dict(drafts_accepted=1, drafts_offered=2)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = SimpleNamespace(agents=4, k=8, tokens=4, model=root, log=root / "log", engine=root, archive=root,
+                                   target=80, independent=True, resume=True, rounds=1, reference=None, vram=None,
+                                   cycle=True, serial=True)
+            args.log.touch()
+
+            def generate(engine, ids, count):
+                with args.log.open("a") as log:
+                    log.write("qwen4 verify: gpu_batch_width=4 total_tokens=8 rdna4=1\n")
+                return dict(start=0, events=[1, 2], end=3, reread=0, tokens=count, ids=ids * count)
+
+            with patch.object(bench, "generate", generate), patch("builtins.print") as output:
+                bench.run(args)
+            records = [json.loads(c.args[0]) for c in output.call_args_list]
+            self.assertEqual([(r["solo"], r["trial"]) for r in records if "solo" in r],
+                             [("before", -1), ("before", 0), ("after", -1), ("after", 0)])
+            self.assertEqual(1, engine_cls.call_count)
+            self.assertEqual(1, engine.close.call_count)
+
     @patch("builtins.print")
     @patch.object(bench, "prompts", return_value=[[1]] * 4)
     @patch.object(bench, "StrataEngine")

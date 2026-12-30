@@ -1,5 +1,6 @@
 // The doorbell stall guard without a GPU: a thread stands in for the spinning kernel.
 #include "../src/qwen4/doorbell_guard.hpp"
+#include "../src/qwen4/prefill_defaults.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -105,13 +106,22 @@ void test_stall_policy() {
 
 void test_vram_floor() {
     const std::size_t mib = std::size_t(1) << 20;
-    check(qwen4::doorbell_min_free_bytes(640 * mib) == 480 * mib, "default reserve: floor under what the pools leave free");
-    check(qwen4::doorbell_min_free_bytes(1024 * mib) == 512 * mib, "floor is capped");
+    check(qwen4::doorbell_min_free_bytes(640 * mib) == 480 * mib, "8-12 GB default reserve: floor stays 480 MiB");
+    check(qwen4::doorbell_min_free_bytes(832 * mib) == 624 * mib, "desktop 35B low-free reserve: floor scales to 624 MiB");
+    check(qwen4::doorbell_min_free_bytes(1024 * mib) == 768 * mib, "16 GB+ WDDM reserve: floor reaches 768 MiB");
+    check(qwen4::doorbell_min_free_bytes(2048 * mib) == 768 * mib, "floor is capped at 768 MiB");
     check(qwen4::doorbell_min_free_bytes(0) == 0, "no reserve, no floor");
-    check(qwen4::doorbell_restore_free_bytes(480 * mib) == 736 * mib, "restore target");
-    // Pools grow back until the reserve is left, which must not be under the floor again.
-    for (std::size_t reserve : {256 * mib, 640 * mib, 850 * mib, 2048 * mib}) {
+    check(qwen4::doorbell_restore_free_bytes(480 * mib) == 736 * mib, "8-12 GB restore target");
+    check(qwen4::doorbell_restore_free_bytes(768 * mib) == 1024 * mib, "16 GB+ restore target matches 1024 MiB reserve");
+    // Pools grow back until elastic_pool_keep_free_bytes is left, which must stay above the floor.
+    for (std::size_t reserve : {256 * mib, 512 * mib, 640 * mib, 832 * mib, 850 * mib, 1024 * mib, 2048 * mib}) {
         check(qwen4::doorbell_min_free_bytes(reserve) < reserve, "floor below the reserve");
+        for (bool wddm : {false, true}) {
+            for (bool explicit_res : {false, true}) {
+                const std::size_t keep_free = qwen4::elastic_pool_keep_free_bytes(reserve, wddm, explicit_res);
+                check(qwen4::doorbell_min_free_bytes(keep_free) < keep_free, "floor below elastic pool keep_free");
+            }
+        }
     }
 }
 

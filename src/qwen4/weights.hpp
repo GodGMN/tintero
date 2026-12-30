@@ -3,9 +3,6 @@
 #include "arch.hpp"
 
 #include <cstddef>
-#ifdef TINTERO_SYCL
-#include <functional>
-#endif
 #include <span>
 #include <cstdint>
 #include <memory>
@@ -85,28 +82,87 @@ public:
         bool preload_experts = false;
         size_t cache_mib = 512;
         bool xmx = false;
+        bool mtp = false;
+        int max_context = 0;
+        bool preload_projections = false;
+        bool host_vocab = false;
     };
     Weights(const std::string& path, SyclOptions options);
     static constexpr size_t prompt_batch = 256;
+    static constexpr size_t verification_limit = 128;
+    static constexpr size_t draft_batch = 5; // One seed and up to four MTP proposals.
     static constexpr bool is_prompt_batch(size_t n) {
-        return n == 4 || n == 8 || n == 16 || n == 32 || n == 64 || n == 128 || n == prompt_batch;
+        return (n >= 2 && n <= draft_batch) || n == 8 || n == 16 || n == 32 || n == 64 ||
+               n == 128 || n == prompt_batch;
     }
     bool can_batch() const;
-    int greedy(const std::string& name, const Vec& x);
-    bool attention_block(const std::string& prefix, const Vec& x,
-                         std::span<const std::vector<int>> selections, AttentionState& state, Vec& output,
-                         const std::function<void()>& prepare_selections = {});
-    bool recurrent_block(const std::string& prefix, const Vec& x,
+    bool mtp_enabled() const;
+    void append_kv(const std::string& prefix, const Vec& x, AttentionState& state, size_t batch);
+    void prefetch_ple_row(int64_t index) const;
+    struct DraftVocabulary {
+        size_t rows;
+        std::vector<int> pages;
+        bool adaptive = false;
+    };
+    // A tile-major snapshot of the last full target search. last is
+    // the accepted output row whose alternatives can guide the next block.
+    struct TargetTiles {
+        struct Winner { float score; int id; };
+        std::vector<Winner> best;
+        size_t rows = 0, last = 0;
+    };
+    DraftVocabulary draft_vocabulary(const std::string& name, size_t limit, std::span<const int> recent,
+                                     const TargetTiles& previous) const;
+    int greedy(const std::string& name, const Vec& x, const DraftVocabulary* draft = nullptr,
+               float* tile_gap = nullptr, TargetTiles* target = nullptr);
+    void greedy_batch(const std::string& name, const Vec& x, std::span<int> ids, TargetTiles& target);
+    // A resident prompt input borrows the mixer's device output until
+    // the next projection. A scalar fallback can still download it.
+    struct PromptInput {
+        const Vec& host;
+        size_t resident = 0;
+        PromptInput(const Vec& v, size_t count = 0) : host(v), resident(count) {}
+        size_t size() const { return resident ? resident : host.size(); }
+    };
+    bool attention_block(const std::string& prefix, PromptInput x,
+                         std::span<std::vector<int>> selections, AttentionState& state, Vec& output,
+                         std::span<Vec> partial_pools = {});
+    Vec mix_recurrent(int layer, const std::string& down, const std::string& up,
+                      std::span<const float> normalized, size_t width, struct RecurrentState& state, Vec& inject);
+    void download_mixer(Vec& hidden, size_t count);
+    bool recurrent_block(const std::string& prefix, PromptInput x,
                          size_t key_heads, size_t heads, float eps,
-                         std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch = 1);
+                         std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch = 1, bool verify = false);
     bool delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
                     size_t key_heads, const Vec& decay, const Vec& update, Vec& output);
+    std::span<float> mixer_input(size_t count);
+    // The following projection or fallback download waits for the mixer
+    // on the same queue. Its factors then remain valid until the next mix.
+    class PendingMix {
+        friend class Weights;
+        Weights* owner = nullptr;
+    public:
+        PendingMix() = default;
+        PendingMix(const PendingMix&) = delete;
+        PendingMix& operator=(const PendingMix&) = delete;
+        ~PendingMix();
+        std::span<const float> after_projection(const Vec& fallback);
+    };
+    // With keep_hidden the following projection borrows the device input.
+    // If pending is supplied, use pending->after_projection(result) to
+    // access the factors. Otherwise the factors are returned in result.
     bool mix_streams(const std::string& down, const std::string& up,
-                     const Vec& x, size_t width, size_t batch, Vec& result);
-    bool mul_batch(const std::string& name, const Vec& x, Vec& result);
+                     std::span<const float> x, size_t width, size_t batch, Vec& result, bool keep_hidden = false,
+                     PendingMix* pending = nullptr);
+    bool mul_batch(const std::string& name, PromptInput x, Vec& result);
+    Vec moe_batch(int layer, PromptInput hidden, size_t n);
+    Vec mix_moe(int layer, const std::string& down, const std::string& up,
+                std::span<const float> normalized, size_t width, Vec& inject);
     enum class ExpertBatch { none, routed, complete };
     ExpertBatch expert_batch(const std::string& prefix, const Vec& x,
-                             const std::vector<int>& ids, const Vec& scales, Vec& output, size_t batch = 1);
+                             const std::vector<int>& ids, const Vec& scales, Vec& output) {
+        return expert_batch(prefix, x, ids, scales, output, 1);
+    }
 #else
     // draft_path: the MTP head or DFlash2 drafter GGUF, or empty. An MTP head's block keeps its
     // name (blk.N after the main blocks) and its other tensors get the prefix "mtp.". A DFlash2
@@ -185,6 +241,29 @@ public:
 
 private:
     struct Impl;
+#ifdef TINTERO_SYCL
+    void project_greedy(const std::string& name, const Vec& x, std::span<int> ids, const DraftVocabulary* draft,
+                        float* tile_gap, TargetTiles* target);
+    // The host can select routed experts while the shared expert
+    // consumes the same mixed input on the in-order queue.
+    struct Router {
+        const std::string& prefix;
+        Vec logits;
+        const float* shared_logit = nullptr;
+        const float* shared_output = nullptr;
+        Impl* pending = nullptr;
+        ~Router();
+    };
+    bool mix(const std::string& down, const std::string& up, std::span<const float> x,
+             size_t width, size_t batch, Vec& result, bool keep_hidden, Router* router,
+             float* deferred_factors = nullptr);
+    bool mul_batch(const std::string& name, PromptInput x, Vec& result, Router* router);
+    Vec routed(Router& router, PromptInput hidden, size_t n);
+    // Batched or resident input has already been uploaded by the router.
+    ExpertBatch expert_batch(const std::string& prefix, PromptInput x,
+                             const std::vector<int>& ids, const Vec& scales, Vec& output, size_t batch,
+                             const Router* router = nullptr);
+#endif
     std::unique_ptr<Impl> impl_;
 };
 

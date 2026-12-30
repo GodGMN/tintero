@@ -13,7 +13,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools.qwen4_batch_bench import StrataEngine, generate, gguf_frontend
+from tools.qwen4_batch_bench import StrataEngine, generate, gguf_frontend, overlap as streams_overlap
 
 
 TASKS = ("an LRU cache with expiration", "a CSV parser using only the standard library",
@@ -115,8 +115,37 @@ def load_reference(lines, k, tokens, independent, steps, agents=4):
     return {i: signature[i] for i in range(agents)}
 
 
+def staggered(engine, ids, serial, tokens):
+    # Wait until the first request has had time to capture its solo graphs.
+    # Cancel a peer while the leader and the other peers are still decoding.
+    ready = threading.Event()
+    with ThreadPoolExecutor(4) as pool:
+        lead = pool.submit(generate, engine, ids[0], tokens, ready, signal_at=80)
+        if not ready.wait(timeout=60):
+            raise RuntimeError("solo request did not reach token 80")
+        others = [pool.submit(generate, engine, ids[i], tokens, cancel_at=9 if i == 3 else None)
+                  for i in range(1, 4)]
+        rows = [lead.result(), *(f.result() for f in others)]
+    if not all(streams_overlap(rows[0], row) for row in rows[1:]):
+        raise RuntimeError("peers did not join the solo request in flight")
+    if rows[3]["finish"] != "cancel" or rows[3]["tokens"] != 9 or rows[3]["ids"] != serial[3][:9]:
+        raise RuntimeError("directed cancellation failed")
+    if any(row["reread"] for row in rows) or any(rows[i]["ids"] != serial[i] for i in range(3)):
+        raise RuntimeError("joined requests lost a prefix or diverged from serial")
+    for i in reversed(range(4)):
+        r = generate(engine, ids[i], tokens)
+        if r["reread"] or r["ids"] != serial[i]:
+            raise RuntimeError(f"agent {i} failed reuse after cancellation")
+    print(json.dumps(dict(join_at=80, cancelled=3, survivors=3, reuse_after_cancel=True)), flush=True)
+
+
 def run(args):
     agents = args.agents
+    cycle = getattr(args, "cycle", False)
+    if cycle and not (agents == 4 and args.serial and args.independent):
+        raise ValueError("--cycle needs four independent agents and --serial")
+    if getattr(args, "stagger", False) and (not cycle or args.tokens < 129):
+        raise ValueError("--stagger needs --cycle and at least 129 output tokens")
     size = 1024 * args.k
     ids = prompts(args.model, size, args.independent)
     args.archive.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -136,20 +165,29 @@ def run(args):
         engine = StrataEngine(str(args.engine.resolve()), config, log=str(args.log), env=env)
     try:
         info = engine.info
+        adaptive = bool(info.get("adaptive_rdna4"))
+        if env.get("TINTERO_QWEN4_RDNA4_ADAPTIVE") == "1" and not adaptive:
+            raise RuntimeError("adaptive RDNA4 requested but not enabled by engine. "
+                               "Check TINTERO_QWEN4_RDNA4_BATCH_VERIFY=1 and the verification policy.")
+
+        def feature(name):
+            return env.get("TINTERO_QWEN4_RDNA4_" + name) or ("1" if adaptive else "0")
+
         print(json.dumps(dict(info=info, agents=agents, mtp_steps=env["TINTERO_QWEN4_MTP_STEPS"],
-                              batch_verify=env.get("TINTERO_QWEN4_RDNA4_BATCH_VERIFY", "0"),
-                              shared_head=env.get("TINTERO_QWEN4_RDNA4_SHARED_HEAD", "0"),
-                              batch_recurrent=env.get("TINTERO_QWEN4_RDNA4_BATCH_RECURRENT", "0"),
-                              batch_rollback=env.get("TINTERO_QWEN4_RDNA4_BATCH_ROLLBACK", "0"),
-                              batch_iq=env.get("TINTERO_QWEN4_RDNA4_BATCH_IQ", "0"),
-                              batch_mixer=env.get("TINTERO_QWEN4_RDNA4_BATCH_MIXER", "0"),
-                              batch_router=env.get("TINTERO_QWEN4_RDNA4_BATCH_ROUTER", "0"),
+                              cycle=cycle, adaptive=adaptive,
+                              batch_verify=feature("BATCH_VERIFY"),
+                              shared_head=feature("SHARED_HEAD"),
+                              batch_recurrent=feature("BATCH_RECURRENT"),
+                              batch_rollback=feature("BATCH_ROLLBACK"),
+                              batch_iq=feature("BATCH_IQ"),
+                              batch_mixer=feature("BATCH_MIXER"),
+                              batch_router=feature("BATCH_ROUTER"),
                               mtp_min_p=env.get("TINTERO_QWEN4_MTP_MIN_P", "0.55"),
-                              group_proxy=env.get("TINTERO_QWEN4_RDNA4_GROUP_PROXY", "0"),
-                              packed_q5=env.get("TINTERO_QWEN4_RDNA4_PACKED_Q5", "0"),
-                              direct_qsa=env.get("TINTERO_QWEN4_RDNA4_DIRECT_QSA", "0"),
-                              batch_draft=env.get("TINTERO_QWEN4_RDNA4_BATCH_DRAFT", "0"),
-                              batch_ple=env.get("TINTERO_QWEN4_RDNA4_BATCH_PLE", "0"),
+                              group_proxy=feature("GROUP_PROXY"),
+                              packed_q5=feature("PACKED_Q5"),
+                              direct_qsa=feature("DIRECT_QSA"),
+                              batch_draft=feature("BATCH_DRAFT"),
+                              batch_ple=feature("BATCH_PLE"),
                               ple_cache_limit_mib=env.get("TINTERO_QWEN4_PLE_VRAM_CACHE_MIB", "0"),
                               independent=args.independent, target_per_agent=args.target)), flush=True)
         if (engine.multi != 4 or info.get("max_prefill") != 120000 or not info.get("mtp")
@@ -171,6 +209,25 @@ def run(args):
             return r
 
         serial = {}
+        counts = {}
+
+        def solo(phase):
+            # Keep all four prefixes resident, including on the return to one.
+            for i in range(-1, args.rounds):
+                r = request(0, args.tokens)
+                if r["reread"] or r["tokens"] != args.tokens or r["ids"] != serial[0]:
+                    raise RuntimeError(f"{phase} solo round {i} lost its prefix or differed from serial")
+                if (r["stats"]["drafts_accepted"], r["stats"]["drafts_offered"]) != counts[0]:
+                    raise RuntimeError(f"{phase} solo round {i} changed MTP counts")
+                first = r["events"][0]
+                print(json.dumps(dict(solo=phase, trial=i, agent=0, tokens=r["tokens"], read=r["reread"],
+                                      ttft_ms=round(1000 * (first - r["start"]), 2),
+                                      decode=round((r["tokens"] - 1) / (r["end"] - first), 2),
+                                      total=round(r["tokens"] / (r["end"] - r["start"]), 2),
+                                      digest=hashlib.sha256(str(r["ids"]).encode()).hexdigest(),
+                                      accepted=r["stats"]["drafts_accepted"],
+                                      offered=r["stats"]["drafts_offered"])), flush=True)
+
         for turn in range(-1, args.rounds):
             if turn == 0 and args.serial:
                 # Use the same engine, positions and resident prefixes. A lone
@@ -180,9 +237,12 @@ def run(args):
                     if r["reread"] or r["tokens"] != args.tokens:
                         raise RuntimeError("serial control lost its prefix or stopped early")
                     serial[i] = r["ids"]
+                    counts[i] = r["stats"]["drafts_accepted"], r["stats"]["drafts_offered"]
                     print(json.dumps(dict(serial=i, tokens=r["tokens"], read=r["reread"],
                                           elapsed=r["end"] - r["start"],
                                           decode=(r["tokens"] - 1) / (r["end"] - r["events"][0]))), flush=True)
+                if cycle:
+                    solo("before")
             offset = args.log.stat().st_size
             barrier = threading.Barrier(agents)
             with ThreadPoolExecutor(agents) as pool:
@@ -221,14 +281,20 @@ def run(args):
             if turn >= 0:
                 # Preserve the failing round and its per-agent diagnostics in the JSONL.
                 validate_trial(results, args.tokens, widths, overlap,
-                               env.get("TINTERO_QWEN4_RDNA4_BATCH_VERIFY") == "1", grouped, agents)
+                               feature("BATCH_VERIFY") == "1", grouped, agents)
+                if cycle and any((r["accepted"], r["offered"]) != counts[r["agent"]] for r in results):
+                    raise RuntimeError("MTP counts differ from solo execution")
                 if reference is not None:
                     observed = trial_signature(results, agents)
                     for agent, expected in reference.items():
                         if observed[agent] != expected:
                             raise RuntimeError(f"agent {agent} output or MTP counts differ from {args.reference}")
-                if env.get("TINTERO_QWEN4_RDNA4_SHARED_HEAD") == "1":
+                if feature("SHARED_HEAD") == "1":
                     check_shared_head(trace, shared)
+        if cycle:
+            solo("after")
+            if getattr(args, "stagger", False):
+                staggered(engine, ids, serial, args.tokens)
     finally:
         engine.close()
 
@@ -245,6 +311,8 @@ if __name__ == "__main__":
     parser.add_argument("--target", type=float, default=80.0, help="minimum decode tok/s for every agent")
     parser.add_argument("--resume", action="store_true", help="reuse a completed archive from the same binary and settings")
     parser.add_argument("--serial", action="store_true", help="compare generated IDs with resident serial controls")
+    parser.add_argument("--cycle", action="store_true", help="measure 1/4/1 agents without restarting the engine")
+    parser.add_argument("--stagger", action="store_true", help="also test joining and cancellation during decode")
     parser.add_argument("--reference", type=Path, help="check outputs and MTP counts against a prior --serial JSONL")
     parser.add_argument("--vram", type=Path, help="sample PCI mem_info_vram_used after each group")
     parser.add_argument("--rounds", type=int, default=3)

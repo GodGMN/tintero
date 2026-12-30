@@ -1047,6 +1047,7 @@ void use_dev(int d);
 void abl(float* y, int T, int C, int kind);
 
 Mat mat_rows(const Mat& m, int r0, int n);
+extern bool g_last_token_captured;   // the last fast_token recorded its graph: not a decode timing
 void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>& logits_out,
                 std::vector<int>* argmax_out, bool generation);
 void fast_token_launches(Model& M, Work& W, OutMode out_mode, int attention_bucket, bool sparse = false);

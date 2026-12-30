@@ -25,8 +25,11 @@ def check_formats(run):
             # The narrow tiled path also needs a partial last subgroup.
             tail = make_quant_bytes(np.random.default_rng(7), (257, 4), kind)
             run(257, 4, kind, tail, f"{name} 4x257", success=True)
-        if kind == GGMLQuantizationType.IQ3_S:
-            # Exercise the two-row tile and the per-slot fallback on eight experts.
+        if kind in (
+            GGMLQuantizationType.IQ2_XXS, GGMLQuantizationType.IQ2_XS, GGMLQuantizationType.IQ2_S,
+            GGMLQuantizationType.IQ3_XXS, GGMLQuantizationType.IQ3_S,
+        ):
+            # Six rows per expert allow a pair but no quartet. Three require the generic layout.
             run(2048, 48, kind, payload[:len(payload) * 3 // 4], f"{name} 48x2048", success=True)
             run(2048, 24, kind, payload[:len(payload) * 3 // 8], f"{name} 24x2048", success=True)
         if kind in (

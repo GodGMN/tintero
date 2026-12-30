@@ -119,7 +119,8 @@ ENGINE_CAPABILITIES: dict[str, dict[str, Any]] = {
         "notes": (
             "Uses sequential per-request std::mt19937_64 (not position-hashed). "
             "Serial control runs are reproducible across T=0.0, 0.7, 1.0 with fixed seed. "
-            "No speculative decoder or float32 logit dump is wired yet."
+            "Speculation is off by default. TINTERO_NEMOCHONK_SPEC=1 enables suffix drafts, which can change tokens. "
+            "No float32 logit dump is wired yet."
         ),
     },
 }

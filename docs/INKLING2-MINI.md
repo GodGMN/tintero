@@ -53,6 +53,10 @@ python serve/server.py --engine tintero --config docs/inkling2-mini/ik2-mini.jso
 
 The paths in the config are relative to the checkout, so start the server from there. It is ready in about 10 s.
 
+Before testing shared prompts on HIP, choose [one trust boundary per
+worker](PREFIX-REPLAY.md#one-trust-boundary-per-worker). The matching source
+checkout includes the four-slot example in `docs/BATCH-PREFIX.md`.
+
 ```bash
 curl -s http://127.0.0.1:8085/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "model": "inkling-2-mini", "max_tokens": 300, "reasoning_effort": "none",
@@ -94,6 +98,8 @@ START-TINTERO.bat --config docs\inkling2-mini\cuda-24gb-fp4.json --port 8085
 
 The launcher starts the API with the specified config. It resolves the preset's `build/tintero` to `build/tintero.exe` on Windows. For a different build or model location, set the `exe`, `args` and `tokenizer` paths in your copy of the preset.
 
+**Images on Windows:** the release archive includes the image encoder, `build-vision\bin\tintero-vision.exe`, built for the CPU. The `ik2-mini.json` and `ik2-mini-long.json` configs use it as they are, through the same `build-vision/bin/tintero-vision` path. Put `mmproj-BF16.gguf` from `unsloth/Inkling-2-Mini-GGUF` in `models\` next to the text GGUF (or set `vision.mmproj` in your copy of the config) and start the config with `START-TINTERO.bat`. `ik2-mini-gpu-vision.json` needs a CUDA build of the encoder, which the archive does not include. For Qwen4, see [still images on Windows](qwen4/README.md#images-on-windows).
+
 ## Configs
 
 All 4 are in [`docs/inkling2-mini/`](inkling2-mini/).
@@ -130,6 +136,21 @@ On CUDA, each output row of a DFlash2 projection uses the same four partitions o
 With one active request the engine decides every step whether to draft. A window of B tokens is worth (1 - a^B) / (1 - a) tokens, where a is how often recent drafts were accepted; it drafts when that, over the window's measured time, beats a plain token's time, and after 8 plain tokens it drafts once to look again. `IK2_DRAFT_WIDTH` (default 5 on CUDA, 8 on HIP single-stream) sets the widest window, `IK2_DRAFT_ADAPT=0` always drafts at that width.
 
 The tensor core expert kernels are on by default; `IK2_EXPERT_MMA=0` in `env` switches back to the scalar ones, which give the same logits bit for bit as the older builds. Every setting is listed in [SETTINGS.md](SETTINGS.md).
+
+### HIP grouped attention and KV slabs
+
+The grouped kernel accepts caller-supplied K and V pointer tables for global
+FP8 and FP4 slabs. Each slot has a row of pointers. Append and attention select
+the same row, even when the input rows arrive out of slot order. The tables
+stay at fixed addresses during graph replay. Only read-only slabs can be
+aliased across slots. Callers must provide private storage for each write.
+
+The engine still allocates on-demand slabs only for one GPU, one slot and
+batch width one. It does not allocate shared tables for ordinary batched
+requests. To exercise the kernel contract on HIP, build `ik2_kernels_test`
+with tests enabled and run `ik2_kernels_test --batch-slabs`. The test compares
+a replayed graph with separate contiguous attention calls before and after
+replacing the table entries.
 
 ## Numbers
 

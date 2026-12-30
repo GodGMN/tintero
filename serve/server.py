@@ -19,6 +19,7 @@ import argparse
 import array
 import collections
 import contextlib
+import copy
 import dataclasses
 import glob
 import base64
@@ -66,6 +67,8 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
                             unmark_literals, LiteralMemo)
+from serve.prefix_scope import (DOMAIN, SCOPE, BatchGrant, WorkerEnvironment,  # noqa: E402
+                                configure_prefix_scope, single_key, vision_config)
 from serve.live_lora import Adapter, LiveLora  # noqa: E402
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
@@ -914,11 +917,17 @@ class StrataEngine:
 
     gpu_busy = None   # () -> bool: the engine's GPUs are working (the service's telemetry); kept across restarts
     multi = 0         # READY ... multi=<n> (set per start; the class default for engines built without __init__)
+    _supervisor = None
+    _managed_batch = False
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
-                 env: dict | None = None, start: bool = True):
+                 env: dict | None = None, start: bool = True, *, memory=None, supervisor=None):
         """start=False (start_unloaded): everything but the process; restart() starts it, as after an idle unload."""
         self.protocol_ready = False
+        if memory is not None and supervisor is not None:
+            raise ValueError("shadow observation and apply are mutually exclusive")
+        self._memory = memory
+        self._supervisor = supervisor
         self._loaded_loras = set()
         self._lora_lock = threading.Lock()
         self._lora_replies: queue.Queue = queue.Queue()
@@ -940,6 +949,15 @@ class StrataEngine:
         self._rids = itertools.count(1)
         self._tls = threading.local()                   # the request this thread is generating (pause())
         self.last = {}
+        self._worker_env = WorkerEnvironment.bound(env, self.__dict__.get("_worker_env"))
+        self._batch_grant = BatchGrant.bind(env, self.__dict__.get("_batch_grant"))
+        if supervisor is not None:
+            if (self._worker_env is None or self._worker_env.scope != supervisor.scope
+                    or self._batch_grant is not None):
+                raise ValueError("apply requires one bound worker without a manual batch grant")
+            # This must hold across lazy loads, failed candidates and the
+            # original fallback, before any request prepares its prompt.
+            self._managed_batch = supervisor.exclusive and env.get("IK2_BATCH") == "4"
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total, reuse, ms) prompt progress while a prompt is read, from PP lines
@@ -950,42 +968,114 @@ class StrataEngine:
         if not start:
             self.proc, self.ended, self.lines = NoProcess(), True, queue.Queue()
             return
+        if memory is not None:
+            # A forecast gets a snapshot. Ignore any return value and keep
+            # both the current launch and the restart tuple under engine control.
+            try:
+                memory.observe((exe, list(args), cwd, log, None if env is None else dict(env)))
+            except (OSError, ValueError, TypeError, RuntimeError, ArithmeticError, LookupError, AttributeError):
+                # An observation or its sink can fail independently of a valid launch.
+                # Never catch an authorization or engine error in this block.
+                pass
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
         loading = threading.Event()                     # set once READY: the narrator below stops
         if log:
             threading.Thread(target=narrate_start, args=(loading,), daemon=True).start()
-        self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env)
-        ready_ctx = 0
-        for line in self.proc.stdout:
-            if line.startswith("NOTE "):
-                print("[tintero] " + line[5:].strip(), flush=True)
-            if line.startswith("INFO "):
-                for kv in line.split()[1:]:
-                    k, _, v = kv.partition("=")
-                    self.info[k] = int(v) if v.lstrip("-").isdigit() else v
-            if line.startswith("READY"):
-                f = line.split()
-                ready_ctx = int(f[1])
-                self.can_stop = "stop" in f[2:]
-                self.can_wrap = "wrap" in f[2:]
-                self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
-                break
-        loading.set()
-        if ready_ctx <= 0:
-            # its output closed: it is gone, even before the OS says so (as _pump) - alive() is False at once, not
-            # only after the process is reaped (a busy CI runner saw it alive right after a failed restart)
-            self.ended = True
-            raise RuntimeError("the engine exited before it was ready" + (f" (see {log})" if log else ""))
-        self.max_context = ready_ctx
+        try:
+            if supervisor is None:
+                ready = self._start_worker(env)
+            else:
+                self.proc, self.ended = NoProcess(), True
+
+                def publish(ready):
+                    if log:
+                        self.log.close()  # The child has its own stderr descriptor.
+                    self._publish_ready(ready)
+
+                supervisor.start(self.spawn, self._start_worker, wait_gpu_release, publish)
+        except BaseException:
+            self.protocol_ready, self.ended = False, True
+            if log:
+                self.log.close()
+            raise
+        finally:
+            loading.set()
+        if supervisor is None:
+            self._publish_ready(ready)
+
+    def _publish_ready(self, ready):
+        info, self.max_context, self.multi, self.can_stop, self.can_wrap = ready
+        self.info.update(info)
         # (from midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
         if self.info.get("engine"):
             self.info["version"] = str(self.info["engine"])
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.lines: queue.Queue = queue.Queue()
-        threading.Thread(target=self._pump, args=(self.proc, self.lines), daemon=True).start()
+        self.ended = False
+        self._reader = threading.Thread(target=self._pump, args=(self.proc, self.lines), daemon=True)
+        self._reader.start()
         self.protocol_ready = True
+
+    def _start_worker(self, env, *, pass_fds=(), started=None):
+        """Keep each handshake private until all launch and policy checks succeed."""
+        exe, args, cwd, log, original = self.spawn
+        supervisor = self._supervisor
+        with supervisor.starting() if supervisor is not None else contextlib.nullcontext():
+            self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env,
+                                         **({"pass_fds": pass_fds} if pass_fds else {}))
+            if started is not None:
+                started(self.proc)
+        candidate = supervisor is not None and env is not original
+        info = {}
+        try:
+            source = supervisor.handshake(self.proc) if pass_fds else self.proc.stdout
+            ready = self._read_ready(source, info, candidate)
+            _, ctx, multi, stop, _ = ready
+            if self._batch_grant:
+                self._batch_grant.confirm(env, info, ctx, multi, stop)
+            elif not candidate and info.get("batch_prefix") not in (None, "off", 0):
+                raise ValueError("unexpected batch prefix policy")
+        except Exception:
+            # The transaction drains a failed child, including an original
+            # fallback. A manual grant still owns its own cleanup.
+            if supervisor is not None or (not self._batch_grant and "batch_prefix" not in info):
+                raise
+            try:
+                self.proc.kill()
+                self.proc.wait(timeout=20)
+            finally:
+                self.proc.stdin.close()
+                self.proc.stdout.close()
+            raise RuntimeError("engine did not confirm the requested batch prefix policy") from None
+        if ctx <= 0:
+            raise RuntimeError("the engine exited before it was ready" + (f" (see {log})" if log else ""))
+        return ready
+
+    def _read_ready(self, source, info, candidate):
+        seen = set()
+        for line in source:
+            if line.startswith("NOTE "):
+                print("[tintero] " + line[5:].strip(), flush=True)
+            if line.startswith("INFO "):
+                for kv in line.split()[1:]:
+                    k, _, v = kv.partition("=")
+                    if candidate or self._batch_grant or k == "batch_prefix":
+                        if not k or k in seen:
+                            raise ValueError("ambiguous engine report")
+                        seen.add(k)
+                    info[k] = int(v) if v.lstrip("-").isdigit() else v
+            if line.startswith("READY"):
+                f = line.split()
+                widths = [t[6:] for t in f[2:] if t.startswith("multi=")]
+                if self._batch_grant or candidate:
+                    expected = 1 if self._batch_grant or self._managed_batch else 0
+                    if f[0] != "READY" or len(widths) != expected:
+                        raise ValueError("ambiguous engine readiness")
+                multi = next((int(n) for n in widths if n.isdigit()), 0)
+                return info, int(f[1]), multi, "stop" in f[2:], "wrap" in f[2:]
+        return info, 0, 0, False, False
 
     def set_context(self, n: int):
         """The next start's context: --max-context in the command (restart() runs it)."""
@@ -1000,6 +1090,12 @@ class StrataEngine:
     def shutdown(self, timeout: float = 60.0):
         """Ask the engine to end (QUIT: it frees its GPU memory itself), and end it if it does not in time - then wait
         until the GPUs have that memory back."""
+        if self._supervisor:
+            # Context rollback can follow a declined startup before Popen.
+            if self.proc.pid is None:
+                self.ended = True
+                return
+            self._supervisor.draining(self.proc)
         try:
             self.proc.stdin.write("QUIT\n")
             self.proc.stdin.flush()
@@ -1035,6 +1131,8 @@ class StrataEngine:
             if self.multi and self._route(line):
                 continue
             lines.put(line)
+        if self._supervisor:
+            proc.stdout.close()
         if proc is not self.proc:                       # an engine already replaced: the running one is not ended
             return
         self.ended = True                               # its output closed: it is gone, even before the OS says so
@@ -1156,6 +1254,14 @@ class StrataEngine:
     def abort_start(self):
         """The server stops while restart() is still waiting for READY: end that half-started engine now (its start
         then fails), so nothing is left holding the GPU."""
+        if self._supervisor:
+            with self._supervisor.lifecycle:
+                self._supervisor.cancel.set()
+                self.protocol_ready, self.ended = False, True
+        self.cleanup_start()
+
+    def cleanup_start(self):
+        """End just this load. A failed request does not shut down the server."""
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             self.proc.kill()
             self.proc.wait(timeout=20)
@@ -1172,9 +1278,20 @@ class StrataEngine:
             self.proc.kill()
             self.proc.wait(timeout=20)
         except (OSError, subprocess.TimeoutExpired):
-            pass
+            if self._supervisor and self.proc.poll() is None:
+                raise RuntimeError("cannot restart with a live worker")
         if self.proc.pid is not None:                   # (not a NoProcess: start_unloaded's first load)
             wait_gpu_release(self.proc.pid)
+            if self._supervisor:
+                # A helper retaining stdout must not block a restart or
+                # signal EOF to the next worker when it finally exits.
+                old, self.proc = self.proc, NoProcess()
+                if old.stdin:
+                    with contextlib.suppress(OSError):
+                        old.stdin.close()
+                if getattr(self, "_reader", None):
+                    self._reader.join(timeout=0.1)
+                    self.lines.put(None)
         self._lora_replies.put(None)
         with self._routes_lock:                         # requests still waiting on the dead one: it is gone
             for q in self._routes.values():
@@ -1187,20 +1304,30 @@ class StrataEngine:
         # request starts any more, the queue filling with requests nothing ever takes: the engine restart was the
         # trigger, the silent wait the bug).
         rids, routes, routes_lock = self._rids, self._routes, self._routes_lock
-        ctx = self.max_context
+        ctx, width = self.max_context, self.multi
         self.ended, self.end_reason = False, ""
         try:
-            self.__init__(*self.spawn)
+            self.__init__(*self.spawn, memory=self._memory, supervisor=self._supervisor)
         except Exception:
+            if getattr(self, "_worker_env", None) is not None:
+                self.ended = True
             # (a start that fails - a GPU that fell off the bus - left max_context 0, so every later request
             #  failed its size check with "exceeds the context (0)" before ensure_engine could try again; the context
             #  stays what it was, the next request starts it again or says why it cannot)
             self.max_context = ctx
-            self.info = {**info, **self.info}
+            if self._supervisor:
+                # The reader itself can fail to start. Keep the last known
+                # geometry, never publish the failed worker's capabilities,
+                # and never try to join an unstarted thread on the next load.
+                self.multi, self.info, self._reader = width, info, None
+                self.can_stop = self.can_wrap = self.protocol_ready = False
+            else:
+                self.info = {**info, **self.info}
             self._rids, self._routes, self._routes_lock = rids, routes, routes_lock
             raise
         self._rids, self._routes, self._routes_lock = rids, routes, routes_lock
-        self.info = {**info, **self.info}
+        if not self._supervisor:
+            self.info = {**info, **self.info}
 
     @property
     def last(self) -> dict:
@@ -1227,6 +1354,11 @@ class StrataEngine:
                      "decode_ms": float(f[4]), "finish": f[5]}
         if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
             self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
+        # Glimmer appends named fields after reused. Other engines append positional expert counters.
+        if len(f) > 9 and f[-1].startswith("tier="):
+            self.last["cache_tier"] = f.pop()[5:]
+        if len(f) == 10 and f[9].startswith("shared="):
+            self.last["shared_rounds"] = int(f[9][7:])
         if len(f) >= 11:                                  # the expert cache's decode hits and lookups
             self.last.update(hits=int(f[9]), lookups=int(f[10]))
         if len(f) >= 13:                                  # the experts' MiB uploaded to VRAM and read from disk
@@ -1411,7 +1543,7 @@ class StrataEngine:
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             turn_mark("gen_start")
-            if prompt_memo_on():
+            if prompt_memo_on() and not (self._managed_batch or getattr(self, "_batch_grant", None)):
                 self.proc.stdin.write(f"{head} {join_ids_memo(self.__dict__.setdefault('_join_memo', {}), ids)}\n")
             else:
                 self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
@@ -1700,6 +1832,8 @@ class StrataEngine:
         """QUIT, then wait for the engine to end: it gets TINTERO_ENGINE_QUIT_S seconds (50; llama-swap's
         unloadTimeout should exceed it)."""
         wait = float(os.environ.get("MAYA_ENGINE_QUIT_S", "50") or 50)
+        if self._supervisor:
+            self._supervisor.draining(self.proc)
         self._ask_end()
         if self.proc.poll() is not None:
             return
@@ -1752,7 +1886,8 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, engine_model: Path | None = None,
                  start: bool = True):
         """start=False (start_unloaded): the encoder process starts with the model (load), or with the first image."""
-        args = [cfg["exe"], "--mmproj", cfg["mmproj"], "--model", cfg["model"]]
+        args = [self.local_path(cfg["exe"], program=True), "--mmproj", self.local_path(cfg["mmproj"]),
+                "--model", self.local_path(cfg["model"])]
         if cfg.get("gpu"):
             args.append("--gpu")
         if cfg.get("threads"):
@@ -1764,8 +1899,10 @@ class Vision:
         self.args, self.log, self.env = args, log, env
         self.engine_model = engine_model
         try:
-            self.projections = ProjectionCache.from_config(cfg.get("cache"))
+            self.projections = ProjectionCache.from_config(vision_config(cfg.get("cache"), env))
         except OSError as e:
+            if isinstance(env, WorkerEnvironment):
+                raise ValueError("cannot initialize the private vision cache") from None
             print(f"[tintero] persistent vision cache unavailable: {e}", flush=True)
             self.projections = None
         self._workdir = tempfile.TemporaryDirectory(prefix="tintero-vision-", ignore_cleanup_errors=True)
@@ -1775,6 +1912,7 @@ class Vision:
         self.shutdown = threading.Event()
         self.cache: dict[str, tuple[Path, int | list[int]]] = {}
         self.ready_line = ""
+        self.projection_id, self.projection_width = None, 0
         if not start:
             return
         try:
@@ -1782,6 +1920,17 @@ class Vision:
         except BaseException:
             self._workdir.cleanup()
             raise
+
+    @staticmethod
+    def local_path(value: str, program: bool = False) -> str:
+        """The encoder runs in its work directory, so the config's relative paths are made absolute here (a bare
+        program name stays a PATH lookup). On Windows a preset's `build-vision/bin/tintero-vision` is the .exe."""
+        if not value or program and not os.path.dirname(value):
+            return value
+        path = Path(value)
+        if program and os.name == "nt" and not path.suffix and path.with_suffix(".exe").is_file():
+            path = path.with_suffix(".exe")
+        return str(path.absolute())
 
     @property
     def loaded(self) -> bool:
@@ -1824,7 +1973,7 @@ class Vision:
         self._check_cancel(cancel)
         self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.log or subprocess.DEVNULL, text=True, encoding="utf-8",
-                                     bufsize=1, env=env, start_new_session=os.name != "nt")
+                                     bufsize=1, env=env, cwd=self.dir, start_new_session=os.name != "nt")
         # A pipe can hold half a line indefinitely. Each process owns its reader and replies.
         stdout, replies = self.proc.stdout, queue.Queue()
 
@@ -1900,7 +2049,9 @@ class Vision:
     def _encode(self, command, source, out, kind, cancel):
         self._ensure_encoder(cancel)
         try:
-            self.proc.stdin.write(f"{command} {source} {out}\n")
+            # Bare names in the encoder's work directory: a Windows %TEMP% can hold spaces or non-ASCII letters,
+            # which the line's last-space split and the encoder's fopen do not survive.
+            self.proc.stdin.write(f"{command} {source.name} {out.name}\n")
             self.proc.stdin.flush()
             line = self._reply(cancel)
         except OSError:
@@ -1996,7 +2147,8 @@ class Vision:
             check_cancel()
             if self.projections is not None:
                 self._ensure_encoder(cancel)
-            persistent = self.projection_id is not None and self._projection_assets_match()
+            persistent = (self.projections is not None and self.projection_id is not None
+                          and self._projection_assets_match())
             key = image_key(self.projection_id, original, data) if persistent else hashlib.sha256(data).hexdigest()
             if key in self.cache:
                 return self.cache[key]
@@ -2123,7 +2275,8 @@ def engine_info_key(engine) -> dict | None:
     """What an engine's INFO holds for: its command and its model file (path, size, mtime).  Another model, a rebuilt
     pack or other arguments make a saved INFO stale."""
     spawn = getattr(engine, "spawn", None)
-    if not spawn:
+    supervisor = getattr(engine, "_supervisor", None)
+    if not spawn or (supervisor and supervisor.exclusive):
         return None
     exe, args, cwd, _, _ = spawn
     model = Path(cwd or ".") / getattr(engine, "model_path", "")
@@ -2852,15 +3005,43 @@ class Service:
         if has_request_ablation(self.engine):
             default = self.sampling_defaults.get("ablate") is True
         return {"available": loaded, "default": default,
-                "why": "" if loaded else
+                "why": "" if loaded else "the model is not loaded yet" if not self.engine_facts_known() else
                 (getattr(self, "ablate_why", "") or "no refusal direction loaded for this model")}
+
+    def engine_facts_known(self) -> bool:
+        """Whether engine.info is the running engine's.  Before start_unloaded's first load it is empty or an earlier
+        run's (unloaded_engine_facts), and during any load it is being read."""
+        return not (self.loading or (self.start_unloaded and not self._loaded_once))
+
+    def check_after_load(self, req: dict) -> None:
+        """The engine's half of check_request, for a request it let through with the engine's facts unknown: the model
+        is loaded first, so an engine without the capability is still a 400 before any answer starts."""
+        if req.get("_engine_check") != "pending":
+            return
+        with self.status_lock:
+            self.status["queued"] += 1                  # (/v1/status shows it waiting for the load)
+        try:
+            with self._turn([False, False]):
+                if self.stopping:
+                    raise ValueError("the server is stopping: send the request again once the model is back")
+                with self._engine_start:                # (a load under way: its engine is alive before it is ready)
+                    pass
+                self.ensure_engine()
+                self.last_request_at = time.time()      # (the idle unload counts from here, not from the start)
+                req["_engine_check"] = "loaded"
+                self.check_request(req)
+        finally:
+            with self.status_lock:
+                self.status["queued"] -= 1
 
     def check_request(self, req: dict) -> None:
         """A request's sampling fields and logit_bias, checked (a ValueError is the 400) and kept in the form the engine
         line takes, before anything is sent.  A logit_bias needs an engine that applies it (INFO logit_bias=1): an
-        older one would answer as if it had none."""
+        older one would answer as if it had none.  With the engine's facts unknown (engine_facts_known) what depends on
+        them is left to check_after_load."""
+        known = req.pop("_engine_check", None) == "loaded" or self.engine_facts_known()
         check_request_sampling(req)
-        ik2 = is_ik2(self.engine)
+        ik2 = known and is_ik2(self.engine)
         for key, value in req.items():
             if key in LEGACY_SAMPLING_KEYS or key.startswith(("think_", "_think_")) or (ik2 and key == "logit_bias"):
                 if value not in (None, False, "", {}, []):
@@ -2869,15 +3050,15 @@ class Service:
         if budget is not None and (type(budget) is not int or budget < 0):
             raise ValueError("thinking_budget must be a non-negative integer")
         bias = logit_bias_of(req.get("logit_bias"), len(getattr(self.tok, "tokens", None) or ()) or None)
-        if bias and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
+        if known and bias and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
             raise ValueError("logit_bias: this engine does not apply token biases - update Tintero (git pull, then rebuild the engine)")
         ablate = req.get("ablate")
         if ablate is not None and not isinstance(ablate, bool):
             raise ValueError("ablate: true or false")
         ablate_available = self.ablate_state()["available"]
-        if ablate is False and ablate_available and not has_request_ablation(self.engine):
+        if known and ablate is False and ablate_available and not has_request_ablation(self.engine):
             raise ValueError("ablate: ablation is set at engine start. Restart with IK2_ABLATE_MODE=off to disable it.")
-        if ablate is True and not ablate_available:
+        if known and ablate is True and not ablate_available:
             raise ValueError("ablate: no refusal direction loaded for this model")
         # ignore_eos (vLLM's and llama.cpp's): the tokens that end an answer are banned, so it runs to max_tokens - as
         # llama.cpp does it, through the logit bias, so the text past the model's natural end stays text it would write
@@ -2893,10 +3074,10 @@ class Service:
                 limit = 0
             if limit <= 0:
                 raise ValueError("ignore_eos: needs max_tokens (the answer would run until the context is full)")
-            if (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
+            if known and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
                 raise ValueError("ignore_eos: this engine does not apply token biases - update Tintero (git pull, then rebuild the engine)")
             bias = {**bias, **{t: -100.0 for t in sorted(self.stop_ids | self.eos_ids)}}
-        if "logit_bias" in req or ignore:
+        if known and ("logit_bias" in req or ignore):
             req["logit_bias"] = bias
         # logprobs need an engine that writes them (INFO logprobs=<n>); another would answer
         # without them, which a client that asked could not tell from a bug
@@ -2906,21 +3087,24 @@ class Service:
         top = (getattr(self.engine, "info", None) or {}).get("logprobs")
         if n is not None and ik2:
             raise ValueError("logprobs: this parameter is not supported by Tintero")
-        if n is not None and not (isinstance(top, int) and top >= n):
+        if known and n is not None and not (isinstance(top, int) and top >= n):
             raise ValueError("logprobs: this model's engine does not report token log-probabilities")
+        if not known and (bias or ignore or ablate is not None or n is not None):
+            req["_engine_check"] = "pending"
         if not req.get("_responses") and req.get("response_format") is not None:
             schema_wire = extract_chat_json_schema(req)
             if schema_wire is not None:
                 req["_json_schema"] = schema_wire
 
     def supports_video(self):
-        return isinstance(self.vision, Vision) and not getattr(self.template, "qwen4", False)
+        return (isinstance(self.vision, Vision) and not getattr(self.template, "qwen4", False)
+                and not getattr(self.template, "nemochonk", False))
 
     def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
         tokenized.  A special token's text inside a message or a tool is encoded as that text; only the literals the
         template (or the suffix) writes are special tokens."""
-        memo = prompt_memo_on()
+        memo = prompt_memo_on() and not self._approved_only()
         turn_mark("render_start")
         if memo:
             if getattr(self, "_lit_memo", None) is None:
@@ -3048,7 +3232,9 @@ class Service:
         if hasattr(self.engine, "alive") and self.engine.alive() and hasattr(self.engine, "close"):
             with contextlib.suppress(Exception):
                 self.engine.close()
-        if hasattr(self.engine, "abort_start"):
+        if getattr(self.engine, "_supervisor", None):
+            self.engine.cleanup_start()
+        elif hasattr(self.engine, "abort_start"):
             self.engine.abort_start()
         self.engine.ended = True
         if isinstance(self.vision, Vision):
@@ -3057,7 +3243,13 @@ class Service:
 
     def stop_loading(self):
         """The server is stopping: a load still in progress ends now (the request waiting for it fails)."""
-        if self.loading and hasattr(self.engine, "abort_start"):
+        supervisor = getattr(self.engine, "_supervisor", None)
+        if supervisor:
+            # Also block context reloads from resurrecting an earlier plan.
+            # A ready worker still gets the normal graceful QUIT.
+            with supervisor.lifecycle:
+                supervisor.cancel.set()
+        if (self.loading or (supervisor and not self.engine.protocol_ready)) and hasattr(self.engine, "abort_start"):
             print("[tintero] stopping: the model was still loading - its engine is ended", flush=True)
             self.engine.abort_start()
 
@@ -3596,7 +3788,8 @@ class Service:
                                  "entry in its config: tintero-vision and the model's mmproj file), so it cannot read "
                                  "images or videos: send the request without them (describe the picture in text "
                                  "instead)")
-            if (inkling or getattr(self.template, "qwen4", False)) and any(kind == "video" for kind, _ in media):
+            if (inkling or getattr(self.template, "qwen4", False) or getattr(self.template, "nemochonk", False)) and any(
+                    kind == "video" for kind, _ in media):
                 raise ValueError(f"{self.model} reads pictures, not videos")
             if self.vision is None:
                 raise ValueError("this server was started without a vision encoder, so it cannot read images or videos")
@@ -3727,6 +3920,9 @@ class Service:
                 del self.media_preparations[key]
 
     def _expand_media(self, ids, enc, inkling):
+        if getattr(self.template, "nemochonk", False):
+            from serve.nemochonk import expand_images
+            return expand_images(ids, enc)
         image_pad, image_start = IMAGE_PAD, VISION_START
         video_pad, video_start = "<|video_pad|>", VISION_START
         if inkling:
@@ -4424,12 +4620,18 @@ class Service:
             norm.append([name, args])
         return text + ("\n\0" + json.dumps(norm, sort_keys=True, ensure_ascii=False) if norm else "")
 
+    def _approved_only(self):
+        # Shared worker state must not infer the private tail of a new request.
+        engine = getattr(self, "engine", None)
+        return (getattr(engine, "_managed_batch", False) is True
+                or isinstance(getattr(engine, "_batch_grant", None), BatchGrant))
+
     def _remember_reasoning(self, ids, content, calls, reasoning):
         """Remember a finished reply's thinking by its answer and prompt tail for _restore_reasoning."""
         key = self._answer_key(content, calls)
-        if not key or not reasoning:
+        if not key or not reasoning or self._approved_only():
             return
-        tail = self.tok.decode(ids[-160:])
+        tail = self.tok.decode(ids[-512:])
         with self._reasoning_lock:
             written = self.recent_reasoning.setdefault(key, [])
             written.append((tail, reasoning))
@@ -4449,16 +4651,22 @@ class Service:
         tail = text.strip()[-48:] if isinstance(text, str) else ""
         if not tail:
             return None
+        best_gap, best = 2049, None
         for ctx, r in reversed(written):
             at = ctx.rfind(tail)
-            if at >= 0 and len(ctx) - at - len(tail) <= 80:
+            if at < 0:
+                continue
+            gap = len(ctx) - at - len(tail)
+            if gap <= 80:
                 return r
-        return None
+            if gap < best_gap:
+                best_gap, best = gap, r
+        return best
 
     def _restore_reasoning(self, messages):
         """Restore server-generated reasoning_content dropped by clients so follow-up prompts keep KV prefix hits."""
         with self._reasoning_lock:
-            if not self.recent_reasoning:
+            if self._approved_only() or not self.recent_reasoning:
                 return messages
             restored = None
             for i, m in enumerate(messages):
@@ -4970,7 +5178,7 @@ class Service:
 
 
 CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups", "upload_mib", "disk_mib",
-             "doorbell_stalls")
+             "doorbell_stalls", "shared_rounds")
 
 
 def merge_calls(calls: list[dict]) -> dict:
@@ -4983,7 +5191,7 @@ def merge_calls(calls: list[dict]) -> dict:
     if not calls:
         return {}
     first, merged = calls[0], dict(calls[-1])
-    for k in ("prompt_tokens", "reused", "prompt_ms"):
+    for k in ("prompt_tokens", "reused", "prompt_ms", "cache_tier"):
         if k in first:
             merged[k] = first[k]
         else:
@@ -5020,6 +5228,8 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1),
             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded else None,
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms > 0 else None,
+            **({"cache_tier": last["cache_tier"]} if "cache_tier" in last else {}),
+            **({"shared_rounds": last["shared_rounds"]} if "shared_rounds" in last else {}),
             # the speculative drafts, as llama.cpp names them (from @mikicvi): only when the engine reported them
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
                if last.get("drafts_offered") is not None else {})}
@@ -5457,6 +5667,33 @@ def key_list(value) -> list[str]:
     return [k.strip() for k in str(value).split(",") if k.strip()]
 
 
+def bind_worker_identity(env: dict, api_key, tokenizer, template, backend: str) -> dict:
+    key = single_key(api_key) if DOMAIN in env else None
+    configure_prefix_scope(env, [key] if key else [], tokenizer, template, backend)
+    return WorkerEnvironment(env, key) if DOMAIN in env else env
+
+
+def worker_env(cfg: dict, api_key, tokenizer, template) -> dict:
+    """Bind the effective HTTP identity before opening a worker or its caches."""
+    env = child_env(cfg)
+    # export_env stringifies config values. Validate the original values too.
+    raw = cfg.get("env") or {}
+    directory = "TINTERO_PREFIX_PERSIST_DIR"
+    if os.name == "nt":
+        for name in raw:
+            if name.upper() in ((DOMAIN, SCOPE, directory) if DOMAIN in env else (DOMAIN,)) and name != name.upper():
+                raise ValueError(f"{name.upper()} requires its uppercase spelling")
+    if DOMAIN in env:
+        if DOMAIN in os.environ and os.environ[DOMAIN] != env[DOMAIN]:
+            raise ValueError("conflicting TINTERO_WORKER_DOMAIN labels")
+        for name in (DOMAIN, directory):
+            if name in raw and not isinstance(raw[name], str):
+                raise ValueError(f"{name} must be a string")
+    if env.get("IK2_BATCH_PREFIX") in ("copy", "share") and cfg.get("vision"):
+        raise ValueError("approved batch prefixes require a text-only worker")
+    return bind_worker_identity(env, api_key, tokenizer, template, cfg.get("backend", "native"))
+
+
 def parse_cors_origins(value) -> list[str]:
     """The config's "cors_origins": a list of page origins such as "http://127.0.0.1:8090" (or ["*"]) -> the list
     without trailing slashes; missing or empty = none (no CORS headers at all).  A ValueError says what is wrong."""
@@ -5468,6 +5705,13 @@ def parse_cors_origins(value) -> list[str]:
 
 
 def make_handler(svc: Service):
+    worker = getattr(getattr(svc, "engine", None), "_worker_env", None)
+    if isinstance(worker, WorkerEnvironment):
+        if not worker.accepts(single_key(svc.api_key)):
+            raise ValueError("the HTTP identity does not match the dedicated worker")
+    else:
+        worker = None
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
         answer_started = False                              # a malformed request's 400 only replaces an answer not begun
@@ -5623,17 +5867,22 @@ def make_handler(svc: Service):
             self.end_headers()
 
         def _authorized(self) -> bool:
-            if not svc.api_key:
+            if worker is None and not svc.api_key:
                 return True
             auth = self.headers.get("Authorization", "")
             given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
-            if given and any(hmac.compare_digest(given.encode(), k.encode()) for k in key_list(svc.api_key)):
+            if worker is not None:
+                # A scoped listener cannot silently become public or change owners.
+                n = len(self.headers.get_all("Authorization", [])) + len(self.headers.get_all("x-api-key", []))
+                if n == 1 and worker.accepts(single_key(svc.api_key)) and given and worker.accepts(given):
+                    return True
+            elif given and any(hmac.compare_digest(given.encode(), k.encode()) for k in key_list(svc.api_key)):
                 return True
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
 
         def _response_owner(self):
-            if not svc.api_key:
+            if worker is None and not svc.api_key:
                 return "public"
             auth = self.headers.get("Authorization", "")
             given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
@@ -6145,6 +6394,7 @@ def make_handler(svc: Service):
             sampling["_api"] = "openai"
             sampling["_responses"] = True
             svc.check_request(sampling)
+            svc.check_after_load(sampling)
             if req.get("background"):
                 initial = new_response(svc.response_model(sampling), req, status="queued")
                 work = lambda cancel, rid: self._response_work(req, sampling, history, validation, owner, cancel, rid, False)
@@ -6269,6 +6519,7 @@ def make_handler(svc: Service):
         def _chat(self, req, messages, tools, kw, max_req, mcp_names=None):
             anthropic = req["_api"] == "anthropic"
             stream = req.get("stream")
+            svc.check_after_load(req)
             cancel = threading.Event()
             watch_client(self, cancel)
             svc.embeddings.path = None
@@ -6700,8 +6951,60 @@ def wrap_up(svc, engine):
             pass
 
 
+QWEN4_PROJECTOR_DIMS = (
+    ("clip.vision.block_count", 27),
+    ("clip.vision.embedding_length", 1152),
+    ("clip.vision.feed_forward_length", 4304),
+    ("clip.vision.attention.head_count", 16),
+    ("clip.vision.patch_size", 16),
+    ("clip.vision.spatial_merge_size", 2),
+)
+QWEN4_35B_NAME = re.compile(r"qwen\s*4[\s._-]*35b[\s._-]*a3b", re.IGNORECASE)
+OTHER_PROJECTOR_MODEL = re.compile(
+    r"qwen\s*(?:2(?:\.5)?|3(?:\.5)?|3[\s._-]*vl)|inkling|glm|gemma|llama[\s._-]*[234]|minimax|mistral|internvl|pixtral",
+    re.IGNORECASE,
+)
+QWEN4_FAMILY = re.compile(r"qwen\s*4", re.IGNORECASE)
+PARAM_SIZE = re.compile(r"(?<![a-z0-9])(\d+(?:\.\d+)?)b(?![a-z0-9])", re.IGNORECASE)
+
+
+def validate_qwen4_projector(md: dict) -> tuple[str | None, str | None]:
+    """Validate Qwen4-35B-A3B mmproj metadata. Returns (error, warning)."""
+    if md.get("clip.projector_type") != "qwen3vl_merger":
+        return (f"Qwen4 vision requires clip.projector_type='qwen3vl_merger' "
+                f"(got {md.get('clip.projector_type')!r})"), None
+    if md.get("clip.vision.projection_dim") != 2048:
+        return (f"Qwen4 vision requires clip.vision.projection_dim=2048 "
+                f"(got {md.get('clip.vision.projection_dim')!r})"), None
+    deepstack = md.get("clip.vision.is_deepstack_layers") or []
+    if any(deepstack):
+        return "Qwen4 vision requires the Qwen4-35B-A3B projector without DeepStack", None
+    if deepstack and len(deepstack) != 27:
+        return f"Qwen4 vision requires 27 vision blocks (got {len(deepstack)} is_deepstack_layers entries)", None
+    for key, expected in QWEN4_PROJECTOR_DIMS:
+        value = md.get(key)
+        if value is not None and value != expected:
+            return f"Qwen4 vision requires {key}={expected} (got {value!r})", None
+    names = [v.strip() for k in ("general.name", "general.basename", "general.base_model.0.name")
+             if isinstance((v := md.get(k)), str) and v.strip()]
+    for name in names:
+        if OTHER_PROJECTOR_MODEL.search(name):
+            return f"Qwen4 vision projector metadata identifies {name!r}, not Qwen4-35B-A3B", None
+        if QWEN4_FAMILY.search(name):
+            sizes = {m.lower() for m in PARAM_SIZE.findall(name)}
+            if sizes and "35" not in sizes:
+                return f"Qwen4 vision projector metadata identifies {name!r}, not Qwen4-35B-A3B", None
+    if any(QWEN4_35B_NAME.search(name) for name in names):
+        return None, None
+    label = md.get("general.name")
+    return None, (f"Qwen4 vision projector general.name is {label!r} (expected Qwen4-35B-A3B); "
+                  "vision dimensions match, verify it came from Qwen4-35B-A3B")
+
+
 def vision_ready_check(vision, template) -> str | None:
     """Why a started encoder cannot serve this model, or None."""
+    if getattr(template, "nemochonk", False) and vision.ready_line.split() != ["READY", "3072"]:
+        return "the NemoChonk vision encoder must report READY 3072"
     if getattr(template, "qwen4", False) and vision.ready_line.split() != ["READY", "2048"]:
         return "the Qwen4 vision encoder must report READY 2048"
     return None
@@ -6713,6 +7016,9 @@ def engine_load_checks(vision, template, lora_directory) -> list:
     checks = []
     if vision is not None:
         checks.append(lambda engine: vision_ready_check(vision, template))
+    if vision is not None and getattr(template, "nemochonk", False):
+        checks.append(lambda engine: None if engine.info.get("image_input") == "sve1" else
+                      "NemoChonk image input requires an image-capable CUDA or HIP engine without MTP")
     if vision is not None and getattr(template, "qwen4", False):
         checks.append(lambda engine: None if engine.info.get("image_input") == "sve1" else
                       "Qwen4 image input requires an image-capable native CUDA engine without MTP")
@@ -6726,6 +7032,11 @@ def unloaded_engine_facts(engine, info_path: Path | None, cfg: dict) -> None:
     """An engine not started yet (start_unloaded) still answers /health, /metrics and the requests' size checks: its
     READY / INFO from the last load of this config (write_engine_info), when that still matches; else the context from
     --max-context in the config's args, else the GGUF's trained context.  Fields nothing says stay empty."""
+    supervisor = getattr(engine, "_supervisor", None)
+    if supervisor and (shape := supervisor.deferred(engine.spawn)):
+        engine.max_context, engine.multi = shape
+        engine.info.update(engine_kind="ik2", cache_slots=engine.multi or 1)
+        return
     saved = read_engine_info(info_path, engine_info_key(engine))
     if saved:
         engine.info = {**saved["info"], **{k: v for k, v in (engine.info or {}).items() if v is not None}}
@@ -6747,6 +7058,25 @@ def unloaded_engine_facts(engine, info_path: Path | None, cfg: dict) -> None:
     engine.max_context = CONTEXT_FALLBACK_MAX
     print(f"[tintero] the model's context is unknown until it loads: {CONTEXT_FALLBACK_MAX} tokens meanwhile "
           "(--max-context in the config's args sets it)", flush=True)
+
+
+def memory_launch_options(mode, cfg, env, api_key):
+    """Only operator settings and the authenticated child binding can opt in."""
+    if mode == "off":
+        return {}
+    worker = WorkerEnvironment.bound(env, None)
+    scope = worker.scope if worker is not None else None
+    inputs = {k: cfg[k] for k in ("backend", "model_name", "vision", "sampling",
+                                  "tool_sampling", "ablate", "memory_policy") if k in cfg}
+    inputs["env"] = {SCOPE: scope}
+    authenticated = worker is not None and worker.accepts(single_key(api_key))
+    if mode == "shadow":
+        from serve.memory.observation import Observer
+        return {"memory": Observer(inputs, authenticated=authenticated, worker_scope=scope)}
+    if mode != "apply" or not authenticated or env.get("IK2_BATCH_PREFIX") not in (None, "", "off"):
+        raise ValueError("apply requires one authenticated worker without a manual batch grant")
+    from serve.memory.launch import Controller
+    return {"supervisor": Controller(inputs, authenticated=True, worker_scope=scope)}
 
 
 def main(argv=None) -> int:
@@ -6773,6 +7103,8 @@ def main(argv=None) -> int:
                     help='unload the model after this many seconds without requests, so other programs can use the GPU '
                          'memory and the RAM; the next request loads it again (also "idle_unload_s" in the config; '
                          '0: never)')
+    ap.add_argument("--experimental-memory", choices=("off", "shadow", "apply"), default="off",
+                    help="log the worker forecast (shadow) or try an eligible Mini plan at startup (apply)")
     ap.add_argument("--start-unloaded", action="store_true", default=None,
                     help="start listening with the model not loaded: the first request that needs it loads it, as "
                          "after an idle unload; health, metrics and the web app never load it (also "
@@ -6780,7 +7112,7 @@ def main(argv=None) -> int:
     ap.add_argument("--fit-max-tokens", action="store_true",
                     help="clamp max_tokens to the remaining context instead of rejecting the request "
                          "(default: reject with 400, like llama.cpp; also \"fit_max_tokens\": true in the config)")
-    ap.add_argument("--api-key", default=os.environ.get("MAYA_API_KEY", ""),
+    ap.add_argument("--api-key",
                     help="require API keys for generation and protected routes. Send Authorization: Bearer KEY "
                          "or x-api-key. Separate keys with commas. Also TINTERO_API_KEY.")
     ap.add_argument("--mcp-config", help="a JSON file with MCP servers in Claude Desktop's format ({\"mcpServers\": "
@@ -6794,6 +7126,13 @@ def main(argv=None) -> int:
     if a.engine in ("maya", "strata"):
         a.engine = "tintero"
     cfg = maya_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
+    if a.experimental_memory == "apply" and DOMAIN not in os.environ and DOMAIN not in (cfg.get("env") or {}):
+        ap.error("experimental apply requires TINTERO_WORKER_DOMAIN and one API key in the server config")
+    if DOMAIN in os.environ or DOMAIN in (cfg.get("env") or {}):
+        if a.engine != "tintero" or a.api_key is not None or not single_key(cfg.get("api_key")):
+            ap.error("TINTERO_WORKER_DOMAIN requires the native server and one api_key in the server config")
+    if a.api_key is None:
+        a.api_key = os.environ.get("MAYA_API_KEY", "")
     if a.port is None:
         a.port = cfg.get("port", DEFAULT_PORT)
     start_unloaded = bool(a.start_unloaded) or cfg.get("start_unloaded") is True
@@ -6866,11 +7205,13 @@ def main(argv=None) -> int:
         template = ChatTemplate(chat_template_path(tpath) if tpath is not None else ROOT / "serve/chat_template.jinja",
                                 tokenizer_pre=getattr(tok, "pre", None))
     cfg = checked_config_effort(cfg, template, a.engine == "tintero")
+    api_key = a.api_key or cfg.get("api_key", "")
     hub = hub_from_config(cfg, a.mcp_config)
     if a.engine == "tintero":
         vision = None
         try:
-            env = child_env(cfg)
+            env = worker_env(cfg, api_key, tok, template)
+            launch_options = memory_launch_options(a.experimental_memory, cfg, env, api_key)
         except ValueError as exc:
             ap.error(str(exc))
         if lora_directory:
@@ -6895,9 +7236,19 @@ def main(argv=None) -> int:
             print(f"[tintero] tool-call sampling overrides: {pretty}", flush=True)
         vcfg = cfg.get("vision") or None
         vlog = (open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None) if vcfg else None
-        venv = dict(env)
+        venv = copy.copy(env)  # retain the launch binding when narrowing vision to one GPU
         if vcfg and vcfg.get("gpu") and gpu_list(cfg) and cfg.get("backend") not in ("hip", "metal"):
             venv["CUDA_VISIBLE_DEVICES"] = str(gpu_list(cfg)[0])   # the encoder on the first GPU only
+        if vcfg and template.nemochonk:
+            from gguf_reader import GGUFFile
+            from serve.nemochonk import validate_projector
+            if not embedded:
+                ap.error("NemoChonk vision requires tokenizer_from_model")
+            try:
+                validate_projector(GGUFFile(Path(vcfg["mmproj"])))
+            except (OSError, ValueError, KeyError, struct.error) as exc:
+                ap.error(f"NemoChonk vision projector: {exc}")
+            vcfg = {**vcfg, "model": str(model_path.resolve())}
         if vcfg and template.qwen4:
             from gguf_reader import GGUFFile
             if not embedded:
@@ -6906,9 +7257,11 @@ def main(argv=None) -> int:
                 md = GGUFFile(Path(vcfg["mmproj"])).metadata
             except (OSError, ValueError, KeyError, struct.error) as exc:
                 ap.error(f"Qwen4 vision projector: {exc}")
-            if (md.get("general.name") != "Qwen4-35B-A3B" or md.get("clip.projector_type") != "qwen3vl_merger"
-                    or md.get("clip.vision.projection_dim") != 2048 or any(md.get("clip.vision.is_deepstack_layers", []))):
-                ap.error("Qwen4 vision requires the Qwen4-35B-A3B projector without DeepStack")
+            err, warn = validate_qwen4_projector(md)
+            if err:
+                ap.error(err)
+            if warn:
+                print(f"[tintero] warning: {warn}", flush=True)
             vcfg = {**vcfg, "model": str(model_path.resolve())}
         if vcfg:
             print("loading the vision encoder ...", flush=True)
@@ -6935,7 +7288,7 @@ def main(argv=None) -> int:
             if path.is_file():
                 exe = str(path.resolve())
         engine = StrataEngine(exe, engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env,
-                              start=not start_unloaded)
+                              start=not start_unloaded, **launch_options)
         load_checks = engine_load_checks(vision, template, lora_directory)
         if not start_unloaded:
             why = next((w for w in (check(engine) for check in load_checks) if w), None)
@@ -6995,7 +7348,7 @@ def main(argv=None) -> int:
     svc.loop_guard = loop_guard_setting(cfg)            # (MAYA_LOOP_GUARD=0 or "loop_guard": false: off)
     if not svc.loop_guard:
         print("[tintero] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
-    svc.api_key = a.api_key or cfg.get("api_key", "")
+    svc.api_key = api_key
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))
     except ValueError as e:

@@ -421,6 +421,130 @@ class _AbsentNvmlReader:
 
 
 # ------------------------------------------------------------------------------------------------ tests
+class DoctorMemoryLimitsTests(unittest.TestCase):
+    def setUp(self):
+        self.files = {
+            "/proc/self/cgroup": "7:cpu:/old\n0::/shared/leaf\n",
+            "/proc/self/mountinfo": r"40 2 0:30 / /cg\040two rw - cgroup2 none rw" + "\n",
+            "/cg two/cgroup.controllers": "cpu memory io\n",
+        }
+        self.counters("/cg two/shared", 900, 1000, "max")
+        self.counters("/cg two/shared/leaf", 30, 600, 25)
+
+    def counters(self, path, current, maximum, high):
+        for key, value in (("current", current), ("max", maximum), ("high", high)):
+            self.files[f"{path}/memory.{key}"] = f"{value}\n"
+
+    def read(self, name):
+        if name not in self.files:
+            raise FileNotFoundError(name)
+        value = self.files[name]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def limits(self, host=800):
+        with mock.patch.object(sys, "platform", "linux"):
+            return D._cgroup_limits(host, read=self.read)
+
+    def test_siblings_consume_parent_budget_and_high_is_separate(self):
+        self.assertEqual(self.limits(), dict(status="limited", host_available_bytes=800,
+                                             max_headroom_bytes=100, high_headroom_bytes=0,
+                                             available_bytes=100))
+        self.assertEqual(self.limits(80)["available_bytes"], 80)
+        self.assertIsNone(self.limits(None)["available_bytes"])
+        self.counters("/cg two/shared", 1001, 1000, "max")
+        self.assertEqual(self.limits()["available_bytes"], 0)
+
+    def test_unlimited_is_distinct_from_unknown_and_zero(self):
+        self.counters("/cg two/shared", 0, "max", 25)
+        self.counters("/cg two/shared/leaf", 0, "max", "max")
+        self.assertEqual(self.limits(), dict(status="no_visible_limit", host_available_bytes=800,
+                                             max_headroom_bytes=None, high_headroom_bytes=25,
+                                             available_bytes=800))
+        self.files["/proc/self/cgroup"] = "0::/\n"
+        self.assertEqual(self.limits()["status"], "no_visible_limit")
+        self.counters("/cg two", 0, 0, "max")  # namespace root still exposes counters
+        self.assertEqual(self.limits()["status"], "partial")
+        self.assertEqual(self.limits()["available_bytes"], 0)
+
+    def test_subtree_mount_and_wider_mount(self):
+        whole = self.files["/proc/self/mountinfo"]
+        self.files["/proc/self/mountinfo"] = ("31 2 0:30 /share /wrong rw - cgroup2 none rw\n"
+                                              "30 2 0:30 /shared /sub rw - cgroup2 none rw\n")
+        self.counters("/sub/leaf", 30, 600, 25)
+        self.counters("/sub", 900, 1000, "max")
+        self.assertEqual(self.limits()["status"], "partial")
+        self.assertEqual(self.limits()["available_bytes"], 100)
+        self.files["/proc/self/mountinfo"] += whole
+        self.assertEqual(self.limits()["status"], "limited")
+
+    def test_unreadable_parent_never_reuses_leaf_usage(self):
+        for bad in (PermissionError("private"), "-1", "3.5", "max", str(1 << 64)):
+            with self.subTest(bad=bad):
+                self.files["/cg two/shared/memory.current"] = bad
+                result = self.limits()
+                self.assertEqual(result["status"], "partial")
+                self.assertEqual(result["available_bytes"], 570)
+                self.assertNotIn("private", json.dumps(result))
+        self.files["/cg two/shared/leaf/memory.max"] = "max"
+        self.assertIsNone(self.limits()["available_bytes"])
+
+    def test_missing_v1_and_unresolved_paths(self):
+        for name in ("7:memory:/shared/leaf", "0::/../private", "0::relative", "", OSError("private")):
+            self.files["/proc/self/cgroup"] = name
+            self.assertEqual(self.limits()["status"], "unavailable")
+            self.assertIsNone(self.limits()["available_bytes"])
+        self.files["/proc/self/cgroup"] = "0::/shared/leaf"
+        del self.files["/proc/self/mountinfo"]
+        self.assertEqual(self.limits()["status"], "unavailable")
+        with mock.patch.object(sys, "platform", "win32"):
+            never = mock.Mock()
+            self.assertEqual(D._cgroup_limits(123, read=never)["status"], "unsupported")
+            never.assert_not_called()
+
+    def test_opt_in_uses_one_unrounded_system_sample(self):
+        psutil = mock.Mock()
+        psutil.virtual_memory.return_value = mock.Mock(total=4096, available=123)
+        psutil.swap_memory.side_effect = OSError()
+        with mock.patch.dict(sys.modules, psutil=psutil), mock.patch.object(D, "_cgroup_limits") as probe:
+            self.assertNotIn("cgroup_v2", D.probe_memory())
+            probe.assert_not_called()
+            psutil.reset_mock()
+            D.probe_memory(memory_limits=True)
+            probe.assert_called_once_with(123)
+            psutil.virtual_memory.assert_called_once_with()
+        with mock.patch.dict(sys.modules, psutil=None), mock.patch.object(D, "os") as system, \
+                mock.patch.object(T._CpuRamFallback, "ram", return_value=(100, 145)), \
+                mock.patch.object(D, "_cgroup_limits") as probe:
+            system.name = "posix"
+            D.probe_memory(memory_limits=True)
+            probe.assert_called_once_with(45)
+
+    def test_local_probe_only_and_explicit_schema(self):
+        for args in ({"no_bench": True, "url": "http://localhost"}, {"config_path": "unused"}):
+            with self.assertRaisesRegex(ValueError, "--memory-limits"):
+                D.run_doctor(memory_limits=True, **args)
+        self.assertTrue(D.build_parser().parse_args(["--no-bench", "--memory-limits"]).memory_limits)
+        options = dict(no_bench=True, nvml_reader=_AbsentNvmlReader(), allow_nvidia_smi=False)
+        with mock.patch.object(D, "_cgroup_limits", return_value=self.limits()) as probe:
+            plain = D.run_doctor(**options)
+            probe.assert_not_called()
+            self.assertNotIn("cgroup_v2", plain["hardware"]["memory"])
+            self.assertNotIn("cgroup v2", D.render_markdown(plain))
+            report = D.run_doctor(memory_limits=True, **options)
+            probe.assert_called_once()
+        D.validate_report_schema(report)
+        md = D.render_markdown(report)
+        self.assertIn("available estimate `100`", md)
+        self.assertNotIn("/shared/leaf", md + json.dumps(report))
+        for bad in ({"path": "private"}, {"status": "private"}, {"available_bytes": True},
+                    {"max_headroom_bytes": -1}, {"high_headroom_bytes": "/private"}):
+            report["hardware"]["memory"]["cgroup_v2"] = {**self.limits(), **bad}
+            with self.assertRaisesRegex(ValueError, "cgroup_v2"):
+                D.validate_report_schema(report)
+
+
 class DoctorContextAndPromptTests(unittest.TestCase):
     def test_parse_depths(self):
         self.assertEqual(D.parse_depths("1k,8k,32k,64k,128k,256k"),
@@ -531,6 +655,8 @@ class DoctorSafeRuntimeEnvTests(unittest.TestCase):
             "TINTERO_QWEN4_DOORBELL": "0",
             "TINTERO_QWEN4_ZERO_COPY": "1",
             "TINTERO_QWEN4_PREFIX_BRANCH": "1",
+            "TINTERO_QWEN4_DRAFT_PROXY": "0",
+            "TINTERO_QWEN4_DRAFT_PROXY_K": "2048",
             "TINTERO_QWEN4_HEAD_PROXY": "1",
             "TINTERO_QWEN4_HEAD_PROXY_BITS": "4",
             "TINTERO_QWEN4_HEAD_PROXY_K": "64",
@@ -658,6 +784,18 @@ class DoctorGgufAndLogTests(unittest.TestCase):
         self.assertEqual(D.safe_runtime_env(knobs), knobs)
         self.assertEqual(D.safe_runtime_env({"TINTERO_QWEN4_GPU1_HOST": "/private/secret"}), {})
 
+    def test_mtp_confidence_and_observed_chain_lengths(self):
+        diag = D.parse_engine_log([
+            "tintero: Qwen4 MTP confidence: source=full steps=5 min_p=0.55 gate=on",
+            "qwen4 MTP chains: requested=10 shortened=7",
+            "qwen4 MTP chains: requested=3 shortened=0",
+        ])
+        self.assertEqual(diag["mtp_confidence"], {"source": "full", "steps": 5, "min_p": 0.55, "enabled": True})
+        self.assertEqual((diag["mtp_shortened"], diag["mtp_chains"]), (7, 13))
+        diag = D.parse_engine_log(["tintero: Qwen4 MTP confidence: source=proxy steps=1 min_p=0.75 gate=off"])
+        self.assertFalse(diag["mtp_confidence"]["enabled"])
+        self.assertNotIn("mtp_chains", diag)
+
     def test_parse_engine_log_extracts_allowlisted_counters_only(self):
         log_lines = [
             "SECRET_RAW_LOG_LINE C:\\Users\\Alice\\secret.gguf Bearer sk-1234567890",
@@ -690,6 +828,36 @@ class DoctorGgufAndLogTests(unittest.TestCase):
         self.assertNotIn("SECRET_RAW_LOG_LINE", raw)
         self.assertNotIn("Alice", raw)
         self.assertNotIn("sk-1234567890", raw)
+
+    def test_parse_engine_log_extracts_elastic_kv_estimated_ctx(self):
+        diag = D.parse_engine_log([
+            "tintero: Qwen4 KV cache: q4_0 (0.09 GiB mapped for 4096/262144 ctx, elastic=vmm, ~81920 est. populated ctx)",
+            "tintero: Qwen4 elastic KV note: --max-context 262144 exceeds current VRAM headroom (~81920 populated ctx estimated with q4_0 KV)",
+        ])
+        self.assertTrue(diag["available"])
+        self.assertEqual(diag["kv_cache_mode"], "q4_0")
+        self.assertEqual(diag["kv_mapped_ctx"], 4096)
+        self.assertEqual(diag["kv_max_ctx"], 262144)
+        self.assertEqual(diag["kv_elastic_mode"], "vmm")
+        self.assertEqual(diag["kv_estimated_ctx"], 81920)
+        report = {
+            "schema_version": D.SCHEMA_VERSION,
+            "tool": {"name": "tintero doctor", "version": "0.4.1"},
+            "generated_at_utc": "2026-12-24T00:00:00Z",
+            "mode": "attach",
+            "environment": {},
+            "hardware": {"cpu": {}, "memory": {}, "drivers": {}, "gpus": []},
+            "build": {},
+            "gguf": {"available": False},
+            "engine_config": {},
+            "benchmark": {"enabled": False},
+            "engine_diagnostics": diag,
+            "availability": {},
+            "comparability_notes": [],
+        }
+        D.validate_report_schema(report)
+        md = D.render_markdown(report)
+        self.assertIn("est. populated ~`81920` ctx", md)
 
     def test_parse_engine_log_surfaces_pinned_host_store_fallback_and_backoff(self):
         # 1. Windows WDDM bad allocation fallback to mmap staging

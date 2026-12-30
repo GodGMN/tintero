@@ -12,7 +12,7 @@ python tools/check_hip_compat.py
 python -m unittest discover -s serve -t .
 python -m unittest discover -s tools
 python tests/ik2_compare_decode_test.py
-node --test tools/test_*.mjs
+node --test tests/installer_i18n_test.mjs  # Node 22+
 ```
 
 For kernel changes, build the engine and numerical tests for the affected backends. Include the GPU architecture, kernel test result and host-reference result in the pull request. [HIP verification](docs/HIP-PORT.md#verification) · [CUDA build](docs/INKLING2-MINI.md)

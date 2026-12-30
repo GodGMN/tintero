@@ -7,7 +7,7 @@
 
 Chat in your browser or connect your coding assistant. Tintero runs [Qwen4-35B-A3B](docs/qwen4/README.md) and [Inkling-2-Mini](docs/INKLING-SETUP.md) locally, one model at a time.
 
-CUDA builds from source also include experimental [Mistral 5 Nano support](docs/nemochonk/README.md) for DMix and IQ2_XXS GGUFs.
+CUDA and HIP builds from source also include experimental [Mistral 5 Nano support](docs/nemochonk/README.md) for DMix and IQ2_XXS GGUFs.
 
 | Your hardware | What to run |
 | --- | --- |
@@ -34,6 +34,8 @@ On **Windows or Linux with NVIDIA**, [download Tintero](https://github.com/GodGM
 Open [Chat](http://127.0.0.1:8085/#chat) to try a prompt or [Monitor](http://127.0.0.1:8085/#monitor) to see live speed and memory use. [Restart a saved setup](docs/INSTALLER.md#guided-native-installation).
 
 For an OpenAI-compatible client, set the **base URL** to `http://127.0.0.1:8085/v1` and the **model** to `qwen4` or `inkling-2-mini`. The [API guide](docs/API.md) includes examples for Chat Completions, Responses and Anthropic Messages.
+
+To send pictures, start Qwen4 or Inkling with a vision preset and the model's projector file. The Windows release archive includes the image encoder, so you only download the projector. See [Qwen4 images on Windows](docs/qwen4/README.md#images-on-windows) or [Inkling images on Windows](docs/INKLING2-MINI.md#native-windows-startup).
 
 ## Performance
 

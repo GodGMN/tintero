@@ -495,10 +495,10 @@ struct SpecCtl {
         }
     }
 
-    void took_plain(double t) {
+    void took_plain(double t, bool captured = false) {
         pace.config().timing_enabled = !deterministic;
         if (!deterministic) update_plain_cost(t);
-        pace.observe_serial(t * 1e3);
+        pace.observe_serial(t * 1e3, captured);
         ++plain, ++plain_run;
     }
 

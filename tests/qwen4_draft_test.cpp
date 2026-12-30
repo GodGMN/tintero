@@ -165,6 +165,8 @@ int main() {
         if (batch.verify_count(cutoff) != expected)
             throw std::runtime_error("unexpected DFlash2 verification width");
     };
+    if (batch.confident_prefix(0.35) != 0)
+        throw std::runtime_error("empty greedy draft");
     check(0.25, 0);
     batch.probabilistic = true;
     batch.steps = {
@@ -179,6 +181,10 @@ int main() {
     check(0.55, 1);
     batch.probabilistic = false;
     check(0.55, 4);
+    for (auto& step : batch.steps) step.confidence = 0.75f;
+    if (batch.confident_prefix(0.35) != 3 || batch.confident_prefix(0.5625) != 2 ||
+        batch.confident_prefix(0.80) != 1 || batch.confident_prefix(0.30) != 4)
+        throw std::runtime_error("greedy draft joint confidence threshold");
 
     // Chained SuffixDraft::extend_after (DF2+LOOK): extends after a multi-token draft block without mutating history.
     {

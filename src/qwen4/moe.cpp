@@ -1,8 +1,13 @@
 #include "moe.hpp"
+#ifdef TINTERO_SYCL
+#include "sycl/prompt_parallel.hpp"
+#include <limits>
+#endif
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <span>
 
 namespace qwen4 {
 namespace {
@@ -12,24 +17,44 @@ struct Expert {
     float weight;
 };
 
-std::vector<Expert> route(const Vec& logits, int64_t count) {
+std::vector<Expert> route(std::span<const float> logits, int64_t count) {
     if (count < 1 || static_cast<uint64_t>(count) > logits.size()) {
         throw std::runtime_error("invalid Qwen4 active expert count");
     }
     std::vector<Expert> experts;
-    experts.reserve(logits.size());
-    for (size_t i = 0; i < logits.size(); ++i) {
-        if (!std::isfinite(logits[i])) {
-            throw std::runtime_error("non-finite Qwen4 router logit");
+#ifdef TINTERO_SYCL
+    // Visit experts in ID order. Strict comparisons preserve the lower
+    // ID on ties, including at the cutoff for the last selected slot.
+    if (count == 8) {
+        experts.resize(8, Expert{-1, -std::numeric_limits<float>::infinity()});
+        for (size_t i = 0; i < logits.size(); ++i) {
+            const float value = logits[i];
+            if (!std::isfinite(value)) throw std::runtime_error("non-finite Qwen4 router logit");
+            if (value <= experts.back().weight) continue;
+            size_t slot = 7;
+            while (slot && value > experts[slot - 1].weight) {
+                experts[slot] = experts[slot - 1];
+                --slot;
+            }
+            experts[slot] = {static_cast<int>(i), value};
         }
-        experts.push_back({static_cast<int>(i), logits[i]});
+    } else
+#endif
+    {
+        experts.reserve(logits.size());
+        for (size_t i = 0; i < logits.size(); ++i) {
+            if (!std::isfinite(logits[i])) {
+                throw std::runtime_error("non-finite Qwen4 router logit");
+            }
+            experts.push_back({static_cast<int>(i), logits[i]});
+        }
+        std::partial_sort(experts.begin(), experts.begin() + count, experts.end(),
+                          [](const Expert& a, const Expert& b) {
+                              if (a.weight == b.weight) return a.id < b.id;
+                              return a.weight > b.weight;
+                          });
+        experts.resize(count);
     }
-    std::partial_sort(experts.begin(), experts.begin() + count, experts.end(),
-                      [](const Expert& a, const Expert& b) {
-                          if (a.weight == b.weight) return a.id < b.id;
-                          return a.weight > b.weight;
-                      });
-    experts.resize(count);
 
     // Softmax over the selected logits equals softmax over all experts followed
     // by renormalization over the selected experts.
@@ -62,22 +87,43 @@ void add_scaled(Vec& sum, const Vec& output, float scale) {
 } // namespace
 
 #ifdef TINTERO_SYCL
-Vec moe_batch(Weights& weights, int layer, const Vec& hidden, size_t n) {
+Vec Weights::moe_batch(int layer, PromptInput hidden, size_t n) {
     const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
-    const auto count = weights.integer(weights.key("expert_used_count"));
-    Vec logits, scales, output;
-    if (count > 8 || !weights.mul_batch(prefix + "gate_inp.weight", hidden, logits)) return {};
-    std::vector<int> ids;
+    Router router{prefix, {}};
+    if (!is_prompt_batch(n) || !mul_batch(prefix + "gate_inp.weight", hidden, router.logits, &router)) return {};
+    return routed(router, hidden, n);
+}
+
+Vec Weights::mix_moe(int layer, const std::string& down, const std::string& up,
+                     std::span<const float> normalized, size_t width, Vec& inject) {
+    const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
+    Router router{prefix, {}};
+    if (!mix(down, up, normalized, width, 1, inject, true, &router)) return {};
+    const Vec empty;
+    return routed(router, PromptInput(empty, width), 1);
+}
+
+Vec Weights::routed(Router& router, PromptInput hidden, size_t n) {
+    const auto& logits = router.logits;
+    const auto count = integer(key("expert_used_count"));
+    if (count < 1 || count > 8) return {};
+    Vec output;
+    // The mixed input remains resident for both the shared expert
+    // and the subsequent routed projections.
     const size_t experts = logits.size() / n;
-    for (size_t t = 0; t < n; ++t) {
-        auto first = logits.begin() + t * experts;
-        for (auto e : route(Vec(first, first + experts), count)) {
-            ids.push_back(e.id);
-            scales.push_back(e.weight);
+    std::vector<int> ids(n * count);
+    Vec scales(n * count);
+    auto select = [&](size_t t) {
+        size_t slot = t * count;
+        for (auto e : route(std::span(logits).subspan(t * experts, experts), count)) {
+            ids[slot] = e.id;
+            scales[slot++] = e.weight;
         }
-    }
-    if (weights.expert_batch(prefix, hidden, ids, scales, output, n) != Weights::ExpertBatch::complete)
-        return {};
+    };
+    if (n == 1) select(0);
+    else tintero::intel::for_prompt_tokens(n, select);
+    if (expert_batch(router.prefix, hidden, ids, scales, output, n, &router) != ExpertBatch::complete) return {};
+    router.pending = nullptr; // The combined output read completed both paths.
     return output;
 }
 #endif

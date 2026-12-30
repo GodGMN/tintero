@@ -176,11 +176,13 @@ private:
     bool off_ = false;
 };
 
-// Free VRAM below which the doorbell is not started under WDDM. Every stall reported in
-// GodGMN/tintero#155 came with under about 450 MiB free. The engine itself grows its expert
-// pools until `headroom` is left, so the floor has to sit below that.
+// Free VRAM below which the doorbell is not started under WDDM. Stalls have been seen under
+// WDDM with ~1000 MiB of physical VRAM free (near the process DXGI budget) as well as under
+// ~450 MiB (GodGMN/tintero#155). The engine grows its expert pools until `headroom_bytes` is
+// left, so the floor sits at 3/4 of that headroom, capped at 768 MiB (480 MiB on 8-12 GB
+// cards with 640 MiB headroom; 768 MiB on 16 GB+ cards with 1024 MiB headroom).
 constexpr std::size_t doorbell_min_free_bytes(std::size_t headroom_bytes) {
-    const std::size_t cap = std::size_t(512) << 20;
+    const std::size_t cap = std::size_t(768) << 20;
     const std::size_t scaled = headroom_bytes / 4 * 3;
     return scaled < cap ? scaled : cap;
 }

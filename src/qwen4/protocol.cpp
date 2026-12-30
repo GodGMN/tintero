@@ -12,6 +12,8 @@
 #include "../spec_metrics.hpp"
 #include "../prefix_store.hpp"
 #include "../prefix_archive.hpp"
+#include "../prefix_identity.hpp"
+#include "../utf8_path.hpp"
 
 #include <algorithm>
 #include <array>
@@ -233,8 +235,6 @@ struct Session {
 
     // TINTERO_QWEN4_PREFIX=1: the tokens of the last text prompt read in full. The model keeps
     // its state at the end of that prompt and at a complete chunk before the end.
-    // A zero boundary means only the end can be restored.
-    using PrefixWindows = std::map<size_t, std::vector<uint8_t>>;
     struct Prefix {
         PrefixWindows windows;
         tintero::PrefixArchive::Source disk_source;
@@ -378,9 +378,11 @@ struct Session {
                     gpu_count, cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, int(live_lora), context,
                     systems.budget ? gpu_model->prefill_chunk_size() : 0,
                     is_mtp ? (multi ? 7 : gpu_model->suffix_limit()) : 0);
+        if (is_mtp) std::printf(" mtp_verify=%s", gpu_model->strict_draft_verify() ? "exact" : "fast");
         if (prefill_limit) std::printf(" max_prefill=%d", prefill_limit);
         if (disk_mib) std::printf(" slot_disk_mib=%d", disk_mib);
         if (gpu_model) {
+            if (gpu_model->adaptive_rdna4()) std::printf(" adaptive_rdna4=1");
             // Where the routed experts are at startup (GpuModel::expert_residency).
             const auto r = gpu_model->expert_residency();
             if (r.total) {
@@ -424,7 +426,7 @@ struct Session {
         if (!req.image_file.empty()) {
             if (!image_input_enabled())
                 throw std::invalid_argument("Qwen4 images require native 35B-A3B CUDA");
-            std::ifstream in(req.image_file, std::ios::binary);
+            std::ifstream in(tintero::utf8_path(req.image_file), std::ios::binary);
             if (!in) throw std::invalid_argument("cannot open image embeddings");
             req.vision = read_images(in, req.prompt, req.limit, static_cast<int>(weights.dims("token_embd.weight")[0]));
             for (const ImageRows& image : req.vision.images) req.images.push_back(image_key(image));
@@ -477,8 +479,11 @@ struct Session {
         // A checkpoint can be used later with different penalties. Keep its full last row.
         auto* prompt_candidates = cache || (dump_path && *dump_path) ? nullptr : compact;
         using Point = GpuModel::PrefixPoint;
-        const size_t window_limit = cache && rid.empty() && !live_lora && images.empty() && !gpu_model->has_dflash()
-            ? env_int("TINTERO_QWEN4_PREFIX_WINDOWS", 0, 16) : 0;
+        const bool fork_enabled = env_flag("TINTERO_QWEN4_PREFIX_FORK");
+        // An unset window count permits a single fallback without scheduling extra prefill windows.
+        const int requested_windows = cache && rid.empty() && !live_lora && images.empty() && !gpu_model->has_dflash()
+            ? env_int("TINTERO_QWEN4_PREFIX_WINDOWS", fork_enabled ? 0 : -1, 16) : 0;
+        const size_t window_limit = std::max(0, requested_windows);
         PrefixWindows windows;
         size_t reused = 0;
         size_t prior_boundary = 0;
@@ -486,7 +491,7 @@ struct Session {
         // the final incomplete chunk. Replay it in full once it becomes complete.
         const bool tiled = gpu_model && stream && rid.empty() && !live_lora && images.empty() &&
             !systems.budget && !gpu_model->has_dflash() && env_flag("TINTERO_QWEN4_APPEND_END") &&
-            !env_flag("TINTERO_QWEN4_PREFIX_FORK") && compute_chunk >= 64 && compute_chunk % 4 == 0;
+            !fork_enabled && compute_chunk >= 64 && compute_chunk % 4 == 0;
         const bool turn_resume = cache && gpu_model && rid.empty() && !live_lora && !archive &&
             images.empty() && !gpu_model->has_dflash() && !env_flag("TINTERO_QWEN4_SERIAL_VERIFY") &&
             prefix_turn_enabled(*gpu_model);
@@ -494,7 +499,7 @@ struct Session {
         // 1024-row products. Only the last checkpoint needs the finer spacing.
         const bool adaptive = cache && gpu_model->split_prompt_gemm() && rid.empty() &&
             !live_lora && images.empty() && !gpu_model->has_dflash() && !systems.budget &&
-            !window_limit && !tiled && !turn_resume && !env_flag("TINTERO_QWEN4_PREFIX_FORK") &&
+            !window_limit && !tiled && !turn_resume && !fork_enabled &&
             env_flag_default_on("TINTERO_QWEN4_RDNA4_ADAPTIVE_PREFIX") &&
             static_cast<size_t>(gpu_model->prefill_window_size()) == compute_chunk;
         const size_t chunk_sz = adaptive ? compute_chunk / 2 : compute_chunk;
@@ -534,7 +539,7 @@ struct Session {
         // For repeated edits, save the last complete chunk shared by both prompts.
         // Choose before clearing the previous prompt. Extensions still advance the checkpoint.
         const bool diverged = shared >= chunk_sz && shared < total && shared < prefix.tokens.size();
-        const bool fork = diverged && env_flag("TINTERO_QWEN4_PREFIX_FORK");
+        const bool fork = diverged && fork_enabled;
         const size_t boundary = (fork ? shared : total - 1) / chunk_sz * chunk_sz;
         // The coordinates of a checkpoint saved by this request. The rows go to the model.
         std::vector<std::array<int, 3>> positions;
@@ -572,12 +577,10 @@ struct Session {
                 total > prefix.boundary;
             const size_t prev_boundary = prefix.boundary;
             if (tiled && extension) prior_boundary = prefix.boundary;
-            // A window needs the same live KV rows as the two device checkpoints.
-            // Keep earlier windows only while their entire prefix remains shared.
-            if (window_limit && prefix.images.empty()) {
+            const bool backup = requested_windows < 0 && prefix.images.empty();
+            if (requested_windows != 0 && prefix.images.empty()) {
                 windows = std::move(prefix.windows);
-                const size_t keep_shared = from_turn ? shared_turn : shared;
-                windows.erase(windows.upper_bound(std::min(keep_shared, total - 1)), windows.end());
+                trim_prefix_windows(windows, from_turn ? shared_turn : shared, total);
             }
             const bool from_window = !from_turn && !from_end && !windows.empty() &&
                                      (!from_boundary || windows.rbegin()->first > prefix.boundary);
@@ -614,8 +617,30 @@ struct Session {
             }
             if (!from_system && disk_source && disk_source->length <= reused)
                 prefix.disk_source = std::move(disk_source);
-            const bool keep_device_boundary = !from_system && (same_tail || from_turn || from_end);
+            const bool keep_device_boundary = !from_system && (
+                same_tail || from_turn || from_end || (from_boundary && prev_boundary > boundary));
             if (keep_device_boundary) saved_boundary = prev_boundary;
+            const size_t live_checkpoint = (cache && from_turn && !from_system)
+                ? live_turn_checkpoint(saved_boundary, reused, boundary) : 0;
+            const size_t next_boundary = live_checkpoint ? live_checkpoint : boundary;
+            if (backup && !from_system) {
+                backup_prefix_boundary(windows, prev_boundary, reused, next_boundary, [&](size_t position) {
+                    return gpu_model->download_prompt_state(static_cast<int>(position), Point::ChunkBoundary);
+                });
+            }
+            if (live_checkpoint) {
+                if (window_limit && prev_boundary && prev_boundary < live_checkpoint &&
+                    !windows.contains(prev_boundary) && env_flag("TINTERO_QWEN4_PREFIX_SPREAD")) {
+                    try {
+                        windows.emplace(prev_boundary, gpu_model->download_prompt_state(
+                            static_cast<int>(prev_boundary), Point::ChunkBoundary));
+                    } catch (const std::bad_alloc&) {
+                        // Optional host copy; the live device checkpoint still advances.
+                    }
+                }
+                gpu_model->save_prefix(Point::ChunkBoundary);
+                saved_boundary = live_checkpoint;
+            }
             if (cache && rid.empty() && !live_lora && env_flag("TINTERO_QWEN4_PREFIX_TRIM"))
                 gpu_model->replace_prefix(static_cast<int>(total), keep_device_boundary);
         }
@@ -783,7 +808,7 @@ struct Session {
         const bool coupled = dflash_drafting && env_flag("TINTERO_QWEN4_DFLASH_COUPLED");
         const double draft_cutoff = coupled ? dflash_min_p() : 0.0;
         const bool serial_verify = env_flag("TINTERO_QWEN4_SERIAL_VERIFY");
-        const bool fast_verify = drafting && !env_flag("TINTERO_QWEN4_VERIFY_DECODE_MATH");
+        const bool fast_verify = drafting && !gpu_model->strict_draft_verify();
         if (serial_verify && (!drafting || dflash_drafting || !rid.empty()))
             throw std::invalid_argument("serial verification reference requires single-request text mode with MTP loaded");
         const int draft_steps = (drafting && !dflash_drafting) ? std::max(1, gpu_model->draft_steps()) : 0;
@@ -823,6 +848,9 @@ struct Session {
                                   (env_flag("TINTERO_QWEN4_SUFFIX_FIRST") || dflash_look_on);
         const bool deep_spec_on = dflash_drafting && (req.sampling.temp <= 0.0 || coupled) &&
                                   env_flag("TINTERO_QWEN4_DEEP_SPEC");
+        const bool adaptive_dflash = dflash_drafting && req.sampling.temp <= 0.0 && !deep_spec_on &&
+                                     env_flag("TINTERO_QWEN4_DFLASH_ADAPTIVE");
+        const double confidence = adaptive_dflash ? dflash_min_p() : 0.0;
         DeepSpec deep_spec;
         SuffixDraft suffix;
         int suffix_confirm_wins = 0, suffix_direct_wins = 0, suffix_extra_proposed = 0, suffix_extra_accepted = 0;
@@ -833,6 +861,7 @@ struct Session {
                 suffix.enable_edit_tracking();
         }
         int drafted = 0, accepted = 0;
+        int mtp_chains = 0, mtp_short = 0;
         int spec_rounds = 0;
         const bool draft_trace = env_flag("TINTERO_QWEN4_DRAFT_TRACE");
         constexpr int kMaxDflashVerify = 16;
@@ -1056,7 +1085,8 @@ struct Session {
                     }
                     batch = gpu_model->draft_block(
                         id, n_draft, sample_draft ? req.sampling.temp : 0.0, sample_draft ? uniforms : nullptr);
-                    got = batch.verify_count(draft_cutoff);
+                    got = adaptive_dflash ? batch.confident_prefix(confidence > 0.0 ? confidence : 0.35)
+                                          : batch.verify_count(draft_cutoff);
                     df2_n = got;
                     for (int k = 0; k < got; ++k) seq[k + 1] = batch.steps[k].token;
                     if (dflash_look_on && use_suffix && got > 0 && got < look_cap) {
@@ -1211,9 +1241,11 @@ struct Session {
             // together, and every matching prefix stands. When suffix drafting is enabled, exact
             // n-gram continuations from prompt+output extend the batch up to width `kMaxVerifyTokens`.
             const size_t read = req.prompt.size() + out.size() - 1;
-            const int max_total_drafts = use_suffix
+            int max_total_drafts = use_suffix
                 ? std::min(kMaxMtpDrafts, std::max(draft_steps, 1 + suffix_max_extra))
                 : std::min(kMaxMtpDrafts, draft_steps);
+            if (drafting && !rid.empty())
+                max_total_drafts = std::min(max_total_drafts, gpu_model->mtp_verify_snapshots());
             const int max_ctx_drafts = static_cast<int>(std::min<size_t>(
                 static_cast<size_t>(max_total_drafts),
                 (static_cast<size_t>(context) > read + 1) ? (static_cast<size_t>(context) - read - 1) : 0));
@@ -1248,6 +1280,10 @@ struct Session {
                     if (stop) break;
                 } else {
                     proposed = gpu_model->draft_multi(id, count, limit_vocab, direct && fast_verify && rid.empty(), &out);
+                }
+                if (spec_metrics_on && count > 1) {
+                    ++mtp_chains;
+                    if (int(proposed.size()) < count) ++mtp_short;
                 }
             }
             const auto t_d1 = Clock::now();
@@ -1372,6 +1408,8 @@ struct Session {
         }
         const double prompt_ms = std::chrono::duration<double, std::milli>(prefilled - start).count();
         const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - prefilled).count();
+        if (mtp_chains)
+            std::fprintf(stderr, "qwen4 MTP chains: requested=%d shortened=%d\n", mtp_chains, mtp_short);
         if (spec_metrics_on)
             tintero::write_spec_metrics(stderr, "qwen4", stream ? "serve" : "cli", out.size(),
                                        {{dflash_drafting ? "dflash2" : suffix_only ? "suffix" : "mtp", &metrics}});
@@ -1728,6 +1766,7 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             if (closed && pending.empty() && control_pending.empty()) break;
             continue;
         }
+        gpu.set_batch_load(jobs);
         decode_rows.clear();
         verify_rows.clear();
         bool prefilled = false;
@@ -1860,7 +1899,7 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         if (use_cpu_ref) {
             cpu_model = std::make_unique<Model>(weights);
         } else {
-            gpu_model = std::make_unique<GpuModel>(weights, context, enable_mtp, gpus);
+            gpu_model = std::make_unique<GpuModel>(weights, context, enable_mtp, gpus, serve ? requested : 1);
         }
         tintero::PrefixArchive persistent;
         Session session{weights, gpu_model.get(), cpu_model.get(), context, eos, gpus};
@@ -1870,9 +1909,17 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
             // Older split snapshots may contain states continued from decode.
             if (gpu_model->split_prompt_gemm())
                 layout += prefix_turn_enabled(*gpu_model) ? "/split1024" : "/split1024-replay";
-            persistent.open(weights.shard_paths(), layout, context, gpu_model->checkpoint_bytes(0),
-                            env_flag("TINTERO_QWEN4_PREFIX") && !live_lora && lora_args.empty() &&
-                            !gpu_model->has_dflash());   // (ablated requests are left out one by one)
+            // The slot sizes are not in the fingerprint, but they choose between the two serving paths.
+            if (batch_enabled) layout += "/batch";
+            // Ablated requests are left out one by one.
+            bool supported = env_flag("TINTERO_QWEN4_PREFIX") && !live_lora && lora_args.empty() &&
+                             !gpu_model->has_dflash();
+            if (supported && tintero::prefix_identity::scoped_disk()) {
+                const auto device = gpu_model->prefix_device_key();
+                if (device.empty()) supported = false;
+                else layout += "/" + device;
+            }
+            persistent.open(weights.shard_paths(), layout, context, gpu_model->checkpoint_bytes(0), supported);
             if (persistent) session.persistent = &persistent;
         }
         session.live_lora = live_lora;

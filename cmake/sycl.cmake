@@ -17,6 +17,12 @@ target_link_options(tintero_sycl PUBLIC -fsycl)
 add_executable(tintero-sycl-check src/sycl/check.cpp)
 target_link_libraries(tintero-sycl-check PRIVATE tintero_sycl)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(nemo-mtp-b50 EXCLUDE_FROM_ALL src/nemochonk/mtp_b50.cpp)
+  target_compile_options(nemo-mtp-b50 PRIVATE -fsycl)
+  target_link_options(nemo-mtp-b50 PRIVATE -fsycl)
+endif()
+
 add_executable(tintero-qwen4-sycl
   src/sycl/main.cpp src/sycl/weights.cpp
   src/qwen4/attention.cpp src/qwen4/recurrent.cpp src/qwen4/moe.cpp

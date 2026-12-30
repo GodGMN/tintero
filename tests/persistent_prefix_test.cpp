@@ -1,4 +1,6 @@
 #include "../src/persistent_prefix.hpp"
+#include "../src/ik2/ik2_coda_transcode.hpp"
+#include "../src/ik2/ik2_prefix_archive.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -40,6 +42,8 @@ int main() {
             if (f.path().filename().string().starts_with("tintero-prefix-v1-")) result.push_back(f.path());
         return result;
     };
+    unsetenv("TINTERO_PREFIX_SCOPE");
+    unsetenv("TINTERO_QWEN4_VRAM_RESERVE_MIB");
     unsetenv("TINTERO_PREFIX_PERSIST_DIR");
     Archive disabled;
     open(disabled);
@@ -102,6 +106,26 @@ int main() {
         CHECK(!other.load({1, 2}, 0, layout).length);
     }
     unsetenv("IK2_KV");
+    // Whole prompts keep their pre-existing environment key, including sizing.
+    setenv("TINTERO_QWEN4_VRAM_RESERVE_MIB", "517", 1);
+    {
+        Archive other;
+        open(other);
+        CHECK(other && !other.load({1, 2}, 0, layout).length);
+    }
+    unsetenv("TINTERO_QWEN4_VRAM_RESERVE_MIB");
+    setenv("TINTERO_PREFIX_SCOPE", "other-profile", 1);
+    {
+        Archive other;
+        open(other);
+        CHECK(other && !other.load({1, 2}, 0, layout).length);
+    }
+    setenv("TINTERO_PREFIX_SCOPE", "", 1);
+    {
+        Archive original;
+        open(original);
+        CHECK(original.load({1, 2}, 0, layout).length == 2);
+    }
     std::ofstream(shard, std::ios::app) << "changed";
     {
         Archive store;
@@ -142,4 +166,38 @@ int main() {
         CHECK(files().size() == 64);
     }
     std::puts("PASS snapshot count bound");
+    for (auto& f : files()) fs::remove(f);
+    setenv("TINTERO_PREFIX_SCOPE", "one", 1);
+    setenv("CUBLAS_WORKSPACE_CONFIG", ":16:8", 1);
+    setenv("IK2_TRANSCODE_CODA", "auto", 1);
+    auto scoped = [&](Archive& store, int type, bool dense) {
+        const auto key = ik2::engine::prefix_weight_layout("test/hip/gfx1201", type, dense);
+        store.open(paths, key, 65536, 3, true);
+        CHECK(store);
+    };
+    {
+        Archive store;
+        scoped(store, 0, true);
+        save(store, {19, 20});
+    }
+    for (int type : {0, ik2::coda::kTypeIQ4_NL, ik2::coda::kTypeNVFP4}) for (bool dense : {false, true}) {
+        Archive store;
+        scoped(store, type, dense);
+        auto hit = store.load({19, 20}, 0, layout);
+        CHECK(hit.length == (type == 0 && dense ? 2u : 0u));
+    }
+    setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8", 1);
+    {
+        Archive store;
+        scoped(store, 0, true);
+        CHECK(!store.load({19, 20}, 0, layout).length);
+    }
+    setenv("CUBLAS_WORKSPACE_CONFIG", ":16:8", 1);
+    setenv("TINTERO_PREFIX_SCOPE", "two", 1);
+    {
+        Archive store;
+        scoped(store, 0, true);
+        CHECK(!store.load({19, 20}, 0, layout).length);
+    }
+    std::puts("PASS resolved Mini profiles for scoped whole snapshots");
 }

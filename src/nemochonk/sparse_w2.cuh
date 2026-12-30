@@ -33,6 +33,12 @@
 #include <cuda_runtime.h>
 #endif
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define NEMO_SPARSE_W2_HD __host__ __device__
+#else
+#define NEMO_SPARSE_W2_HD
+#endif
+
 namespace nemo {
 
 #define NEMO_SPARSE_W2_BASE6_LUT \
@@ -231,6 +237,24 @@ inline SparseW2Layout sparse_w2_layout(int type, int rows, int cols) {
     const size_t qs_bytes = size_t(cols) * l.qs_col_stride;
     l.total_bytes = sparse_w2_detail::align16(l.qs_off + qs_bytes);
     return l;
+}
+
+// Warps per block. Small batches split the super-blocks across more warps for lower latency.
+inline constexpr int sparse_w2_warps(int tokens, int n_blk) {
+    return tokens <= 32 && n_blk == 16 ? 16 : n_blk >= 4 ? 4 : 1;
+}
+
+// Row total from the per-warp parts, part[w * stride]. FP32 addition is not associative, so every split must add
+// the super-block sums in one order or a row's result would depend on the batch size: block b goes to part b % 4 in
+// ascending order, then the four parts are added. A 4-warp block has already done the first step in its warps.
+NEMO_SPARSE_W2_HD inline float sparse_w2_reduce(const float* part, int stride, int warps) {
+    float total = 0.0f;
+    for (int s = 0; s < (warps < 4 ? warps : 4); ++s) {
+        float lane_sum = 0.0f;
+        for (int w = s; w < warps; w += 4) lane_sum += part[w * stride];
+        total = s ? total + lane_sum : lane_sum;
+    }
+    return total;
 }
 
 inline size_t sparse_w2_bytes(int type, int rows, int cols) {
@@ -507,14 +531,17 @@ inline void dense_w2_gemv_host_fp64(int type, const uint8_t* row_data, int rows,
     }
 }
 
-// Host FP32 sparse GEMV on column-major repacked W2 (mirrors the GPU kernel's exact accumulation order).
+// Host FP32 sparse GEMV on column-major repacked W2. Mirrors the GPU kernel's accumulation order for the split
+// it would use with `tokens` rows in the batch.
 inline void sparse_w2_gemv_host(int type, const uint8_t* col_data, int rows, int cols,
-                                const float* x, float* y) {
+                                const float* x, float* y, int tokens = 1) {
     using namespace sparse_w2_detail;
     const SparseW2Layout l = sparse_w2_layout(type, rows, cols);
-    std::vector<float> acc(size_t(rows), 0.0f);
+    const int warps = sparse_w2_warps(tokens, l.n_blk);
+    std::vector<float> part(size_t(warps) * size_t(rows), 0.0f), acc(static_cast<size_t>(rows));
     const int local_groups = 256 / l.group_cols;
     for (int b = 0; b < l.n_blk; ++b) {
+        std::fill(acc.begin(), acc.end(), 0.0f);
         bool any_in_blk = false;
         for (int loc = 0; loc < 256; ++loc) {
             if (x[b * 256 + loc] != 0.0f) {
@@ -587,8 +614,9 @@ inline void sparse_w2_gemv_host(int type, const uint8_t* col_data, int rows, int
                 }
             }
         }
+        for (int r = 0; r < rows; ++r) part[size_t(b % warps) * size_t(rows) + size_t(r)] += acc[size_t(r)];
     }
-    for (int r = 0; r < rows; ++r) y[r] = acc[size_t(r)];
+    for (int r = 0; r < rows; ++r) y[r] = sparse_w2_reduce(part.data() + r, rows, warps);
 }
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -799,7 +827,7 @@ __global__ void repack_w2_col_major_kernel(const uint8_t* __restrict__ src,
 // Split-K across NW warps per block). Each warp scans its assigned 256-column super-blocks with
 // __ballot_sync, iterates active columns in strictly ascending order via __ffs + __shfl_sync
 // (zero shared memory in the inner loop), groups scale loads per active 16/32-column sub-group,
-// and reduces partial row sums across warps in fixed ascending warp order in shared memory.
+// and reduces the per-super-block row sums in the order of sparse_w2_reduce, the same for every NW.
 // Deterministic, zero atomics, full-wave-convergent for all `rows >= 1`.
 template <int Type, int NW>
 __global__ void sparse_w2_gemv_kernel(const uint8_t* __restrict__ w_single,
@@ -830,9 +858,10 @@ __global__ void sparse_w2_gemv_kernel(const uint8_t* __restrict__ w_single,
     const float* const x_vec = x + size_t(tok) * size_t(l.cols);
     float* const y_vec = y + size_t(out_tok) * size_t(rows);
 
-    float acc[Rpt] = {};
+    float part[Rpt] = {};
 
     for (int b = warp; b < l.n_blk; b += NW) {
+        float acc[Rpt] = {};
         bool d_loaded = false;
         if constexpr (Type == 10) {
             float d_val[4] = {}, dmin_val[4] = {};
@@ -1013,29 +1042,26 @@ __global__ void sparse_w2_gemv_kernel(const uint8_t* __restrict__ w_single,
                 acc[1] = fmaf(eff[1], gsum[1], acc[1]);
             }
         }
+        #pragma unroll
+        for (int k = 0; k < Rpt; ++k) part[k] += acc[k];
     }
 
     if constexpr (NW == 1) {
         #pragma unroll
         for (int k = 0; k < Rpt; ++k) {
             const int r = r0 + k;
-            if (r < rows) y_vec[r] = acc[k];
+            if (r < rows) y_vec[r] = part[k];
         }
     } else {
         __shared__ float s_part[NW][32 * Rpt];
         #pragma unroll
-        for (int k = 0; k < Rpt; ++k) s_part[warp][lane * Rpt + k] = acc[k];
+        for (int k = 0; k < Rpt; ++k) s_part[warp][lane * Rpt + k] = part[k];
         __syncthreads();
         if (warp == 0) {
             #pragma unroll
             for (int k = 0; k < Rpt; ++k) {
                 const int r = r0 + k;
-                if (r < rows) {
-                    float total = s_part[0][lane * Rpt + k];
-                    #pragma unroll
-                    for (int w = 1; w < NW; ++w) total += s_part[w][lane * Rpt + k];
-                    y_vec[r] = total;
-                }
+                if (r < rows) y_vec[r] = sparse_w2_reduce(&s_part[0][lane * Rpt + k], 32 * Rpt, NW);
             }
         }
     }
@@ -1069,10 +1095,11 @@ inline void sparse_w2_project(Weight w, const float* x, float* y, int tokens,
     auto launch = [&]<int Type, int Rpt>() {
         const int rows_per_block = 32 * Rpt;
         const dim3 grid((w.rows + rows_per_block - 1) / rows_per_block, tokens);
-        if (tokens <= 32 && l.n_blk >= 16) {
+        const int warps = sparse_w2_warps(tokens, l.n_blk);
+        if (warps == 16) {
             sparse_w2_detail::sparse_w2_gemv_kernel<Type, 16><<<grid, dim3(32, 16), 0, stream>>>(
                 w.data, routes, l, x, y, n_active, out_slots);
-        } else if (l.n_blk >= 4) {
+        } else if (warps == 4) {
             sparse_w2_detail::sparse_w2_gemv_kernel<Type, 4><<<grid, dim3(32, 4), 0, stream>>>(
                 w.data, routes, l, x, y, n_active, out_slots);
         } else {
@@ -1092,5 +1119,6 @@ inline void sparse_w2_project(Weight w, const float* x, float* y, int tokens,
 #endif // defined(__CUDACC__) || defined(__HIPCC__)
 
 #undef NEMO_SPARSE_W2_BASE6_LUT
+#undef NEMO_SPARSE_W2_HD
 
 } // namespace nemo

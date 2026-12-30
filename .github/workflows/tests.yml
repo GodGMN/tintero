@@ -61,24 +61,44 @@ jobs:
         run: |
           c++ -std=c++20 -O2 tests/nemochonk_cache_test.cpp -o build-check/nemochonk_cache_test
           build-check/nemochonk_cache_test
+          c++ -std=c++20 -O2 -pthread tests/nemochonk_prefix_test.cpp src/prefix_archive.cpp -o build-check/nemochonk_prefix_test
+          build-check/nemochonk_prefix_test
           c++ -std=c++20 -O2 tests/nemochonk_sparse_w2_test.cpp -o build-check/nemochonk_sparse_w2_test
           build-check/nemochonk_sparse_w2_test
       - name: Memory pre-check planner and GGUF page release
         run: |
           c++ -std=c++20 -pthread -Isrc/ik2 tests/ik2_memory_plan_test.cpp -o build-check/ik2_memory_plan_test
           build-check/ik2_memory_plan_test
+      - name: Mini prefix grants and private tails (host only)
+        run: |
+          c++ -std=c++20 -O2 tests/ik2_batch_prefix_test.cpp -o build-check/ik2_batch_prefix_test
+          build-check/ik2_batch_prefix_test
+          c++ -std=c++20 -O2 tests/ik2_batch_checkpoints_test.cpp -o build-check/ik2_batch_checkpoints_test
+          build-check/ik2_batch_checkpoints_test
+          c++ -std=c++20 -O2 tests/ik2_batch_queue_test.cpp -o build-check/ik2_batch_queue_test
+          build-check/ik2_batch_queue_test
       - name: Coda 4-bit transcoding (Q8_0 to NVFP4 / IQ4_NL) and 16 GB resident plan
         run: |
           c++ -std=c++20 -O2 -Isrc/ik2 tests/ik2_coda_transcode_test.cpp -o build-check/ik2_coda_transcode_test
           build-check/ik2_coda_transcode_test
-      - name: RAM and disk prefix parking
+      - name: Prefix checkpoints and parking
         run: |
+          c++ -std=c++20 -O2 tests/qwen4_prefix_windows_test.cpp -o build-check/qwen4_prefix_windows_test
+          build-check/qwen4_prefix_windows_test
           c++ -std=c++20 -O2 -pthread tests/prefix_store_test.cpp src/prefix_store.cpp -o build-check/prefix_store_test
           build-check/prefix_store_test
           c++ -std=c++20 -O2 -pthread tests/persistent_prefix_test.cpp src/persistent_prefix.cpp -o build-check/persistent_prefix_test
           build-check/persistent_prefix_test
           c++ -std=c++20 -O2 -pthread tests/prefix_archive_test.cpp src/prefix_archive.cpp -o build-check/prefix_archive_test
           build-check/prefix_archive_test
+          c++ -std=c++20 -O2 tests/ik2_prefix_points_test.cpp -o build-check/ik2_prefix_points_test
+          build-check/ik2_prefix_points_test
+          c++ -std=c++20 -O2 -pthread tests/ik2_prefix_archive_test.cpp src/prefix_archive.cpp -o build-check/ik2_prefix_archive_test
+          build-check/ik2_prefix_archive_test
+          c++ -std=c++20 -O2 -pthread tests/glimmer_kv_store_test.cpp src/glimmer/kv_store.cpp -o build-check/glimmer_kv_store_test
+          build-check/glimmer_kv_store_test
+          c++ -std=c++20 -O2 tests/utf8_path_test.cpp -o build-check/utf8_path_test
+          build-check/utf8_path_test
       - name: Q8_ROW loop-controller quantization and memory plan tests
         run: |
           c++ -std=c++20 -O2 -Isrc/ik2 tests/ik2_loop_q8_test.cpp -o build-check/ik2_loop_q8_test
@@ -107,13 +127,17 @@ jobs:
         run: '"$RUNNER_TEMP/venv/bin/python" -m unittest discover -s serve -p "test_*.py" -t .'
       - name: Tools tests
         run: |
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests -p test_ik2_prefix_cache.py
           "$RUNNER_TEMP/venv/bin/python" -m unittest \
             tools.test_ablate_fit tools.test_hip_compat tools.test_ik2_ablate_packaging \
             tools.test_maya_names tools.test_qwen4_native_check tools.test_spec_metrics tools.test_strata_tokenizer tools.test_tintero_settings \
             tools.test_tokenizer_inkling tools.test_prefix_disk_bench
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests -p test_ik2_checkpoint_resume.py
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests -p test_ik2_batch_sharing.py
       - name: Docker startup and Compose profiles
         run: |
           "$RUNNER_TEMP/venv/bin/python" tests/docker_startup_test.py
+          "$RUNNER_TEMP/venv/bin/python" tests/docker_service_test.py
           docker compose --profile cuda config --quiet
           docker compose --profile hip config --quiet
       - name: Decode comparison
@@ -150,9 +174,11 @@ jobs:
             ik2_served_policy_test ik2_host_store_test ik2_memory_plan_test ik2_coda_transcode_test ik2_loop_q8_test ik2_sampler_test \
             ik2_spec_policy_test spec_pace_test \
             head_bitplane_test qwen4_lora_test qwen4_ple_file_rows_test qwen4_cpu_experts_test \
-            qwen4_doorbell_guard_test nemochonk_cache_test nemochonk_sparse_w2_test \
+            qwen4_doorbell_guard_test qwen4_dense_quant_test qwen4_pk_moe_test \
+            nemochonk_cache_test nemochonk_sparse_w2_test \
             nemochonk_mxfp4_test nemochonk_doorbell_test nemochonk_cuda_test
           build-cuda/qwen4_doorbell_guard_test
+          build-cuda/qwen4_dense_quant_test
           build-cuda/nemochonk_cache_test
           build-cuda/nemochonk_sparse_w2_test
           build-cuda/nemochonk_mxfp4_test
@@ -193,12 +219,22 @@ jobs:
           prefix_store_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\prefix_archive_test.cpp src\prefix_archive.cpp /Fe:prefix_archive_test.exe || exit /b 1
           prefix_archive_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\ik2_prefix_points_test.cpp /Fe:ik2_prefix_points_test.exe || exit /b 1
+          ik2_prefix_points_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\ik2_prefix_archive_test.cpp src\prefix_archive.cpp /Fe:ik2_prefix_archive_test.exe || exit /b 1
+          ik2_prefix_archive_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\glimmer_kv_store_test.cpp src\glimmer\kv_store.cpp /Fe:glimmer_kv_store_test.exe || exit /b 1
+          glimmer_kv_store_test.exe --quick || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\utf8_path_test.cpp /Fe:utf8_path_test.exe || exit /b 1
+          utf8_path_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_memory_plan_test.cpp /Fe:ik2_memory_plan_test.exe || exit /b 1
           ik2_memory_plan_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc tests\head_bitplane_test.cpp /Fe:head_bitplane_test.exe || exit /b 1
           head_bitplane_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\nemochonk_sparse_w2_test.cpp /Fe:nemochonk_sparse_w2_test.exe || exit /b 1
           nemochonk_sparse_w2_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\nemochonk_prefix_test.cpp src\prefix_archive.cpp /Fe:nemochonk_prefix_test.exe || exit /b 1
+          nemochonk_prefix_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_coda_transcode_test.cpp /Fe:ik2_coda_transcode_test.exe || exit /b 1
           ik2_coda_transcode_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc\ik2 tests\ik2_loop_q8_test.cpp /Fe:ik2_loop_q8_test.exe || exit /b 1

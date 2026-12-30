@@ -107,6 +107,17 @@ void inkling(const fs::path& dir) {
     CHECK(kv == Bytes(96, 3) && window == Bytes(24, 4) && conv == Bytes(16, 6));
     CHECK(!slots.exchange(1, 0, 17, 17, down, up, zero, sync));
     CHECK(conv == Bytes(16, 0));
+    // On a checkpoint miss, discard the victim but retain the outgoing
+    // conversation. No state from the evicted history should be uploaded.
+    CHECK(slots.kept(1));
+    slots.discard(1);
+    CHECK(!slots.kept(1));
+    std::fill(conv.begin(), conv.end(), 8);
+    auto unexpected = [](uint8_t*, const uint8_t*, size_t) { throw std::runtime_error("cold upload"); };
+    CHECK(!slots.exchange(0, 1, 10, 0, down, unexpected, zero, sync));
+    CHECK(slots.kept(0) && conv == Bytes(16, 0));
+    CHECK(slots.exchange(1, 0, 0, 10, down, up, zero, sync));
+    CHECK(conv == Bytes(16, 8));
     std::puts("PASS Inkling live rows, page rounding, sliding window, convolution, fork and bad length");
 }
 

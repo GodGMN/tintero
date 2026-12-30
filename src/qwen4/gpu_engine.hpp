@@ -2,6 +2,7 @@
 
 #include "weights.hpp"
 #include "vision.hpp"
+#include "verify_policy.hpp"
 
 #include <memory>
 #include <string_view>
@@ -27,11 +28,21 @@ struct DraftStep {
     int n_candidates = 0;
     int cand_ids[kMaxCandidates] = {};
     double cand_probs[kMaxCandidates] = {};
+    float confidence = 1.0f;
 };
 
 struct DraftBatch {
     std::vector<DraftStep> steps;
     bool probabilistic = false;
+
+    int confident_prefix(double threshold) const {
+        double product = 1.0;
+        for (int i = 0; i < static_cast<int>(steps.size()); ++i) {
+            product *= steps[i].confidence;
+            if (!(product >= threshold)) return i ? i : 1;
+        }
+        return static_cast<int>(steps.size());
+    }
 
     // Always verify the first proposal. Stop before a low-probability
     // sampled token because later proposals depend on that token.
@@ -51,7 +62,8 @@ struct DraftBatch {
 
 class GpuModel {
 public:
-    explicit GpuModel(Weights& weights, int max_context = 0, bool enable_mtp = true, int gpus = 1);
+    explicit GpuModel(Weights& weights, int max_context = 0, bool enable_mtp = true, int gpus = 1,
+                      int requested_slots = 1);
     ~GpuModel();
     GpuModel(const GpuModel&) = delete;
     GpuModel& operator=(const GpuModel&) = delete;
@@ -84,6 +96,9 @@ public:
     // per-sequence speculative verification window (16 tokens).
     static constexpr int kMaxActiveSlots = 64;
     int configure_slots(int requested);
+    bool adaptive_rdna4() const;
+    // Called before resuming any request in a scheduler turn.
+    void set_batch_load(int jobs);
     void select_slot(int slot);
     void decode_batch(const std::vector<DecodeRow>& rows);
     void verify_batch(const std::vector<VerifyRow>& rows);
@@ -118,6 +133,7 @@ public:
     };
     size_t snapshot_bytes(int boundary);
     size_t checkpoint_bytes(int position);
+    std::string prefix_device_key() const;
     PrefixSnapshot snapshot_prefix(int boundary);
     void import_prefix(const PrefixSnapshot& snapshot);
     // Bytes of each KV piece of a snapshot that holds rows [0, position), in snapshot order.
@@ -140,6 +156,8 @@ public:
     // Each generated token goes through draft() / draft_multi() / draft_block() and then
     // verify() with the proposals appended. keep() says how many of the verified tokens stand.
     bool has_draft() const;
+    bool strict_draft_verify() const;
+    int mtp_verify_snapshots() const;
     bool has_dflash() const;
     int draft_max_tokens() const;
     int draft_steps() const;

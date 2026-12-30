@@ -1,4 +1,5 @@
 #include "persistent_prefix.hpp"
+#include "prefix_identity.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -58,6 +59,7 @@ uint64_t fingerprint(const std::vector<std::string>& shards, std::string config)
     };
     add_file("/proc/self/exe");
     for (const auto& path : shards) add_file(path.c_str());
+    prefix_identity::append_scope(config);
     std::vector<std::string_view> settings;
     for (char** p = environ; *p; ++p) {
         std::string_view s(*p);
