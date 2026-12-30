@@ -174,6 +174,15 @@ Vec moe(Weights& weights, int layer, const Vec& hidden) {
 
 Vec swiglu_ffn(Weights& weights, int layer, const Vec& hidden) {
     const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
+#ifdef TINTERO_SYCL
+    // Only qwen35 uses the dense device FFN path; other dense arches keep
+    // the base host SwiGLU behaviour.
+    if (weights.arch().name == "qwen35") {
+        Vec dense = weights.dense_ffn(layer, hidden);
+        if (!dense.empty()) return dense;
+        weights.note_host_layer(prefix + "ffn");
+    }
+#endif
     Vec gate = weights.mul(prefix + "gate.weight", hidden);
     swiglu(gate, weights.mul(prefix + "up.weight", hidden));
     return weights.mul(prefix + "down.weight", gate);
