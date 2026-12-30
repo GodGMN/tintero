@@ -103,15 +103,19 @@ API.md, and `INTEGRATION.md`/`PR-PLAN.md` live in the tiny docs PR
 ## PR8/PR9 follow-up
 
 PR8 (`feat/systemone-pr8-perf`, current tip
-`3e4437876c0ac47895431f6a2a101beaf3d46ee9`) was cherry-picked from the four
-`feat/systemone-m06-perf` commits, then received AUDITOR fixes in `b4af9aeb`
-and SENTINEL fixes in `3e443787`, and was folded into
+`ddbccd300edb718aea66a80a3a091aa4018ba5da`) was cherry-picked from the four
+`feat/systemone-m06-perf` commits, then received AUDITOR fixes in `b4af9aeb`,
+SENTINEL fixes in `3e443787`, and doc nit `ddbccd30`, and was folded into
 `feat/systemone-m06-onmain` (initial merge `62e0c8cd`, auditor merge
-`4b65b513`, SENTINEL merge `91192d42`). PR9 (`feat/systemone-pr9-docs`,
-current tip `0a2fa6ce1711b31c5fbd204ae495e0084c1757d9`) adds `USER_GUIDE.md` +
-`ARCHITECTURE.md`, AUDITOR fixes (`e7a36951`) and strict-enablement docs
-(`0a2fa6ce`), folded by merge `92f60b00`, auditor merge `de3bbd3b` and
-SENTINEL merge `9e42910d`. PR0's `PR-PLAN.md` marks PR8/PR9 created.
+`4b65b513`, SENTINEL merge `91192d42`, doc-nit merge `24005d57`). PR9
+(`feat/systemone-pr9-docs`, current tip
+`64630ec5361d05993e4e9b1153ae527b91935ffd`) adds `USER_GUIDE.md` +
+`ARCHITECTURE.md`, AUDITOR fixes (`e7a36951`), strict-enablement docs
+(`0a2fa6ce`) and doc nits (`64630ec5`), folded by merge `92f60b00`, auditor
+merge `de3bbd3b`, SENTINEL merge `9e42910d` and doc-nit merge `87741b62`.
+PR6c's Q4KM citation fix (`8e42185a`) was propagated through
+`stack/pr7-base` (`22117872`), PR7 (`2e68e23b`), PR8, PR9 and integration.
+PR0's `PR-PLAN.md` marks PR8/PR9 created.
 Final rerun on the combined branch: serve suite `1120 tests OK (skipped=25)`,
 `test_diff.py` `49 tests OK`, parser unit test OK, HIP gfx1201 compile with
 ROCTx OFF and ON both succeed (`systemone_score_session_test` CPU pass; default

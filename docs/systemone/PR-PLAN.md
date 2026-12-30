@@ -12,7 +12,7 @@ The earlier `feat/systemone-pr1-contract-core` and
 and are NOT part of the active stack. Two local integration bases make the
 diamond dependencies buildable on their own (not proposed PRs):
 - `stack/pr5-base` `35f61ec0ec69ddb16874dd0e21ffa5a9ae4cb814` = merge(PR2, PR4)
-- `stack/pr7-base` `74ff20047f1420cbd103d1b73b2a640b657a5d72` = merge(PR3, PR5, PR6c)
+- `stack/pr7-base` `2211787299cbd412033c3f561e1cbc7d7cc64b04` = merge(PR3, PR5, PR6c)
 
 ## Summary table
 
@@ -27,10 +27,10 @@ diamond dependencies buildable on their own (not proposed PRs):
 | PR5 | `feat/systemone-pr5-sycl-score` `a3084a94` | `stack/pr5-base` `35f61ec0` | PR2, PR4 | 8 | +1005/-5 | SYCL build OK; CPU C++ test pass; B50 `sycl_score` + smoke ALL PASS | Low, opt-in `--decision`; SYCL GEN unchanged |
 | PR6a | `feat/systemone-pr6a-gate` `7192a4cb` | `origin/main` `e7c127d8` | — | 16 | +4899/-0 | `test_diff.py` 49 tests OK (5 tooling skipped on 6a) | None, tools/fixtures/docs |
 | PR6b | `feat/systemone-pr6b-teacher` `4f6a8e90` | PR6a `7192a4cb` | PR6a (stack order) | 11 | +5997/-0 | `test_diff.py` inherited suite; py_compile OK; fixtures/tooling only | None |
-| PR6c | `feat/systemone-pr6c-dequant` `6b6e4c79` | PR6b `4f6a8e90` | PR6b | 7 | +1435/-0 | `test_diff.py` 49 tests OK (0 skipped) | None |
-| PR7 | `feat/systemone-pr7-bench` `e7e118a2` | `stack/pr7-base` `74ff2004` | PR3, PR5, PR6c | 6 | +4182/-0 | 2 native-records tests OK; tools `--help`/py_compile OK | None, tooling/docs |
-| PR8 | `feat/systemone-pr8-perf` `3e443787` | `feat/systemone-pr7-bench` `e7e118a2` | PR7 (→ PR2, PR5; full chain PR1a/1b, PR2–PR7) | 24 | +2842/-32 | Integration rerun: serve 1120 OK (25 skipped); test_diff 49 OK; parser unit test OK; HIP compile OFF/ON ROCTX OK + CPU C++ pass; SYCL build + B50 ctest 7/7 + smoke ALL PASS (also profile=1); profile-unset default-path comparison bit-identical | None, env-gated default-off instrumentation + profiling tools/docs |
-| PR9 | `feat/systemone-pr9-docs` `0a2fa6ce` | PR8 `3e443787` | PR8 | 2 | +614/-0 | docs only (citations checked against merged docs) | None |
+| PR6c | `feat/systemone-pr6c-dequant` `8e42185a` | PR6b `4f6a8e90` | PR6b | 7 | +1435/-0 | `test_diff.py` 49 tests OK (0 skipped) | None |
+| PR7 | `feat/systemone-pr7-bench` `2e68e23b` | `stack/pr7-base` `22117872` | PR3, PR5, PR6c | 6 | +4182/-0 | 2 native-records tests OK; tools `--help`/py_compile OK | None, tooling/docs |
+| PR8 | `feat/systemone-pr8-perf` `ddbccd30` | `feat/systemone-pr7-bench` `2e68e23b` | PR7 (→ PR2, PR5; full chain PR1a/1b, PR2–PR7) | 24 | +2843/-32 | Integration rerun: serve 1120 OK (25 skipped); test_diff 49 OK; parser unit test OK; HIP compile OFF/ON ROCTX OK + CPU C++ pass; SYCL build + B50 ctest 7/7 + smoke ALL PASS (also profile=1); profile-unset default-path comparison bit-identical | None, env-gated default-off instrumentation + profiling tools/docs |
+| PR9 | `feat/systemone-pr9-docs` `64630ec5` | PR8 `ddbccd30` | PR8 | 2 | +616/-0 | docs only (citations checked against merged docs) | None |
 
 Dependency DAG:
 
@@ -236,7 +236,7 @@ and plan record.
 
 ## PR6c — Q4_K_M dequant/noise/provenance tooling
 
-- Branch: `feat/systemone-pr6c-dequant` `6b6e4c79`
+- Branch: `feat/systemone-pr6c-dequant` `8e42185a`
 - Base: PR6b `4f6a8e90`; depends on PR6b
 - Diff: +1435 / -0 (7 files)
 - Files: `docs/systemone/Q4KM.md` (+156, status updated: accepted against
@@ -254,8 +254,8 @@ and plan record.
 
 ## PR7 — SO-M04 benchmark runner, measurement and provenance tooling
 
-- Branch: `feat/systemone-pr7-bench` `e7e118a2`
-- Base: `stack/pr7-base` `74ff2004` (merge of PR3+PR5+PR6c; after those land,
+- Branch: `feat/systemone-pr7-bench` `2e68e23b`
+- Base: `stack/pr7-base` `22117872` (merge of PR3+PR5+PR6c; after those land,
   rebase onto `origin/main`); depends on PR3, PR5, PR6c
 - Diff: +4182 / -0 (6 files)
 - Files: `docs/systemone/M04.md` (+325),
@@ -270,10 +270,10 @@ and plan record.
 
 ## PR8 — profiling instrumentation, benchmarks and profiling runbook
 
-- Branch: `feat/systemone-pr8-perf` `3e443787` (full tip `3e4437876c0ac47895431f6a2a101beaf3d46ee9`)
-- Base: `feat/systemone-pr7-bench` `e7e118a2`; depends on PR7 (which already
+- Branch: `feat/systemone-pr8-perf` `ddbccd30` (full tip `ddbccd300edb718aea66a80a3a091aa4018ba5da`)
+- Base: `feat/systemone-pr7-bench` `2e68e23b`; depends on PR7 (which already
   contains PR2 + PR5; full stack also has PR1a/1b, PR3, PR4, PR6a–c)
-- Diff: +2842 / -32 (24 files)
+- Diff: +2843 / -32 (24 files)
 - Files:
   - instrumentation (`TINTERO_SCORE_PROFILE`, HIP+SYCL, env-gated default-off):
     `CMakeLists.txt` (+17; `TINTERO_ENABLE_ROCTX` default OFF),
@@ -327,9 +327,9 @@ and plan record.
 
 ## PR9 — user guide and architecture docs
 
-- Branch: `feat/systemone-pr9-docs` `0a2fa6ce` (full tip `0a2fa6ce1711b31c5fbd204ae495e0084c1757d9`)
-- Base: PR8 `3e443787`; depends on PR8
-- Diff: +614 / -0 (2 files)
+- Branch: `feat/systemone-pr9-docs` `64630ec5` (full tip `64630ec5361d05993e4e9b1153ae527b91935ffd`)
+- Base: PR8 `ddbccd30`; depends on PR8
+- Diff: +616 / -0 (2 files)
 - Files: `docs/systemone/USER_GUIDE.md` (+416),
   `docs/systemone/ARCHITECTURE.md` (+198).
 - Tests: docs only; every numeric claim cites an existing committed doc
@@ -343,7 +343,9 @@ and plan record.
   the merged stack and PR8's benchmark/profiling docs. AUDITOR fixes applied
   (B50 example, corrected citations, server 401/403 error shape, request-field
   semantics, missing config fields/env vars, registry wording, GEN profiling
-  note, PR0 link note); SENTINEL strict-enablement wording applied (`0a2fa6ce`).
+  note, PR0 link note); SENTINEL strict-enablement wording applied (`0a2fa6ce`);
+  final AUDITOR doc nits applied (`64630ec5`: B50 gguf path and timeout-env
+  wording).
 - Risk: none.
 
 ## PR #340 and Memory Manager overlap / merge order
@@ -401,7 +403,9 @@ Recommended merge order (still **#340 before PR3 if #340 lands this cycle**):
 - PR8/PR9: perf instrumentation cherry-picked from four `m06-perf` commits
   (`test_diff.py` PR6 guards preserved); PR9 docs added on top of PR8;
   AUDITOR fixes applied as new commits (`b4af9aeb`, `e7a36951`), SENTINEL
-  fixes as `3e443787` (+ `0a2fa6ce` for strict-enablement docs).
+  fixes as `3e443787` (+ `0a2fa6ce` for strict-enablement docs), and final doc
+  nits (`8e42185a` PR6c, `ddbccd30` PR8, `64630ec5` PR9, propagated through
+  `stack/pr7-base`, PR7, PR8, PR9 and integration).
 
 ## Pre-existing defects OUT of System One scope (not fixed)
 
