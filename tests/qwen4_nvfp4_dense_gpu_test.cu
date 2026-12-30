@@ -1,7 +1,8 @@
 // Real-GPU correctness & cold-DRAM throughput test for Blackwell sm_120a NVFP4 dense,
 // Hyper-Connection, shared-expert, and 64x64 prefill kernels.
 
-#include "../src/qwen4/nvfp4_dense_kernels.cuh"
+#include "../src/qwen4/nvfp4_dense_kernels.hpp"
+#include "../src/qwen4/nvfp4_moe_kernels.cuh"
 
 #include <cuda_runtime.h>
 
@@ -158,7 +159,7 @@ static void test_hc_and_shexp() {
         CHECK_CUDA(cudaMemcpy(d_norm, norm.data(), norm.size() * sizeof(float), cudaMemcpyHostToDevice));
 
         // M=1
-        qwen4::nvfp4_dense::hc_up_reduce_nvfp4_m1_kernel<<<width / 8, dim3(32, 8)>>>(d_w, d_low, d_norm, d_hid, width);
+        qwen4::nvfp4_dense::launch_hc_up_reduce_nvfp4_m1(d_w, d_low, d_norm, d_hid, width, nullptr);
         CHECK_CUDA(cudaDeviceSynchronize());
         std::vector<float> h1(width), r1(width);
         CHECK_CUDA(cudaMemcpy(h1.data(), d_hid, width * sizeof(float), cudaMemcpyDeviceToHost));
@@ -214,13 +215,13 @@ static void test_hc_and_shexp() {
         CHECK_CUDA(cudaMalloc(&d_xf, size_t(M) * (K_down >> 1)));
         CHECK_CUDA(cudaMalloc(&d_xs, size_t(M) * (K_down >> 4)));
         CHECK_CUDA(cudaMalloc(&d_xo, size_t(M) * sizeof(float)));
-        CHECK_CUDA(cudaMalloc(&d_tmp, size_t(M) * down_rows * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_tmp, size_t(8) * size_t(M) * down_rows * sizeof(float)));
         CHECK_CUDA(cudaMalloc(&d_low, size_t(M) * rank * sizeof(float)));
         CHECK_CUDA(cudaMalloc(&d_sc, size_t(M) * streams * sizeof(float)));
         CHECK_CUDA(cudaMemcpy(d_w, w_slab.data(), eb, cudaMemcpyHostToDevice));
         CHECK_CUDA(cudaMemcpy(d_x, xf.data(), xf.size() * sizeof(float), cudaMemcpyHostToDevice));
 
-        qwen4::nvfp4_dense::hc_down_nvfp4_m1_kernel<<<down_rows, dim3(32, 8)>>>(d_w, d_x, d_low, d_sc, K_down, rank, streams, down_rows);
+        qwen4::nvfp4_dense::launch_hc_down_nvfp4_m1(d_w, d_x, d_low, d_sc, K_down, rank, streams, down_rows, nullptr);
         CHECK_CUDA(cudaDeviceSynchronize());
         std::vector<float> hl1(rank), rl1(rank);
         CHECK_CUDA(cudaMemcpy(hl1.data(), d_low, rank * sizeof(float), cudaMemcpyDeviceToHost));
@@ -275,7 +276,7 @@ static void test_hc_and_shexp() {
         CHECK_CUDA(cudaMemcpy(d_u, su.data(), eb, cudaMemcpyHostToDevice));
         CHECK_CUDA(cudaMemcpy(d_x, xf.data(), xf.size() * sizeof(float), cudaMemcpyHostToDevice));
 
-        qwen4::nvfp4_dense::shexp_fused_gate_up_nvfp4_m1_kernel<<<(ff + 1) / 2, dim3(32, 2)>>>(d_g, d_u, d_x, d_out, width, ff);
+        qwen4::nvfp4_dense::launch_shexp_gate_up_nvfp4_m1(d_g, d_u, d_x, d_out, width, ff, nullptr);
         CHECK_CUDA(cudaDeviceSynchronize());
         std::vector<float> ho1(ff), ro1(ff);
         CHECK_CUDA(cudaMemcpy(ho1.data(), d_out, ff * sizeof(float), cudaMemcpyDeviceToHost));

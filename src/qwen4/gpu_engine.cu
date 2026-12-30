@@ -4,7 +4,7 @@
 #ifndef STRATA_USE_HIP
 #include "expert_device.cuh"
 #include "nvfp4_moe_kernels.cuh"
-#include "nvfp4_dense_kernels.cuh"
+#include "nvfp4_dense_kernels.hpp"
 #include "q8_mma_kernels.cuh"
 #endif
 #include "block_projection.hpp"
@@ -13995,6 +13995,7 @@ struct GpuModel::Impl {
     GpuBuf d_hidden_q8, d_hidden_ds, d_moe_mid_q8, d_moe_mid_ds;
     GpuBuf d_nvfp4_x_fp4, d_nvfp4_x_sf, d_nvfp4_x_outer;
     GpuBuf d_hidden_nvfp4_fp4, d_hidden_nvfp4_sf, d_hidden_nvfp4_outer;
+    GpuBuf d_hc_down_part;
     int hidden_nvfp4_rows = 0;
     GpuBuf d_small_q8, d_small_ds;
     GpuBuf d_hit_rows, d_moe_down_parts, d_pk_moe_sync, d_row_of, d_row_updates;
@@ -15765,6 +15766,7 @@ struct GpuModel::Impl {
             d_hidden_nvfp4_fp4.alloc(q8_rows * (size_t(width) >> 1));
             d_hidden_nvfp4_sf.alloc(q8_rows * (size_t(width) >> 4));
             d_hidden_nvfp4_outer.alloc(q8_rows * sizeof(float));
+            d_hc_down_part.alloc(size_t(8) * q8_rows * size_t(rank + streams) * sizeof(float));
         }
 #endif
 
@@ -16118,6 +16120,7 @@ struct GpuModel::Impl {
         fn(d_hidden_nvfp4_fp4);
         fn(d_hidden_nvfp4_sf);
         fn(d_hidden_nvfp4_outer);
+        fn(d_hc_down_part);
         fn(d_small_q8);
         fn(d_small_ds);
         fn(d_linear_half);
@@ -17727,18 +17730,18 @@ struct GpuModel::Impl {
                 combine_pending ? d_block_out.as<float>() : nullptr, d_scatter.as<float>(), 0);
             combine_pending = false;
             if (M == 1) {
-                nvfp4_dense::hc_down_nvfp4_m1_kernel<<<down_rows, dim3(32, 8), 0, stream>>>(
+                nvfp4_dense::launch_hc_down_nvfp4_m1(
                     mx.down.data, d_norm.as<float>(), d_low.as<float>(), d_scatter.as<float>(),
-                    mx.down.width, rank, streams, down_rows);
-                nvfp4_dense::hc_up_reduce_nvfp4_m1_kernel<<<width / 8, dim3(32, 8), 0, stream>>>(
-                    mx.up.data, d_low.as<float>(), d_norm.as<float>(), d_hidden.as<float>(), width);
+                    mx.down.width, rank, streams, down_rows, stream);
+                nvfp4_dense::launch_hc_up_reduce_nvfp4_m1(
+                    mx.up.data, d_low.as<float>(), d_norm.as<float>(), d_hidden.as<float>(), width, stream);
             } else if (M <= kGemvMaxTokens && !exact_rows) {
                 nvfp4_k::quantize_rows_nvfp4_kernel<<<M, 256, 0, stream>>>(
                     d_norm.as<float>(), d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
                     d_nvfp4_x_outer.as<float>(), M, mx.down.width);
                 nvfp4_dense::launch_hc_down_nvfp4_mma(
                     mx.down.data, d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
-                    d_nvfp4_x_outer.as<float>(), d_down_out.as<float>(), d_low.as<float>(),
+                    d_nvfp4_x_outer.as<float>(), d_hc_down_part.as<float>(), d_low.as<float>(),
                     d_scatter.as<float>(), M, mx.down.width, rank, streams, down_rows, stream);
                 nvfp4_dense::launch_hc_up_reduce_nvfp4_mma_small(
                     mx.up.data, d_low.as<float>(), d_norm.as<float>(), d_hidden.as<float>(),
@@ -19775,8 +19778,9 @@ struct GpuModel::Impl {
             L.gate_shexp.type == QUANT_NVFP4 && L.up_shexp.type == QUANT_NVFP4 &&
             !L.gate_shexp.lora && !L.up_shexp.lora && (width % 256 == 0)) {
             if (M == 1) {
-                nvfp4_dense::shexp_fused_gate_up_nvfp4_m1_kernel<<<(sh_ff_dim + 1) / 2, dim3(32, 2), 0, stream>>>(
-                    L.gate_shexp.data, L.up_shexp.data, d_hidden.as<float>(), d_shexp_g.as<float>(), width, sh_ff_dim);
+                nvfp4_dense::launch_shexp_gate_up_nvfp4_m1(
+                    L.gate_shexp.data, L.up_shexp.data, d_hidden.as<float>(), d_shexp_g.as<float>(),
+                    width, sh_ff_dim, stream);
             } else if (!batch_decode && !exact_rows && cuda_sm120a_fp4_mma && M <= kGemvMaxTokens) {
                 ensure_hidden_nvfp4(M);
                 nvfp4_dense::launch_shexp_gate_up_nvfp4_mma_small(
