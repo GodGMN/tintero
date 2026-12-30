@@ -58,18 +58,60 @@ _ensure_mongrelkv_importable()
 try:
     import mongrelkv as _mk  # type: ignore[import-not-found]
     from mongrelkv import (  # type: ignore[import-not-found]
+        BOLT_GLOBAL_HEAD_DIM,
+        BOLT_KV_HEADS,
+        BOLT_LOCAL_HEAD_DIM,
+        MHSP_LAYER_ROW_BYTES,
+        MHSP_LAYER_TYPE_GDN,
+        MHSP_LAYER_TYPE_MTP,
+        MHSP_LAYER_TYPE_QSA,
+        MHSP_PRESENCE_CONV,
+        MHSP_PRESENCE_GDN,
+        MHSP_PRESENCE_INDEXER,
+        MHSP_PRESENCE_KV,
+        MKKV_HEADER_BYTES,
+        MKKV_MAGIC,
+        MKKV_QUANT_MIXED_V2,
+        MKKV_V1_LAYER_DESC_BYTES,
+        MKKV_V2_LAYER_DESC_BYTES,
+        MKKV_VERSION_V1,
+        MKKV_VERSION_V2,
+        SCOPE_LAYERS,
+        WIRE_ID_TO_SCOPE,
+        KvQuantKind,
         MongrelKVError,
         MongrelKVSecurityError,
+        Qwen4Header,
+        Qwen4LayerRow,
         compute_combined_page_checksum,
         compute_crc32,
         compute_prefix_cache_isolation_salt,
         compute_sha256_hex,
         escape_standard_cache_salt,
+        is_global_layer,
         parse_chsp,
         parse_mhsp,
         parse_mkkv,
         parse_strict_json_object,
         verify_manifest_hmac,
+    )
+    from mongrelkv.mhsp import (  # type: ignore[import-not-found]
+        MHSP_LAYER_ROW_FMT,
+    )
+    from mongrelkv.mkkv import (  # type: ignore[import-not-found]
+        MKKV_HEADER_FMT,
+        MKKV_V1_LAYER_DESC_FMT,
+        MKKV_V2_LAYER_DESC_FMT,
+        _expected_mkkv_layer_lengths,
+    )
+    from mongrelkv.security import (  # type: ignore[import-not-found]
+        HYBRID_ENVELOPE_BYTES,
+        MAX_DECODED_BYTES,
+        MAX_HYBRID_PAGE_BYTES,
+        MAX_MONGREL_KV_BLOB_BYTES,
+        MHSP_MAGIC,
+        HybridEnvelope,
+        _checked_hybrid_byte_len,
     )
     MONGRELKV_SDK_AVAILABLE = True
 except ImportError as _exc:  # pragma: no cover - surfaced cleanly if SDK unavailable
@@ -1024,6 +1066,367 @@ def _strip_ext(path_s: str) -> str:
     return path_s[:dot]
 
 
+@dataclass(frozen=True)
+class MkkvLayerHeader:
+    """Zero-copy MKKV v1/v2 layer descriptor metadata (no FP32 tensor unpacking)."""
+
+    layer_id: int
+    head_dim: int
+    is_global: bool
+    quant: Any
+
+
+@dataclass(frozen=True)
+class MkkvHeaderSummary:
+    """Validated MKKV v1/v2 header and layer-descriptor summary for forwarding to C++."""
+
+    version: int
+    is_mixed_v2: bool
+    scope: str
+    page_quant: Any
+    group_size: int
+    n_kv_heads: int
+    n_tokens: int
+    layers: tuple[MkkvLayerHeader, ...]
+
+
+@dataclass(frozen=True)
+class MhspHeaderSummary:
+    """Validated MHSP v1/v2 envelope, header, row-table, bounds, and tok_hist summary for forwarding."""
+
+    envelope: Any
+    header: Any
+    n_tokens: int
+
+
+def validate_mkkv_headers(
+    blob: bytes | bytearray | memoryview,
+    *,
+    strict_bolt_geometry: bool = False,
+) -> MkkvHeaderSummary:
+    """Validate MKKV v1/v2 header, descriptors, exact byte bounds, bomb ceiling, and zero trailing
+    bytes WITHOUT unpacking layer tensors to FP32. Callers needing tensors should use `parse_mkkv`."""
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        raise MongrelKVRequestError("invalid_request", "MKKV payload must be bytes")
+    mv = memoryview(blob)
+    total_len = len(mv)
+    if total_len > MAX_MONGREL_KV_BLOB_BYTES:
+        raise MongrelKVRequestError(
+            "invalid_request",
+            f"MKKV blob length {total_len} exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes",
+        )
+    if total_len < MKKV_HEADER_BYTES:
+        raise MongrelKVRequestError(
+            "invalid_request",
+            f"MKKV blob truncated: {total_len} < {MKKV_HEADER_BYTES}-byte header",
+        )
+    (
+        magic,
+        version,
+        scope_id,
+        quant_byte,
+        group_size,
+        n_kv_heads,
+        n_tokens,
+        n_layers,
+        flags,
+    ) = struct.unpack_from(MKKV_HEADER_FMT, mv, 0)
+    if magic != MKKV_MAGIC:
+        raise MongrelKVRequestError(
+            "invalid_request", f"MKKV magic mismatch: got {magic!r}, expected {MKKV_MAGIC!r}"
+        )
+    if flags != 0:
+        raise MongrelKVRequestError("invalid_request", f"Unsupported non-zero MKKV flags 0x{flags:04x}")
+    if scope_id not in WIRE_ID_TO_SCOPE:
+        raise MongrelKVRequestError("invalid_request", f"Unknown MKKV scope_id {scope_id}")
+    scope = WIRE_ID_TO_SCOPE[scope_id]
+    exp_layers = SCOPE_LAYERS[scope]
+    if n_layers != len(exp_layers):
+        raise MongrelKVRequestError(
+            "invalid_request",
+            f"MKKV n_layers ({n_layers}) != expected {len(exp_layers)} for scope {scope!r}",
+        )
+    if n_tokens == 0 or n_kv_heads == 0:
+        raise MongrelKVRequestError(
+            "invalid_request", f"MKKV invalid geometry n_tokens={n_tokens} n_kv_heads={n_kv_heads}"
+        )
+    if strict_bolt_geometry and n_kv_heads != BOLT_KV_HEADS:
+        raise MongrelKVRequestError(
+            "invalid_request", f"MKKV n_kv_heads ({n_kv_heads}) does not match Bolt E4B ({BOLT_KV_HEADS})"
+        )
+
+    try:
+        if version == MKKV_VERSION_V1:
+            is_mixed_v2 = False
+            page_quant = KvQuantKind.from_v1_u8(quant_byte)
+            if group_size != page_quant.group_size:
+                raise MongrelKVRequestError(
+                    "invalid_request",
+                    f"MKKV v1 group_size ({group_size}) != expected {page_quant.group_size}",
+                )
+            desc_size = MKKV_V1_LAYER_DESC_BYTES
+        elif version == MKKV_VERSION_V2:
+            is_mixed_v2 = True
+            page_quant = KvQuantKind.BF16
+            if quant_byte != MKKV_QUANT_MIXED_V2:
+                raise MongrelKVRequestError(
+                    "invalid_request",
+                    f"MKKV v2 header quant_id (0x{quant_byte:02x}) must be 0xFF",
+                )
+            if group_size != 0:
+                raise MongrelKVRequestError(
+                    "invalid_request", f"MKKV v2 header group_size ({group_size}) must be 0"
+                )
+            desc_size = MKKV_V2_LAYER_DESC_BYTES
+        else:
+            raise MongrelKVRequestError(
+                "invalid_request", f"Unsupported MKKV version {version} (expected 1 or 2)"
+            )
+
+        pos = MKKV_HEADER_BYTES
+        layers_meta: list[MkkvLayerHeader] = []
+        total_decoded_bytes = 0
+        for idx, exp_lid in enumerate(exp_layers):
+            if pos + desc_size > total_len:
+                raise MongrelKVRequestError(
+                    "invalid_request", f"MKKV truncated layer descriptor at index {idx}"
+                )
+            if not is_mixed_v2:
+                lid, hd, is_glob_b, res, k_len, v_len, ks_len, vs_len = struct.unpack_from(
+                    MKKV_V1_LAYER_DESC_FMT, mv, pos
+                )
+                if is_glob_b > 1:
+                    raise MongrelKVRequestError("invalid_request", f"MKKV v1 invalid is_global byte {is_glob_b}")
+                if res != 0:
+                    raise MongrelKVRequestError(
+                        "invalid_request", f"MKKV v1 layer {lid} non-zero reserved byte 0x{res:02x}"
+                    )
+                exp_glob = is_global_layer(exp_lid)
+                if (is_glob_b == 1) != exp_glob:
+                    raise MongrelKVRequestError(
+                        "invalid_request",
+                        f"MKKV v1 layer {lid} is_global={is_glob_b == 1} != expected {exp_glob}",
+                    )
+                lq = page_quant
+            else:
+                lid, hd, lq_byte, lgs, res0, res1, k_len, v_len, ks_len, vs_len = struct.unpack_from(
+                    MKKV_V2_LAYER_DESC_FMT, mv, pos
+                )
+                lq = KvQuantKind.from_v2_u8(lq_byte)
+                if lgs != lq.group_size:
+                    raise MongrelKVRequestError(
+                        "invalid_request",
+                        f"MKKV v2 layer {lid} layer_group_size ({lgs}) != expected {lq.group_size}",
+                    )
+                if res0 != 0 or res1 != 0:
+                    raise MongrelKVRequestError(
+                        "invalid_request",
+                        f"MKKV v2 layer {lid} non-zero reserved bytes ({res0}, {res1})",
+                    )
+                exp_glob = is_global_layer(exp_lid)
+            pos += desc_size
+
+            if lid != exp_lid:
+                raise MongrelKVRequestError(
+                    "invalid_request",
+                    f"MKKV layer[{idx}] id ({lid}) != expected {exp_lid} for scope {scope!r}",
+                )
+            if strict_bolt_geometry:
+                exp_hd = BOLT_GLOBAL_HEAD_DIM if exp_glob else BOLT_LOCAL_HEAD_DIM
+                if hd != exp_hd:
+                    raise MongrelKVRequestError(
+                        "invalid_request",
+                        f"MKKV layer {lid} head_dim ({hd}) != expected Bolt E4B {exp_hd}",
+                    )
+            exp_data_len, exp_scales_len = _expected_mkkv_layer_lengths(lq, n_tokens, n_kv_heads, hd)
+            if k_len != exp_data_len or v_len != exp_data_len:
+                raise MongrelKVRequestError(
+                    "invalid_request",
+                    f"MKKV layer {lid} k/v byte lengths ({k_len}/{v_len}) != expected {exp_data_len}",
+                )
+            if ks_len != exp_scales_len or vs_len != exp_scales_len:
+                raise MongrelKVRequestError(
+                    "invalid_request",
+                    f"MKKV layer {lid} scale byte lengths ({ks_len}/{vs_len}) != expected {exp_scales_len}",
+                )
+            need = k_len + v_len + ks_len + vs_len
+            if pos + need > total_len:
+                raise MongrelKVRequestError(
+                    "invalid_request",
+                    f"MKKV layer {lid} truncated payload: need {need} bytes at offset {pos}",
+                )
+            total_decoded_bytes += n_tokens * n_kv_heads * hd * 2 * 4
+            if total_decoded_bytes > MAX_DECODED_BYTES:
+                raise MongrelKVRequestError(
+                    "invalid_request",
+                    f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {MAX_DECODED_BYTES} bytes",
+                )
+            pos += need
+            layers_meta.append(MkkvLayerHeader(layer_id=lid, head_dim=hd, is_global=exp_glob, quant=lq))
+
+        if pos != total_len:
+            raise MongrelKVRequestError(
+                "invalid_request",
+                f"MKKV trailing bytes after payload: {total_len - pos} unexpected byte(s)",
+            )
+    except MongrelKVRequestError:
+        raise
+    except Exception as exc:
+        raise MongrelKVRequestError("invalid_request", f"invalid MongrelKV MKKV page: {exc}") from None
+
+    return MkkvHeaderSummary(
+        version=version,
+        is_mixed_v2=is_mixed_v2,
+        scope=scope,
+        page_quant=page_quant,
+        group_size=group_size,
+        n_kv_heads=n_kv_heads,
+        n_tokens=n_tokens,
+        layers=tuple(layers_meta),
+    )
+
+
+def validate_mhsp_headers(blob: bytes | bytearray | memoryview) -> MhspHeaderSummary:
+    """Validate MHSP v1/v2 envelope, header, row table, exact wire/expanded bounds, tok_hist range,
+    and prefix_token_sha256 directly from the wire buffer WITHOUT unpacking GDN/PLE/KV to FP32."""
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        raise MongrelKVRequestError("invalid_request", "MHSP payload must be bytes")
+    mv = memoryview(blob)
+    if len(mv) < 4 or bytes(mv[:4]) != MHSP_MAGIC:
+        raise MongrelKVRequestError("invalid_request", "invalid MongrelKV MHSP magic")
+    try:
+        envelope = HybridEnvelope.decode(blob)
+        rquant = envelope.recurrent_quant
+        family_header_bytes = bytes(mv[HYBRID_ENVELOPE_BYTES : envelope.header_bytes])
+        header = Qwen4Header.decode(family_header_bytes)
+
+        n_pos = int(envelope.n_pos)
+        kv_bytes = header.kv_tensor_bytes(n_pos)
+        ring_el = header.indexer_ring_elements()
+        conv_el = header.gdn_conv_elements()
+        state_el = header.gdn_state_elements()
+        ple_el = header.ple_conv_elements()
+        nextn_el = header.nextn_elements()
+
+        payload_off = int(envelope.header_bytes)
+        payload_len = len(mv) - payload_off
+        expected_rows = int(header.n_layers) + int(header.has_mtp)
+        row_table_bytes = expected_rows * MHSP_LAYER_ROW_BYTES
+        if row_table_bytes > payload_len:
+            raise MongrelKVRequestError("invalid_request", "MHSP layer row table truncated")
+
+        qsa_rows = 0
+        gdn_rows = 0
+        mtp_rows = 0
+        seen_ids: set[int] = set()
+        rows: list[Any] = []
+        pos = payload_off
+        for _ in range(expected_rows):
+            row = Qwen4LayerRow(*struct.unpack_from(MHSP_LAYER_ROW_FMT, mv, pos))
+            pos += MHSP_LAYER_ROW_BYTES
+            row.validate(n_pos)
+            if row.presence & MHSP_PRESENCE_INDEXER:
+                if header.idx_hd < 1:
+                    raise MongrelKVRequestError(
+                        "invalid_request",
+                        f"MHSP layer {row.layer_id} has PRESENCE_INDEXER set but header idx_hd == 0",
+                    )
+                if row.pool_stride != header.idx_kpool:
+                    raise MongrelKVRequestError(
+                        "invalid_request",
+                        f"MHSP layer {row.layer_id} indexer pool_stride mismatch",
+                    )
+            if row.layer_type in (MHSP_LAYER_TYPE_QSA, MHSP_LAYER_TYPE_GDN):
+                if row.layer_type == MHSP_LAYER_TYPE_QSA:
+                    qsa_rows += 1
+                else:
+                    gdn_rows += 1
+                if row.layer_id >= header.n_layers or row.layer_id in seen_ids:
+                    raise MongrelKVRequestError(
+                        "invalid_request", f"MHSP invalid or duplicate layer_id {row.layer_id}"
+                    )
+                seen_ids.add(row.layer_id)
+            else:
+                mtp_rows += 1
+                if row.layer_id != header.n_layers:
+                    raise MongrelKVRequestError(
+                        "invalid_request", f"MHSP MTP layer_id {row.layer_id} != n_layers"
+                    )
+            rows.append(row)
+
+        if qsa_rows != header.n_qsa or gdn_rows != header.n_gdn or mtp_rows != header.has_mtp:
+            raise MongrelKVRequestError("invalid_request", "MHSP layer row counts mismatch header")
+
+        ple_bytes = _checked_hybrid_byte_len((ple_el, 4), "MHSP PLE conv bytes")
+        tok_hist_bytes = _checked_hybrid_byte_len((n_pos, 4), "MHSP tok_hist bytes")
+        nextn_bytes = _checked_hybrid_byte_len((nextn_el, 4), "MHSP last_h_nextn bytes")
+        kv_f32_bytes = header.kv_f32_bytes(n_pos)
+        expected_body = 0
+        expanded_body = 0
+        for row in rows:
+            if row.presence & MHSP_PRESENCE_KV:
+                expected_body += _checked_hybrid_byte_len((2, kv_bytes), "MHSP KV pair bytes")
+                expanded_body += _checked_hybrid_byte_len((2, kv_f32_bytes), "MHSP FP32 KV pair bytes")
+            if row.presence & MHSP_PRESENCE_INDEXER:
+                ring_b = _checked_hybrid_byte_len((ring_el, 4), "MHSP indexer ring bytes")
+                pool_b = _checked_hybrid_byte_len((row.n_pool, header.idx_hd, 4), "MHSP pooled indexer bytes")
+                expected_body += ring_b + pool_b
+                expanded_body += ring_b + pool_b
+            if row.presence & MHSP_PRESENCE_CONV:
+                conv_b = _checked_hybrid_byte_len((conv_el, 4), "MHSP GDN conv bytes")
+                expected_body += conv_b
+                expanded_body += conv_b
+            if row.presence & MHSP_PRESENCE_GDN:
+                expected_body += rquant.encoded_byte_len(state_el, "MHSP GDN state bytes")
+                expanded_body += _checked_hybrid_byte_len((state_el, 4), "MHSP FP32 GDN state bytes")
+        expected_body += ple_bytes + tok_hist_bytes + nextn_bytes
+        remaining = payload_len - row_table_bytes
+        if expected_body != remaining:
+            raise MongrelKVRequestError(
+                "invalid_request",
+                f"MHSP payload body length {remaining} != expected {expected_body}",
+            )
+        expanded_total = (
+            int(envelope.header_bytes)
+            + row_table_bytes
+            + expanded_body
+            + ple_bytes
+            + tok_hist_bytes
+            + nextn_bytes
+        )
+        if expanded_total > MAX_HYBRID_PAGE_BYTES:
+            raise MongrelKVRequestError(
+                "invalid_request",
+                f"MHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}",
+            )
+
+        # Validate tok_hist vocabulary bounds and prefix_token_sha256 directly on the wire slice.
+        tok_off = len(mv) - nextn_bytes - tok_hist_bytes
+        tok_slice = mv[tok_off : tok_off + tok_hist_bytes]
+        max_tok = min(int(header.vocab), 0x80000000)
+        import numpy as _np
+        tok_arr = _np.frombuffer(tok_slice, dtype="<i4")
+        if _np.any((tok_arr < 0) | (tok_arr >= max_tok)):
+            raise MongrelKVRequestError(
+                "invalid_request", f"MHSP tok_hist contains token outside [0, {max_tok})"
+            )
+    except MongrelKVRequestError:
+        raise
+    except Exception as exc:
+        raise MongrelKVRequestError("invalid_request", f"invalid MongrelKV MHSP page: {exc}") from None
+
+    if getattr(header, "enable_thinking", 0):
+        raise MongrelKVRequestError("security_violation", "MHSP header has enable_thinking != 0 (fail closed)")
+
+    got_tok_sha = hashlib.sha256(tok_slice).digest()
+    if not hmac.compare_digest(got_tok_sha, bytes(envelope.prefix_token_sha256)):
+        raise MongrelKVRequestError(
+            "security_violation",
+            "MHSP envelope prefix_token_sha256 does not match SHA256(le32(tok_hist))",
+        )
+    return MhspHeaderSummary(envelope=envelope, header=header, n_tokens=n_pos)
+
+
 def _verify_hybrid_envelope_fps(env: Any, policy: MongrelKVPolicy) -> None:
     """Verify each configured hybrid envelope fingerprint independently in constant time."""
     for want_hex, got_bytes, label in (
@@ -1371,35 +1774,21 @@ def validate_and_prepare_request(
             raise MongrelKVRequestError("security_violation", "hybrid manifest captured_token_origin must be 0")
         if pos_offset != 0:
             raise MongrelKVRequestError("invalid_request", "MHSP pages are full-prefix snapshots and require mongrel_kv_pos_offset == 0")
-        try:
-            mp = parse_mhsp(page_bytes)
-        except Exception as exc:
-            raise MongrelKVRequestError("invalid_request", f"invalid MongrelKV MHSP page: {exc}") from None
-        if getattr(mp.header, "enable_thinking", 0):
-            raise MongrelKVRequestError("security_violation", "MHSP header has enable_thinking != 0 (fail closed)")
+        mp = validate_mhsp_headers(page_bytes)
         _verify_hybrid_envelope_fps(mp.envelope, policy)
         if mobj is not None:
             _verify_hybrid_manifest_matches_envelope(mobj, mp.envelope, fmt)
-        tok_le = struct.pack(f"<{len(mp.tok_hist)}I", *[int(t) & 0xFFFFFFFF for t in mp.tok_hist])
-        got_tok_sha = hashlib.sha256(tok_le).digest()
-        if not hmac.compare_digest(got_tok_sha, bytes(mp.envelope.prefix_token_sha256)):
-            raise MongrelKVRequestError(
-                "security_violation", "MHSP envelope prefix_token_sha256 does not match SHA256(le32(tok_hist))"
-            )
         if not is_mock and arch_norm not in ("qwen4", "qwen4exp"):
             raise MongrelKVRequestError(
                 "unsupported_architecture",
                 f"UnsupportedArchitecture: MHSP requires a Tintero Qwen4 hybrid model (serving '{arch_norm}')",
             )
-        n_tokens = int(mp.envelope.n_pos)
+        n_tokens = mp.n_tokens
     else:
-        # MKKV v1/v2
-        try:
-            mp_kv = parse_mkkv(page_bytes)
-        except Exception as exc:
-            raise MongrelKVRequestError("invalid_request", f"invalid MongrelKV MKKV page: {exc}") from None
+        # MKKV v1/v2: zero-copy header/descriptor/bounds validation for forwarding (no FP32 tensor decode).
+        mp_kv = validate_mkkv_headers(page_bytes)
         delta_pos = pos_offset - obs_origin
-        has_local = any(not bool(getattr(layer, "is_global", True)) for layer in mp_kv.layers)
+        has_local = any(not layer.is_global for layer in mp_kv.layers)
         if has_local and (pos_offset > 0 or delta_pos != 0):
             raise MongrelKVRequestError(
                 "invalid_request",
@@ -1428,7 +1817,7 @@ def validate_and_prepare_request(
             seen_globals: set[int] = set()
             for layer in mp_kv.layers:
                 lid = int(layer.layer_id)
-                if lid not in expected_globals or not bool(getattr(layer, "is_global", True)) or int(layer.head_dim) != 128:
+                if lid not in expected_globals or not layer.is_global or int(layer.head_dim) != 128:
                     raise MongrelKVRequestError(
                         "unsupported_architecture",
                         f"UnsupportedArchitecture: MKKV layer {lid} does not match Glimmer 52L global NoPE geometry",

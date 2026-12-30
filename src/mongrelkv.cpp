@@ -9,20 +9,50 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <cfloat>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <numeric>
+#include <thread>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__)
+#define TINTERO_MK_X86_SIMD 1
+#include <cpuid.h>
+#include <immintrin.h>
+#else
+#define TINTERO_MK_X86_SIMD 0
+#endif
+
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
+#if defined(__ARM_FEATURE_SHA2)
+#define TINTERO_MK_ARM64_SHA2_COMPILE 1
+#include <arm_neon.h>
+#elif defined(__APPLE__)
+#define TINTERO_MK_APPLE_CC_SHA256 1
+#include <CommonCrypto/CommonDigest.h>
+#elif defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+#define TINTERO_MK_ARM64_SHA2_RUNTIME 1
+#include <arm_neon.h>
+#include <sys/auxv.h>
+#ifndef HWCAP_SHA2
+#define HWCAP_SHA2 (1UL << 6)
+#endif
+#endif
 #endif
 
 namespace tintero::mongrelkv {
@@ -183,17 +213,1277 @@ bool validate_relative_path(const std::string& p) noexcept {
     return true;
 }
 
-// Delegate IEEE-754 FP16 <-> FP32 conversion directly to canonical `<mongrelkv.h>`.
+// ---- Fast Slicing-by-8 CRC32 (strictly aliasing- & alignment-safe) ----
+
+constexpr std::array<std::array<uint32_t, 256>, 8> make_crc32_tables() noexcept {
+    std::array<std::array<uint32_t, 256>, 8> tbl{};
+    for (uint32_t i = 0; i < 256u; ++i) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; ++b) {
+            c = (c & 1u) ? (0xEDB88320u ^ (c >> 1u)) : (c >> 1u);
+        }
+        tbl[0][i] = c;
+    }
+    for (size_t t = 1; t < 8u; ++t) {
+        for (uint32_t i = 0; i < 256u; ++i) {
+            const uint32_t prev = tbl[t - 1u][i];
+            tbl[t][i] = (prev >> 8u) ^ tbl[0][prev & 0xFFu];
+        }
+    }
+    return tbl;
+}
+
+constexpr auto kCrc32Tables = make_crc32_tables();
+
+static inline uint32_t read_u32_le_safe(const uint8_t* p) noexcept {
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8u) |
+           (static_cast<uint32_t>(p[2]) << 16u) |
+           (static_cast<uint32_t>(p[3]) << 24u);
+#else
+    uint32_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+#endif
+}
+
+static inline uint16_t read_u16_le_safe(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8u));
+}
+
+static inline void write_u16_le_safe(uint8_t* p, uint16_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+}
+
+// ---- Runtime-Dispatched Hardware SHA-256 (x86_64 SHA-NI / ARM64 SHA2 / Apple CC / Scalar) ----
+
+constexpr std::array<uint32_t, 64> kSha256K = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+    0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+    0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+    0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+    0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+    0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+};
+
+static inline uint32_t sha_rotr32(uint32_t x, unsigned int n) noexcept {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void sha_secure_zero(void* ptr, size_t len) noexcept {
+    volatile uint8_t* p = static_cast<volatile uint8_t*>(ptr);
+    for (size_t i = 0; i < len; ++i) p[i] = 0u;
+}
+
+static void sha256_transform_scalar(uint32_t state[8], const uint8_t* data, size_t n_blocks) noexcept {
+    for (size_t blk = 0; blk < n_blocks; ++blk) {
+        const uint8_t* block = data + blk * 64u;
+        uint32_t w[64];
+        for (size_t i = 0; i < 16u; ++i) {
+            w[i] = (static_cast<uint32_t>(block[i * 4u]) << 24u) |
+                   (static_cast<uint32_t>(block[i * 4u + 1u]) << 16u) |
+                   (static_cast<uint32_t>(block[i * 4u + 2u]) << 8u) |
+                   static_cast<uint32_t>(block[i * 4u + 3u]);
+        }
+        for (size_t i = 16u; i < 64u; ++i) {
+            const uint32_t s0 = sha_rotr32(w[i - 15u], 7u) ^ sha_rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
+            const uint32_t s1 = sha_rotr32(w[i - 2u], 17u) ^ sha_rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
+            w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+        }
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+        for (size_t i = 0; i < 64u; ++i) {
+            const uint32_t S1 = sha_rotr32(e, 6u) ^ sha_rotr32(e, 11u) ^ sha_rotr32(e, 25u);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t temp1 = h + S1 + ch + kSha256K[i] + w[i];
+            const uint32_t S0 = sha_rotr32(a, 2u) ^ sha_rotr32(a, 13u) ^ sha_rotr32(a, 22u);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t temp2 = S0 + maj;
+            h = g; g = f; f = e; e = d + temp1;
+            d = c; c = b; b = a; a = temp1 + temp2;
+        }
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    }
+}
+
+#if TINTERO_MK_X86_SIMD
+static bool cpu_has_shani() noexcept {
+    static const bool supported = []() noexcept -> bool {
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return false;
+        const bool has_ssse3 = (ecx & (1u << 9)) != 0u;
+        const bool has_sse41 = (ecx & (1u << 19)) != 0u;
+        if (!has_ssse3 || !has_sse41) return false;
+        if (__get_cpuid_max(0, nullptr) < 7u) return false;
+        if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return false;
+        return (ebx & (1u << 29)) != 0u;
+    }();
+    return supported;
+}
+
+static bool cpu_has_avx2_f16c() noexcept {
+    static const bool supported = []() noexcept -> bool {
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return false;
+        const bool has_osxsave = (ecx & (1u << 27)) != 0u;
+        const bool has_avx     = (ecx & (1u << 28)) != 0u;
+        const bool has_f16c    = (ecx & (1u << 29)) != 0u;
+        if (!has_osxsave || !has_avx || !has_f16c) return false;
+        uint32_t xcr0_lo = 0, xcr0_hi = 0;
+        __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+        if ((xcr0_lo & 0x6u) != 0x6u) return false;
+        if (__get_cpuid_max(0, nullptr) < 7u) return false;
+        if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return false;
+        return (ebx & (1u << 5)) != 0u;
+    }();
+    return supported;
+}
+
+__attribute__((target("sha,sse4.1,ssse3")))
+static void sha256_transform_shani(uint32_t state[8], const uint8_t* data, size_t n_blocks) noexcept {
+    const __m128i shuf_mask = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+
+    __m128i tmp = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state));
+    __m128i state1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state + 4));
+    tmp = _mm_shuffle_epi32(tmp, 0xB1);
+    state1 = _mm_shuffle_epi32(state1, 0x1B);
+    __m128i state0 = _mm_alignr_epi8(tmp, state1, 8);
+    state1 = _mm_blend_epi16(state1, tmp, 0xF0);
+
+    for (size_t blk = 0; blk < n_blocks; ++blk) {
+        const uint8_t* block = data + blk * 64u;
+        const __m128i abef_save = state0;
+        const __m128i cdgh_save = state1;
+
+#define TINTERO_SHANI_DO4(msg_in, k_off)                                                        \
+    do {                                                                                        \
+        __m128i _msg = _mm_add_epi32(                                                           \
+            (msg_in),                                                                           \
+            _mm_set_epi32(static_cast<int>(kSha256K[(k_off) + 3u]),                             \
+                          static_cast<int>(kSha256K[(k_off) + 2u]),                             \
+                          static_cast<int>(kSha256K[(k_off) + 1u]),                             \
+                          static_cast<int>(kSha256K[(k_off) + 0u])));                           \
+        state1 = _mm_sha256rnds2_epu32(state1, state0, _msg);                                   \
+        _msg = _mm_shuffle_epi32(_msg, 0x0E);                                                   \
+        state0 = _mm_sha256rnds2_epu32(state0, state1, _msg);                                   \
+    } while (0)
+
+#define TINTERO_SHANI_FINISH(dst, prev2, prev1)                                                 \
+    do {                                                                                        \
+        const __m128i _t = _mm_alignr_epi8((prev1), (prev2), 4);                                \
+        (dst) = _mm_add_epi32((dst), _t);                                                       \
+        (dst) = _mm_sha256msg2_epu32((dst), (prev1));                                           \
+    } while (0)
+
+        __m128i msg0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 0u)), shuf_mask);
+        TINTERO_SHANI_DO4(msg0, 0u);
+
+        __m128i msg1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 16u)), shuf_mask);
+        TINTERO_SHANI_DO4(msg1, 4u);
+        msg0 = _mm_sha256msg1_epu32(msg0, msg1);
+
+        __m128i msg2 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 32u)), shuf_mask);
+        TINTERO_SHANI_DO4(msg2, 8u);
+        msg1 = _mm_sha256msg1_epu32(msg1, msg2);
+
+        __m128i msg3 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 48u)), shuf_mask);
+        TINTERO_SHANI_DO4(msg3, 12u);
+        TINTERO_SHANI_FINISH(msg0, msg2, msg3);
+        msg2 = _mm_sha256msg1_epu32(msg2, msg3);
+
+        TINTERO_SHANI_DO4(msg0, 16u);
+        TINTERO_SHANI_FINISH(msg1, msg3, msg0);
+        msg3 = _mm_sha256msg1_epu32(msg3, msg0);
+
+        TINTERO_SHANI_DO4(msg1, 20u);
+        TINTERO_SHANI_FINISH(msg2, msg0, msg1);
+        msg0 = _mm_sha256msg1_epu32(msg0, msg1);
+
+        TINTERO_SHANI_DO4(msg2, 24u);
+        TINTERO_SHANI_FINISH(msg3, msg1, msg2);
+        msg1 = _mm_sha256msg1_epu32(msg1, msg2);
+
+        TINTERO_SHANI_DO4(msg3, 28u);
+        TINTERO_SHANI_FINISH(msg0, msg2, msg3);
+        msg2 = _mm_sha256msg1_epu32(msg2, msg3);
+
+        TINTERO_SHANI_DO4(msg0, 32u);
+        TINTERO_SHANI_FINISH(msg1, msg3, msg0);
+        msg3 = _mm_sha256msg1_epu32(msg3, msg0);
+
+        TINTERO_SHANI_DO4(msg1, 36u);
+        TINTERO_SHANI_FINISH(msg2, msg0, msg1);
+        msg0 = _mm_sha256msg1_epu32(msg0, msg1);
+
+        TINTERO_SHANI_DO4(msg2, 40u);
+        TINTERO_SHANI_FINISH(msg3, msg1, msg2);
+        msg1 = _mm_sha256msg1_epu32(msg1, msg2);
+
+        TINTERO_SHANI_DO4(msg3, 44u);
+        TINTERO_SHANI_FINISH(msg0, msg2, msg3);
+        msg2 = _mm_sha256msg1_epu32(msg2, msg3);
+
+        TINTERO_SHANI_DO4(msg0, 48u);
+        TINTERO_SHANI_FINISH(msg1, msg3, msg0);
+        msg3 = _mm_sha256msg1_epu32(msg3, msg0);
+
+        TINTERO_SHANI_DO4(msg1, 52u);
+        TINTERO_SHANI_FINISH(msg2, msg0, msg1);
+
+        TINTERO_SHANI_DO4(msg2, 56u);
+        TINTERO_SHANI_FINISH(msg3, msg1, msg2);
+
+        TINTERO_SHANI_DO4(msg3, 60u);
+
+#undef TINTERO_SHANI_FINISH
+#undef TINTERO_SHANI_DO4
+
+        state0 = _mm_add_epi32(state0, abef_save);
+        state1 = _mm_add_epi32(state1, cdgh_save);
+    }
+
+    tmp = _mm_shuffle_epi32(state0, 0x1B);
+    state1 = _mm_shuffle_epi32(state1, 0xB1);
+    state0 = _mm_blend_epi16(tmp, state1, 0xF0);
+    state1 = _mm_alignr_epi8(state1, tmp, 8);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(state), state0);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(state + 4), state1);
+}
+#elif defined(TINTERO_MK_ARM64_SHA2_COMPILE) || defined(TINTERO_MK_ARM64_SHA2_RUNTIME)
+#if defined(TINTERO_MK_ARM64_SHA2_RUNTIME)
+static bool cpu_has_arm64_sha2() noexcept {
+    static const bool supported = (getauxval(AT_HWCAP) & HWCAP_SHA2) != 0UL;
+    return supported;
+}
+__attribute__((target("+crypto")))
+#endif
+static void sha256_transform_arm64(uint32_t state[8], const uint8_t* data, size_t n_blocks) noexcept {
+    uint32x4_t s0 = vld1q_u32(state);
+    uint32x4_t s1 = vld1q_u32(state + 4);
+    for (size_t blk = 0; blk < n_blocks; ++blk) {
+        const uint8_t* block = data + blk * 64u;
+        const uint32x4_t abcd_save = s0;
+        const uint32x4_t efgh_save = s1;
+
+        uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 0u)));
+        uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 16u)));
+        uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 32u)));
+        uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 48u)));
+
+#define TINTERO_ARM64_STEP(m, k_off)                                                            \
+    do {                                                                                        \
+        const uint32x4_t _wk = vaddq_u32((m), vld1q_u32(kSha256K.data() + (k_off)));            \
+        const uint32x4_t _t0 = s0;                                                              \
+        s0 = vsha256hq_u32(s0, s1, _wk);                                                        \
+        s1 = vsha256h2q_u32(s1, _t0, _wk);                                                      \
+    } while (0)
+
+#define TINTERO_ARM64_SCHED(a, b, c, d)                                                         \
+    do {                                                                                        \
+        (a) = vsha256su1q_u32(vsha256su0q_u32((a), (b)), (c), (d));                             \
+    } while (0)
+
+        TINTERO_ARM64_STEP(m0, 0u);  TINTERO_ARM64_STEP(m1, 4u);  TINTERO_ARM64_STEP(m2, 8u);  TINTERO_ARM64_STEP(m3, 12u);
+        TINTERO_ARM64_SCHED(m0, m1, m2, m3); TINTERO_ARM64_STEP(m0, 16u);
+        TINTERO_ARM64_SCHED(m1, m2, m3, m0); TINTERO_ARM64_STEP(m1, 20u);
+        TINTERO_ARM64_SCHED(m2, m3, m0, m1); TINTERO_ARM64_STEP(m2, 24u);
+        TINTERO_ARM64_SCHED(m3, m0, m1, m2); TINTERO_ARM64_STEP(m3, 28u);
+        TINTERO_ARM64_SCHED(m0, m1, m2, m3); TINTERO_ARM64_STEP(m0, 32u);
+        TINTERO_ARM64_SCHED(m1, m2, m3, m0); TINTERO_ARM64_STEP(m1, 36u);
+        TINTERO_ARM64_SCHED(m2, m3, m0, m1); TINTERO_ARM64_STEP(m2, 40u);
+        TINTERO_ARM64_SCHED(m3, m0, m1, m2); TINTERO_ARM64_STEP(m3, 44u);
+        TINTERO_ARM64_SCHED(m0, m1, m2, m3); TINTERO_ARM64_STEP(m0, 48u);
+        TINTERO_ARM64_SCHED(m1, m2, m3, m0); TINTERO_ARM64_STEP(m1, 52u);
+        TINTERO_ARM64_SCHED(m2, m3, m0, m1); TINTERO_ARM64_STEP(m2, 56u);
+        TINTERO_ARM64_SCHED(m3, m0, m1, m2); TINTERO_ARM64_STEP(m3, 60u);
+
+#undef TINTERO_ARM64_SCHED
+#undef TINTERO_ARM64_STEP
+
+        s0 = vaddq_u32(s0, abcd_save);
+        s1 = vaddq_u32(s1, efgh_save);
+    }
+    vst1q_u32(state, s0);
+    vst1q_u32(state + 4, s1);
+}
+#endif
+
+static bool sha256_hw_available() noexcept {
+#if TINTERO_MK_X86_SIMD
+    return cpu_has_shani();
+#elif defined(TINTERO_MK_ARM64_SHA2_COMPILE) || defined(TINTERO_MK_APPLE_CC_SHA256)
+    return true;
+#elif defined(TINTERO_MK_ARM64_SHA2_RUNTIME)
+    return cpu_has_arm64_sha2();
+#else
+    return false;
+#endif
+}
+
+struct FastSha256Ctx {
+    uint32_t state[8]{};
+    uint64_t total_bits = 0;
+    uint8_t buf[64]{};
+    size_t buf_len = 0;
+    bool use_hw = true;
+#if defined(TINTERO_MK_APPLE_CC_SHA256)
+    CC_SHA256_CTX cc_ctx{};
+#endif
+
+    void init(bool hw = true) noexcept {
+        use_hw = hw && sha256_hw_available();
+#if defined(TINTERO_MK_APPLE_CC_SHA256)
+        if (use_hw) {
+            CC_SHA256_Init(&cc_ctx);
+            return;
+        }
+#endif
+        state[0] = 0x6a09e667u;
+        state[1] = 0xbb67ae85u;
+        state[2] = 0x3c6ef372u;
+        state[3] = 0xa54ff53au;
+        state[4] = 0x510e527fu;
+        state[5] = 0x9b05688cu;
+        state[6] = 0x1f83d9abu;
+        state[7] = 0x5be0cd19u;
+        total_bits = 0;
+        buf_len = 0;
+    }
+
+    void transform_blocks(const uint8_t* data, size_t n_blocks) noexcept {
+        if (n_blocks == 0u) return;
+#if TINTERO_MK_X86_SIMD
+        if (use_hw) {
+            sha256_transform_shani(state, data, n_blocks);
+            return;
+        }
+#elif defined(TINTERO_MK_ARM64_SHA2_COMPILE) || defined(TINTERO_MK_ARM64_SHA2_RUNTIME)
+        if (use_hw) {
+            sha256_transform_arm64(state, data, n_blocks);
+            return;
+        }
+#endif
+        sha256_transform_scalar(state, data, n_blocks);
+    }
+
+    void update(const uint8_t* data, size_t len) noexcept {
+        if (!data || len == 0u) return;
+#if defined(TINTERO_MK_APPLE_CC_SHA256)
+        if (use_hw) {
+            size_t off = 0;
+            while (off < len) {
+                const size_t chunk = std::min<size_t>(len - off, 0x40000000u);
+                CC_SHA256_Update(&cc_ctx, data + off, static_cast<CC_LONG>(chunk));
+                off += chunk;
+            }
+            return;
+        }
+#endif
+        total_bits += static_cast<uint64_t>(len) * 8u;
+        size_t offset = 0;
+        if (buf_len > 0u) {
+            const size_t need = 64u - buf_len;
+            const size_t take = std::min(len, need);
+            std::memcpy(buf + buf_len, data, take);
+            buf_len += take;
+            offset += take;
+            if (buf_len == 64u) {
+                transform_blocks(buf, 1u);
+                buf_len = 0;
+            }
+        }
+        const size_t full_blocks = (len - offset) / 64u;
+        if (full_blocks > 0u) {
+            transform_blocks(data + offset, full_blocks);
+            offset += full_blocks * 64u;
+        }
+        if (offset < len) {
+            buf_len = len - offset;
+            std::memcpy(buf, data + offset, buf_len);
+        }
+    }
+
+    void final(uint8_t out_digest[32]) noexcept {
+#if defined(TINTERO_MK_APPLE_CC_SHA256)
+        if (use_hw) {
+            CC_SHA256_Final(out_digest, &cc_ctx);
+            sha_secure_zero(&cc_ctx, sizeof(cc_ctx));
+            return;
+        }
+#endif
+        buf[buf_len++] = 0x80u;
+        if (buf_len > 56u) {
+            std::memset(buf + buf_len, 0, 64u - buf_len);
+            transform_blocks(buf, 1u);
+            buf_len = 0;
+        }
+        std::memset(buf + buf_len, 0, 56u - buf_len);
+        for (size_t i = 0; i < 8u; ++i) {
+            buf[56u + i] = static_cast<uint8_t>((total_bits >> ((7u - i) * 8u)) & 0xFFu);
+        }
+        transform_blocks(buf, 1u);
+        for (size_t i = 0; i < 8u; ++i) {
+            out_digest[i * 4u + 0u] = static_cast<uint8_t>((state[i] >> 24u) & 0xFFu);
+            out_digest[i * 4u + 1u] = static_cast<uint8_t>((state[i] >> 16u) & 0xFFu);
+            out_digest[i * 4u + 2u] = static_cast<uint8_t>((state[i] >> 8u) & 0xFFu);
+            out_digest[i * 4u + 3u] = static_cast<uint8_t>(state[i] & 0xFFu);
+        }
+        sha_secure_zero(this, sizeof(*this));
+    }
+};
+
+static bool hmac_sha256_fast(const uint8_t* key, size_t key_len,
+                             const uint8_t* msg, size_t msg_len,
+                             uint8_t out_mac[32]) noexcept {
+    if (!key || key_len == 0u || !out_mac || (!msg && msg_len > 0u)) return false;
+    uint8_t k_block[64]{};
+    uint8_t ipad[64]{};
+    uint8_t opad[64]{};
+    uint8_t inner_digest[32]{};
+    if (key_len > 64u) {
+        FastSha256Ctx kh;
+        kh.init(true);
+        kh.update(key, key_len);
+        kh.final(k_block);
+    } else {
+        std::memcpy(k_block, key, key_len);
+    }
+    for (size_t i = 0; i < 64u; ++i) {
+        ipad[i] = static_cast<uint8_t>(k_block[i] ^ 0x36u);
+        opad[i] = static_cast<uint8_t>(k_block[i] ^ 0x5Cu);
+    }
+    FastSha256Ctx ctx;
+    ctx.init(true);
+    ctx.update(ipad, sizeof(ipad));
+    if (msg_len > 0u) ctx.update(msg, msg_len);
+    ctx.final(inner_digest);
+
+    ctx.init(true);
+    ctx.update(opad, sizeof(opad));
+    ctx.update(inner_digest, sizeof(inner_digest));
+    ctx.final(out_mac);
+
+    sha_secure_zero(k_block, sizeof(k_block));
+    sha_secure_zero(ipad, sizeof(ipad));
+    sha_secure_zero(opad, sizeof(opad));
+    sha_secure_zero(inner_digest, sizeof(inner_digest));
+    return true;
+}
+
+static void combined_page_checksum_fast(const uint8_t* raw, size_t raw_len,
+                                        const uint8_t* page, size_t page_len,
+                                        uint8_t out_digest[32]) noexcept {
+    const uint8_t sep = (page != nullptr) ? 0x01u : 0x00u;
+    FastSha256Ctx ctx;
+    ctx.init(true);
+    if (raw && raw_len > 0u) ctx.update(raw, raw_len);
+    ctx.update(&sep, 1u);
+    if (page && page_len > 0u) ctx.update(page, page_len);
+    ctx.final(out_digest);
+}
+
+// ---- Exception-Safe JoinAll Worker Pool ----
+
+template <typename Fn>
+static Status parallel_for_checked(size_t count, std::string& err, Fn&& fn) {
+    if (count == 0u) return Status::Ok;
+    if (count == 1u) return fn(size_t{0}, err);
+
+    const size_t hw = std::max<size_t>(1u, static_cast<size_t>(std::thread::hardware_concurrency()));
+    const size_t n_threads = std::min<size_t>(count, std::min<size_t>(16u, hw));
+    if (n_threads <= 1u) {
+        for (size_t i = 0; i < count; ++i) {
+            const Status st = fn(i, err);
+            if (st != Status::Ok) return st;
+        }
+        return Status::Ok;
+    }
+
+    std::atomic<size_t> next_idx{0u};
+    std::atomic<bool> failed{false};
+    std::mutex err_mu;
+    Status first_st = Status::Ok;
+    std::string first_err;
+    std::exception_ptr first_exc;
+
+    auto worker = [&]() noexcept {
+        std::string local_err;
+        try {
+            while (!failed.load(std::memory_order_relaxed)) {
+                const size_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= count) break;
+                local_err.clear();
+                const Status st = fn(idx, local_err);
+                if (st != Status::Ok) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (first_st == Status::Ok) {
+                        first_st = st;
+                        first_err = std::move(local_err);
+                    }
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (!first_exc) first_exc = std::current_exception();
+            failed.store(true, std::memory_order_relaxed);
+        }
+    };
+
+    struct JoinAll {
+        std::vector<std::thread> threads;
+        std::atomic<bool>& stop_flag;
+        ~JoinAll() {
+            stop_flag.store(true, std::memory_order_relaxed);
+            for (auto& t : threads) {
+                if (t.joinable()) t.join();
+            }
+        }
+    } pool{{}, failed};
+
+    pool.threads.reserve(n_threads - 1u);
+    try {
+        for (size_t t = 1u; t < n_threads; ++t) {
+            pool.threads.emplace_back(worker);
+        }
+    } catch (...) {
+        // If thread creation fails partway, let already-spawned threads drain cleanly via JoinAll,
+        // or still execute remaining work on caller? Fail cleanly by rethrowing after JoinAll joins.
+        throw;
+    }
+
+    worker();
+    for (auto& t : pool.threads) {
+        if (t.joinable()) t.join();
+    }
+    if (first_exc) std::rethrow_exception(first_exc);
+    if (first_st != Status::Ok) {
+        err = std::move(first_err);
+        return first_st;
+    }
+    return Status::Ok;
+}
+
+// ---- Exact Inline IEEE-754 FP16/BF16 <-> FP32 & Runtime-Dispatched AVX2+F16C Kernels ----
+
+static inline float f16_bits_to_f32_fast(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h >> 15u) << 31u;
+    const uint32_t exp = static_cast<uint32_t>((h >> 10u) & 0x1Fu);
+    const uint32_t frac = static_cast<uint32_t>(h & 0x03FFu);
+    uint32_t bits = 0;
+    if (exp == 0u) {
+        if (frac == 0u) {
+            bits = sign;
+        } else {
+            uint32_t e = 0u;
+            uint32_t fl = frac;
+            while ((fl & 0x0400u) == 0u) {
+                fl <<= 1u;
+                ++e;
+            }
+            fl &= 0x03FFu;
+            bits = sign | ((127u - 15u + 1u - e) << 23u) | (fl << 13u);
+        }
+    } else if (exp == 0x1Fu) {
+        bits = sign | 0x7F800000u | (frac << 13u);
+    } else {
+        bits = sign | ((exp + (127u - 15u)) << 23u) | (frac << 13u);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static inline bool f32_to_f16_finite_fast(float val, uint16_t& out) noexcept {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &val, sizeof(bits));
+    const uint32_t exp_u = (bits >> 23u) & 0xFFu;
+    if (exp_u == 0xFFu) return false;
+    const uint16_t sign = static_cast<uint16_t>(((bits >> 31u) & 1u) << 15u);
+    const uint32_t frac = bits & 0x007FFFFFu;
+    const int32_t unb = static_cast<int32_t>(exp_u) - 127 + 15;
+    if (unb >= 0x1F) return false;
+    if (unb <= 0) {
+        if (unb < -10) {
+            out = sign;
+            return true;
+        }
+        const uint32_t mant = frac | 0x00800000u;
+        const unsigned int shift = static_cast<unsigned int>(14 - unb);
+        const uint32_t half_lsb = 1u << (shift - 1u);
+        const uint32_t rem_mask = (1u << shift) - 1u;
+        uint32_t out_mant = mant >> shift;
+        const uint32_t rem = mant & rem_mask;
+        if (rem > half_lsb || (rem == half_lsb && (out_mant & 1u) == 1u)) {
+            out_mant += 1u;
+        }
+        out = static_cast<uint16_t>(sign | static_cast<uint16_t>(out_mant));
+        return true;
+    }
+    uint16_t h_exp = static_cast<uint16_t>(unb);
+    uint16_t h_frac = static_cast<uint16_t>(frac >> 13u);
+    const uint32_t rem = frac & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h_frac & 1u) == 1u)) {
+        h_frac = static_cast<uint16_t>(h_frac + 1u);
+        if (h_frac == 0x0400u) {
+            h_frac = 0u;
+            h_exp = static_cast<uint16_t>(h_exp + 1u);
+            if (h_exp >= 0x1Fu) return false;
+        }
+    }
+    out = static_cast<uint16_t>(sign | static_cast<uint16_t>(h_exp << 10u) | h_frac);
+    return true;
+}
+
+static inline float bf16_bits_to_f32_fast(uint16_t bits) noexcept {
+    const uint32_t u = static_cast<uint32_t>(bits) << 16u;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+// Keep thin wrappers compatible with existing call sites.
 uint16_t f32_to_f16_bits(float v) noexcept {
     uint16_t out = 0x7E00u;
-    if (mk_f32_to_f16_finite(v, &out) != MK_OK) return 0x7C00u;
+    if (!f32_to_f16_finite_fast(v, out)) return 0x7C00u;
     return out;
 }
 
 float f16_bits_to_f32(uint16_t h) noexcept {
-    float out = std::numeric_limits<float>::quiet_NaN();
-    if (mk_f16_to_f32_finite(h, &out) != MK_OK) return std::numeric_limits<float>::quiet_NaN();
-    return out;
+    if ((h & 0x7C00u) == 0x7C00u) return std::numeric_limits<float>::quiet_NaN();
+    return f16_bits_to_f32_fast(h);
+}
+
+#if TINTERO_MK_X86_SIMD
+__attribute__((target("avx2,f16c")))
+static Status bf16_to_f16_avx2_f16c(const uint8_t* src, size_t n, uint16_t* dst, std::string& err) {
+    const __m128i bf_inf = _mm_set1_epi16(0x7F80);
+    const __m128i f16_inf = _mm_set1_epi16(0x7C00);
+    size_t i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        const __m128i b16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 2u));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(b16, bf_inf), bf_inf)) != 0) {
+            err = "non-finite MKKV BF16 value";
+            return Status::InvalidRequest;
+        }
+        const __m256 f32 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b16), 16));
+        const __m128i h16 = _mm256_cvtps_ph(f32, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(h16, f16_inf), f16_inf)) != 0) {
+            err = "MKKV value overflows IEEE FP16";
+            return Status::InvalidRequest;
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), h16);
+    }
+    for (; i < n; ++i) {
+        const uint16_t b = read_u16_le_safe(src + i * 2u);
+        if ((b & 0x7F80u) == 0x7F80u) {
+            err = "non-finite MKKV BF16 value";
+            return Status::InvalidRequest;
+        }
+        uint16_t h = 0;
+        if (!f32_to_f16_finite_fast(bf16_bits_to_f32_fast(b), h)) {
+            err = "MKKV value overflows IEEE FP16";
+            return Status::InvalidRequest;
+        }
+        dst[i] = h;
+    }
+    return Status::Ok;
+}
+
+__attribute__((target("avx2,f16c")))
+static Status int8_g32_to_f16_avx2_f16c(const uint8_t* data, const uint8_t* scales,
+                                        size_t n_groups, uint16_t* dst, std::string& err) {
+    const __m256i v_min_i8 = _mm256_set1_epi8(-128);
+    const __m128i f16_inf = _mm_set1_epi16(0x7C00);
+    for (size_t g = 0; g < n_groups; ++g) {
+        const uint16_t s_bits = read_u16_le_safe(scales + g * 2u);
+        if ((s_bits & 0x7C00u) == 0x7C00u) {
+            err = "non-finite MKKV INT8 scale";
+            return Status::InvalidRequest;
+        }
+        if ((s_bits & 0x8000u) != 0u) {
+            err = "negative MKKV INT8 scale";
+            return Status::InvalidRequest;
+        }
+        const __m256i q8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + g * 32u));
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(q8, v_min_i8)) != 0) {
+            err = "non-canonical MKKV INT8 value -128";
+            return Status::InvalidRequest;
+        }
+        if (s_bits == 0u) {
+            if (!_mm256_testz_si256(q8, q8)) {
+                err = "non-canonical MKKV INT8 zero scale with non-zero element";
+                return Status::InvalidRequest;
+            }
+            std::memset(dst + g * 32u, 0, 32u * sizeof(uint16_t));
+            continue;
+        }
+        const __m256 vscale = _mm256_set1_ps(f16_bits_to_f32_fast(s_bits));
+        const __m128i lo16 = _mm256_castsi256_si128(q8);
+        const __m128i hi16 = _mm256_extracti128_si256(q8, 1);
+
+        const __m128i chunks[4] = {
+            lo16,
+            _mm_srli_si128(lo16, 8),
+            hi16,
+            _mm_srli_si128(hi16, 8),
+        };
+        for (int c = 0; c < 4; ++c) {
+            const __m256 f32 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(chunks[c])), vscale);
+            const __m128i h16 = _mm256_cvtps_ph(f32, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(h16, f16_inf), f16_inf)) != 0) {
+                err = "MKKV INT8 value overflows IEEE FP16";
+                return Status::InvalidRequest;
+            }
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + g * 32u + static_cast<size_t>(c) * 8u), h16);
+        }
+    }
+    return Status::Ok;
+}
+
+__attribute__((target("avx2,f16c")))
+static Status int4_g32_to_f16_avx2_f16c(const uint8_t* data, const uint8_t* scales,
+                                        size_t n_groups, uint16_t* dst, std::string& err) {
+    const __m128i mask_lo = _mm_set1_epi8(0x0F);
+    const __m128i sign_bit = _mm_set1_epi8(0x08);
+    const __m128i f16_inf = _mm_set1_epi16(0x7C00);
+    for (size_t g = 0; g < n_groups; ++g) {
+        const uint16_t s_bits = read_u16_le_safe(scales + g * 2u);
+        if ((s_bits & 0x7C00u) == 0x7C00u) {
+            err = "non-finite MKKV INT4 scale";
+            return Status::InvalidRequest;
+        }
+        const __m256 vscale = _mm256_set1_ps(f16_bits_to_f32_fast(s_bits));
+        const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + g * 16u));
+        const __m128i lo_u = _mm_and_si128(packed, mask_lo);
+        const __m128i hi_u = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_lo);
+        const __m128i lo_s = _mm_sub_epi8(_mm_xor_si128(lo_u, sign_bit), sign_bit);
+        const __m128i hi_s = _mm_sub_epi8(_mm_xor_si128(hi_u, sign_bit), sign_bit);
+        const __m128i first16 = _mm_unpacklo_epi8(lo_s, hi_s);
+        const __m128i next16 = _mm_unpackhi_epi8(lo_s, hi_s);
+
+        const __m128i chunks[4] = {
+            first16,
+            _mm_srli_si128(first16, 8),
+            next16,
+            _mm_srli_si128(next16, 8),
+        };
+        for (int c = 0; c < 4; ++c) {
+            const __m256 f32 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(chunks[c])), vscale);
+            const __m128i h16 = _mm256_cvtps_ph(f32, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(h16, f16_inf), f16_inf)) != 0) {
+                err = "MKKV INT4 value overflows IEEE FP16";
+                return Status::InvalidRequest;
+            }
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + g * 32u + static_cast<size_t>(c) * 8u), h16);
+        }
+    }
+    return Status::Ok;
+}
+
+__attribute__((target("avx2,f16c")))
+static Status q8_0_to_f16_avx2_f16c(const uint8_t* src, size_t n_blocks, uint8_t* dst_f16, std::string& err) {
+    const __m128i f16_inf = _mm_set1_epi16(0x7C00);
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* bp = src + b * 34u;
+        const uint16_t sh = read_u16_le_safe(bp);
+        if ((sh & 0x7C00u) == 0x7C00u) {
+            err = "non-finite Q8_0 scale in MHSP";
+            return Status::InvalidRequest;
+        }
+        const __m256 vscale = _mm256_set1_ps(f16_bits_to_f32_fast(sh));
+        const __m256i q8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp + 2u));
+        const __m128i lo16 = _mm256_castsi256_si128(q8);
+        const __m128i hi16 = _mm256_extracti128_si256(q8, 1);
+        const __m128i chunks[4] = {
+            lo16,
+            _mm_srli_si128(lo16, 8),
+            hi16,
+            _mm_srli_si128(hi16, 8),
+        };
+        uint8_t* out_p = dst_f16 + b * 64u;
+        for (int c = 0; c < 4; ++c) {
+            const __m256 f32 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(chunks[c])), vscale);
+            const __m128i h16 = _mm256_cvtps_ph(f32, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(h16, f16_inf), f16_inf)) != 0) {
+                err = "MHSP K/V value overflows FP16";
+                return Status::InvalidRequest;
+            }
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out_p + static_cast<size_t>(c) * 16u), h16);
+        }
+    }
+    return Status::Ok;
+}
+
+__attribute__((target("avx2,f16c")))
+static Status f16_to_q8_deinterleaved_avx2_f16c(const uint8_t* src_f16, size_t n_blocks,
+                                                uint8_t* dst_q, uint16_t* dst_scales, std::string& err) {
+    const __m128i f16_inf = _mm_set1_epi16(0x7C00);
+    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256 vmin = _mm256_set1_ps(-127.0f);
+    const __m256 vmax = _mm256_set1_ps(127.0f);
+
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* sp = src_f16 + b * 64u;
+        const __m128i h0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 0u));
+        const __m128i h1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 16u));
+        const __m128i h2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 32u));
+        const __m128i h3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 48u));
+
+        const __m128i bad = _mm_or_si128(
+            _mm_or_si128(_mm_cmpeq_epi16(_mm_and_si128(h0, f16_inf), f16_inf),
+                         _mm_cmpeq_epi16(_mm_and_si128(h1, f16_inf), f16_inf)),
+            _mm_or_si128(_mm_cmpeq_epi16(_mm_and_si128(h2, f16_inf), f16_inf),
+                         _mm_cmpeq_epi16(_mm_and_si128(h3, f16_inf), f16_inf)));
+        if (_mm_movemask_epi8(bad) != 0) {
+            err = "non-finite F16 K/V value in MHSP";
+            return Status::InvalidRequest;
+        }
+
+        const __m256 f0 = _mm256_cvtph_ps(h0);
+        const __m256 f1 = _mm256_cvtph_ps(h1);
+        const __m256 f2 = _mm256_cvtph_ps(h2);
+        const __m256 f3 = _mm256_cvtph_ps(h3);
+
+        __m256 am = _mm256_max_ps(
+            _mm256_max_ps(_mm256_and_ps(f0, abs_mask), _mm256_and_ps(f1, abs_mask)),
+            _mm256_max_ps(_mm256_and_ps(f2, abs_mask), _mm256_and_ps(f3, abs_mask)));
+        __m128 am128 = _mm_max_ps(_mm256_castps256_ps128(am), _mm256_extractf128_ps(am, 1));
+        am128 = _mm_max_ps(am128, _mm_movehl_ps(am128, am128));
+        am128 = _mm_max_ss(am128, _mm_shuffle_ps(am128, am128, 1));
+        const float amax = _mm_cvtss_f32(am128);
+
+        uint16_t sbits = 0;
+        if (!f32_to_f16_finite_fast(amax / 127.0f, sbits)) {
+            err = "MHSP K/V scale overflows FP16 for Tintero KvMode::Q8";
+            return Status::InvalidRequest;
+        }
+        dst_scales[b] = sbits;
+        const float sf = f16_bits_to_f32_fast(sbits);
+        if (sf > 0.0f) {
+            const __m256 vsf = _mm256_set1_ps(sf);
+            // Direct FP32 division (matches spec/MHSP-v2.md; never reciprocal multiply).
+            const __m256i q0 = _mm256_cvtps_epi32(_mm256_min_ps(vmax, _mm256_max_ps(vmin, _mm256_div_ps(f0, vsf))));
+            const __m256i q1 = _mm256_cvtps_epi32(_mm256_min_ps(vmax, _mm256_max_ps(vmin, _mm256_div_ps(f1, vsf))));
+            const __m256i q2 = _mm256_cvtps_epi32(_mm256_min_ps(vmax, _mm256_max_ps(vmin, _mm256_div_ps(f2, vsf))));
+            const __m256i q3 = _mm256_cvtps_epi32(_mm256_min_ps(vmax, _mm256_max_ps(vmin, _mm256_div_ps(f3, vsf))));
+            // Pack 4x8 int32 -> 2x16 int16 -> 32 int8 (preserving lane order cleanly across 128-bit lanes).
+            const __m128i p0 = _mm_packs_epi32(_mm256_castsi256_si128(q0), _mm256_extracti128_si256(q0, 1));
+            const __m128i p1 = _mm_packs_epi32(_mm256_castsi256_si128(q1), _mm256_extracti128_si256(q1, 1));
+            const __m128i p2 = _mm_packs_epi32(_mm256_castsi256_si128(q2), _mm256_extracti128_si256(q2, 1));
+            const __m128i p3 = _mm_packs_epi32(_mm256_castsi256_si128(q3), _mm256_extracti128_si256(q3, 1));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_q + b * 32u + 0u), _mm_packs_epi16(p0, p1));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_q + b * 32u + 16u), _mm_packs_epi16(p2, p3));
+        } else {
+            std::memset(dst_q + b * 32u, 0, 32u);
+        }
+    }
+    return Status::Ok;
+}
+#endif
+
+static Status dequant_mkkv_tensor_to_f16(const uint8_t* data, size_t data_len,
+                                         const uint8_t* scales_f16, size_t scales_len,
+                                         mk_mkkv_quant_t quant, size_t n_elements,
+                                         uint16_t* out_f16, std::string& err) {
+    if (quant == MK_MKKV_QUANT_BF16) {
+        if (data_len != n_elements * 2u || scales_len != 0u) {
+            err = "MKKV BF16 buffer length mismatch";
+            return Status::InvalidRequest;
+        }
+#if TINTERO_MK_X86_SIMD
+        if (cpu_has_avx2_f16c()) {
+            return bf16_to_f16_avx2_f16c(data, n_elements, out_f16, err);
+        }
+#endif
+        for (size_t i = 0; i < n_elements; ++i) {
+            const uint16_t b = read_u16_le_safe(data + i * 2u);
+            if ((b & 0x7F80u) == 0x7F80u) {
+                err = "non-finite MKKV BF16 value";
+                return Status::InvalidRequest;
+            }
+            uint16_t h = 0;
+            if (!f32_to_f16_finite_fast(bf16_bits_to_f32_fast(b), h)) {
+                err = "MKKV value overflows IEEE FP16";
+                return Status::InvalidRequest;
+            }
+            out_f16[i] = h;
+        }
+        return Status::Ok;
+    }
+
+    if ((n_elements % 32u) != 0u) {
+        err = "MKKV quantized element count not divisible by 32";
+        return Status::InvalidRequest;
+    }
+    const size_t n_groups = n_elements / 32u;
+    if (scales_len != n_groups * 2u) {
+        err = "MKKV scale buffer length mismatch";
+        return Status::InvalidRequest;
+    }
+
+    if (quant == MK_MKKV_QUANT_INT8_G32) {
+        if (data_len != n_elements) {
+            err = "MKKV INT8 buffer length mismatch";
+            return Status::InvalidRequest;
+        }
+#if TINTERO_MK_X86_SIMD
+        if (cpu_has_avx2_f16c()) {
+            return int8_g32_to_f16_avx2_f16c(data, scales_f16, n_groups, out_f16, err);
+        }
+#endif
+        for (size_t g = 0; g < n_groups; ++g) {
+            const uint16_t s_bits = read_u16_le_safe(scales_f16 + g * 2u);
+            if ((s_bits & 0x7C00u) == 0x7C00u) {
+                err = "non-finite MKKV INT8 scale";
+                return Status::InvalidRequest;
+            }
+            if ((s_bits & 0x8000u) != 0u) {
+                err = "negative MKKV INT8 scale";
+                return Status::InvalidRequest;
+            }
+            const float scale = f16_bits_to_f32_fast(s_bits);
+            for (size_t j = 0; j < 32u; ++j) {
+                const int8_t q = static_cast<int8_t>(data[g * 32u + j]);
+                if (q == INT8_MIN || (s_bits == 0u && q != 0)) {
+                    err = "non-canonical MKKV INT8 element";
+                    return Status::InvalidRequest;
+                }
+                uint16_t h = 0;
+                if (!f32_to_f16_finite_fast(static_cast<float>(q) * scale, h)) {
+                    err = "MKKV INT8 value overflows IEEE FP16";
+                    return Status::InvalidRequest;
+                }
+                out_f16[g * 32u + j] = h;
+            }
+        }
+        return Status::Ok;
+    }
+
+    if (quant == MK_MKKV_QUANT_INT4_G32) {
+        if (data_len != n_elements / 2u) {
+            err = "MKKV INT4 buffer length mismatch";
+            return Status::InvalidRequest;
+        }
+#if TINTERO_MK_X86_SIMD
+        if (cpu_has_avx2_f16c()) {
+            return int4_g32_to_f16_avx2_f16c(data, scales_f16, n_groups, out_f16, err);
+        }
+#endif
+        for (size_t g = 0; g < n_groups; ++g) {
+            const uint16_t s_bits = read_u16_le_safe(scales_f16 + g * 2u);
+            if ((s_bits & 0x7C00u) == 0x7C00u) {
+                err = "non-finite MKKV INT4 scale";
+                return Status::InvalidRequest;
+            }
+            const float scale = f16_bits_to_f32_fast(s_bits);
+            for (size_t b = 0; b < 16u; ++b) {
+                const uint8_t packed = data[g * 16u + b];
+                const int lo = static_cast<int>(packed & 0x0Fu) - ((packed & 0x08u) ? 16 : 0);
+                const int hi = static_cast<int>(packed >> 4u) - ((packed & 0x80u) ? 16 : 0);
+                uint16_t h0 = 0, h1 = 0;
+                if (!f32_to_f16_finite_fast(static_cast<float>(lo) * scale, h0) ||
+                    !f32_to_f16_finite_fast(static_cast<float>(hi) * scale, h1)) {
+                    err = "MKKV INT4 value overflows IEEE FP16";
+                    return Status::InvalidRequest;
+                }
+                out_f16[g * 32u + b * 2u] = h0;
+                out_f16[g * 32u + b * 2u + 1u] = h1;
+            }
+        }
+        return Status::Ok;
+    }
+
+    err = "unsupported MKKV quantization kind";
+    return Status::InvalidRequest;
+}
+
+static Status dequant_mkkv_chunk_to_f32(const uint8_t* data, const uint8_t* scales_f16,
+                                        mk_mkkv_quant_t quant, size_t elem_offset,
+                                        size_t count, float* out_f32, std::string& err) {
+    if (quant == MK_MKKV_QUANT_BF16) {
+        for (size_t i = 0; i < count; ++i) {
+            const uint16_t b = read_u16_le_safe(data + (elem_offset + i) * 2u);
+            if ((b & 0x7F80u) == 0x7F80u) {
+                err = "non-finite MKKV BF16 value";
+                return Status::InvalidRequest;
+            }
+            out_f32[i] = bf16_bits_to_f32_fast(b);
+        }
+        return Status::Ok;
+    }
+    const size_t g_start = elem_offset / 32u;
+    const size_t n_groups = count / 32u;
+    if (quant == MK_MKKV_QUANT_INT8_G32) {
+        for (size_t g = 0; g < n_groups; ++g) {
+            const size_t gi = g_start + g;
+            const uint16_t s_bits = read_u16_le_safe(scales_f16 + gi * 2u);
+            if ((s_bits & 0x7C00u) == 0x7C00u || (s_bits & 0x8000u) != 0u) {
+                err = "invalid MKKV INT8 scale";
+                return Status::InvalidRequest;
+            }
+            const float scale = f16_bits_to_f32_fast(s_bits);
+            for (size_t j = 0; j < 32u; ++j) {
+                const int8_t q = static_cast<int8_t>(data[gi * 32u + j]);
+                if (q == INT8_MIN || (s_bits == 0u && q != 0)) {
+                    err = "non-canonical MKKV INT8 element";
+                    return Status::InvalidRequest;
+                }
+                const float v = static_cast<float>(q) * scale;
+                if (!std::isfinite(v)) {
+                    err = "non-finite MKKV INT8 value";
+                    return Status::InvalidRequest;
+                }
+                out_f32[g * 32u + j] = v;
+            }
+        }
+        return Status::Ok;
+    }
+    if (quant == MK_MKKV_QUANT_INT4_G32) {
+        for (size_t g = 0; g < n_groups; ++g) {
+            const size_t gi = g_start + g;
+            const uint16_t s_bits = read_u16_le_safe(scales_f16 + gi * 2u);
+            if ((s_bits & 0x7C00u) == 0x7C00u) {
+                err = "non-finite MKKV INT4 scale";
+                return Status::InvalidRequest;
+            }
+            const float scale = f16_bits_to_f32_fast(s_bits);
+            for (size_t b = 0; b < 16u; ++b) {
+                const uint8_t packed = data[gi * 16u + b];
+                const int lo = static_cast<int>(packed & 0x0Fu) - ((packed & 0x08u) ? 16 : 0);
+                const int hi = static_cast<int>(packed >> 4u) - ((packed & 0x80u) ? 16 : 0);
+                const float v0 = static_cast<float>(lo) * scale;
+                const float v1 = static_cast<float>(hi) * scale;
+                if (!std::isfinite(v0) || !std::isfinite(v1)) {
+                    err = "non-finite MKKV INT4 value";
+                    return Status::InvalidRequest;
+                }
+                out_f32[g * 32u + b * 2u] = v0;
+                out_f32[g * 32u + b * 2u + 1u] = v1;
+            }
+        }
+        return Status::Ok;
+    }
+    err = "unsupported MKKV quantization kind";
+    return Status::InvalidRequest;
+}
+
+static Status dequant_mkkv_keys_to_f16_chunked_rope(
+    const mk_mkkv_layer_view_t& ml, size_t n_vecs, int64_t delta_pos,
+    const RopeConfig& rope, uint16_t* out_f16, std::string& err) {
+    const uint32_t hd = ml.head_dim;
+    const uint32_t rd = rope.rot_dim;
+    const size_t pairs = rd / 2u;
+    const double dp = static_cast<double>(delta_pos) * rope.freq_scale;
+    if (!std::isfinite(dp)) {
+        err = "non-finite RoPE delta_pos * freq_scale";
+        return Status::InvalidRequest;
+    }
+    const double denom = (rope.style == RopeStyle::Gemma4Proportional)
+                             ? static_cast<double>(hd)
+                             : static_cast<double>(rd);
+    std::vector<double> cos_tbl(pairs), sin_tbl(pairs);
+    for (size_t j = 0; j < pairs; ++j) {
+        const double theta = dp * std::pow(rope.freq_base, -(2.0 * static_cast<double>(j)) / denom);
+        const double c = std::cos(theta);
+        const double s = std::sin(theta);
+        if (!std::isfinite(theta) || !std::isfinite(c) || !std::isfinite(s)) {
+            err = "non-finite RoPE trig table entry";
+            return Status::InvalidRequest;
+        }
+        cos_tbl[j] = c;
+        sin_tbl[j] = s;
+    }
+
+    // Small fixed chunk scratch buffer (<= 64 vectors) — avoids full-layer FP32 heap allocation.
+    constexpr size_t kChunkVecs = 64u;
+    const size_t chunk_cap = std::min(n_vecs, kChunkVecs);
+    std::vector<float> chunk_f32(chunk_cap * hd);
+
+    for (size_t v_base = 0; v_base < n_vecs; v_base += chunk_cap) {
+        const size_t c_vecs = std::min(chunk_cap, n_vecs - v_base);
+        const size_t elem_off = v_base * hd;
+        const size_t c_elems = c_vecs * hd;
+        const Status dst = dequant_mkkv_chunk_to_f32(
+            ml.k_data, ml.k_scales_f16, ml.quant, elem_off, c_elems, chunk_f32.data(), err);
+        if (dst != Status::Ok) return dst;
+
+        for (size_t v = 0; v < c_vecs; ++v) {
+            float* vec = chunk_f32.data() + v * hd;
+            for (size_t j = 0; j < pairs; ++j) {
+                size_t i0 = 0, i1 = 0;
+                if (rope.style == RopeStyle::Gemma4Proportional) {
+                    i0 = j;
+                    i1 = j + (hd / 2u);
+                } else if (rope.style == RopeStyle::Neox) {
+                    i0 = j;
+                    i1 = j + (rd / 2u);
+                } else {
+                    i0 = 2u * j;
+                    i1 = 2u * j + 1u;
+                }
+                const double x0 = static_cast<double>(vec[i0]);
+                const double x1 = static_cast<double>(vec[i1]);
+                const double y0 = x0 * cos_tbl[j] - x1 * sin_tbl[j];
+                const double y1 = x0 * sin_tbl[j] + x1 * cos_tbl[j];
+                if (!std::isfinite(y0) || std::fabs(y0) > static_cast<double>(FLT_MAX) ||
+                    !std::isfinite(y1) || std::fabs(y1) > static_cast<double>(FLT_MAX)) {
+                    err = "non-finite rotated MKKV key";
+                    return Status::InvalidRequest;
+                }
+                vec[i0] = static_cast<float>(y0);
+                vec[i1] = static_cast<float>(y1);
+            }
+            uint16_t* dst_vec = out_f16 + (v_base + v) * hd;
+            for (uint32_t d = 0; d < hd; ++d) {
+                uint16_t h = 0;
+                if (!f32_to_f16_finite_fast(vec[d], h)) {
+                    err = "rotated MKKV key overflows IEEE FP16";
+                    return Status::InvalidRequest;
+                }
+                dst_vec[d] = h;
+            }
+        }
+    }
+    return Status::Ok;
+}
+
+static Status convert_q8_0_to_f16_blocks(const uint8_t* src, size_t n_blocks,
+                                         uint8_t* dst_f16, std::string& err) {
+#if TINTERO_MK_X86_SIMD
+    if (cpu_has_avx2_f16c()) {
+        return q8_0_to_f16_avx2_f16c(src, n_blocks, dst_f16, err);
+    }
+#endif
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* bp = src + b * 34u;
+        const uint16_t sh = read_u16_le_safe(bp);
+        if ((sh & 0x7C00u) == 0x7C00u) {
+            err = "non-finite Q8_0 scale in MHSP";
+            return Status::InvalidRequest;
+        }
+        const float sc = f16_bits_to_f32_fast(sh);
+        uint8_t* out_p = dst_f16 + b * 64u;
+        for (size_t j = 0; j < 32u; ++j) {
+            const float v = sc * static_cast<float>(static_cast<int8_t>(bp[2u + j]));
+            uint16_t h = 0;
+            if (!f32_to_f16_finite_fast(v, h)) {
+                err = "MHSP K/V value overflows FP16";
+                return Status::InvalidRequest;
+            }
+            write_u16_le_safe(out_p + j * 2u, h);
+        }
+    }
+    return Status::Ok;
+}
+
+static Status convert_f16_to_q8_deinterleaved_blocks(const uint8_t* src_f16, size_t n_blocks,
+                                                     uint8_t* dst_q, uint16_t* dst_scales, std::string& err) {
+#if TINTERO_MK_X86_SIMD
+    if (cpu_has_avx2_f16c()) {
+        return f16_to_q8_deinterleaved_avx2_f16c(src_f16, n_blocks, dst_q, dst_scales, err);
+    }
+#endif
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* sp = src_f16 + b * 64u;
+        float blk[32];
+        float amax = 0.0f;
+        for (size_t j = 0; j < 32u; ++j) {
+            const uint16_t h = read_u16_le_safe(sp + j * 2u);
+            if ((h & 0x7C00u) == 0x7C00u) {
+                err = "non-finite F16 K/V value in MHSP";
+                return Status::InvalidRequest;
+            }
+            const float v = f16_bits_to_f32_fast(h);
+            blk[j] = v;
+            amax = std::fmax(amax, std::fabs(v));
+        }
+        uint16_t sbits = 0;
+        if (!f32_to_f16_finite_fast(amax / 127.0f, sbits)) {
+            err = "MHSP K/V scale overflows FP16 for Tintero KvMode::Q8";
+            return Status::InvalidRequest;
+        }
+        dst_scales[b] = sbits;
+        const float sf = f16_bits_to_f32_fast(sbits);
+        uint8_t* dq = dst_q + b * 32u;
+        if (sf > 0.0f) {
+            for (size_t j = 0; j < 32u; ++j) {
+                const long r = std::lrintf(blk[j] / sf);
+                const int q = r < -127L ? -127 : (r > 127L ? 127 : static_cast<int>(r));
+                dq[j] = static_cast<uint8_t>(static_cast<int8_t>(q));
+            }
+        } else {
+            std::memset(dq, 0, 32u);
+        }
+    }
+    return Status::Ok;
+}
+
+static void convert_q8_deinterleaved_to_f16_blocks(const uint8_t* src_q, const uint16_t* src_scales,
+                                                   size_t n_blocks, uint8_t* dst_f16) noexcept {
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const float sc = f16_bits_to_f32_fast(src_scales[b]);
+        const uint8_t* sq = src_q + b * 32u;
+        uint8_t* out_p = dst_f16 + b * 64u;
+        for (size_t j = 0; j < 32u; ++j) {
+            const uint16_t h = f32_to_f16_bits(sc * static_cast<float>(static_cast<int8_t>(sq[j])));
+            write_u16_le_safe(out_p + j * 2u, h);
+        }
+    }
+}
+
+static void convert_f16_to_q8_0_interleaved_blocks(const uint8_t* src_f16, size_t n_blocks,
+                                                   uint8_t* dst_q8_0) noexcept {
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* sp = src_f16 + b * 64u;
+        float blk[32];
+        float amax = 0.0f;
+        for (size_t j = 0; j < 32u; ++j) {
+            const float v = f16_bits_to_f32_fast(read_u16_le_safe(sp + j * 2u));
+            blk[j] = v;
+            amax = std::fmax(amax, std::fabs(v));
+        }
+        const uint16_t sh = f32_to_f16_bits(amax / 127.0f);
+        uint8_t* dp = dst_q8_0 + b * 34u;
+        write_u16_le_safe(dp, sh);
+        const float sf = f16_bits_to_f32_fast(sh);
+        if (sf > 0.0f) {
+            for (size_t j = 0; j < 32u; ++j) {
+                const long r = std::lrintf(blk[j] / sf);
+                const int q = r < -127L ? -127 : (r > 127L ? 127 : static_cast<int>(r));
+                dp[2u + j] = static_cast<uint8_t>(static_cast<int8_t>(q));
+            }
+        } else {
+            std::memset(dp + 2u, 0, 32u);
+        }
+    }
+}
+
+static bool decode_mk_str_hex32(const mk_str_t& s, uint8_t out_digest[MK_SHA256_BYTES]) noexcept {
+    if (!s.ptr) return false;
+    size_t lo = 0;
+    size_t hi = s.len;
+    while (lo < hi && (s.ptr[lo] == ' ' || s.ptr[lo] == '\t' || s.ptr[lo] == '\r' || s.ptr[lo] == '\n')) ++lo;
+    while (hi > lo && (s.ptr[hi - 1u] == ' ' || s.ptr[hi - 1u] == '\t' || s.ptr[hi - 1u] == '\r' || s.ptr[hi - 1u] == '\n')) --hi;
+    if ((hi - lo) != 64u) return false;
+    char tmp[65];
+    std::memcpy(tmp, s.ptr + lo, 64u);
+    tmp[64] = '\0';
+    return mk_hex_decode_32(tmp, out_digest) == MK_OK;
 }
 
 Status verify_hybrid_envelope_fps(const mk_hybrid_envelope_t& env,
@@ -496,10 +1786,59 @@ Status apply_model_dir_base_fingerprint(const std::string& model_dir,
     return Status::Ok;
 }
 
+uint32_t crc32_update(uint32_t crc, const uint8_t* data, size_t len) noexcept {
+    if (!data || len == 0u) return crc;
+    uint32_t c = crc ^ 0xFFFFFFFFu;
+    const uint8_t* p = data;
+    size_t rem = len;
+    while (rem >= 8u) {
+        const uint32_t lo = read_u32_le_safe(p);
+        const uint32_t hi = read_u32_le_safe(p + 4u);
+        c ^= lo;
+        c = kCrc32Tables[7][c & 0xFFu] ^
+            kCrc32Tables[6][(c >> 8u) & 0xFFu] ^
+            kCrc32Tables[5][(c >> 16u) & 0xFFu] ^
+            kCrc32Tables[4][c >> 24u] ^
+            kCrc32Tables[3][hi & 0xFFu] ^
+            kCrc32Tables[2][(hi >> 8u) & 0xFFu] ^
+            kCrc32Tables[1][(hi >> 16u) & 0xFFu] ^
+            kCrc32Tables[0][hi >> 24u];
+        p += 8u;
+        rem -= 8u;
+    }
+    while (rem > 0u) {
+        c = kCrc32Tables[0][(c ^ *p++) & 0xFFu] ^ (c >> 8u);
+        --rem;
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+uint32_t crc32(const uint8_t* data, size_t len) noexcept {
+    return crc32_update(0u, data, len);
+}
+
+void sha256(const uint8_t* data, size_t len, uint8_t out_digest[32]) noexcept {
+    FastSha256Ctx ctx;
+    ctx.init(true);
+    ctx.update(data, len);
+    ctx.final(out_digest);
+}
+
+void sha256_scalar(const uint8_t* data, size_t len, uint8_t out_digest[32]) noexcept {
+    FastSha256Ctx ctx;
+    ctx.init(false);
+    ctx.update(data, len);
+    ctx.final(out_digest);
+}
+
+bool sha256_hw_accelerated() noexcept {
+    return sha256_hw_available();
+}
+
 uint64_t isolation_tag(const std::string& isolation_salt) noexcept {
     if (isolation_salt.empty()) return 0;
     uint8_t d[MK_SHA256_BYTES];
-    mk_sha256(reinterpret_cast<const uint8_t*>(isolation_salt.data()), isolation_salt.size(), d);
+    sha256(reinterpret_cast<const uint8_t*>(isolation_salt.data()), isolation_salt.size(), d);
     uint64_t v = 0;
     for (int i = 0; i < 8; ++i) v |= (static_cast<uint64_t>(d[i]) << (8 * i));
     return v == 0 ? 1ull : v;
@@ -622,9 +1961,9 @@ Status load_and_verify(const Policy& policy,
         return Status::InvalidRequest;
     }
 
-    const uint32_t actual_crc = mk_crc32(page_bytes.data(), page_bytes.size());
+    const uint32_t actual_crc = crc32(page_bytes.data(), page_bytes.size());
     uint8_t actual_sha[MK_SHA256_BYTES];
-    mk_sha256(page_bytes.data(), page_bytes.size(), actual_sha);
+    sha256(page_bytes.data(), page_bytes.size(), actual_sha);
     char actual_sha_hex[65];
     mk_hex_encode(actual_sha, MK_SHA256_BYTES, actual_sha_hex);
 
@@ -670,43 +2009,173 @@ Status load_and_verify(const Policy& policy,
             return Status::SecurityViolation;
         }
 
-        mk_bundle_policy_t bpol{};
-        bpol.check_crc32 = req.check_crc32 ? 1 : 0;
-        bpol.expected_crc32 = req.expected_crc32;
-        bpol.expected_page_sha256 = req.expected_sha256.empty() ? nullptr : req.expected_sha256.c_str();
-        if (hmac_active) {
-            bpol.hmac_key = reinterpret_cast<const uint8_t*>(policy.hmac_key.data());
-            bpol.hmac_key_len = policy.hmac_key.size();
+        // Decode hybrid envelope up front (header-only, zero tensor unpack) for manifest cross-checks.
+        const bool is_hybrid = (fmt == Format::Mhsp || fmt == Format::Chsp);
+        mk_hybrid_envelope_t hyb_env{};
+        if (is_hybrid) {
+            const mk_status_t hst = mk_hybrid_envelope_decode(page_bytes.data(), page_bytes.size(), &hyb_env);
+            if (hst != MK_OK) {
+                err = std::string("hybrid envelope decode failed: ") + mk_status_str(hst);
+                return Status::SecurityViolation;
+            }
         }
-        bpol.require_manifest = policy.manifest_required() ? 1 : 0;
-        bpol.require_checksum = hmac_active ? 1 : 0;
-        bpol.require_system_prompt_sha256 = policy.require_system_prompt_sha256 ? 1 : 0;
-        bpol.expected_system_prompt_sha256 = norm_sp.empty() ? nullptr : norm_sp.c_str();
-        bpol.require_base_fingerprint = policy.require_base_fingerprint ? 1 : 0;
-        bpol.expected_vo_basis_sha256 = norm_vo.empty() ? nullptr : norm_vo.c_str();
-        bpol.check_is_oscar_rv_folded = policy.check_is_oscar_rv_folded ? 1 : 0;
-        bpol.expected_is_oscar_rv_folded = policy.expected_is_oscar_rv_folded ? 1 : 0;
-        bpol.expected_model_fingerprint = (fmt == Format::Mkkv && !policy.expected_model_fingerprint.empty())
-                                              ? policy.expected_model_fingerprint.c_str()
-                                              : nullptr;
-        bpol.is_hybrid_page = (fmt == Format::Mhsp || fmt == Format::Chsp) ? 1 : 0;
-        bpol.check_valid_ts = 1;
-        bpol.current_unix_ts = static_cast<int64_t>(std::time(nullptr));
 
+        // Canonical strict closed-schema manifest parse from <mongrelkv.h>, using our hardware-accelerated
+        // SHA-256 for HMAC and .raw/page binding without re-hashing page_bytes for CRC32/SHA-256.
         ManifestGuard mg;
-        const mk_status_t bst = mk_verify_manifest_bundle(
-            page_bytes.data(), page_bytes.size(),
-            manifest_bytes.data(), manifest_bytes.size(),
-            has_raw_sidecar ? raw_sidecar_bytes.data() : nullptr,
-            has_raw_sidecar ? raw_sidecar_bytes.size() : 0u,
-            has_raw_sidecar,
-            &bpol,
-            &mg.manifest);
-        if (bst != MK_OK) {
-            err = std::string("canonical manifest bundle verification failed: ") + mk_status_str(bst);
+        const mk_status_t pst = mk_manifest_parse(manifest_bytes.data(), manifest_bytes.size(), &mg.manifest);
+        if (pst != MK_OK) {
+            err = std::string("canonical manifest parse failed: ") + mk_status_str(pst);
             return Status::SecurityViolation;
         }
         mg.active = true;
+
+        if (mg.manifest.has_enable_thinking && mg.manifest.enable_thinking != 0u) {
+            err = "manifest enable_thinking must be absent, null, or false";
+            return Status::SecurityViolation;
+        }
+        if (is_hybrid && mg.manifest.has_captured_token_origin && mg.manifest.captured_token_origin != 0u) {
+            err = "hybrid manifest captured_token_origin must be absent, null, or 0";
+            return Status::SecurityViolation;
+        }
+
+        if (hmac_active) {
+            uint8_t tag_d[MK_SHA256_BYTES];
+            if (!mg.manifest.has_manifest_hmac_hex || !decode_mk_str_hex32(mg.manifest.manifest_hmac_hex, tag_d)) {
+                err = "manifest missing or invalid manifest_hmac_hex";
+                return Status::SecurityViolation;
+            }
+            MkBufGuard canon;
+            size_t canon_len = 0u;
+            const mk_status_t cst = mk_manifest_canonical_signing_json(&mg.manifest, &canon.ptr, &canon_len);
+            if (cst != MK_OK) {
+                sha_secure_zero(tag_d, sizeof(tag_d));
+                err = std::string("manifest canonicalization failed: ") + mk_status_str(cst);
+                return Status::SecurityViolation;
+            }
+            uint8_t act_mac[MK_SHA256_BYTES];
+            const bool hmac_ok = hmac_sha256_fast(
+                reinterpret_cast<const uint8_t*>(policy.hmac_key.data()), policy.hmac_key.size(),
+                canon.ptr, canon_len, act_mac) &&
+                mk_ct_eq(act_mac, tag_d, MK_SHA256_BYTES);
+            sha_secure_zero(tag_d, sizeof(tag_d));
+            sha_secure_zero(act_mac, sizeof(act_mac));
+            if (!hmac_ok) {
+                err = "canonical manifest HMAC-SHA256 verification failed";
+                return Status::SecurityViolation;
+            }
+        }
+
+        if (hmac_active) {
+            uint8_t exp_ch[MK_SHA256_BYTES], exp_cs[MK_SHA256_BYTES];
+            if (!decode_mk_str_hex32(mg.manifest.content_hash, exp_ch) ||
+                !decode_mk_str_hex32(mg.manifest.checksum, exp_cs)) {
+                err = "authenticated HMAC manifest missing valid content_hash or checksum";
+                return Status::SecurityViolation;
+            }
+            if (!has_raw_sidecar) {
+                err = "authenticated manifest requires .raw sidecar";
+                return Status::SecurityViolation;
+            }
+            uint8_t act_raw[MK_SHA256_BYTES], act_comb[MK_SHA256_BYTES];
+            sha256(raw_sidecar_bytes.data(), raw_sidecar_bytes.size(), act_raw);
+            if (!mk_ct_eq(act_raw, exp_ch, MK_SHA256_BYTES)) {
+                err = "manifest content_hash does not match .raw sidecar";
+                return Status::SecurityViolation;
+            }
+            combined_page_checksum_fast(raw_sidecar_bytes.data(), raw_sidecar_bytes.size(),
+                                        page_bytes.data(), page_bytes.size(), act_comb);
+            if (!mk_ct_eq(act_comb, exp_cs, MK_SHA256_BYTES)) {
+                err = "manifest combined checksum SHA256(raw || 0x01 || page) mismatch";
+                return Status::SecurityViolation;
+            }
+        } else if (mg.manifest.content_hash.len > 0u || mg.manifest.checksum.len > 0u) {
+            if (!has_raw_sidecar) {
+                err = "manifest declares content_hash/checksum without .raw sidecar";
+                return Status::SecurityViolation;
+            }
+            if (mg.manifest.content_hash.len > 0u) {
+                uint8_t exp_d[MK_SHA256_BYTES], act_d[MK_SHA256_BYTES];
+                if (!decode_mk_str_hex32(mg.manifest.content_hash, exp_d)) {
+                    err = "invalid manifest content_hash hex";
+                    return Status::SecurityViolation;
+                }
+                sha256(raw_sidecar_bytes.data(), raw_sidecar_bytes.size(), act_d);
+                if (!mk_ct_eq(act_d, exp_d, MK_SHA256_BYTES)) {
+                    err = "manifest content_hash mismatch";
+                    return Status::SecurityViolation;
+                }
+            }
+            if (mg.manifest.checksum.len > 0u) {
+                uint8_t exp_d[MK_SHA256_BYTES], act_d[MK_SHA256_BYTES];
+                if (!decode_mk_str_hex32(mg.manifest.checksum, exp_d)) {
+                    err = "invalid manifest checksum hex";
+                    return Status::SecurityViolation;
+                }
+                combined_page_checksum_fast(raw_sidecar_bytes.data(), raw_sidecar_bytes.size(),
+                                            page_bytes.data(), page_bytes.size(), act_d);
+                if (!mk_ct_eq(act_d, exp_d, MK_SHA256_BYTES)) {
+                    err = "manifest combined checksum mismatch";
+                    return Status::SecurityViolation;
+                }
+            }
+        }
+
+        if (is_hybrid) {
+            uint8_t m_d[MK_FINGERPRINT_BYTES];
+            if (mg.manifest.has_n_pos && mg.manifest.n_pos != hyb_env.n_pos) {
+                err = "manifest n_pos does not match hybrid envelope";
+                return Status::SecurityViolation;
+            }
+            if (mg.manifest.has_tmax && mg.manifest.tmax != hyb_env.tmax) {
+                err = "manifest tmax does not match hybrid envelope";
+                return Status::SecurityViolation;
+            }
+            if (mg.manifest.has_family) {
+                const char* exp_fam = (fmt == Format::Mhsp) ? "qwen4" : "cascade";
+                const size_t elen = std::strlen(exp_fam);
+                if (!mg.manifest.family.ptr || mg.manifest.family.len != elen ||
+                    !mk_ct_eq(mg.manifest.family.ptr, exp_fam, elen)) {
+                    err = "manifest family does not match hybrid page format";
+                    return Status::SecurityViolation;
+                }
+            }
+            if (mg.manifest.model_fingerprint.len > 0u) {
+                if (!decode_mk_str_hex32(mg.manifest.model_fingerprint, m_d) ||
+                    !mk_ct_eq(hyb_env.model_fingerprint, m_d, MK_FINGERPRINT_BYTES)) {
+                    err = "manifest model_fingerprint does not match hybrid envelope";
+                    return Status::SecurityViolation;
+                }
+            }
+            if (mg.manifest.tokenizer_fingerprint.len > 0u) {
+                if (!decode_mk_str_hex32(mg.manifest.tokenizer_fingerprint, m_d) ||
+                    !mk_ct_eq(hyb_env.tokenizer_fingerprint, m_d, MK_FINGERPRINT_BYTES)) {
+                    err = "manifest tokenizer_fingerprint does not match hybrid envelope";
+                    return Status::SecurityViolation;
+                }
+            }
+            if (mg.manifest.has_adapter_fingerprint && mg.manifest.adapter_fingerprint.len > 0u) {
+                if (!decode_mk_str_hex32(mg.manifest.adapter_fingerprint, m_d) ||
+                    !mk_ct_eq(hyb_env.adapter_fingerprint, m_d, MK_FINGERPRINT_BYTES)) {
+                    err = "manifest adapter_fingerprint does not match hybrid envelope";
+                    return Status::SecurityViolation;
+                }
+            }
+            if (mg.manifest.has_prefix_token_sha256) {
+                if (!decode_mk_str_hex32(mg.manifest.prefix_token_sha256, m_d) ||
+                    !mk_ct_eq(hyb_env.prefix_token_sha256, m_d, MK_FINGERPRINT_BYTES)) {
+                    err = "manifest prefix_token_sha256 does not match hybrid envelope";
+                    return Status::SecurityViolation;
+                }
+            }
+        }
+
+        const int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
+        if (now_ts < mg.manifest.valid_from_ts ||
+            (mg.manifest.valid_to_ts > 0 && now_ts > mg.manifest.valid_to_ts)) {
+            err = "manifest is outside valid_from_ts / valid_to_ts window";
+            return Status::SecurityViolation;
+        }
 
         if (mg.manifest.has_system_prompt_sha256 && mg.manifest.system_prompt_sha256.ptr) {
             observed_sp = trim_lower_ascii(std::string(mg.manifest.system_prompt_sha256.ptr, mg.manifest.system_prompt_sha256.len));
@@ -731,9 +2200,12 @@ Status load_and_verify(const Policy& policy,
         }
     }
 
-    if (policy.require_system_prompt_sha256 && observed_sp.empty()) {
-        err = "manifest missing required system_prompt_sha256";
-        return Status::SecurityViolation;
+    if (policy.require_system_prompt_sha256) {
+        std::string checked_sp;
+        if (!check_hex64_str(observed_sp, checked_sp)) {
+            err = "manifest missing valid required system_prompt_sha256";
+            return Status::SecurityViolation;
+        }
     }
     if (!policy.expected_system_prompt_sha256.empty()) {
         std::string want_sp;
@@ -1002,9 +2474,9 @@ Status SparseGlobalKvCache::hydrate_mkkv(const uint8_t* wire,
         std::vector<float> k;
         std::vector<float> v;
     };
-    std::vector<StagedLayer> staged;
-    staged.reserve(mg.page.n_layers);
+    std::vector<StagedLayer> staged(mg.page.n_layers);
 
+    // Pre-validate all layer mappings & RoPE geometry before launching parallel workers.
     for (uint32_t li = 0; li < mg.page.n_layers; ++li) {
         const mk_mkkv_layer_view_t& ml = mg.page.layers[li];
         size_t cidx = SIZE_MAX;
@@ -1029,17 +2501,6 @@ Status SparseGlobalKvCache::hydrate_mkkv(const uint8_t* wire,
             err = "MKKV layer geometry mismatch on layer " + std::to_string(ml.layer_id);
             return Status::UnsupportedArchitecture;
         }
-        const size_t elems = static_cast<size_t>(n_tokens) * mg.page.n_kv_heads * ml.head_dim;
-        StagedLayer sl;
-        sl.cache_idx = cidx;
-        sl.k.resize(elems);
-        sl.v.resize(elems);
-        const mk_status_t dst = mk_mkkv_dequantize_layer(&mg.page, li, sl.k.data(), sl.v.data(), elems);
-        if (dst != MK_OK) {
-            err = std::string("MKKV dequantize failed: ") + mk_status_str(dst);
-            return map_mk_status(dst);
-        }
-        // rot_dim == 0 is pure NoPE (NEVER coerce 0 to head_dim!).
         const uint32_t eff_hd = rope.head_dim ? rope.head_dim : ml.head_dim;
         if (rope.rot_dim > 0) {
             if (eff_hd != ml.head_dim || rope.rot_dim > eff_hd || (rope.rot_dim % 2u) != 0u) {
@@ -1047,6 +2508,22 @@ Status SparseGlobalKvCache::hydrate_mkkv(const uint8_t* wire,
                 return Status::UnsupportedArchitecture;
             }
         }
+        staged[li].cache_idx = cidx;
+    }
+
+    const Status par_st = parallel_for_checked(mg.page.n_layers, err, [&](size_t li, std::string& lerr) -> Status {
+        const mk_mkkv_layer_view_t& ml = mg.page.layers[li];
+        const size_t elems = static_cast<size_t>(n_tokens) * mg.page.n_kv_heads * ml.head_dim;
+        StagedLayer& sl = staged[li];
+        sl.k.resize(elems);
+        sl.v.resize(elems);
+        const mk_status_t dst = mk_mkkv_dequantize_layer(&mg.page, li, sl.k.data(), sl.v.data(), elems);
+        if (dst != MK_OK) {
+            lerr = std::string("MKKV dequantize failed: ") + mk_status_str(dst);
+            return map_mk_status(dst);
+        }
+        // rot_dim == 0 is pure NoPE (NEVER coerce 0 to head_dim!).
+        const uint32_t eff_hd = rope.head_dim ? rope.head_dim : ml.head_dim;
         if (delta_pos != 0 && rope.style != RopeStyle::None && rope.rot_dim > 0) {
             mk_rope_params_t rp{};
             rp.style = to_mk_rope_style(rope.style);
@@ -1058,12 +2535,13 @@ Status SparseGlobalKvCache::hydrate_mkkv(const uint8_t* wire,
             const size_t n_vecs = static_cast<size_t>(n_tokens) * mg.page.n_kv_heads;
             const mk_status_t rst = mk_rope_rebase_keys_f32_checked(sl.k.data(), sl.k.size(), n_vecs, delta_pos, &rp);
             if (rst != MK_OK) {
-                err = std::string("RoPE rebasing failed: ") + mk_status_str(rst);
+                lerr = std::string("RoPE rebasing failed: ") + mk_status_str(rst);
                 return map_mk_status(rst);
             }
         }
-        staged.push_back(std::move(sl));
-    }
+        return Status::Ok;
+    });
+    if (par_st != Status::Ok) return par_st;
 
     // Phase 2: atomic commit (scrub ALL prior-tenant SWA data including [0, pos_offset) on new isolation context).
     const bool new_isolation_ctx = isolation_salt.empty() || isolation_salt != isolation_salt_;
@@ -1195,6 +2673,102 @@ bool SparseGlobalKvCache::attend_head(uint16_t layer_id, uint16_t kv_head, int64
     return true;
 }
 
+Status hydrate_mkkv_fp16_planes(const uint8_t* wire,
+                                size_t wire_len,
+                                int64_t pos_offset,
+                                int64_t captured_token_origin,
+                                const RopeConfig& rope,
+                                const std::string& isolation_salt,
+                                bool strict_bolt_geometry,
+                                GlimmerMkkvHydration& out,
+                                std::string& err) {
+    err.clear();
+    if (!wire || wire_len == 0 || pos_offset < 0 || pos_offset > 0xFFFFFFFFll ||
+        captured_token_origin < 0 || captured_token_origin > 0xFFFFFFFFll) {
+        err = "invalid MKKV FP16 hydration arguments";
+        return Status::InvalidRequest;
+    }
+    MkkvGuard mg;
+    const mk_status_t pst = mk_mkkv_parse(wire, wire_len, strict_bolt_geometry ? 1 : 0, &mg.page);
+    if (pst != MK_OK) {
+        err = std::string("MKKV parse failed: ") + mk_status_str(pst);
+        return map_mk_status(pst);
+    }
+    mg.active = true;
+
+    const int64_t delta_pos = pos_offset - captured_token_origin;
+    bool has_local = (mg.page.scope != MK_SCOPE_FA_5_11_17_23 && mg.page.scope != MK_SCOPE_DONOR_23_ONLY);
+    for (uint32_t li = 0; li < mg.page.n_layers; ++li) {
+        if (!mg.page.layers[li].is_global) has_local = true;
+    }
+    if (has_local && (pos_offset > 0 || delta_pos != 0)) {
+        err = "MKKV scopes carrying local SWA layers require pos_offset == 0 and delta_pos == 0";
+        return Status::InvalidRequest;
+    }
+
+    const bool apply_rope = (delta_pos != 0 && rope.style != RopeStyle::None && rope.rot_dim > 0);
+    if (delta_pos != 0) {
+        if (rope.post_rope_k_norm) {
+            err = "UnsupportedArchitecture: RoPE rebasing is forbidden when K-norm is applied after RoPE";
+            return Status::UnsupportedArchitecture;
+        }
+        if (!std::isfinite(rope.yarn_ext_factor) || rope.yarn_ext_factor != 0.0) {
+            err = "UnsupportedArchitecture: YaRN non-zero ext_factor RoPE rebasing is unsupported";
+            return Status::UnsupportedArchitecture;
+        }
+        if (!std::isfinite(rope.freq_base) || rope.freq_base <= 1.0 ||
+            !std::isfinite(rope.freq_scale) || rope.freq_scale <= 0.0) {
+            err = "invalid RoPE freq_base or freq_scale";
+            return Status::InvalidRequest;
+        }
+    }
+    if (rope.rot_dim > 0) {
+        for (uint32_t li = 0; li < mg.page.n_layers; ++li) {
+            const uint32_t ml_hd = mg.page.layers[li].head_dim;
+            const uint32_t eff_hd = rope.head_dim ? rope.head_dim : ml_hd;
+            if (eff_hd != ml_hd || rope.rot_dim > eff_hd || (rope.rot_dim % 2u) != 0u) {
+                err = "invalid RoPE head_dim / rot_dim for layer " + std::to_string(mg.page.layers[li].layer_id);
+                return Status::UnsupportedArchitecture;
+            }
+        }
+    }
+
+    GlimmerMkkvHydration staged;
+    staged.n_tokens = mg.page.n_tokens;
+    staged.pos_offset = pos_offset;
+    staged.swa_min_pos = pos_offset + static_cast<int64_t>(mg.page.n_tokens);
+    staged.isolation_salt = isolation_salt;
+    staged.isolation_tag = isolation_tag(isolation_salt);
+    staged.global_layers.resize(mg.page.n_layers);
+
+    const Status par_st = parallel_for_checked(mg.page.n_layers, err, [&](size_t li, std::string& lerr) -> Status {
+        const mk_mkkv_layer_view_t& ml = mg.page.layers[li];
+        const size_t n_vecs = static_cast<size_t>(mg.page.n_tokens) * mg.page.n_kv_heads;
+        const size_t elems = n_vecs * ml.head_dim;
+        GlimmerGlobalLayerFp16& gl = staged.global_layers[li];
+        gl.layer_id = ml.layer_id;
+        gl.k_f16.resize(elems);
+        gl.v_f16.resize(elems);
+
+        Status st = Status::Ok;
+        if (apply_rope) {
+            st = dequant_mkkv_keys_to_f16_chunked_rope(ml, n_vecs, delta_pos, rope, gl.k_f16.data(), lerr);
+        } else {
+            st = dequant_mkkv_tensor_to_f16(
+                ml.k_data, ml.k_data_len, ml.k_scales_f16, ml.k_scales_len,
+                ml.quant, elems, gl.k_f16.data(), lerr);
+        }
+        if (st != Status::Ok) return st;
+        return dequant_mkkv_tensor_to_f16(
+            ml.v_data, ml.v_data_len, ml.v_scales_f16, ml.v_scales_len,
+            ml.quant, elems, gl.v_f16.data(), lerr);
+    });
+    if (par_st != Status::Ok) return par_st;
+
+    out = std::move(staged);
+    return Status::Ok;
+}
+
 Status hydrate_glimmer_mkkv_fp16(const uint8_t* wire,
                                  size_t wire_len,
                                  int64_t pos_offset,
@@ -1232,14 +2806,7 @@ Status hydrate_glimmer_mkkv_fp16(const uint8_t* wire,
         return Status::InvalidRequest;
     }
 
-    GlimmerMkkvHydration staged;
-    staged.n_tokens = mg.page.n_tokens;
-    staged.pos_offset = pos_offset;
-    staged.swa_min_pos = pos_offset + static_cast<int64_t>(mg.page.n_tokens);
-    staged.isolation_salt = isolation_salt;
-    staged.isolation_tag = isolation_tag(isolation_salt);
-    staged.global_layers.reserve(mg.page.n_layers);
-
+    // Validate Glimmer global layer geometry and completeness BEFORE allocating or spawning threads.
     std::vector<uint8_t> seen_global(n_layers, 0u);
     for (uint32_t li = 0; li < mg.page.n_layers; ++li) {
         const mk_mkkv_layer_view_t& ml = mg.page.layers[li];
@@ -1256,38 +2823,38 @@ Status hydrate_glimmer_mkkv_fp16(const uint8_t* wire,
             err = "MKKV layer geometry does not match Glimmer KV dimensions";
             return Status::UnsupportedArchitecture;
         }
-        const size_t elems = static_cast<size_t>(mg.page.n_tokens) * kv_heads * head_dim;
-        std::vector<float> kf(elems), vf(elems);
-        const mk_status_t dst = mk_mkkv_dequantize_layer(&mg.page, li, kf.data(), vf.data(), elems);
-        if (dst != MK_OK) {
-            err = std::string("MKKV dequantize failed: ") + mk_status_str(dst);
-            return map_mk_status(dst);
-        }
-        GlimmerGlobalLayerFp16 gl;
-        gl.layer_id = ml.layer_id;
-        gl.k_f16.resize(elems);
-        gl.v_f16.resize(elems);
-        for (size_t i = 0; i < elems; ++i) {
-            if (!std::isfinite(kf[i]) || !std::isfinite(vf[i])) {
-                err = "non-finite MKKV float value";
-                return Status::InvalidRequest;
-            }
-            const uint16_t hk = f32_to_f16_bits(kf[i]);
-            const uint16_t hv = f32_to_f16_bits(vf[i]);
-            if ((hk & 0x7C00u) == 0x7C00u || (hv & 0x7C00u) == 0x7C00u) {
-                err = "MKKV value overflows IEEE FP16";
-                return Status::InvalidRequest;
-            }
-            gl.k_f16[i] = hk;
-            gl.v_f16[i] = hv;
-        }
-        staged.global_layers.push_back(std::move(gl));
     }
-
-    if ((n_layers % 4u) != 0u || staged.global_layers.size() != static_cast<size_t>(n_layers / 4u)) {
+    if ((n_layers % 4u) != 0u || mg.page.n_layers != static_cast<size_t>(n_layers / 4u)) {
         err = "MKKV page must cover all Glimmer global layers (i % 4 == 3)";
         return Status::UnsupportedArchitecture;
     }
+
+    GlimmerMkkvHydration staged;
+    staged.n_tokens = mg.page.n_tokens;
+    staged.pos_offset = pos_offset;
+    staged.swa_min_pos = pos_offset + static_cast<int64_t>(mg.page.n_tokens);
+    staged.isolation_salt = isolation_salt;
+    staged.isolation_tag = isolation_tag(isolation_salt);
+    staged.global_layers.resize(mg.page.n_layers);
+
+    // Parallel direct BF16/INT8/INT4 -> FP16 dequantization (zero full-layer FP32 heap buffers;
+    // Glimmer global layers are pure NoPE so delta_pos requires no RoPE rotation).
+    const Status par_st = parallel_for_checked(mg.page.n_layers, err, [&](size_t li, std::string& lerr) -> Status {
+        const mk_mkkv_layer_view_t& ml = mg.page.layers[li];
+        const size_t elems = static_cast<size_t>(mg.page.n_tokens) * kv_heads * head_dim;
+        GlimmerGlobalLayerFp16& gl = staged.global_layers[li];
+        gl.layer_id = ml.layer_id;
+        gl.k_f16.resize(elems);
+        gl.v_f16.resize(elems);
+        const Status kst = dequant_mkkv_tensor_to_f16(
+            ml.k_data, ml.k_data_len, ml.k_scales_f16, ml.k_scales_len,
+            ml.quant, elems, gl.k_f16.data(), lerr);
+        if (kst != Status::Ok) return kst;
+        return dequant_mkkv_tensor_to_f16(
+            ml.v_data, ml.v_data_len, ml.v_scales_f16, ml.v_scales_len,
+            ml.quant, elems, gl.v_f16.data(), lerr);
+    });
+    if (par_st != Status::Ok) return par_st;
 
     out = std::move(staged);
     return Status::Ok;
@@ -1357,7 +2924,7 @@ Status hydrate_qwen4_mhsp(const uint8_t* wire,
         err = "MHSP missing or mismatched tok_hist";
         return Status::InvalidRequest;
     }
-    if (geom.vocab > 0) {
+    if (geom.vocab > 0 && geom.vocab < mh.vocab) {
         for (uint32_t i = 0; i < n_pos; ++i) {
             if (mp.tok_hist[i] < 0 || static_cast<uint32_t>(mp.tok_hist[i]) >= geom.vocab) {
                 err = "MHSP tok_hist token ID out of model vocabulary bounds";
@@ -1365,23 +2932,11 @@ Status hydrate_qwen4_mhsp(const uint8_t* wire,
             }
         }
     }
-
-    if (opts.verify_prefix_token_sha256) {
-        std::vector<uint8_t> tok_le(static_cast<size_t>(n_pos) * 4u);
-        for (uint32_t i = 0; i < n_pos; ++i) {
-            const uint32_t v = static_cast<uint32_t>(mp.tok_hist[i]);
-            tok_le[i * 4u + 0u] = static_cast<uint8_t>(v & 0xFFu);
-            tok_le[i * 4u + 1u] = static_cast<uint8_t>((v >> 8) & 0xFFu);
-            tok_le[i * 4u + 2u] = static_cast<uint8_t>((v >> 16) & 0xFFu);
-            tok_le[i * 4u + 3u] = static_cast<uint8_t>((v >> 24) & 0xFFu);
-        }
-        uint8_t got_th[MK_SHA256_BYTES];
-        mk_sha256(tok_le.data(), tok_le.size(), got_th);
-        if (!mk_ct_eq(got_th, mp.envelope.prefix_token_sha256, MK_SHA256_BYTES)) {
-            err = "MHSP prefix_token_sha256 does not match tok_hist";
-            return Status::SecurityViolation;
-        }
-    }
+    // Note: `mk_mhsp_decode` unconditionally verifies `0 <= tok_hist[i] < mh.vocab` and
+    // `SHA256(le32(tok_hist)) == envelope.prefix_token_sha256` (returning MK_ERR_DIGEST_MISMATCH
+    // -> Status::SecurityViolation on any mismatch), so `opts.verify_prefix_token_sha256` is
+    // already enforced without re-packing or re-hashing `tok_hist`.
+    (void)opts.verify_prefix_token_sha256;
 
     const uint32_t conv_hist = geom.gdn_dconv > 0 ? (geom.gdn_dconv - 1u) : 3u;
     const uint32_t channels = 2u * geom.gdn_nk * geom.gdn_dk + geom.gdn_nv * geom.gdn_dv;
@@ -1396,59 +2951,6 @@ Status hydrate_qwen4_mhsp(const uint8_t* wire,
         err = "MHSP idx_kpool does not match Tintero Qwen4Geometry idx_kpool";
         return Status::UnsupportedArchitecture;
     }
-
-    auto decode_kv_to_f32 = [&](const uint8_t* src, size_t len, uint8_t kv_t, std::vector<float>& out_f) -> Status {
-        const size_t total = static_cast<size_t>(n_pos) * geom.n_kv_heads * geom.head_dim;
-        out_f.assign(total, 0.0f);
-        if (kv_t == MK_HYBRID_KV_F16) {
-            if (len != total * 2u) {
-                err = "MHSP F16 K/V byte length mismatch";
-                return Status::InvalidRequest;
-            }
-            for (size_t i = 0; i < total; ++i) {
-                const uint16_t h = static_cast<uint16_t>(src[i * 2u]) |
-                                   (static_cast<uint16_t>(src[i * 2u + 1u]) << 8);
-                const float v = f16_bits_to_f32(h);
-                if (!std::isfinite(v)) {
-                    err = "non-finite F16 K/V value in MHSP";
-                    return Status::InvalidRequest;
-                }
-                out_f[i] = v;
-            }
-            return Status::Ok;
-        }
-        if (kv_t == MK_HYBRID_KV_Q8_0) {
-            if ((geom.head_dim % 32u) != 0u) {
-                err = "MHSP Q8_0 requires head_dim divisible by 32";
-                return Status::InvalidRequest;
-            }
-            const size_t n_blocks = total / 32u;
-            if (len != n_blocks * 34u) {
-                err = "MHSP Q8_0 K/V byte length mismatch";
-                return Status::InvalidRequest;
-            }
-            for (size_t b = 0; b < n_blocks; ++b) {
-                const uint8_t* bp = src + b * 34u;
-                const uint16_t sh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
-                const float sc = f16_bits_to_f32(sh);
-                if (!std::isfinite(sc)) {
-                    err = "non-finite Q8_0 scale in MHSP";
-                    return Status::InvalidRequest;
-                }
-                for (size_t j = 0; j < 32u; ++j) {
-                    const float v = sc * static_cast<float>(static_cast<int8_t>(bp[2u + j]));
-                    if (!std::isfinite(v)) {
-                        err = "non-finite Q8_0 value in MHSP";
-                        return Status::InvalidRequest;
-                    }
-                    out_f[b * 32u + j] = v;
-                }
-            }
-            return Status::Ok;
-        }
-        err = "unsupported MHSP kv_type";
-        return Status::InvalidRequest;
-    };
 
     Qwen4MhspState staged;
     staged.n_pos = n_pos;
@@ -1469,13 +2971,9 @@ Status hydrate_qwen4_mhsp(const uint8_t* wire,
             }
         }
     }
+    // `mk_mhsp_decode` already verified finiteness of `last_h_nextn`, `ple_conv`, `gdn_state`,
+    // `gdn_conv_state`, `indexer_ring`, `indexer_pooled_keys`, and `k_bytes`/`v_bytes` during decode.
     if (mp.last_h_nextn && mp.last_h_nextn_len > 0) {
-        for (size_t i = 0; i < mp.last_h_nextn_len; ++i) {
-            if (!std::isfinite(mp.last_h_nextn[i])) {
-                err = "MHSP last_h_nextn contains non-finite value";
-                return Status::InvalidRequest;
-            }
-        }
         staged.mtp_h.assign(mp.last_h_nextn, mp.last_h_nextn + mp.last_h_nextn_len);
     } else if (opts.has_mtp) {
         staged.mtp_h.assign(static_cast<size_t>(geom.hc) * geom.hidden, 0.0f);
@@ -1503,16 +3001,20 @@ Status hydrate_qwen4_mhsp(const uint8_t* wire,
             err = "MHSP ple_conv length does not match (ple_conv_k - 1) * ple_ngram * hc * hidden";
             return Status::InvalidRequest;
         }
-        for (size_t i = 0; i < mp.ple_conv_len; ++i) {
-            if (!std::isfinite(mp.ple_conv[i])) {
-                err = "MHSP ple_conv contains non-finite value";
-                return Status::InvalidRequest;
-            }
-        }
         staged.ple_hist.assign(mp.ple_conv, mp.ple_conv + mp.ple_conv_len);
     }
 
+    const size_t total_kv_elems = static_cast<size_t>(n_pos) * geom.n_kv_heads * geom.head_dim;
+    const uint32_t idx_dim = geom.idx_hd;
+    const uint32_t n_complete = n_pos / block;
+
+    // Pass 1: validate all layer rows and canonicalize ascending layer_id order BEFORE parallel conversion.
     std::vector<uint8_t> seen_layer(geom.n_layers, 0u);
+    std::vector<std::pair<uint16_t, size_t>> gdn_rows;
+    std::vector<std::pair<uint16_t, size_t>> qsa_rows;
+    gdn_rows.reserve(geom.n_gdn);
+    qsa_rows.reserve(geom.n_qsa);
+
     for (size_t ri = 0; ri < mp.n_layer_rows; ++ri) {
         const mk_mhsp_layer_t& lr = mp.layers[ri];
         if (lr.row.layer_type == MK_MHSP_LAYER_TYPE_GDN) {
@@ -1531,23 +3033,7 @@ Status hydrate_qwen4_mhsp(const uint8_t* wire,
                 err = "MHSP GDN layer missing state or conv payload";
                 return Status::InvalidRequest;
             }
-            for (size_t i = 0; i < lr.gdn_state_len; ++i) {
-                if (!std::isfinite(lr.gdn_state[i])) {
-                    err = "MHSP GDN ssm_state contains non-finite value";
-                    return Status::InvalidRequest;
-                }
-            }
-            for (size_t i = 0; i < lr.gdn_conv_len; ++i) {
-                if (!std::isfinite(lr.gdn_conv_state[i])) {
-                    err = "MHSP GDN conv_state contains non-finite value";
-                    return Status::InvalidRequest;
-                }
-            }
-            Qwen4GdnLayerState gs;
-            gs.layer_id = lr.row.layer_id;
-            gs.ssm_state.assign(lr.gdn_state, lr.gdn_state + lr.gdn_state_len);
-            gs.conv_state.assign(lr.gdn_conv_state, lr.gdn_conv_state + lr.gdn_conv_len);
-            staged.gdn_layers.push_back(std::move(gs));
+            gdn_rows.emplace_back(lr.row.layer_id, ri);
         } else if (lr.row.layer_type == MK_MHSP_LAYER_TYPE_QSA) {
             if (lr.row.layer_id >= geom.n_layers) {
                 err = "MHSP QSA layer_id out of range";
@@ -1562,114 +3048,20 @@ Status hydrate_qwen4_mhsp(const uint8_t* wire,
                 err = "MHSP QSA layer missing K/V payload";
                 return Status::InvalidRequest;
             }
-            Qwen4QsaLayerState qs;
-            qs.layer_id = lr.row.layer_id;
-            qs.kv_mode = opts.target_kv_mode;
-            const size_t total = static_cast<size_t>(n_pos) * geom.n_kv_heads * geom.head_dim;
-            if (opts.target_kv_mode == 0) {
-                if (mh.kv_type == MK_HYBRID_KV_F16) {
-                    if (lr.kv_bytes_len != total * 2u) {
-                        err = "MHSP F16 K/V byte length mismatch";
-                        return Status::InvalidRequest;
-                    }
-                    for (size_t i = 0; i < total; ++i) {
-                        const uint16_t hk = static_cast<uint16_t>(lr.k_bytes[i * 2u]) |
-                                            (static_cast<uint16_t>(lr.k_bytes[i * 2u + 1u]) << 8);
-                        const uint16_t hv = static_cast<uint16_t>(lr.v_bytes[i * 2u]) |
-                                            (static_cast<uint16_t>(lr.v_bytes[i * 2u + 1u]) << 8);
-                        if ((hk & 0x7C00u) == 0x7C00u || (hv & 0x7C00u) == 0x7C00u) {
-                            err = "MHSP F16 K/V contains NaN or Inf";
-                            return Status::InvalidRequest;
-                        }
-                    }
-                    qs.k_data.assign(lr.k_bytes, lr.k_bytes + lr.kv_bytes_len);
-                    qs.v_data.assign(lr.v_bytes, lr.v_bytes + lr.kv_bytes_len);
-                } else {
-                    std::vector<float> kf, vf;
-                    auto st = decode_kv_to_f32(lr.k_bytes, lr.kv_bytes_len, mh.kv_type, kf);
-                    if (st != Status::Ok) return st;
-                    st = decode_kv_to_f32(lr.v_bytes, lr.kv_bytes_len, mh.kv_type, vf);
-                    if (st != Status::Ok) return st;
-                    qs.k_data.resize(total * 2u);
-                    qs.v_data.resize(total * 2u);
-                    for (size_t i = 0; i < total; ++i) {
-                        const uint16_t hk = f32_to_f16_bits(kf[i]);
-                        const uint16_t hv = f32_to_f16_bits(vf[i]);
-                        if ((hk & 0x7C00u) == 0x7C00u || (hv & 0x7C00u) == 0x7C00u) {
-                            err = "MHSP K/V value overflows FP16";
-                            return Status::InvalidRequest;
-                        }
-                        qs.k_data[i * 2u + 0u] = static_cast<uint8_t>(hk & 0xFFu);
-                        qs.k_data[i * 2u + 1u] = static_cast<uint8_t>(hk >> 8);
-                        qs.v_data[i * 2u + 0u] = static_cast<uint8_t>(hv & 0xFFu);
-                        qs.v_data[i * 2u + 1u] = static_cast<uint8_t>(hv >> 8);
-                    }
+            if (mh.kv_type == MK_HYBRID_KV_F16) {
+                if (lr.kv_bytes_len != total_kv_elems * 2u) {
+                    err = "MHSP F16 K/V byte length mismatch";
+                    return Status::InvalidRequest;
+                }
+            } else if (mh.kv_type == MK_HYBRID_KV_Q8_0) {
+                if ((geom.head_dim % 32u) != 0u || lr.kv_bytes_len != (total_kv_elems / 32u) * 34u) {
+                    err = "MHSP Q8_0 K/V byte length mismatch";
+                    return Status::InvalidRequest;
                 }
             } else {
-                // Target KvMode::Q8 (32-element groups: de-interleaved int8 data + fp16 scales).
-                const size_t n_blocks = total / 32u;
-                qs.k_data.resize(total);
-                qs.v_data.resize(total);
-                qs.k_scales.resize(n_blocks);
-                qs.v_scales.resize(n_blocks);
-                if (mh.kv_type == MK_HYBRID_KV_Q8_0) {
-                    if (lr.kv_bytes_len != n_blocks * 34u) {
-                        err = "MHSP Q8_0 K/V byte length mismatch";
-                        return Status::InvalidRequest;
-                    }
-                    for (size_t b = 0; b < n_blocks; ++b) {
-                        const uint8_t* kp = lr.k_bytes + b * 34u;
-                        const uint8_t* vp = lr.v_bytes + b * 34u;
-                        const uint16_t ks = static_cast<uint16_t>(kp[0]) | (static_cast<uint16_t>(kp[1]) << 8);
-                        const uint16_t vs = static_cast<uint16_t>(vp[0]) | (static_cast<uint16_t>(vp[1]) << 8);
-                        if ((ks & 0x7C00u) == 0x7C00u || (vs & 0x7C00u) == 0x7C00u) {
-                            err = "non-finite Q8_0 scale in MHSP";
-                            return Status::InvalidRequest;
-                        }
-                        qs.k_scales[b] = ks;
-                        qs.v_scales[b] = vs;
-                        std::memcpy(qs.k_data.data() + b * 32u, kp + 2u, 32u);
-                        std::memcpy(qs.v_data.data() + b * 32u, vp + 2u, 32u);
-                    }
-                } else {
-                    std::vector<float> kf, vf;
-                    auto st = decode_kv_to_f32(lr.k_bytes, lr.kv_bytes_len, mh.kv_type, kf);
-                    if (st != Status::Ok) return st;
-                    st = decode_kv_to_f32(lr.v_bytes, lr.kv_bytes_len, mh.kv_type, vf);
-                    if (st != Status::Ok) return st;
-                    auto quant32 = [](const float* src, uint8_t* dst_q, uint16_t& dst_s) -> bool {
-                        float amax = 0.0f;
-                        for (size_t j = 0; j < 32u; ++j) amax = std::fmax(amax, std::fabs(src[j]));
-                        const uint16_t sbits = f32_to_f16_bits(amax / 127.0f);
-                        if ((sbits & 0x7C00u) == 0x7C00u) return false;
-                        dst_s = sbits;
-                        const float sf = f16_bits_to_f32(sbits);
-                        for (size_t j = 0; j < 32u; ++j) {
-                            int q = 0;
-                            if (sf > 0.0f) {
-                                const long r = std::lrintf(src[j] / sf);
-                                q = r < -127L ? -127 : (r > 127L ? 127 : static_cast<int>(r));
-                            }
-                            dst_q[j] = static_cast<uint8_t>(static_cast<int8_t>(q));
-                        }
-                        return true;
-                    };
-                    for (size_t b = 0; b < n_blocks; ++b) {
-                        if (!quant32(&kf[b * 32u], &qs.k_data[b * 32u], qs.k_scales[b]) ||
-                            !quant32(&vf[b * 32u], &qs.v_data[b * 32u], qs.v_scales[b])) {
-                            err = "MHSP K/V scale overflows FP16 for Tintero KvMode::Q8";
-                            return Status::InvalidRequest;
-                        }
-                    }
-                }
+                err = "unsupported MHSP kv_type";
+                return Status::InvalidRequest;
             }
-
-            // Indexer pooled FP16 keys + partial-block running sum (`d_pool_sum`) from circular 64-slot ring.
-            // Fail closed on missing indexer state, wrong pool_stride, or wrong n_pool (never zero-fill!).
-            const uint32_t idx_dim = geom.idx_hd;
-            qs.pool_sum.assign(idx_dim, 0.0f);
-            const uint32_t n_complete = n_pos / block;
-            qs.pooled_keys_f16.assign(static_cast<size_t>(n_complete) * idx_dim, 0u);
             if (idx_dim > 0) {
                 if ((lr.row.presence & MK_MHSP_PRESENCE_INDEXER) == 0 || !lr.indexer_ring ||
                     lr.indexer_ring_len != static_cast<size_t>(kQwen4IdxRingLen) * idx_dim) {
@@ -1690,37 +3082,9 @@ Status hydrate_qwen4_mhsp(const uint8_t* wire,
                         err = "MHSP QSA layer pooled indexer keys length mismatch";
                         return Status::InvalidRequest;
                     }
-                    for (size_t i = 0; i < want_pooled; ++i) {
-                        if (!std::isfinite(lr.indexer_pooled_keys[i])) {
-                            err = "MHSP pooled indexer key contains non-finite value";
-                            return Status::InvalidRequest;
-                        }
-                        const uint16_t h = f32_to_f16_bits(lr.indexer_pooled_keys[i]);
-                        if ((h & 0x7C00u) == 0x7C00u) {
-                            err = "MHSP pooled indexer key overflows FP16";
-                            return Status::InvalidRequest;
-                        }
-                        qs.pooled_keys_f16[i] = h;
-                    }
-                }
-                for (size_t i = 0; i < lr.indexer_ring_len; ++i) {
-                    if (!std::isfinite(lr.indexer_ring[i])) {
-                        err = "MHSP indexer ring contains non-finite value";
-                        return Status::InvalidRequest;
-                    }
-                }
-                qs.indexer_ring.assign(lr.indexer_ring, lr.indexer_ring + lr.indexer_ring_len);
-                const uint32_t rem = n_pos % block;
-                const uint32_t tail_start = n_complete * block;
-                for (uint32_t r = 0; r < rem; ++r) {
-                    const uint32_t slot = (tail_start + r) & (kQwen4IdxRingLen - 1u);
-                    const float* row = lr.indexer_ring + static_cast<size_t>(slot) * idx_dim;
-                    for (uint32_t d = 0; d < idx_dim; ++d) {
-                        qs.pool_sum[d] += row[d];
-                    }
                 }
             }
-            staged.qsa_layers.push_back(std::move(qs));
+            qsa_rows.emplace_back(lr.row.layer_id, ri);
         } else if (lr.row.layer_type == MK_MHSP_LAYER_TYPE_MTP) {
             if (staged.has_mtp_layer) {
                 err = "MHSP duplicate MTP layer";
@@ -1737,16 +3101,148 @@ Status hydrate_qwen4_mhsp(const uint8_t* wire,
         }
     }
 
-    if (staged.gdn_layers.size() != geom.n_gdn || staged.qsa_layers.size() != geom.n_qsa ||
-        staged.gdn_layers.size() + staged.qsa_layers.size() != geom.n_layers) {
+    if (gdn_rows.size() != geom.n_gdn || qsa_rows.size() != geom.n_qsa ||
+        gdn_rows.size() + qsa_rows.size() != geom.n_layers) {
         err = "MHSP layer counts do not match Tintero Qwen4Geometry";
         return Status::UnsupportedArchitecture;
     }
-    // Canonicalize ascending layer_id order so non-ascending MHSP wire tables never scramble GPU slots.
-    std::sort(staged.gdn_layers.begin(), staged.gdn_layers.end(),
-              [](const Qwen4GdnLayerState& a, const Qwen4GdnLayerState& b) { return a.layer_id < b.layer_id; });
-    std::sort(staged.qsa_layers.begin(), staged.qsa_layers.end(),
-              [](const Qwen4QsaLayerState& a, const Qwen4QsaLayerState& b) { return a.layer_id < b.layer_id; });
+
+    std::sort(gdn_rows.begin(), gdn_rows.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::sort(qsa_rows.begin(), qsa_rows.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    staged.gdn_layers.resize(gdn_rows.size());
+    staged.qsa_layers.resize(qsa_rows.size());
+
+    // Pass 2: parallel copy + fused block-level Q8_0 <-> F16 conversion (zero full-layer FP32 intermediates).
+    const size_t n_gdn_w = gdn_rows.size();
+    const size_t n_qsa_w = qsa_rows.size();
+    const size_t n_kv_blocks = total_kv_elems / 32u;
+    const bool split_single_qsa = (n_qsa_w == 1u && n_kv_blocks >= 512u &&
+                                   ((opts.target_kv_mode == 0 && mh.kv_type == MK_HYBRID_KV_Q8_0) ||
+                                    (opts.target_kv_mode == 1 && mh.kv_type == MK_HYBRID_KV_F16)));
+    const size_t total_work = n_gdn_w + (split_single_qsa ? 0u : n_qsa_w);
+
+    auto populate_qsa_layer = [&](size_t qi, bool parallel_blocks, std::string& lerr) -> Status {
+        const mk_mhsp_layer_t& lr = mp.layers[qsa_rows[qi].second];
+        Qwen4QsaLayerState& qs = staged.qsa_layers[qi];
+        qs.layer_id = lr.row.layer_id;
+        qs.kv_mode = opts.target_kv_mode;
+
+        if (opts.target_kv_mode == 0) {
+            if (mh.kv_type == MK_HYBRID_KV_F16) {
+                qs.k_data.assign(lr.k_bytes, lr.k_bytes + lr.kv_bytes_len);
+                qs.v_data.assign(lr.v_bytes, lr.v_bytes + lr.kv_bytes_len);
+            } else {
+                // Fused direct Q8_0 -> F16 without full-layer FP32 heap buffers.
+                qs.k_data.resize(total_kv_elems * 2u);
+                qs.v_data.resize(total_kv_elems * 2u);
+                if (parallel_blocks) {
+                    constexpr size_t kBlkChunk = 256u;
+                    const size_t n_chunks = (n_kv_blocks + kBlkChunk - 1u) / kBlkChunk;
+                    const Status cst = parallel_for_checked(n_chunks * 2u, lerr, [&](size_t ci, std::string& cerr) -> Status {
+                        const bool is_v = (ci >= n_chunks);
+                        const size_t chunk_i = is_v ? (ci - n_chunks) : ci;
+                        const size_t b0 = chunk_i * kBlkChunk;
+                        const size_t nb = std::min(kBlkChunk, n_kv_blocks - b0);
+                        const uint8_t* src_p = (is_v ? lr.v_bytes : lr.k_bytes) + b0 * 34u;
+                        uint8_t* dst_p = (is_v ? qs.v_data.data() : qs.k_data.data()) + b0 * 64u;
+                        return convert_q8_0_to_f16_blocks(src_p, nb, dst_p, cerr);
+                    });
+                    if (cst != Status::Ok) return cst;
+                } else {
+                    Status st = convert_q8_0_to_f16_blocks(lr.k_bytes, n_kv_blocks, qs.k_data.data(), lerr);
+                    if (st != Status::Ok) return st;
+                    st = convert_q8_0_to_f16_blocks(lr.v_bytes, n_kv_blocks, qs.v_data.data(), lerr);
+                    if (st != Status::Ok) return st;
+                }
+            }
+        } else {
+            // Target KvMode::Q8 (32-element groups: de-interleaved int8 data + fp16 scales).
+            qs.k_data.resize(total_kv_elems);
+            qs.v_data.resize(total_kv_elems);
+            qs.k_scales.resize(n_kv_blocks);
+            qs.v_scales.resize(n_kv_blocks);
+            if (mh.kv_type == MK_HYBRID_KV_Q8_0) {
+                for (size_t b = 0; b < n_kv_blocks; ++b) {
+                    const uint8_t* kp = lr.k_bytes + b * 34u;
+                    const uint8_t* vp = lr.v_bytes + b * 34u;
+                    qs.k_scales[b] = read_u16_le_safe(kp);
+                    qs.v_scales[b] = read_u16_le_safe(vp);
+                    std::memcpy(qs.k_data.data() + b * 32u, kp + 2u, 32u);
+                    std::memcpy(qs.v_data.data() + b * 32u, vp + 2u, 32u);
+                }
+            } else if (parallel_blocks) {
+                constexpr size_t kBlkChunk = 256u;
+                const size_t n_chunks = (n_kv_blocks + kBlkChunk - 1u) / kBlkChunk;
+                const Status cst = parallel_for_checked(n_chunks * 2u, lerr, [&](size_t ci, std::string& cerr) -> Status {
+                    const bool is_v = (ci >= n_chunks);
+                    const size_t chunk_i = is_v ? (ci - n_chunks) : ci;
+                    const size_t b0 = chunk_i * kBlkChunk;
+                    const size_t nb = std::min(kBlkChunk, n_kv_blocks - b0);
+                    const uint8_t* src_p = (is_v ? lr.v_bytes : lr.k_bytes) + b0 * 64u;
+                    uint8_t* dst_q = (is_v ? qs.v_data.data() : qs.k_data.data()) + b0 * 32u;
+                    uint16_t* dst_s = (is_v ? qs.v_scales.data() : qs.k_scales.data()) + b0;
+                    return convert_f16_to_q8_deinterleaved_blocks(src_p, nb, dst_q, dst_s, cerr);
+                });
+                if (cst != Status::Ok) return cst;
+            } else {
+                // Fused direct F16 -> Q8 de-interleaved without full-layer FP32 heap buffers.
+                Status st = convert_f16_to_q8_deinterleaved_blocks(
+                    lr.k_bytes, n_kv_blocks, qs.k_data.data(), qs.k_scales.data(), lerr);
+                if (st != Status::Ok) return st;
+                st = convert_f16_to_q8_deinterleaved_blocks(
+                    lr.v_bytes, n_kv_blocks, qs.v_data.data(), qs.v_scales.data(), lerr);
+                if (st != Status::Ok) return st;
+            }
+        }
+
+        // Indexer pooled FP16 keys + partial-block running sum (`d_pool_sum`) from circular 64-slot ring.
+        qs.pool_sum.assign(idx_dim, 0.0f);
+        qs.pooled_keys_f16.assign(static_cast<size_t>(n_complete) * idx_dim, 0u);
+        if (idx_dim > 0) {
+            if (n_complete > 0u) {
+                const size_t want_pooled = static_cast<size_t>(n_complete) * idx_dim;
+                for (size_t i = 0; i < want_pooled; ++i) {
+                    uint16_t h = 0;
+                    if (!f32_to_f16_finite_fast(lr.indexer_pooled_keys[i], h)) {
+                        lerr = "MHSP pooled indexer key overflows FP16";
+                        return Status::InvalidRequest;
+                    }
+                    qs.pooled_keys_f16[i] = h;
+                }
+            }
+            qs.indexer_ring.assign(lr.indexer_ring, lr.indexer_ring + lr.indexer_ring_len);
+            const uint32_t rem = n_pos % block;
+            const uint32_t tail_start = n_complete * block;
+            for (uint32_t r = 0; r < rem; ++r) {
+                const uint32_t slot = (tail_start + r) & (kQwen4IdxRingLen - 1u);
+                const float* row = lr.indexer_ring + static_cast<size_t>(slot) * idx_dim;
+                for (uint32_t d = 0; d < idx_dim; ++d) {
+                    qs.pool_sum[d] += row[d];
+                }
+            }
+        }
+        return Status::Ok;
+    };
+
+    const Status par_st = parallel_for_checked(total_work, err, [&](size_t wi, std::string& lerr) -> Status {
+        if (wi < n_gdn_w) {
+            const mk_mhsp_layer_t& lr = mp.layers[gdn_rows[wi].second];
+            Qwen4GdnLayerState& gs = staged.gdn_layers[wi];
+            gs.layer_id = lr.row.layer_id;
+            gs.ssm_state.assign(lr.gdn_state, lr.gdn_state + lr.gdn_state_len);
+            gs.conv_state.assign(lr.gdn_conv_state, lr.gdn_conv_state + lr.gdn_conv_len);
+            return Status::Ok;
+        }
+        return populate_qsa_layer(wi - n_gdn_w, /*parallel_blocks=*/false, lerr);
+    });
+    if (par_st != Status::Ok) return par_st;
+    if (split_single_qsa) {
+        const Status qst = populate_qsa_layer(0u, /*parallel_blocks=*/true, err);
+        if (qst != Status::Ok) return qst;
+    }
 
     out = std::move(staged);
     return Status::Ok;
@@ -1767,34 +3263,11 @@ Status pack_qwen4_gpu_snapshot(const Qwen4MhspState& state,
         err = "Qwen4MhspState layer counts do not match Qwen4Geometry";
         return Status::InvalidRequest;
     }
-
-    auto append_raw = [&](const void* p, size_t n) {
-        if (n == 0) return;
-        const size_t off = out_snapshot_bytes.size();
-        out_snapshot_bytes.resize(off + n);
-        std::memcpy(out_snapshot_bytes.data() + off, p, n);
-    };
-
-    // Exact order of qwen4::GpuModel::prefix_buffers():
-    //   1. d_ple_prev (if has_ple)
-    //   2. d_mtp_h (if has_mtp)
-    //   3. For each layer l in [0, n_layers):
-    //        {d_ple_hist, d_conv_state, d_ssm_state, d_pool_sum, d_recent_kv}
-    //   4. Exact order of qwen4::GpuModel::prefix_kv(n_pos):
-    //        For each QSA layer: {d_k_cache, d_v_cache, d_k_scales, d_v_scales, d_pooled_keys}
-    if (opts.has_ple) {
-        append_raw(state.ple_prev.data(), state.ple_prev.size() * sizeof(int64_t));
-    }
-    if (opts.has_mtp) {
-        const size_t need = static_cast<size_t>(geom.hc) * geom.hidden;
-        std::vector<float> mtp_buf(need, 0.0f);
-        if (!state.mtp_h.empty()) {
-            std::memcpy(mtp_buf.data(), state.mtp_h.data(), std::min(need, state.mtp_h.size()) * sizeof(float));
-        }
-        append_raw(mtp_buf.data(), mtp_buf.size() * sizeof(float));
+    if (geom.n_gdn > 0u && (geom.gdn_nk == 0u || (geom.gdn_nv % geom.gdn_nk) != 0u)) {
+        err = "invalid Qwen4Geometry GDN head counts";
+        return Status::InvalidRequest;
     }
 
-    size_t gi = 0, qi = 0;
     const uint32_t vpk = geom.gdn_nk > 0 ? (geom.gdn_nv / geom.gdn_nk) : 1u;
     const uint32_t qk_ch = 2u * geom.gdn_nk * geom.gdn_dk;
     const uint32_t taps = geom.gdn_dconv;
@@ -1804,79 +3277,182 @@ Status pack_qwen4_gpu_snapshot(const Qwen4MhspState& state,
                                   : 0u;
     const uint32_t ple_hist_cap = ple_rows + 1u;
     const size_t hc_dim = static_cast<size_t>(geom.hc) * geom.hidden;
+    const size_t head_elems = static_cast<size_t>(geom.gdn_dv) * geom.gdn_dk;
+    const size_t expected_ssm_elems = static_cast<size_t>(geom.gdn_nv) * head_elems;
+    for (const auto& gs : state.gdn_layers) {
+        if (gs.ssm_state.size() != expected_ssm_elems) {
+            err = "Qwen4GdnLayerState ssm_state size does not match Qwen4Geometry";
+            return Status::InvalidRequest;
+        }
+    }
+    const size_t ple_ring_bytes = static_cast<size_t>(ple_hist_cap) * hc_dim * sizeof(float);
+    const size_t conv_ring_bytes = static_cast<size_t>(taps) * channels * sizeof(float);
 
+    // Exact layout planning pass (qwen4::GpuModel::prefix_buffers() + prefix_kv(n_pos)):
+    // Compute exact total byte size and disjoint per-item offsets so we pre-reserve ONCE
+    // and write all ring/tiled buffers directly into `out_snapshot_bytes` without temp vectors.
+    struct PackTask {
+        enum class Kind : uint8_t { PleRing, QsaPoolSum, GdnLayer, QsaKv };
+        Kind kind = Kind::QsaKv;
+        size_t layer_idx = 0;
+        size_t offset = 0;
+        size_t bytes = 0;
+    };
+    std::vector<PackTask> tasks;
+    tasks.reserve(static_cast<size_t>(geom.n_layers) + state.qsa_layers.size() + 2u);
+
+    size_t cursor = 0;
+    auto advance_checked = [&](size_t n) -> bool {
+        if (n > std::numeric_limits<size_t>::max() - cursor) return false;
+        cursor += n;
+        return true;
+    };
+
+    const size_t ple_prev_bytes = opts.has_ple ? (state.ple_prev.size() * sizeof(int64_t)) : 0u;
+    if (!advance_checked(ple_prev_bytes)) {
+        err = "snapshot byte size overflow";
+        return Status::CapacityExceeded;
+    }
+
+    size_t gi = 0, qi = 0;
     for (uint32_t l = 0; l < geom.n_layers; ++l) {
         if (opts.has_ple && l == geom.ple_index) {
-            // Tintero GpuModel::d_ple_hist is a circular ring of `ple_hist_cap = (ple_kernel-1)*ple_dilation + 1` rows,
-            // indexed as `slot = pos % ple_hist_cap` (gpu_engine.cu:ple_gate_conv_add_kernel).
-            std::vector<float> ple_ring(static_cast<size_t>(ple_hist_cap) * hc_dim, 0.0f);
-            if (!state.ple_hist.empty() && ple_rows > 0 && state.ple_hist.size() == static_cast<size_t>(ple_rows) * hc_dim) {
-                for (uint32_t r = 0; r < ple_rows; ++r) {
-                    const int64_t p = static_cast<int64_t>(state.n_pos) - static_cast<int64_t>(ple_rows) + static_cast<int64_t>(r);
-                    if (p < 0) continue;
-                    const size_t slot = static_cast<size_t>(p % static_cast<int64_t>(ple_hist_cap));
-                    std::memcpy(ple_ring.data() + slot * hc_dim,
-                                state.ple_hist.data() + static_cast<size_t>(r) * hc_dim,
-                                hc_dim * sizeof(float));
-                }
+            tasks.push_back(PackTask{PackTask::Kind::PleRing, 0u, cursor, ple_ring_bytes});
+            if (!advance_checked(ple_ring_bytes)) {
+                err = "snapshot byte size overflow";
+                return Status::CapacityExceeded;
             }
-            append_raw(ple_ring.data(), ple_ring.size() * sizeof(float));
         }
         const bool is_qsa = (qi < state.qsa_layers.size() && state.qsa_layers[qi].layer_id == l);
         if (is_qsa) {
-            const auto& qs = state.qsa_layers[qi++];
-            append_raw(qs.pool_sum.data(), qs.pool_sum.size() * sizeof(float));
+            const size_t ps_bytes = state.qsa_layers[qi].pool_sum.size() * sizeof(float);
+            tasks.push_back(PackTask{PackTask::Kind::QsaPoolSum, qi, cursor, ps_bytes});
+            ++qi;
+            if (!advance_checked(ps_bytes)) {
+                err = "snapshot byte size overflow";
+                return Status::CapacityExceeded;
+            }
         } else {
             if (gi >= state.gdn_layers.size()) {
                 err = "missing GDN layer during GPU snapshot packing";
                 return Status::InvalidRequest;
             }
-            const auto& gs = state.gdn_layers[gi++];
-            // Tintero GpuModel::d_conv_state is a circular ring `[taps, channels]` where MHSP historical row `r`
-            // (`0 <= r < taps-1`) sits at `slot = (n_pos + 1 + r) % taps` and V heads use GGUF-tiled pairing
-            // (`dst_vh = v * gdn_nk + qh`, matching `kh = head % key_heads` in recurrent_deltanet_decode_kernel).
-            std::vector<float> conv_ring(static_cast<size_t>(taps) * channels, 0.0f);
-            if (taps > 1u && gs.conv_state.size() == static_cast<size_t>(taps - 1u) * channels) {
-                for (uint32_t r = 0; r < taps - 1u; ++r) {
-                    const size_t slot = static_cast<size_t>((state.n_pos + 1u + r) % taps);
-                    const float* src_row = gs.conv_state.data() + static_cast<size_t>(r) * channels;
-                    float* dst_row = conv_ring.data() + slot * channels;
-                    std::memcpy(dst_row, src_row, static_cast<size_t>(qk_ch) * sizeof(float));
-                    for (uint32_t qh = 0; qh < geom.gdn_nk; ++qh) {
-                        for (uint32_t v = 0; v < vpk; ++v) {
-                            const uint32_t src_vh = qh * vpk + v;
-                            const uint32_t dst_vh = v * geom.gdn_nk + qh;
-                            std::memcpy(dst_row + qk_ch + static_cast<size_t>(dst_vh) * geom.gdn_dv,
-                                        src_row + qk_ch + static_cast<size_t>(src_vh) * geom.gdn_dv,
-                                        static_cast<size_t>(geom.gdn_dv) * sizeof(float));
-                        }
-                    }
-                }
+            const size_t ssm_bytes = state.gdn_layers[gi].ssm_state.size() * sizeof(float);
+            if (ssm_bytes > std::numeric_limits<size_t>::max() - conv_ring_bytes) {
+                err = "snapshot byte size overflow";
+                return Status::CapacityExceeded;
             }
-            append_raw(conv_ring.data(), conv_ring.size() * sizeof(float));
-
-            // Tintero GpuModel::d_ssm_state is `[head, dv, dk]` with GGUF-tiled head pairing (`dst_vh = v * gdn_nk + qh`).
-            const size_t head_elems = static_cast<size_t>(geom.gdn_dv) * geom.gdn_dk;
-            std::vector<float> ssm_tiled(gs.ssm_state.size(), 0.0f);
-            for (uint32_t qh = 0; qh < geom.gdn_nk; ++qh) {
-                for (uint32_t v = 0; v < vpk; ++v) {
-                    const uint32_t src_vh = qh * vpk + v;
-                    const uint32_t dst_vh = v * geom.gdn_nk + qh;
-                    std::memcpy(ssm_tiled.data() + static_cast<size_t>(dst_vh) * head_elems,
-                                gs.ssm_state.data() + static_cast<size_t>(src_vh) * head_elems,
-                                head_elems * sizeof(float));
-                }
+            const size_t gdn_bytes = conv_ring_bytes + ssm_bytes;
+            tasks.push_back(PackTask{PackTask::Kind::GdnLayer, gi, cursor, gdn_bytes});
+            ++gi;
+            if (!advance_checked(gdn_bytes)) {
+                err = "snapshot byte size overflow";
+                return Status::CapacityExceeded;
             }
-            append_raw(ssm_tiled.data(), ssm_tiled.size() * sizeof(float));
         }
     }
 
-    for (const auto& qs : state.qsa_layers) {
-        append_raw(qs.k_data.data(), qs.k_data.size());
-        append_raw(qs.v_data.data(), qs.v_data.size());
-        append_raw(qs.k_scales.data(), qs.k_scales.size() * sizeof(uint16_t));
-        append_raw(qs.v_scales.data(), qs.v_scales.size() * sizeof(uint16_t));
-        append_raw(qs.pooled_keys_f16.data(), qs.pooled_keys_f16.size() * sizeof(uint16_t));
+    for (size_t i = 0; i < state.qsa_layers.size(); ++i) {
+        const auto& qs = state.qsa_layers[i];
+        const size_t kv_b = qs.k_data.size() + qs.v_data.size() +
+                            qs.k_scales.size() * sizeof(uint16_t) +
+                            qs.v_scales.size() * sizeof(uint16_t) +
+                            qs.pooled_keys_f16.size() * sizeof(uint16_t);
+        tasks.push_back(PackTask{PackTask::Kind::QsaKv, i, cursor, kv_b});
+        if (!advance_checked(kv_b)) {
+            err = "snapshot byte size overflow";
+            return Status::CapacityExceeded;
+        }
+    }
+
+    out_snapshot_bytes.reserve(cursor);
+    out_snapshot_bytes.resize(cursor);
+    uint8_t* base = out_snapshot_bytes.data();
+
+    if (ple_prev_bytes > 0u) {
+        std::memcpy(base, state.ple_prev.data(), ple_prev_bytes);
+    }
+
+    const Status par_st = parallel_for_checked(tasks.size(), err, [&](size_t ti, std::string&) -> Status {
+        const PackTask& t = tasks[ti];
+        uint8_t* dst = base + t.offset;
+        switch (t.kind) {
+            case PackTask::Kind::PleRing: {
+                std::memset(dst, 0, ple_ring_bytes);
+                if (!state.ple_hist.empty() && ple_rows > 0 &&
+                    state.ple_hist.size() == static_cast<size_t>(ple_rows) * hc_dim) {
+                    for (uint32_t r = 0; r < ple_rows; ++r) {
+                        const int64_t p = static_cast<int64_t>(state.n_pos) - static_cast<int64_t>(ple_rows) + static_cast<int64_t>(r);
+                        if (p < 0) continue;
+                        const size_t slot = static_cast<size_t>(p % static_cast<int64_t>(ple_hist_cap));
+                        std::memcpy(dst + slot * hc_dim * sizeof(float),
+                                    state.ple_hist.data() + static_cast<size_t>(r) * hc_dim,
+                                    hc_dim * sizeof(float));
+                    }
+                }
+                break;
+            }
+            case PackTask::Kind::QsaPoolSum: {
+                const auto& qs = state.qsa_layers[t.layer_idx];
+                if (t.bytes > 0u) std::memcpy(dst, qs.pool_sum.data(), t.bytes);
+                break;
+            }
+            case PackTask::Kind::GdnLayer: {
+                const auto& gs = state.gdn_layers[t.layer_idx];
+                // 1. Write conv_ring directly into destination slice.
+                std::memset(dst, 0, conv_ring_bytes);
+                if (taps > 1u && gs.conv_state.size() == static_cast<size_t>(taps - 1u) * channels) {
+                    for (uint32_t r = 0; r < taps - 1u; ++r) {
+                        const size_t slot = static_cast<size_t>((state.n_pos + 1u + r) % taps);
+                        const float* src_row = gs.conv_state.data() + static_cast<size_t>(r) * channels;
+                        uint8_t* dst_row_b = dst + slot * static_cast<size_t>(channels) * sizeof(float);
+                        std::memcpy(dst_row_b, src_row, static_cast<size_t>(qk_ch) * sizeof(float));
+                        for (uint32_t qh = 0; qh < geom.gdn_nk; ++qh) {
+                            for (uint32_t v = 0; v < vpk; ++v) {
+                                const uint32_t src_vh = qh * vpk + v;
+                                const uint32_t dst_vh = v * geom.gdn_nk + qh;
+                                std::memcpy(dst_row_b + (qk_ch + static_cast<size_t>(dst_vh) * geom.gdn_dv) * sizeof(float),
+                                            src_row + qk_ch + static_cast<size_t>(src_vh) * geom.gdn_dv,
+                                            static_cast<size_t>(geom.gdn_dv) * sizeof(float));
+                            }
+                        }
+                    }
+                }
+                // 2. Write GGUF-tiled ssm_state directly into destination slice.
+                uint8_t* ssm_dst = dst + conv_ring_bytes;
+                const size_t head_bytes = head_elems * sizeof(float);
+                for (uint32_t qh = 0; qh < geom.gdn_nk; ++qh) {
+                    for (uint32_t v = 0; v < vpk; ++v) {
+                        const uint32_t src_vh = qh * vpk + v;
+                        const uint32_t dst_vh = v * geom.gdn_nk + qh;
+                        std::memcpy(ssm_dst + static_cast<size_t>(dst_vh) * head_bytes,
+                                    gs.ssm_state.data() + static_cast<size_t>(src_vh) * head_elems,
+                                    head_bytes);
+                    }
+                }
+                break;
+            }
+            case PackTask::Kind::QsaKv: {
+                const auto& qs = state.qsa_layers[t.layer_idx];
+                size_t off = 0;
+                auto copy_part = [&](const void* src, size_t n) {
+                    if (n == 0u) return;
+                    std::memcpy(dst + off, src, n);
+                    off += n;
+                };
+                copy_part(qs.k_data.data(), qs.k_data.size());
+                copy_part(qs.v_data.data(), qs.v_data.size());
+                copy_part(qs.k_scales.data(), qs.k_scales.size() * sizeof(uint16_t));
+                copy_part(qs.v_scales.data(), qs.v_scales.size() * sizeof(uint16_t));
+                copy_part(qs.pooled_keys_f16.data(), qs.pooled_keys_f16.size() * sizeof(uint16_t));
+                break;
+            }
+        }
+        return Status::Ok;
+    });
+    if (par_st != Status::Ok) {
+        out_snapshot_bytes.clear();
+        return par_st;
     }
     return Status::Ok;
 }
@@ -1926,7 +3502,7 @@ Status export_qwen4_mhsp(const Qwen4MhspState& state,
     std::memcpy(mp.envelope.model_fingerprint, model_fp, MK_SHA256_BYTES);
     std::memcpy(mp.envelope.tokenizer_fingerprint, tokenizer_fp, MK_SHA256_BYTES);
     std::memcpy(mp.envelope.adapter_fingerprint, adapter_fp, MK_SHA256_BYTES);
-    mk_sha256(tok_le.data(), tok_le.size(), mp.envelope.prefix_token_sha256);
+    sha256(tok_le.data(), tok_le.size(), mp.envelope.prefix_token_sha256);
 
     const uint32_t block = geom.idx_kpool ? geom.idx_kpool : kQwen4IdxBlock;
     mp.header.hidden = geom.hidden;
@@ -1979,63 +3555,18 @@ Status export_qwen4_mhsp(const Qwen4MhspState& state,
                     std::memcpy(&v_bufs[qi][b * 34u + 2u], &qs.v_data[b * 32u], 32u);
                 }
             } else {
-                // Cross-format conversion via FP32.
-                std::vector<float> kf(total, 0.0f), vf(total, 0.0f);
-                if (qs.kv_mode == 0) {
-                    for (size_t i = 0; i < total; ++i) {
-                        const uint16_t hk = static_cast<uint16_t>(qs.k_data[i * 2u]) |
-                                            (static_cast<uint16_t>(qs.k_data[i * 2u + 1u]) << 8);
-                        const uint16_t hv = static_cast<uint16_t>(qs.v_data[i * 2u]) |
-                                            (static_cast<uint16_t>(qs.v_data[i * 2u + 1u]) << 8);
-                        kf[i] = f16_bits_to_f32(hk);
-                        vf[i] = f16_bits_to_f32(hv);
-                    }
-                } else {
-                    const size_t n_blocks = total / 32u;
-                    for (size_t b = 0; b < n_blocks; ++b) {
-                        const float sk = f16_bits_to_f32(qs.k_scales[b]);
-                        const float sv = f16_bits_to_f32(qs.v_scales[b]);
-                        for (size_t j = 0; j < 32u; ++j) {
-                            kf[b * 32u + j] = sk * static_cast<float>(static_cast<int8_t>(qs.k_data[b * 32u + j]));
-                            vf[b * 32u + j] = sv * static_cast<float>(static_cast<int8_t>(qs.v_data[b * 32u + j]));
-                        }
-                    }
-                }
-                if (kv_type == MK_HYBRID_KV_F16) {
+                // Fused direct block-level cross-format conversion (zero full-layer FP32 heap buffers).
+                const size_t n_blocks = total / 32u;
+                if (qs.kv_mode == 1 && kv_type == MK_HYBRID_KV_F16) {
                     k_bufs[qi].resize(total * 2u);
                     v_bufs[qi].resize(total * 2u);
-                    for (size_t i = 0; i < total; ++i) {
-                        const uint16_t hk = f32_to_f16_bits(kf[i]);
-                        const uint16_t hv = f32_to_f16_bits(vf[i]);
-                        k_bufs[qi][i * 2u + 0u] = static_cast<uint8_t>(hk & 0xFFu);
-                        k_bufs[qi][i * 2u + 1u] = static_cast<uint8_t>(hk >> 8);
-                        v_bufs[qi][i * 2u + 0u] = static_cast<uint8_t>(hv & 0xFFu);
-                        v_bufs[qi][i * 2u + 1u] = static_cast<uint8_t>(hv >> 8);
-                    }
+                    convert_q8_deinterleaved_to_f16_blocks(qs.k_data.data(), qs.k_scales.data(), n_blocks, k_bufs[qi].data());
+                    convert_q8_deinterleaved_to_f16_blocks(qs.v_data.data(), qs.v_scales.data(), n_blocks, v_bufs[qi].data());
                 } else {
-                    const size_t n_blocks = total / 32u;
                     k_bufs[qi].resize(n_blocks * 34u);
                     v_bufs[qi].resize(n_blocks * 34u);
-                    auto enc32 = [](const float* src, uint8_t* dst) {
-                        float amax = 0.0f;
-                        for (size_t j = 0; j < 32u; ++j) amax = std::fmax(amax, std::fabs(src[j]));
-                        const uint16_t sh = f32_to_f16_bits(amax / 127.0f);
-                        dst[0] = static_cast<uint8_t>(sh & 0xFFu);
-                        dst[1] = static_cast<uint8_t>(sh >> 8);
-                        const float sf = f16_bits_to_f32(sh);
-                        for (size_t j = 0; j < 32u; ++j) {
-                            int q = 0;
-                            if (sf > 0.0f) {
-                                const long r = std::lrintf(src[j] / sf);
-                                q = r < -127L ? -127 : (r > 127L ? 127 : static_cast<int>(r));
-                            }
-                            dst[2u + j] = static_cast<uint8_t>(static_cast<int8_t>(q));
-                        }
-                    };
-                    for (size_t b = 0; b < n_blocks; ++b) {
-                        enc32(&kf[b * 32u], &k_bufs[qi][b * 34u]);
-                        enc32(&vf[b * 32u], &v_bufs[qi][b * 34u]);
-                    }
+                    convert_f16_to_q8_0_interleaved_blocks(qs.k_data.data(), n_blocks, k_bufs[qi].data());
+                    convert_f16_to_q8_0_interleaved_blocks(qs.v_data.data(), n_blocks, v_bufs[qi].data());
                 }
             }
 

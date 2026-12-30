@@ -65,6 +65,7 @@ if(TINTERO_MONGRELKV_INCLUDE_DIR AND (TINTERO_BUILD_MONGRELKV OR TINTERO_BUILD_T
   if(UNIX)
     target_link_libraries(tintero_mongrelkv PRIVATE m)
   endif()
+  target_link_libraries(tintero_mongrelkv PUBLIC Threads::Threads)
 
   if(TINTERO_BUILD_TESTS)
     enable_testing()

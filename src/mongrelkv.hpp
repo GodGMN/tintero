@@ -113,6 +113,19 @@ bool load_hmac_key_file(const std::string& path,
 bool base64_decode(const std::string& b64, size_t max_bytes,
                    std::vector<uint8_t>& out, std::string& err);
 
+// Runtime-dispatched hardware-accelerated FIPS 180-4 SHA-256 (x86_64 SHA-NI / ARM64 SHA2 / scalar fallback).
+void sha256(const uint8_t* data, size_t len, uint8_t out_digest[32]) noexcept;
+
+// Portable scalar FIPS 180-4 SHA-256 (always available; used for parity checks and non-HW hosts).
+void sha256_scalar(const uint8_t* data, size_t len, uint8_t out_digest[32]) noexcept;
+
+// True when runtime CPU feature detection selected hardware SHA-256 acceleration on this host.
+bool sha256_hw_accelerated() noexcept;
+
+// Table-driven slicing-by-8 IEEE 802.3 CRC32 (strictly aliasing- and alignment-safe).
+uint32_t crc32_update(uint32_t crc, const uint8_t* data, size_t len) noexcept;
+uint32_t crc32(const uint8_t* data, size_t len) noexcept;
+
 // Cryptographic cache-isolation salt per spec/SECURITY.md section 5 ("mongrelkv:<64-hex>").
 std::string compute_cache_salt(const std::string& tenant_id,
                                int64_t pos_offset,
@@ -252,6 +265,18 @@ struct GlimmerMkkvHydration {
     uint64_t isolation_tag = 0;
     std::vector<GlimmerGlobalLayerFp16> global_layers;
 };
+
+// Parallel direct MKKV v1/v2 -> IEEE FP16 planes hydration without full-layer FP32 heap buffers.
+// Applies chunked FP64 RoPE rebasing to K only when delta_pos != 0 && rope.style != RopeStyle::None && rope.rot_dim > 0.
+Status hydrate_mkkv_fp16_planes(const uint8_t* wire,
+                                size_t wire_len,
+                                int64_t pos_offset,
+                                int64_t captured_token_origin,
+                                const RopeConfig& rope,
+                                const std::string& isolation_salt,
+                                bool strict_bolt_geometry,
+                                GlimmerMkkvHydration& out,
+                                std::string& err);
 
 // Two-phase atomic MKKV v1/v2 -> Tintero Glimmer FP16 global planes (checks geometry, finite FP16, no overflow).
 Status hydrate_glimmer_mkkv_fp16(const uint8_t* wire,

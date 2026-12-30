@@ -957,6 +957,8 @@ struct Engine {
     std::string active_cache_salt;
 #ifdef TINTERO_HAVE_MONGRELKV
     tintero::mongrelkv::Policy mk_policy;
+    std::unique_ptr<uint16_t, decltype(&cudaFreeHost)> mk_pinned_stage{nullptr, cudaFreeHost};
+    size_t mk_pinned_cap_elems = 0;
 #endif
     // Verified on HIP and CUDA (L4, sm_89); TINTERO_GLIMMER_NO_REUSE=1 opts out.
     static bool reuse_enabled() {
@@ -1333,19 +1335,65 @@ struct Engine {
         live_mongrel_kv_isolated = true;
         active_cache_salt.clear();
 
-        check(cudaMemset(target.cache.p, 0, target.layout.cache_size * sizeof(half)));
+        size_t total_stage_elems = 0;
+        for (const auto& hl : hyd.global_layers) {
+            total_stage_elems += hl.k_f16.size() + hl.v_f16.size();
+        }
+        uint16_t* pinned = mk_pinned_stage.get();
+        if (total_stage_elems > mk_pinned_cap_elems) {
+            void* new_ptr = nullptr;
+            const cudaError_t alloc_st =
+                cudaHostAlloc(&new_ptr, total_stage_elems * sizeof(uint16_t), cudaHostAllocDefault);
+            if (alloc_st == cudaSuccess) {
+                mk_pinned_stage.reset(static_cast<uint16_t*>(new_ptr));
+                mk_pinned_cap_elems = total_stage_elems;
+                pinned = mk_pinned_stage.get();
+            } else {
+                (void)cudaGetLastError();
+                pinned = nullptr;
+            }
+        }
+
+        // Ensure stream completes before host staging memory (`mk_pinned_stage` or `hyd`) can be
+        // reused or destroyed, including on early exception paths.
+        struct StreamSyncGuard {
+            cudaStream_t s = nullptr;
+            bool armed = false;
+            ~StreamSyncGuard() {
+                if (armed) (void)cudaStreamSynchronize(s);
+            }
+        } sync_guard{stream, false};
+
+        check(cudaMemsetAsync(target.cache.p, 0, target.layout.cache_size * sizeof(half), stream));
+        sync_guard.armed = true;
+        size_t stage_off = 0;
         for (const auto& hl : hyd.global_layers) {
             const auto& blk = target.layout.blocks[hl.layer_id];
             const size_t row_elems = static_cast<size_t>(blk.k.rows);
             const size_t base_off = static_cast<size_t>(mk_req.pos_offset) * row_elems;
             const size_t v_plane = static_cast<size_t>(blk.capacity) * row_elems;
-            check(cudaMemcpy(target.cache.p + blk.cache + base_off,
-                             hl.k_f16.data(), hl.k_f16.size() * sizeof(uint16_t),
-                             cudaMemcpyHostToDevice));
-            check(cudaMemcpy(target.cache.p + blk.cache + v_plane + base_off,
-                             hl.v_f16.data(), hl.v_f16.size() * sizeof(uint16_t),
-                             cudaMemcpyHostToDevice));
+            const size_t k_bytes = hl.k_f16.size() * sizeof(uint16_t);
+            const size_t v_bytes = hl.v_f16.size() * sizeof(uint16_t);
+            if (pinned != nullptr) {
+                uint16_t* k_stage = pinned + stage_off;
+                std::memcpy(k_stage, hl.k_f16.data(), k_bytes);
+                stage_off += hl.k_f16.size();
+                check(cudaMemcpyAsync(target.cache.p + blk.cache + base_off,
+                                      k_stage, k_bytes, cudaMemcpyHostToDevice, stream));
+                uint16_t* v_stage = pinned + stage_off;
+                std::memcpy(v_stage, hl.v_f16.data(), v_bytes);
+                stage_off += hl.v_f16.size();
+                check(cudaMemcpyAsync(target.cache.p + blk.cache + v_plane + base_off,
+                                      v_stage, v_bytes, cudaMemcpyHostToDevice, stream));
+            } else {
+                check(cudaMemcpyAsync(target.cache.p + blk.cache + base_off,
+                                      hl.k_f16.data(), k_bytes, cudaMemcpyHostToDevice, stream));
+                check(cudaMemcpyAsync(target.cache.p + blk.cache + v_plane + base_off,
+                                      hl.v_f16.data(), v_bytes, cudaMemcpyHostToDevice, stream));
+            }
         }
+        check(cudaStreamSynchronize(stream));
+        sync_guard.armed = false;
 
         struct SwaGuard {
             int& ref;

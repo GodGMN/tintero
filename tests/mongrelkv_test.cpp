@@ -968,6 +968,365 @@ void test_mhsp_qwen4_and_gpu_snapshot(const fs::path& conf) {
     ++g_passed;
 }
 
+// ---- Group 7: Fast HW SHA-256, Slicing-by-8 CRC32, Direct FP16+RoPE, & Fused Q8_0<->F16 Parity ----
+
+void test_fast_hash_crc_direct_fp16_rope_and_fused_q8_parity() {
+    // 7a. SHA-256 HW vs scalar vs FIPS 180-4 & mk_sha256 across empty, short, boundary, unaligned, and multi-MB buffers.
+    {
+        struct ShaVec {
+            const char* input;
+            const char* expected_hex;
+        };
+        static constexpr ShaVec kFips[] = {
+            {"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+            {"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+            {"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"},
+        };
+        for (const auto& v : kFips) {
+            const auto* p = reinterpret_cast<const uint8_t*>(v.input);
+            const size_t n = std::strlen(v.input);
+            uint8_t d_hw[32], d_sc[32];
+            sha256(p, n, d_hw);
+            sha256_scalar(p, n, d_sc);
+            char h_hw[65], h_sc[65];
+            mk_hex_encode(d_hw, 32, h_hw);
+            mk_hex_encode(d_sc, 32, h_sc);
+            T_CHECK_MSG(std::string(h_hw) == v.expected_hex, v.input);
+            T_CHECK_MSG(std::string(h_sc) == v.expected_hex, v.input);
+        }
+
+        // FIPS 180-4 1,000,000 'a' vector
+        {
+            std::vector<uint8_t> million_a(1000000u, static_cast<uint8_t>('a'));
+            uint8_t d_hw[32], d_sc[32];
+            sha256(million_a.data(), million_a.size(), d_hw);
+            sha256_scalar(million_a.data(), million_a.size(), d_sc);
+            char h_hw[65], h_sc[65];
+            mk_hex_encode(d_hw, 32, h_hw);
+            mk_hex_encode(d_sc, 32, h_sc);
+            const std::string want = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
+            T_CHECK(std::string(h_hw) == want);
+            T_CHECK(std::string(h_sc) == want);
+        }
+
+        // Boundary lengths (including 55/56/63/64/65/119/120/128/multi-MB) + unaligned base offsets
+        const size_t kMaxLen = 2u * 1024u * 1024u + 29u;
+        std::vector<uint8_t> buf(kMaxLen + 16u);
+        for (size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<uint8_t>((i * 251u + 17u) & 0xFFu);
+        static constexpr size_t kLens[] = {
+            0, 1, 2, 3, 7, 15, 16, 31, 32, 54, 55, 56, 57, 63, 64, 65,
+            119, 120, 127, 128, 129, 255, 256, 1023, 1024, 4096, 65537, 2u * 1024u * 1024u + 13u
+        };
+        for (size_t len : kLens) {
+            for (size_t misalign : {size_t{0}, size_t{1}, size_t{3}, size_t{7}}) {
+                const uint8_t* ptr = buf.data() + misalign;
+                uint8_t d_hw[32], d_sc[32], d_ref[32];
+                sha256(ptr, len, d_hw);
+                sha256_scalar(ptr, len, d_sc);
+                mk_sha256(ptr, len, d_ref);
+                T_CHECK(std::memcmp(d_hw, d_sc, 32) == 0);
+                T_CHECK(std::memcmp(d_hw, d_ref, 32) == 0);
+            }
+        }
+    }
+
+    // 7b. Table-driven slicing-by-8 CRC32 parity against IEEE 802.3 vector & mk_crc32 (aligned, unaligned, streaming).
+    {
+        T_CHECK(crc32(nullptr, 0) == 0u);
+        const char* check_str = "123456789";
+        T_CHECK(crc32(reinterpret_cast<const uint8_t*>(check_str), 9u) == 0xCBF43926u);
+
+        std::vector<uint8_t> buf(2u * 1024u * 1024u + 31u);
+        for (size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<uint8_t>((i * 197u + 53u) & 0xFFu);
+        for (size_t len = 0; len <= 135u; ++len) {
+            for (size_t mis : {size_t{0}, size_t{1}, size_t{2}, size_t{3}, size_t{5}, size_t{7}}) {
+                const uint32_t got = crc32(buf.data() + mis, len);
+                const uint32_t ref = mk_crc32(buf.data() + mis, len);
+                T_CHECK(got == ref);
+            }
+        }
+        // Streaming split + multi-MB
+        const size_t big_n = 2u * 1024u * 1024u + 19u;
+        const uint32_t got_big = crc32(buf.data() + 3, big_n);
+        const uint32_t ref_big = mk_crc32(buf.data() + 3, big_n);
+        T_CHECK(got_big == ref_big);
+        uint32_t streamed = crc32_update(0u, buf.data() + 3, 13u);
+        streamed = crc32_update(streamed, buf.data() + 16, 1000003u);
+        streamed = crc32_update(streamed, buf.data() + 16 + 1000003u, big_n - 13u - 1000003u);
+        T_CHECK(streamed == ref_big);
+    }
+
+    // 7c. Direct BF16/INT8/INT4 -> FP16 + chunked FP64 RoPE bit-exact parity across all 3 rotary styles & multi-chunk spans.
+    {
+        const uint32_t n_tokens = 130u; // > kChunkVecs (64) so chunked RoPE exercises multiple full + tail chunks
+        const uint16_t n_kv_heads = 2u;
+        const uint16_t* lids = nullptr;
+        size_t n_layers = 0;
+        T_CHECK(mk_mkkv_scope_layers(MK_SCOPE_FA_5_11_17_23, &lids, &n_layers) == MK_OK);
+        T_CHECK(n_layers == 4u);
+
+        std::vector<std::vector<float>> ks(n_layers), vs(n_layers);
+        std::vector<mk_mkkv_layer_input_t> inputs(n_layers);
+        const mk_mkkv_quant_t quants[4] = {
+            MK_MKKV_QUANT_BF16,
+            MK_MKKV_QUANT_INT8_G32,
+            MK_MKKV_QUANT_INT4_G32,
+            MK_MKKV_QUANT_INT8_G32,
+        };
+        for (size_t i = 0; i < n_layers; ++i) {
+            const uint16_t hd = 512u;
+            const size_t elems = static_cast<size_t>(n_tokens) * n_kv_heads * hd;
+            ks[i].resize(elems);
+            vs[i].resize(elems);
+            for (size_t j = 0; j < elems; ++j) {
+                const float x = static_cast<float>(static_cast<int>((j * 2654435761u + i * 97u) & 0x7FFu) - 1024) * 0.008f;
+                ks[i][j] = x;
+                vs[i][j] = -x * 0.625f;
+            }
+            inputs[i].layer_id = lids[i];
+            inputs[i].head_dim = hd;
+            inputs[i].is_global = 1u;
+            inputs[i].quant = quants[i];
+            inputs[i].k_f32 = ks[i].data();
+            inputs[i].v_f32 = vs[i].data();
+        }
+        uint8_t* raw_wire = nullptr;
+        size_t raw_len = 0;
+        T_CHECK(mk_mkkv_encode_v2(MK_SCOPE_FA_5_11_17_23, n_tokens, n_kv_heads,
+                                  inputs.data(), n_layers, 1, &raw_wire, &raw_len) == MK_OK);
+        std::vector<uint8_t> wire(raw_wire, raw_wire + raw_len);
+        mk_free(raw_wire);
+
+        struct Case {
+            RopeStyle style;
+            uint32_t rot_dim;
+            int64_t pos_offset;
+            int64_t origin;
+        };
+        static constexpr Case kCases[] = {
+            {RopeStyle::None, 0u, 0, 0},
+            {RopeStyle::Gemma4Proportional, 128u, 37, 0},
+            {RopeStyle::Neox, 128u, 0, 19},
+            {RopeStyle::Norm, 64u, 64, 11},
+        };
+
+        mk_mkkv_page_t ref_page{};
+        T_CHECK(mk_mkkv_parse(wire.data(), wire.size(), 1, &ref_page) == MK_OK);
+
+        for (const auto& c : kCases) {
+            RopeConfig rc;
+            rc.style = c.style;
+            rc.head_dim = 512u;
+            rc.rot_dim = c.rot_dim;
+            rc.freq_base = 1000000.0;
+            rc.freq_scale = 1.0;
+
+            GlimmerMkkvHydration hyd;
+            std::string err;
+            T_CHECK_MSG(hydrate_mkkv_fp16_planes(wire.data(), wire.size(), c.pos_offset, c.origin,
+                                                 rc, "mongrelkv:parity", true, hyd, err) == Status::Ok,
+                        err);
+            T_CHECK(hyd.global_layers.size() == n_layers);
+
+            const int64_t delta = c.pos_offset - c.origin;
+            for (size_t li = 0; li < n_layers; ++li) {
+                const size_t n_vecs = static_cast<size_t>(n_tokens) * n_kv_heads;
+                const size_t elems = n_vecs * 512u;
+                std::vector<float> ref_k(elems), ref_v(elems);
+                T_CHECK(mk_mkkv_dequantize_layer(&ref_page, li, ref_k.data(), ref_v.data(), elems) == MK_OK);
+                if (delta != 0 && c.style != RopeStyle::None && c.rot_dim > 0) {
+                    mk_rope_params_t rp{};
+                    rp.style = (c.style == RopeStyle::Gemma4Proportional) ? MK_ROPE_PROPORTIONAL
+                             : (c.style == RopeStyle::Neox)               ? MK_ROPE_NEOX
+                                                                          : MK_ROPE_NORM;
+                    rp.head_dim = 512u;
+                    rp.rope_dim = c.rot_dim;
+                    rp.rope_base = 1000000.0;
+                    rp.freq_scale = 1.0;
+                    T_CHECK(mk_rope_rebase_keys_f32_checked(ref_k.data(), elems, n_vecs, delta, &rp) == MK_OK);
+                }
+                for (size_t j = 0; j < elems; ++j) {
+                    uint16_t ek = 0, ev = 0;
+                    T_CHECK(mk_f32_to_f16_finite(ref_k[j], &ek) == MK_OK);
+                    T_CHECK(mk_f32_to_f16_finite(ref_v[j], &ev) == MK_OK);
+                    T_CHECK(hyd.global_layers[li].k_f16[j] == ek);
+                    T_CHECK(hyd.global_layers[li].v_f16[j] == ev);
+                }
+            }
+        }
+        mk_mkkv_page_free(&ref_page);
+
+        // BF16 value exceeding FP16 max (65504) MUST fail closed InvalidRequest and preserve output!
+        std::vector<float> ovf_k(2u * 2u * 512u, 0.0f), ovf_v(2u * 2u * 512u, 0.0f);
+        ovf_k[17] = 100000.0f;
+        mk_mkkv_layer_input_t ovf_in{};
+        ovf_in.layer_id = 23u;
+        ovf_in.head_dim = 512u;
+        ovf_in.is_global = 1u;
+        ovf_in.quant = MK_MKKV_QUANT_BF16;
+        ovf_in.k_f32 = ovf_k.data();
+        ovf_in.v_f32 = ovf_v.data();
+        uint8_t* ovf_wire = nullptr;
+        size_t ovf_len = 0;
+        T_CHECK(mk_mkkv_encode_v1(MK_SCOPE_DONOR_23_ONLY, MK_MKKV_QUANT_BF16, 2u, 2u,
+                                  &ovf_in, 1u, 1, &ovf_wire, &ovf_len) == MK_OK);
+        GlimmerMkkvHydration sentinel;
+        sentinel.n_tokens = 42u;
+        std::string err;
+        RopeConfig nope;
+        nope.style = RopeStyle::None;
+        T_CHECK(hydrate_mkkv_fp16_planes(ovf_wire, ovf_len, 0, 0, nope, "mongrelkv:ovf", true, sentinel, err) ==
+                Status::InvalidRequest);
+        T_CHECK(sentinel.n_tokens == 42u);
+        mk_free(ovf_wire);
+    }
+
+    // 7d. Fused Q8_0 <-> F16 MHSP conversion (both multi-layer and single-QSA >=512-block parallel path)
+    //     + pack_qwen4_gpu_snapshot pre-reserve & exact parity against reference FP32 conversion!
+    {
+        Qwen4Geometry geom{};
+        geom.n_layers = 2u;
+        geom.n_gdn = 1u;
+        geom.n_qsa = 1u;
+        geom.qsa_interval = 2u;
+        geom.hidden = 64u;
+        geom.hc = 2u;
+        geom.gdn_nk = 2u;
+        geom.gdn_nv = 4u;
+        geom.gdn_dk = 32u;
+        geom.gdn_dv = 32u;
+        geom.gdn_dconv = 4u;
+        geom.n_kv_heads = 2u;
+        geom.head_dim = 64u;
+        geom.idx_hd = 32u;
+        geom.idx_kpool = 4u;
+        geom.ple_index = 0u;
+        geom.ple_conv_k = 4u;
+        geom.ple_ngram = 3u;
+        geom.vocab = 4096u;
+        geom.ple_eos = 0;
+
+        // n_pos = 160 -> total_kv_elems = 160 * 2 * 64 = 20480 -> 640 blocks (>= 512, exercises split_single_qsa!)
+        const uint32_t n_pos = 160u;
+        const size_t total_kv = static_cast<size_t>(n_pos) * geom.n_kv_heads * geom.head_dim;
+        const size_t n_blocks = total_kv / 32u;
+
+        Qwen4MhspState src;
+        src.n_pos = n_pos;
+        src.tok_hist.resize(n_pos);
+        for (uint32_t i = 0; i < n_pos; ++i) src.tok_hist[i] = static_cast<int32_t>((i * 19u + 5u) % geom.vocab);
+        src.ple_hist.assign(static_cast<size_t>(geom.ple_conv_k - 1u) * geom.ple_ngram * geom.hc * geom.hidden, 0.25f);
+        src.mtp_h.assign(static_cast<size_t>(geom.hc) * geom.hidden, 0.5f);
+
+        Qwen4GdnLayerState gs;
+        gs.layer_id = 0u;
+        gs.ssm_state.resize(static_cast<size_t>(geom.gdn_nv) * geom.gdn_dv * geom.gdn_dk);
+        for (size_t i = 0; i < gs.ssm_state.size(); ++i) gs.ssm_state[i] = static_cast<float>(static_cast<int>(i % 31) - 15) * 0.05f;
+        const uint32_t channels = 2u * geom.gdn_nk * geom.gdn_dk + geom.gdn_nv * geom.gdn_dv;
+        gs.conv_state.assign(static_cast<size_t>(geom.gdn_dconv - 1u) * channels, 0.125f);
+        src.gdn_layers.push_back(std::move(gs));
+
+        Qwen4QsaLayerState qs;
+        qs.layer_id = 1u;
+        qs.kv_mode = 0;
+        qs.k_data.resize(total_kv * 2u);
+        qs.v_data.resize(total_kv * 2u);
+        for (size_t i = 0; i < total_kv; ++i) {
+            // Include zero blocks, ties, negative values, and small magnitudes
+            float fk = (i < 64u) ? 0.0f : static_cast<float>(static_cast<int>((i * 1103515245u) % 2048u) - 1024) * 0.015f;
+            float fv = (i >= 64u && i < 128u) ? 0.0f : -fk * 0.75f;
+            uint16_t hk = 0, hv = 0;
+            T_CHECK(mk_f32_to_f16_finite(fk, &hk) == MK_OK);
+            T_CHECK(mk_f32_to_f16_finite(fv, &hv) == MK_OK);
+            qs.k_data[i * 2u] = static_cast<uint8_t>(hk & 0xFFu);
+            qs.k_data[i * 2u + 1u] = static_cast<uint8_t>(hk >> 8);
+            qs.v_data[i * 2u] = static_cast<uint8_t>(hv & 0xFFu);
+            qs.v_data[i * 2u + 1u] = static_cast<uint8_t>(hv >> 8);
+        }
+        qs.pooled_keys_f16.assign(static_cast<size_t>(n_pos / geom.idx_kpool) * geom.idx_hd, 0x3C00u);
+        qs.pool_sum.assign(geom.idx_hd, 0.0f);
+        qs.indexer_ring.assign(64u * geom.idx_hd, 0.1f);
+        src.qsa_layers.push_back(std::move(qs));
+
+        uint8_t fp[32];
+        std::memset(fp, 0x42, 32);
+        std::vector<uint8_t> wire_f16, wire_q8;
+        std::string err;
+        T_CHECK_MSG(export_qwen4_mhsp(src, geom, MK_HYBRID_KV_F16, 0, fp, fp, fp, wire_f16, err) == Status::Ok, err);
+        T_CHECK_MSG(export_qwen4_mhsp(src, geom, MK_HYBRID_KV_Q8_0, 0, fp, fp, fp, wire_q8, err) == Status::Ok, err);
+
+        Policy pol;
+        Qwen4MhspOptions opts_f16;
+        opts_f16.has_ple = true;
+        opts_f16.target_kv_mode = 0;
+        Qwen4MhspOptions opts_q8 = opts_f16;
+        opts_q8.target_kv_mode = 1;
+
+        // 1) F16 wire -> Q8 target: verify exact bit parity against reference scalar FP32 block quantizer
+        Qwen4MhspState hyd_q8;
+        T_CHECK_MSG(hydrate_qwen4_mhsp(wire_f16.data(), wire_f16.size(), geom, opts_q8, 0, pol, "mongrelkv:p", hyd_q8, err) == Status::Ok, err);
+        for (size_t b = 0; b < n_blocks; ++b) {
+            float blk_k[32], amax = 0.0f;
+            for (size_t j = 0; j < 32u; ++j) {
+                const uint16_t hk = static_cast<uint16_t>(src.qsa_layers[0].k_data[(b * 32u + j) * 2u]) |
+                                    (static_cast<uint16_t>(src.qsa_layers[0].k_data[(b * 32u + j) * 2u + 1u]) << 8);
+                T_CHECK(mk_f16_to_f32_finite(hk, &blk_k[j]) == MK_OK);
+                amax = std::fmax(amax, std::fabs(blk_k[j]));
+            }
+            uint16_t exp_s = 0;
+            T_CHECK(mk_f32_to_f16_finite(amax / 127.0f, &exp_s) == MK_OK);
+            T_CHECK(hyd_q8.qsa_layers[0].k_scales[b] == exp_s);
+            float sf = 0.0f;
+            T_CHECK(mk_f16_to_f32_finite(exp_s, &sf) == MK_OK);
+            for (size_t j = 0; j < 32u; ++j) {
+                int exp_q = 0;
+                if (sf > 0.0f) {
+                    const long r = std::lrintf(blk_k[j] / sf);
+                    exp_q = r < -127L ? -127 : (r > 127L ? 127 : static_cast<int>(r));
+                }
+                T_CHECK(static_cast<int8_t>(hyd_q8.qsa_layers[0].k_data[b * 32u + j]) == static_cast<int8_t>(exp_q));
+            }
+        }
+
+        // 2) Q8_0 wire -> F16 target: verify exact bit parity against reference mk_hybrid_kv_dequantize + mk_f32_to_f16_finite
+        Qwen4MhspState hyd_f16;
+        T_CHECK_MSG(hydrate_qwen4_mhsp(wire_q8.data(), wire_q8.size(), geom, opts_f16, 0, pol, "mongrelkv:p", hyd_f16, err) == Status::Ok, err);
+        mk_mhsp_page_t raw_q8{};
+        T_CHECK(mk_mhsp_decode(wire_q8.data(), wire_q8.size(), &raw_q8) == MK_OK);
+        size_t qsa_ri = 0;
+        for (size_t ri = 0; ri < raw_q8.n_layer_rows; ++ri) {
+            if (raw_q8.layers[ri].row.layer_type == MK_MHSP_LAYER_TYPE_QSA) qsa_ri = ri;
+        }
+        std::vector<float> ref_kf(total_kv), ref_vf(total_kv);
+        T_CHECK(mk_hybrid_kv_dequantize(raw_q8.layers[qsa_ri].k_bytes, raw_q8.layers[qsa_ri].kv_bytes_len,
+                                        MK_HYBRID_KV_Q8_0, n_pos, geom.n_kv_heads, geom.head_dim,
+                                        ref_kf.data(), total_kv) == MK_OK);
+        T_CHECK(mk_hybrid_kv_dequantize(raw_q8.layers[qsa_ri].v_bytes, raw_q8.layers[qsa_ri].kv_bytes_len,
+                                        MK_HYBRID_KV_Q8_0, n_pos, geom.n_kv_heads, geom.head_dim,
+                                        ref_vf.data(), total_kv) == MK_OK);
+        mk_mhsp_page_free(&raw_q8);
+        for (size_t i = 0; i < total_kv; ++i) {
+            uint16_t ek = 0, ev = 0;
+            T_CHECK(mk_f32_to_f16_finite(ref_kf[i], &ek) == MK_OK);
+            T_CHECK(mk_f32_to_f16_finite(ref_vf[i], &ev) == MK_OK);
+            const uint16_t gk = static_cast<uint16_t>(hyd_f16.qsa_layers[0].k_data[i * 2u]) |
+                                (static_cast<uint16_t>(hyd_f16.qsa_layers[0].k_data[i * 2u + 1u]) << 8);
+            const uint16_t gv = static_cast<uint16_t>(hyd_f16.qsa_layers[0].v_data[i * 2u]) |
+                                (static_cast<uint16_t>(hyd_f16.qsa_layers[0].v_data[i * 2u + 1u]) << 8);
+            T_CHECK(gk == ek);
+            T_CHECK(gv == ev);
+        }
+
+        // 3) Malformed GDN ssm_state size fails closed in pack_qwen4_gpu_snapshot!
+        Qwen4MhspState bad_st = hyd_f16;
+        bad_st.gdn_layers[0].ssm_state.pop_back();
+        std::vector<uint8_t> bad_snap;
+        T_CHECK(pack_qwen4_gpu_snapshot(bad_st, geom, opts_f16, bad_snap, err) == Status::InvalidRequest);
+    }
+    ++g_passed;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -985,8 +1344,10 @@ int main(int argc, char** argv) {
     test_security_and_filesystem(conf);
     test_sparse_mkkv_empty_swa_and_glimmer_isolation(conf);
     test_mhsp_qwen4_and_gpu_snapshot(conf);
+    test_fast_hash_crc_direct_fp16_rope_and_fused_q8_parity();
 
-    std::printf("Tintero MongrelKV tests: %s (%d groups passed, %d failed)\n",
-                g_failed == 0 ? "PASS" : "FAIL", g_passed, g_failed);
+    std::printf("Tintero MongrelKV tests: %s (%d groups passed, %d failed, sha256_hw=%s)\n",
+                g_failed == 0 ? "PASS" : "FAIL", g_passed, g_failed,
+                sha256_hw_accelerated() ? "true" : "false");
     return g_failed == 0 ? 0 : 1;
 }

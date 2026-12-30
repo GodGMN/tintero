@@ -1292,6 +1292,108 @@ class TestTinteroMongrelKV(unittest.TestCase):
         self.assertEqual(seen_limits, [expected_room])
         self.assertLessEqual(200 + 20 + seen_limits[0], 256)
 
+    def test_fast_path_forwarding_avoids_eager_fp32_decode_and_preserves_security_checks(self) -> None:
+        """Forwarding validation must validate MKKV/MHSP headers, descriptors, bounds, bomb caps,
+        and checksums WITHOUT unpacking layer tensors to FP32, while keeping full decode intact."""
+        import struct
+        from mongrelkv import dequantize_mkkv_tensor
+
+        mkkv_v1 = (self.conf / "positive" / "mkkv_v1_bf16.mkkv").read_bytes()
+        mkkv_v2 = (self.conf / "positive" / "mkkv_v2_mixed_l23q8_restq4.mkkv").read_bytes()
+        mhsp_v2 = (self.conf / "positive" / "mhsp_v2_int8_g32.mhsp").read_bytes()
+
+        with tempfile.TemporaryDirectory() as td:
+            pages = Path(td) / "pages"
+            pages.mkdir()
+            (pages / "v1.mkkv").write_bytes(mkkv_v1)
+            (pages / "v2.mkkv").write_bytes(mkkv_v2)
+            (pages / "q4.mhsp").write_bytes(mhsp_v2)
+            pol = mk_srv.MongrelKVPolicy(allowed_dirs=[str(pages)])
+
+            # 1. Forwarding validation MUST NOT invoke eager FP32 parse_mkkv / parse_mhsp / dequantize_mkkv_tensor
+            with (
+                patch.object(mk_srv, "parse_mkkv", side_effect=AssertionError("eager parse_mkkv called")),
+                patch.object(mk_srv, "parse_mhsp", side_effect=AssertionError("eager parse_mhsp called")),
+                patch("mongrelkv.mkkv.dequantize_mkkv_tensor", side_effect=AssertionError("eager FP32 dequant called")),
+            ):
+                p1 = mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "v1.mkkv"}, policy=pol, store=None, model_arch="gemma4", is_mock=False
+                )
+                p2 = mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "v2.mkkv"}, policy=pol, store=None, model_arch="gemma4", is_mock=False
+                )
+                p3 = mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "q4.mhsp"}, policy=pol, store=None, model_arch="qwen4", is_mock=False
+                )
+            assert p1 is not None and p2 is not None and p3 is not None
+            self.assertGreater(p1.n_tokens, 0)
+            self.assertGreater(p2.n_tokens, 0)
+            self.assertGreater(p3.n_tokens, 0)
+            self.assertEqual(p1.sha256_hex, hashlib.sha256(mkkv_v1).hexdigest())
+            self.assertEqual(p2.sha256_hex, hashlib.sha256(mkkv_v2).hexdigest())
+            self.assertEqual(p3.sha256_hex, hashlib.sha256(mhsp_v2).hexdigest())
+
+            # 2. Full tensor decode remains completely intact for callers that genuinely need FP32 tensors
+            full_mkkv = mk_srv.parse_mkkv(mkkv_v2)
+            self.assertEqual(full_mkkv.n_tokens, p2.n_tokens)
+            self.assertEqual(len(full_mkkv.layers), 4)
+            self.assertEqual(full_mkkv.layers[0].k.dtype.name, "float32")
+            full_mhsp = mk_srv.parse_mhsp(mhsp_v2)
+            self.assertEqual(int(full_mhsp.envelope.n_pos), p3.n_tokens)
+
+            # 3. Structural negative MKKV conformance vectors MUST all fail closed on the fast path
+            neg_mkkv_files = [
+                "negative/mkkv_bad_version.mkkv",
+                "negative/mkkv_truncated_header.mkkv",
+                "negative/mkkv_truncated_payload.mkkv",
+                "negative/mkkv_trailing_bytes.mkkv",
+                "negative/mkkv_nonzero_flags.mkkv",
+                "negative/mkkv_v2_quant_id_zero.mkkv",
+                "negative/mkkv_out_of_range_layer.mkkv",
+                "negative/mkkv_spoofed_is_global.mkkv",
+            ]
+            for idx, rel in enumerate(neg_mkkv_files):
+                dst = pages / f"neg_{idx}.mkkv"
+                dst.write_bytes((self.conf / rel).read_bytes())
+                with self.assertRaises(mk_srv.MongrelKVRequestError, msg=rel) as cm:
+                    mk_srv.validate_and_prepare_request(
+                        {"mongrel_kv_page_path": dst.name}, policy=pol, store=None, model_arch="gemma4", is_mock=False
+                    )
+                self.assertEqual(cm.exception.code, "invalid_request", rel)
+
+            # 4. Structural & digest negative MHSP conformance vectors fail closed on the fast path
+            for idx, (rel, exp_code) in enumerate((
+                ("negative/mhsp_bad_version.mhsp", "invalid_request"),
+                ("negative/mhsp_truncated.mhsp", "invalid_request"),
+                ("negative/mhsp_enable_thinking_set.mhsp", "invalid_request"),
+                ("negative/mhsp_prefix_sha_mismatch.mhsp", "security_violation"),
+            )):
+                dst = pages / f"neg_{idx}.mhsp"
+                dst.write_bytes((self.conf / rel).read_bytes())
+                with self.assertRaises(mk_srv.MongrelKVRequestError, msg=rel) as cm:
+                    mk_srv.validate_and_prepare_request(
+                        {"mongrel_kv_page_path": dst.name}, policy=pol, store=None, model_arch="qwen4", is_mock=False
+                    )
+                self.assertEqual(cm.exception.code, exp_code, rel)
+
+            # 5. MKKV decompression-bomb header (>256 MiB expanded FP32) fails closed immediately
+            #    scope_id=3 (donor_23_only, 1 layer), int4_g32 (quant=2, gs=32), n_kv_heads=2, n_tokens=65536, hd=512
+            #    -> expanded FP32 = 65536 * 2 * 512 * 2 * 4 = 512 MiB > 256 MiB!
+            bomb_n_el = 65536 * 2 * 512
+            bomb_dlen = bomb_n_el // 2
+            bomb_slen = (bomb_n_el // 32) * 2
+            bomb_hdr = struct.pack("<4sHBBHHIHH", b"MKKV", 1, 3, 2, 32, 2, 65536, 1, 0)
+            bomb_desc = struct.pack("<HHBBIIII", 23, 512, 1, 0, bomb_dlen, bomb_dlen, bomb_slen, bomb_slen)
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_mkkv_headers(bomb_hdr + bomb_desc)
+            self.assertEqual(cm.exception.code, "invalid_request")
+
+            # Non-bytes inputs fail closed cleanly
+            with self.assertRaises(mk_srv.MongrelKVRequestError):
+                mk_srv.validate_mkkv_headers("not-bytes")  # type: ignore[arg-type]
+            with self.assertRaises(mk_srv.MongrelKVRequestError):
+                mk_srv.validate_mhsp_headers("not-bytes")  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()
