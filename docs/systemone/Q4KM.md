@@ -150,7 +150,7 @@ Notes:
    SO-M05b SYCL SCORE bug.
 4. **Accepted resolution**: Q4_K_M is accepted against the pinned
    dequantized-F32 oracle under unchanged `calibrated-v2` on both SYCL B50
-   and HIP R9700 (see `REFERENCES.md` §4/§15 and `M04.md`).  Its quality cost
+   and HIP R9700 (see `REFERENCES.md` §4/§A.5 and `M04.md`).  Its quality cost
    against Q8_0 is reported separately, and Q8_0 remains the preferred
    configuration.  Native Q4_K_M vs Q8_0 agreement is 89.1%/88.8%/97.7% on
    cases-v1/options/teacher300.
