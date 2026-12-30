@@ -130,6 +130,9 @@ def main() -> int:
             log_fh.close()
 
     print(f"\nchecked tensors: {total_tensors}")
+    if not stats:
+        print("No tensor data compared. Check the helper output and --type filter.", file=sys.stderr)
+        return 2
     print(f"{'type':<8} {'mode':<16} {'tensors':>7} {'elements':>12} {'max|d|':>12} "
           f"{'nonzero':>10} {'bits_diff':>10} {'sign_zero':>10}")
     for (typ, mode), st in sorted(stats.items()):
