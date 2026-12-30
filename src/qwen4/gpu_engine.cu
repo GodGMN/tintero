@@ -13134,8 +13134,9 @@ __global__ void attn_flash_qsa_union_mma_kernel(const __half* __restrict__ qg_ha
     if (tid < 4) {
         const int mq = m0 + tid;
         s_ptr[tid] = 0;
-        s_cnt[tid] = (mq < M) ? visible[mq] : 0;
-        s_sel[tid] = (mq < M && use_selected[mq]) ? (selected + size_t(mq) * selected_stride) : nullptr;
+        const bool use_sel = (mq < M && use_selected[mq]);
+        s_cnt[tid] = (mq < M) ? (use_sel ? min(visible[mq], selected_stride) : visible[mq]) : 0;
+        s_sel[tid] = use_sel ? (selected + size_t(mq) * selected_stride) : nullptr;
     }
     __syncthreads();
 
@@ -15964,16 +15965,18 @@ struct GpuModel::Impl {
                              double(head_bitplane.total_bytes()) / double(size_t(1) << 20));
             }
         }
-        // Build compact 2-bit/1-bit batched LM-head proxy for DFlash2 draft head (cuts 540 MB Q8 read -> 95-159 MB).
+        // Build compact 2-bit/1-bit batched LM-head proxy for DFlash2 draft head (opt-in via TINTERO_QWEN4_DFLASH_HEAD_PROXY=1|2).
         if (has_dflash && output_w.on_gpu && (width % 32 == 0) && width <= 4096) {
             int df_proxy_bits = 0;
             if (const char* v = std::getenv("TINTERO_QWEN4_DFLASH_HEAD_PROXY"); v && v[0] != '\0') {
                 df_proxy_bits = std::atoi(v);
-            } else if (cc_major >= 12 && experts_gpu) {
-                df_proxy_bits = 2;
             }
             if (df_proxy_bits == 1 || df_proxy_bits == 2) {
-                const int df_proxy_k = std::clamp(env_int("TINTERO_QWEN4_DFLASH_HEAD_PROXY_K", 256), 64, 1024);
+                const int df_proxy_k_raw = []() {
+                    const char* v = std::getenv("TINTERO_QWEN4_DFLASH_HEAD_PROXY_K");
+                    return (v && v[0] != '\0') ? std::atoi(v) : 256;
+                }();
+                const int df_proxy_k = std::clamp(df_proxy_k_raw, 64, 1024);
                 const size_t est = HeadProxy::estimate_bytes(df_proxy_bits, width, vocab, df_proxy_k) +
                                    size_t(8) * size_t(vocab) * sizeof(float);
                 size_t free_b = 0, total_b = 0;
@@ -20281,7 +20284,7 @@ struct GpuModel::Impl {
                     return;
                 }
 #ifndef STRATA_USE_HIP
-                if (cc_major >= 12 && M >= 16 && env_flag_default_on("TINTERO_QWEN4_QSA_UNION")) {
+                if (cc_major >= 12 && M >= 16 && env_flag("TINTERO_QWEN4_QSA_UNION")) {
                     attn_flash_qsa_union_mma_kernel<KV><<<dim3((M + 3) / 4, attn_kv_heads), 128, 0, stream>>>(
                         d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
                         L.d_k_scales.ptr, L.d_v_scales.ptr,
@@ -21888,7 +21891,7 @@ struct GpuModel::Impl {
                             d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(), d_moe_mid_k64_outer.as<float>(),
                             d_moe_work_tiles.as<nvfp4_k::MoeWorkTile>(), d_moe_n_tiles.as<int>(),
                             slot_buf.as<float>(), ff_dim, width, slots_of);
-                    } else if (M <= kMaxVerifyTokens && (ff_dim % 64 == 0)) {
+                    } else if (M <= kMaxVerifyTokens && (ff_dim % 64 == 0) && env_flag("TINTERO_QWEN4_VERIFY_MOE_FUSED_FP4")) {
                         nvfp4_k::moe_nvfp4_mma_gate_up_fp4_kernel<<<dim3(ff_dim / 64, max_active), dim3(32, 8), 0, stream>>>(
                             gate_tv.data, gate_tv.expert_bytes,
                             up_tv.data, up_tv.expert_bytes,

@@ -494,9 +494,11 @@ static void test_hc_and_shexp() {
         if (enorm > 2e-3) { std::fprintf(stderr, "FAIL hc_rmsnorm_nvfp4\n"); std::exit(1); }
 
         // Chain hc_down_nvfp4_mma_quant -> hc_up_reduce_nvfp4_mma_small_fp4!
+        // Use realistic ~1/sqrt(K) weight scale so sigmoid(g) isn't saturated at +/-30,
+        // AND compare fused chain directly against unfused hc_down + hc_up_reduce (must match to <2e-3!).
         std::vector<float> wdn(size_t(down_rows) * K_down), wup(size_t(streams) * width * rank);
-        for (size_t i = 0; i < wdn.size(); ++i) wdn[i] = det_val(i + 2001);
-        for (size_t i = 0; i < wup.size(); ++i) wup[i] = det_val(i + 2002);
+        for (size_t i = 0; i < wdn.size(); ++i) wdn[i] = det_val(i + 2001) * 0.1f;
+        for (size_t i = 0; i < wup.size(); ++i) wup[i] = det_val(i + 2002) * 0.25f;
         std::vector<uint8_t> sdn(qwen4::nvfp4::expert_bytes(down_rows, K_down), 0);
         std::vector<uint8_t> sup(qwen4::nvfp4::expert_bytes(streams * width, rank), 0);
         qwen4::nvfp4::quantize_f32_to_nvfp4_expert(wdn.data(), down_rows, K_down, sdn.data());
@@ -504,6 +506,7 @@ static void test_hc_and_shexp() {
 
         uint8_t *d_wdn = nullptr, *d_wup = nullptr, *d_lf = nullptr, *d_ls = nullptr;
         float *d_tmp = nullptr, *d_lo = nullptr, *d_sc_out = nullptr, *d_hid = nullptr;
+        float *d_low_ref = nullptr, *d_norm_f32 = nullptr, *d_hid_ref = nullptr;
         CHECK_CUDA(cudaMalloc(&d_wdn, sdn.size())); CHECK_CUDA(cudaMalloc(&d_wup, sup.size()));
         CHECK_CUDA(cudaMalloc(&d_tmp, size_t(8) * size_t(M) * down_rows * sizeof(float)));
         CHECK_CUDA(cudaMalloc(&d_lf, size_t(M) * (rank >> 1)));
@@ -511,17 +514,26 @@ static void test_hc_and_shexp() {
         CHECK_CUDA(cudaMalloc(&d_lo, size_t(M) * sizeof(float)));
         CHECK_CUDA(cudaMalloc(&d_sc_out, size_t(M) * streams * sizeof(float)));
         CHECK_CUDA(cudaMalloc(&d_hid, size_t(M) * width * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_low_ref, size_t(M) * rank * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_norm_f32, ref_norm.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_hid_ref, size_t(M) * width * sizeof(float)));
         CHECK_CUDA(cudaMemcpy(d_wdn, sdn.data(), sdn.size(), cudaMemcpyHostToDevice));
         CHECK_CUDA(cudaMemcpy(d_wup, sup.data(), sup.size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_norm_f32, ref_norm.data(), ref_norm.size() * sizeof(float), cudaMemcpyHostToDevice));
 
         qwen4::nvfp4_dense::launch_hc_down_nvfp4_mma_quant(
             d_wdn, d_xf, d_xs, d_xo, d_tmp, d_lf, d_ls, d_lo, d_sc_out, M, K_down, rank, streams, down_rows, nullptr);
         qwen4::nvfp4_dense::launch_hc_up_reduce_nvfp4_mma_small_fp4(
             d_wup, d_lf, d_ls, d_lo, reinterpret_cast<const __half*>(d_nh2), d_hid, M, width, nullptr);
+        qwen4::nvfp4_dense::launch_hc_down_nvfp4_mma(
+            d_wdn, d_xf, d_xs, d_xo, d_tmp, d_low_ref, d_sc_out, M, K_down, rank, streams, down_rows, nullptr);
+        qwen4::nvfp4_dense::launch_hc_up_reduce_nvfp4_mma_small(
+            d_wup, d_low_ref, d_norm_f32, d_hid_ref, M, width, nullptr);
         CHECK_CUDA(cudaDeviceSynchronize());
 
-        std::vector<float> h_hid(size_t(M) * width), r_hid(size_t(M) * width);
+        std::vector<float> h_hid(size_t(M) * width), h_hid_ref(size_t(M) * width), r_hid(size_t(M) * width);
         CHECK_CUDA(cudaMemcpy(h_hid.data(), d_hid, h_hid.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_hid_ref.data(), d_hid_ref, h_hid_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
         for (int m = 0; m < M; ++m) {
             std::vector<float> low_r(rank);
             for (int r = 0; r < rank; ++r) {
@@ -537,9 +549,12 @@ static void test_hc_and_shexp() {
                 r_hid[size_t(m) * width + i] = acc * 0.25f;
             }
         }
+        const double efused_vs_unfused = rel_l2(h_hid, h_hid_ref);
         const double ehc = rel_l2(h_hid, r_hid);
-        std::printf("fused HC full chain (M=8): rel_L2=%.4f\n", ehc);
-        if (ehc > 0.05) { std::fprintf(stderr, "FAIL fused HC chain\n"); std::exit(1); }
+        std::printf("fused HC full chain (M=8): vs_unfused=%.5f vs_f32=%.4f\n", efused_vs_unfused, ehc);
+        if (efused_vs_unfused > 2e-3 || ehc > 0.06) { std::fprintf(stderr, "FAIL fused HC chain\n"); std::exit(1); }
+
+        CHECK_CUDA(cudaFree(d_low_ref)); CHECK_CUDA(cudaFree(d_norm_f32)); CHECK_CUDA(cudaFree(d_hid_ref));
 
         CHECK_CUDA(cudaFree(d_res)); CHECK_CUDA(cudaFree(d_gam)); CHECK_CUDA(cudaFree(d_bo)); CHECK_CUDA(cudaFree(d_sc_in));
         CHECK_CUDA(cudaFree(d_nh2)); CHECK_CUDA(cudaFree(d_xf)); CHECK_CUDA(cudaFree(d_xs)); CHECK_CUDA(cudaFree(d_xo));

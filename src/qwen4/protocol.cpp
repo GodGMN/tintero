@@ -857,13 +857,13 @@ struct Session {
             if (const char* v = std::getenv("TINTERO_QWEN4_DFLASH_SAMPLED_MIN_P"); v && v[0] != '\0') {
                 return std::clamp(std::atof(v), 0.0, 0.99);
             }
-            return 0.25;
+            return 0.45;
         }();
         const double draft_temp_scale = [&]() {
             if (const char* v = std::getenv("TINTERO_QWEN4_DFLASH_TEMP_SCALE"); v && v[0] != '\0') {
                 return std::clamp(std::atof(v), 0.1, 2.0);
             }
-            return 0.6;
+            return 1.0;
         }();
         DeepSpec deep_spec;
         SuffixDraft suffix;
