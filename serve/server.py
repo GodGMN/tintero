@@ -918,13 +918,19 @@ class StrataEngine:
     gpu_busy = None   # () -> bool: the engine's GPUs are working (the service's telemetry); kept across restarts
     multi = 0         # READY ... multi=<n> (set per start; the class default for engines built without __init__)
     route_score_lines = False   # True only on the separate --decision engine (start_decision_stack)
+    _supervisor = None
+    _managed_batch = False
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
-                 env: dict | None = None, start: bool = True, start_timeout_s: float | None = None, *, memory=None):
+                 env: dict | None = None, start: bool = True, start_timeout_s: float | None = None, *,
+                 memory=None, supervisor=None):
         """start=False (start_unloaded): everything but the process; restart() starts it, as after an idle unload.
         ``start_timeout_s`` bounds launch->READY only (None keeps the generative engine's old unbounded start)."""
         self.protocol_ready = False
+        if memory is not None and supervisor is not None:
+            raise ValueError("shadow observation and apply are mutually exclusive")
         self._memory = memory
+        self._supervisor = supervisor
         if not hasattr(self, "_abort_start_requested"):
             self._abort_start_requested = False
         self._loaded_loras = set()
@@ -957,6 +963,13 @@ class StrataEngine:
         self.last = {}
         self._worker_env = WorkerEnvironment.bound(env, self.__dict__.get("_worker_env"))
         self._batch_grant = BatchGrant.bind(env, self.__dict__.get("_batch_grant"))
+        if supervisor is not None:
+            if (self._worker_env is None or self._worker_env.scope != supervisor.scope
+                    or self._batch_grant is not None):
+                raise ValueError("apply requires one bound worker without a manual batch grant")
+            # This must hold across lazy loads, failed candidates and the
+            # original fallback, before any request prepares its prompt.
+            self._managed_batch = supervisor.exclusive and env.get("IK2_BATCH") == "4"
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total, reuse, ms) prompt progress while a prompt is read, from PP lines
@@ -981,6 +994,7 @@ class StrataEngine:
                     or not math.isfinite(start_timeout_s) or start_timeout_s <= 0:
                 raise ValueError("start_timeout_s must be a finite number > 0")
             start_timeout_s = float(start_timeout_s)
+        self._start_timeout_s = start_timeout_s
         loading = threading.Event()                     # set once READY: the narrator below stops
         self.log = subprocess.DEVNULL
         if self._abort_start_requested:
@@ -991,18 +1005,68 @@ class StrataEngine:
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
         if log:
             threading.Thread(target=narrate_start, args=(loading,), daemon=True).start()
-        self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env)
-        if self._abort_start_requested:
+        try:
+            if supervisor is None:
+                ready = self._start_worker(env)
+            else:
+                self.proc, self.ended = NoProcess(), True
+
+                def publish(ready):
+                    if log:
+                        self.log.close()  # The child has its own stderr descriptor.
+                    self._publish_ready(ready)
+
+                supervisor.start(self.spawn, self._start_worker, wait_gpu_release, publish)
+        except BaseException:
+            self.protocol_ready, self.ended = False, True
+            if log:
+                self.log.close()
+            raise
+        finally:
+            loading.set()
+        if supervisor is None:
+            self._publish_ready(ready)
+
+    def _publish_ready(self, ready):
+        info, self.max_context, self.multi, self.can_stop, self.can_wrap = ready
+        self.info.update(info)
+        # (from midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
+        # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
+        if self.info.get("engine"):
+            self.info["version"] = str(self.info["engine"])
+        # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
+        self.lines: queue.Queue = queue.Queue()
+        self.ended = False
+        self._reader = threading.Thread(target=self._pump, args=(self.proc, self.lines), daemon=True)
+        self._reader.start()
+        self.protocol_ready = True
+
+    def _start_worker(self, env, *, pass_fds=(), started=None):
+        """Keep each handshake private until all launch and policy checks succeed."""
+        exe, args, cwd, log, original = self.spawn
+        supervisor = self._supervisor
+        with supervisor.starting() if supervisor is not None else contextlib.nullcontext():
+            self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env,
+                                         **({"pass_fds": pass_fds} if pass_fds else {}))
+            if started is not None:
+                started(self.proc)
+        def cleanup_failed_worker():
+            self.ended = True
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 self.proc.kill()
                 self.proc.wait(timeout=20)
-            self.ended = True
-            loading.set()
-            if self.log is not subprocess.DEVNULL:
-                with contextlib.suppress(Exception):
-                    self.log.close()
+            for pipe in (getattr(self.proc, "stdin", None), getattr(self.proc, "stdout", None)):
+                if pipe is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        pipe.close()
+
+        if self._abort_start_requested:
+            cleanup_failed_worker()
             raise RuntimeError("the engine start was aborted")
+        candidate = supervisor is not None and env is not original
+        info = {}
+        start_timeout_s = getattr(self, "_start_timeout_s", None)
         timer = None
         timed_out = threading.Event()
         timer_done = threading.Event()
@@ -1026,19 +1090,23 @@ class StrataEngine:
             timer.start()
         try:
             try:
-                ready_ctx = self._read_ready()
+                source = supervisor.handshake(self.proc) if pass_fds else self.proc.stdout
+                ready = self._read_ready(source, info, candidate)
                 if timed_out.is_set():
                     raise TimeoutError(f"the engine did not become ready within {start_timeout_s:g} s")
+                _, ctx, multi, stop, _ = ready
                 if self._batch_grant:
-                    self._batch_grant.confirm(env, self.info, ready_ctx, self.multi, self.can_stop)
+                    self._batch_grant.confirm(env, info, ctx, multi, stop)
                     if timed_out.is_set():
                         raise TimeoutError(f"the engine did not become ready within {start_timeout_s:g} s")
-                elif self.info.get("batch_prefix") not in (None, "off", 0):
+                elif not candidate and info.get("batch_prefix") not in (None, "off", 0):
                     raise ValueError("unexpected batch prefix policy")
             except TimeoutError:
                 raise
             except Exception:
-                if not self._batch_grant and "batch_prefix" not in self.info:
+                # The transaction drains a failed child, including an original
+                # fallback. A manual grant still owns its own cleanup.
+                if supervisor is not None or (not self._batch_grant and "batch_prefix" not in info):
                     raise
                 self.ended = True
                 try:
@@ -1047,67 +1115,42 @@ class StrataEngine:
                 finally:
                     self.proc.stdin.close()
                     self.proc.stdout.close()
-                    if log:
-                        self.log.close()
                 raise RuntimeError("engine did not confirm the requested batch prefix policy") from None
         except TimeoutError:
-            self.ended = True
-            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                self.proc.kill()
-                self.proc.wait(timeout=20)
-            for pipe in (getattr(self.proc, "stdin", None), getattr(self.proc, "stdout", None)):
-                if pipe is not None:
-                    with contextlib.suppress(OSError, ValueError):
-                        pipe.close()
-            if self.log is not subprocess.DEVNULL:
-                with contextlib.suppress(Exception):
-                    self.log.close()
+            cleanup_failed_worker()
             raise
         finally:
             with timer_guard:
                 timer_done.set()
             if timer is not None:
                 timer.cancel()
-            loading.set()
-        if ready_ctx <= 0:
-            # its output closed: it is gone, even before the OS says so (as _pump) - alive() is False at once, not
-            # only after the process is reaped (a busy CI runner saw it alive right after a failed restart)
-            self.ended = True
+        if ctx <= 0:
             raise RuntimeError("the engine exited before it was ready" + (f" (see {log})" if log else ""))
-        self.max_context = ready_ctx
-        # (from midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
-        # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
-        if self.info.get("engine"):
-            self.info["version"] = str(self.info["engine"])
-        # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
-        self.lines: queue.Queue = queue.Queue()
-        threading.Thread(target=self._pump, args=(self.proc, self.lines), daemon=True).start()
-        self.protocol_ready = True
+        return ready
 
-    def _read_ready(self):
-        ready_ctx = 0
+    def _read_ready(self, source, info, candidate):
         seen = set()
-        for line in self.proc.stdout:
+        for line in source:
             if line.startswith("NOTE "):
                 print("[tintero] " + line[5:].strip(), flush=True)
             if line.startswith("INFO "):
                 for kv in line.split()[1:]:
                     k, _, v = kv.partition("=")
-                    if self._batch_grant or k == "batch_prefix":
+                    if candidate or self._batch_grant or k == "batch_prefix":
                         if not k or k in seen:
                             raise ValueError("ambiguous engine report")
                         seen.add(k)
-                    self.info[k] = int(v) if v.lstrip("-").isdigit() else v
+                    info[k] = int(v) if v.lstrip("-").isdigit() else v
             if line.startswith("READY"):
                 f = line.split()
-                if self._batch_grant and (f[0] != "READY" or sum(t.startswith("multi=") for t in f[2:]) != 1):
-                    raise ValueError("ambiguous engine readiness")
-                ready_ctx = int(f[1])
-                self.can_stop = "stop" in f[2:]
-                self.can_wrap = "wrap" in f[2:]
-                self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
-                break
-        return ready_ctx
+                widths = [t[6:] for t in f[2:] if t.startswith("multi=")]
+                if self._batch_grant or candidate:
+                    expected = 1 if self._batch_grant or self._managed_batch else 0
+                    if f[0] != "READY" or len(widths) != expected:
+                        raise ValueError("ambiguous engine readiness")
+                multi = next((int(n) for n in widths if n.isdigit()), 0)
+                return info, int(f[1]), multi, "stop" in f[2:], "wrap" in f[2:]
+        return info, 0, 0, False, False
 
     def set_context(self, n: int):
         """The next start's context: --max-context in the command (restart() runs it)."""
@@ -1122,6 +1165,12 @@ class StrataEngine:
     def shutdown(self, timeout: float = 60.0):
         """Ask the engine to end (QUIT: it frees its GPU memory itself), and end it if it does not in time - then wait
         until the GPUs have that memory back."""
+        if self._supervisor:
+            # Context rollback can follow a declined startup before Popen.
+            if self.proc.pid is None:
+                self.ended = True
+                return
+            self._supervisor.draining(self.proc)
         try:
             self.proc.stdin.write("QUIT\n")
             self.proc.stdin.flush()
@@ -1164,6 +1213,8 @@ class StrataEngine:
             if self.multi and self._route(line):
                 continue
             lines.put(line)
+        if self._supervisor:
+            proc.stdout.close()
         if proc is not self.proc:                       # an engine already replaced: the running one is not ended
             return
         self.ended = True                               # its output closed: it is gone, even before the OS says so
@@ -1330,6 +1381,14 @@ class StrataEngine:
         """The server stops while restart() is still waiting for READY: end that half-started engine now (its start
         then fails), so nothing is left holding the GPU."""
         self._abort_start_requested = True
+        if self._supervisor:
+            with self._supervisor.lifecycle:
+                self._supervisor.cancel.set()
+                self.protocol_ready, self.ended = False, True
+        self.cleanup_start()
+
+    def cleanup_start(self):
+        """End just this load. A failed request does not shut down the server."""
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             self.proc.kill()
             self.proc.wait(timeout=20)
@@ -1348,9 +1407,20 @@ class StrataEngine:
             self.proc.kill()
             self.proc.wait(timeout=20)
         except (OSError, subprocess.TimeoutExpired):
-            pass
+            if self._supervisor and self.proc.poll() is None:
+                raise RuntimeError("cannot restart with a live worker")
         if self.proc.pid is not None:                   # (not a NoProcess: start_unloaded's first load)
             wait_gpu_release(self.proc.pid)
+            if self._supervisor:
+                # A helper retaining stdout must not block a restart or
+                # signal EOF to the next worker when it finally exits.
+                old, self.proc = self.proc, NoProcess()
+                if old.stdin:
+                    with contextlib.suppress(OSError):
+                        old.stdin.close()
+                if getattr(self, "_reader", None):
+                    self._reader.join(timeout=0.1)
+                    self.lines.put(None)
         self._lora_replies.put(None)
         with self._routes_lock:                         # requests still waiting on the dead one: it is gone
             for q in self._routes.values():
@@ -1360,11 +1430,12 @@ class StrataEngine:
         # before Popen (see __init__), so a request in the startup window keeps its rid
         # and its route instead of seeing a temporary fresh table/counter.
         rids, routes, routes_lock = self._rids, self._routes, self._routes_lock
-        ctx = self.max_context
+        ctx, width = self.max_context, self.multi
         self.ended, self.end_reason = False, ""
         self._preserve_routing = (rids, routes, routes_lock)
         try:
-            self.__init__(*self.spawn, start_timeout_s=start_timeout_s, memory=self._memory)
+            self.__init__(*self.spawn, start_timeout_s=start_timeout_s,
+                          memory=self._memory, supervisor=self._supervisor)
         except Exception:
             if getattr(self, "_worker_env", None) is not None:
                 self.ended = True
@@ -1372,13 +1443,21 @@ class StrataEngine:
             #  failed its size check with "exceeds the context (0)" before ensure_engine could try again; the context
             #  stays what it was, the next request starts it again or says why it cannot)
             self.max_context = ctx
-            self.info = {**info, **self.info}
+            if self._supervisor:
+                # The reader itself can fail to start. Keep the last known
+                # geometry, never publish the failed worker's capabilities,
+                # and never try to join an unstarted thread on the next load.
+                self.multi, self.info, self._reader = width, info, None
+                self.can_stop = self.can_wrap = self.protocol_ready = False
+            else:
+                self.info = {**info, **self.info}
             self._rids, self._routes, self._routes_lock = rids, routes, routes_lock
             self._preserve_routing = None
             raise
         self._preserve_routing = None
         self._rids, self._routes, self._routes_lock = rids, routes, routes_lock
-        self.info = {**info, **self.info}
+        if not self._supervisor:
+            self.info = {**info, **self.info}
 
     @property
     def last(self) -> dict:
@@ -1594,7 +1673,7 @@ class StrataEngine:
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             turn_mark("gen_start")
-            if prompt_memo_on() and not getattr(self, "_batch_grant", None):
+            if prompt_memo_on() and not (self._managed_batch or getattr(self, "_batch_grant", None)):
                 self.proc.stdin.write(f"{head} {join_ids_memo(self.__dict__.setdefault('_join_memo', {}), ids)}\n")
             else:
                 self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
@@ -1883,6 +1962,8 @@ class StrataEngine:
         """QUIT, then wait for the engine to end: it gets TINTERO_ENGINE_QUIT_S seconds (50; llama-swap's
         unloadTimeout should exceed it)."""
         wait = float(os.environ.get("MAYA_ENGINE_QUIT_S", "50") or 50)
+        if self._supervisor:
+            self._supervisor.draining(self.proc)
         self._ask_end()
         if self.proc.poll() is not None:
             return
@@ -2324,7 +2405,8 @@ def engine_info_key(engine) -> dict | None:
     """What an engine's INFO holds for: its command and its model file (path, size, mtime).  Another model, a rebuilt
     pack or other arguments make a saved INFO stale."""
     spawn = getattr(engine, "spawn", None)
-    if not spawn:
+    supervisor = getattr(engine, "_supervisor", None)
+    if not spawn or (supervisor and supervisor.exclusive):
         return None
     exe, args, cwd, _, _ = spawn
     model = Path(cwd or ".") / getattr(engine, "model_path", "")
@@ -3532,7 +3614,9 @@ class Service:
         if hasattr(self.engine, "alive") and self.engine.alive() and hasattr(self.engine, "close"):
             with contextlib.suppress(Exception):
                 self.engine.close()
-        if hasattr(self.engine, "abort_start"):
+        if getattr(self.engine, "_supervisor", None):
+            self.engine.cleanup_start()
+        elif hasattr(self.engine, "abort_start"):
             self.engine.abort_start()
         self.engine.ended = True
         if isinstance(self.vision, Vision):
@@ -3541,7 +3625,13 @@ class Service:
 
     def stop_loading(self):
         """The server is stopping: a load still in progress ends now (the request waiting for it fails)."""
-        if self.loading and hasattr(self.engine, "abort_start"):
+        supervisor = getattr(self.engine, "_supervisor", None)
+        if supervisor:
+            # Also block context reloads from resurrecting an earlier plan.
+            # A ready worker still gets the normal graceful QUIT.
+            with supervisor.lifecycle:
+                supervisor.cancel.set()
+        if (self.loading or (supervisor and not self.engine.protocol_ready)) and hasattr(self.engine, "abort_start"):
             print("[tintero] stopping: the model was still loading - its engine is ended", flush=True)
             self.engine.abort_start()
 
@@ -4914,7 +5004,9 @@ class Service:
 
     def _approved_only(self):
         # Shared worker state must not infer the private tail of a new request.
-        return isinstance(getattr(getattr(self, "engine", None), "_batch_grant", None), BatchGrant)
+        engine = getattr(self, "engine", None)
+        return (getattr(engine, "_managed_batch", False) is True
+                or isinstance(getattr(engine, "_batch_grant", None), BatchGrant))
 
     def _remember_reasoning(self, ids, content, calls, reasoning):
         """Remember a finished reply's thinking by its answer and prompt tail for _restore_reasoning."""
@@ -7341,6 +7433,11 @@ def unloaded_engine_facts(engine, info_path: Path | None, cfg: dict) -> None:
     """An engine not started yet (start_unloaded) still answers /health, /metrics and the requests' size checks: its
     READY / INFO from the last load of this config (write_engine_info), when that still matches; else the context from
     --max-context in the config's args, else the GGUF's trained context.  Fields nothing says stay empty."""
+    supervisor = getattr(engine, "_supervisor", None)
+    if supervisor and (shape := supervisor.deferred(engine.spawn)):
+        engine.max_context, engine.multi = shape
+        engine.info.update(engine_kind="ik2", cache_slots=engine.multi or 1)
+        return
     saved = read_engine_info(info_path, engine_info_key(engine))
     if saved:
         engine.info = {**saved["info"], **{k: v for k, v in (engine.info or {}).items() if v is not None}}
@@ -7362,6 +7459,25 @@ def unloaded_engine_facts(engine, info_path: Path | None, cfg: dict) -> None:
     engine.max_context = CONTEXT_FALLBACK_MAX
     print(f"[tintero] the model's context is unknown until it loads: {CONTEXT_FALLBACK_MAX} tokens meanwhile "
           "(--max-context in the config's args sets it)", flush=True)
+
+
+def memory_launch_options(mode, cfg, env, api_key):
+    """Only operator settings and the authenticated child binding can opt in."""
+    if mode == "off":
+        return {}
+    worker = WorkerEnvironment.bound(env, None)
+    scope = worker.scope if worker is not None else None
+    inputs = {k: cfg[k] for k in ("backend", "model_name", "vision", "sampling",
+                                  "tool_sampling", "ablate", "memory_policy") if k in cfg}
+    inputs["env"] = {SCOPE: scope}
+    authenticated = worker is not None and worker.accepts(single_key(api_key))
+    if mode == "shadow":
+        from serve.memory.observation import Observer
+        return {"memory": Observer(inputs, authenticated=authenticated, worker_scope=scope)}
+    if mode != "apply" or not authenticated or env.get("IK2_BATCH_PREFIX") not in (None, "", "off"):
+        raise ValueError("apply requires one authenticated worker without a manual batch grant")
+    from serve.memory.launch import Controller
+    return {"supervisor": Controller(inputs, authenticated=True, worker_scope=scope)}
 
 
 def main(argv=None) -> int:
@@ -7388,8 +7504,8 @@ def main(argv=None) -> int:
                     help='unload the model after this many seconds without requests, so other programs can use the GPU '
                          'memory and the RAM; the next request loads it again (also "idle_unload_s" in the config; '
                          '0: never)')
-    ap.add_argument("--experimental-memory", choices=("off", "shadow"), default="off",
-                    help="log the configured memory_policy forecast at worker startup")
+    ap.add_argument("--experimental-memory", choices=("off", "shadow", "apply"), default="off",
+                    help="log the worker forecast (shadow) or try an eligible Mini plan at startup (apply)")
     ap.add_argument("--start-unloaded", action="store_true", default=None,
                     help="start listening with the model not loaded: the first request that needs it loads it, as "
                          "after an idle unload; health, metrics and the web app never load it (also "
@@ -7411,6 +7527,8 @@ def main(argv=None) -> int:
     if a.engine in ("maya", "strata"):
         a.engine = "tintero"
     cfg = maya_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
+    if a.experimental_memory == "apply" and DOMAIN not in os.environ and DOMAIN not in (cfg.get("env") or {}):
+        ap.error("experimental apply requires TINTERO_WORKER_DOMAIN and one API key in the server config")
     if DOMAIN in os.environ or DOMAIN in (cfg.get("env") or {}):
         if a.engine != "tintero" or a.api_key is not None or not single_key(cfg.get("api_key")):
             ap.error("TINTERO_WORKER_DOMAIN requires the native server and one api_key in the server config")
@@ -7502,6 +7620,7 @@ def main(argv=None) -> int:
         vision = None
         try:
             env = worker_env(cfg, api_key, tok, template)
+            launch_options = memory_launch_options(a.experimental_memory, cfg, env, api_key)
         except ValueError as exc:
             ap.error(str(exc))
         if lora_directory:
@@ -7577,19 +7696,8 @@ def main(argv=None) -> int:
                 path = path.with_suffix(".exe")
             if path.is_file():
                 exe = str(path.resolve())
-        memory = None
-        if a.experimental_memory == "shadow":
-            from serve.memory.observation import Observer
-            # Pass the bound scope, never the frontend's credential or raw label.
-            worker = WorkerEnvironment.bound(env, None)
-            scope = worker.scope if worker is not None else None
-            inputs = {k: cfg[k] for k in ("backend", "model_name", "vision", "sampling",
-                                          "tool_sampling", "ablate", "memory_policy") if k in cfg}
-            inputs["env"] = {SCOPE: scope}
-            authenticated = worker is not None and worker.accepts(single_key(api_key))
-            memory = Observer(inputs, authenticated=authenticated, worker_scope=scope)
         engine = StrataEngine(exe, engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env,
-                              start=not start_unloaded, **({"memory": memory} if memory else {}))
+                              start=not start_unloaded, **launch_options)
         load_checks = engine_load_checks(vision, template, lora_directory)
         if not start_unloaded:
             why = next((w for w in (check(engine) for check in load_checks) if w), None)

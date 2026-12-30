@@ -278,8 +278,10 @@ the record and probe to discard the calibration.
 The [profile helper](../serve/memory/profile.py) combines the two Mini
 workloads above with a saved link calibration and a fresh capacity sample.
 The default server and `doctor` do not call it. The optional
-[shadow mode](ADAPTIVE-MEMORY.md) supplies a verified worker binding.
-A forecast cannot reserve memory, share a prefix or change the launch.
+[experimental memory planning](ADAPTIVE-MEMORY.md) supplies a verified worker binding.
+Offline forecasts and `shadow` cannot reserve memory, share a prefix or
+change the launch. Only explicit `apply` can act on an eligible forecast
+after checking the worker's permissions and capacity.
 
 Use it only for a dedicated Linux HIP worker on the reference Ryzen 9
 9900X and gfx1201 card at 250 W. The caller must authenticate the operator
