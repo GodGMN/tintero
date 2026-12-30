@@ -1,4 +1,4 @@
-"""Row limit counts scoring rows, not slots (serve/systemone/api.py)."""
+"""Row limit counts scoring rows, not slots; bounded adapter caches."""
 
 import unittest
 
@@ -49,6 +49,44 @@ class RowLimitTest(unittest.TestCase):
         status, payload = self._call(1)
         self.assertEqual(status, 200, payload)
         self.assertEqual(payload["x_tintero"]["rows"], 1)
+
+
+class DeciderJointRowLimitTest(unittest.TestCase):
+    def _call(self, max_rows, independent):
+        from serve.test_systemone_common import make_tiny_adapter
+
+        adapter = make_tiny_adapter(limits={"max_rows": max_rows})
+        reg = ModelRegistry().register("decider-2b", lambda: adapter)
+        body = {
+            "model": "decider-2b",
+            "state": "s",
+            "questions": {"a": {"type": "noul", "instructions": "x"},
+                          "b": {"type": "noul", "instructions": "y"}},
+            "options": {"independent": independent},
+        }
+        return handle_systemone(body, reg, FakeBackend())
+
+    def test_joint_request_counts_one_packed_row(self):
+        status, payload = self._call(1, False)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["x_tintero"]["rows"], 1)
+
+    def test_independent_request_still_counts_each_row(self):
+        status, payload = self._call(1, True)
+        self.assertEqual(status, 413, payload)
+
+
+class DeciderOptionCacheTest(unittest.TestCase):
+    def test_option_cache_is_bounded(self):
+        from serve.systemone.adapters import decider
+        from serve.test_systemone_common import make_tiny_adapter
+
+        adapter = make_tiny_adapter()
+        for i in range(decider.OPT_CACHE_MAX + 50):
+            adapter._enc_opt(f"option {i}")
+        self.assertEqual(len(adapter._opt_cache), decider.OPT_CACHE_MAX)
+        self.assertNotIn("option 0", adapter._opt_cache)
+        self.assertIn(f"option {decider.OPT_CACHE_MAX + 49}", adapter._opt_cache)
 
 
 if __name__ == "__main__":
