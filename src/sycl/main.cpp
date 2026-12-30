@@ -1,5 +1,6 @@
 #include "qwen4/model.hpp"
 #include "sycl/prompt_lookup.hpp"
+#include "sycl/prompt_parallel.hpp"
 #include "ik2/ik2_metal_dispatch.h"
 #include "ik2/ik2_sampler.hpp"
 
@@ -48,7 +49,20 @@ struct Session {
     std::optional<size_t> draft_vocab;
 
     void ready() const {
-        std::cout << "INFO engine=qwen4-sycl engine_kind=qwen4 model=Qwen4 gpus=" << int(gpu)
+        std::cout << "INFO engine=qwen4-sycl engine_kind=qwen4 model=Qwen4";
+        if (model.arch().name == "qwen35") {
+            std::string layers;
+            for (const auto& name : model.host_layer_list()) {
+                if (!layers.empty()) layers += ',';
+                layers += name;
+            }
+            if (layers.empty()) layers = "none";
+            std::cout << " arch=" << model.arch().name
+                      << " host_layers=" << model.host_layers()
+                      << " host_layer_list=" << layers
+                      << " allow_host_layers=" << int(model.allow_host_layers());
+        }
+        std::cout << " gpus=" << int(gpu)
                   << " cache_slots=1 active_slots=1 image_input=off dflash=0 mtp=" << int(mtp)
                   << " ablate=0 live_lora=0 ctx="
                   << context << "\nREADY " << context << " stop" << std::endl;
@@ -221,6 +235,7 @@ int main(int argc, char** argv) try {
             options.mtp = true;
         } else if (arg == "--mtp") options.mtp = true;
         else if (arg == "--host-vocab") options.host_vocab = true;
+        else if (arg == "--allow-host-layers") options.allow_host_layers = true;
         else if (arg == "--cpu") options.cpu = true;
         else if (arg == "--preload-experts") options.preload_experts = true;
         else if (arg == "--preload-projections") options.preload_projections = true;
@@ -234,10 +249,11 @@ int main(int argc, char** argv) try {
         (options.xmx && options.cpu))
         throw std::invalid_argument("Usage: tintero-qwen4-sycl --model FILE (--tokens IDS [--gen N] | --serve) "
                                     "[--cpu | --scalar-reference | --xmx] [--max-context N] [--cache-mib N] "
-                                    "[--preload-experts] [--preload-projections] [--host-vocab] [--mtp] [--mtp-vocab N]");
+                                    "[--preload-experts] [--preload-projections] [--host-vocab] [--mtp] [--mtp-vocab N] "
+                                    "[--allow-host-layers]");
     options.max_context = context;
     qwen4::Weights weights(path, options);
-    const auto maximum = weights.integer("qwen4exp.context_length");
+    const int64_t maximum = weights.integer(weights.key("context_length"));
     if (maximum < 1 || maximum > INT32_MAX || context > maximum)
         throw std::invalid_argument("Invalid Qwen4 context limit");
     Session session{qwen4::Model(weights), context ? context : int(maximum),
@@ -245,8 +261,14 @@ int main(int argc, char** argv) try {
                     !options.cpu && !options.scalar_reference, options.mtp, draft_vocab};
     if (serve) ik2_metal::serve(session, std::cin);
     else session.generate(req, std::atomic_bool{false}, false);
+#ifdef TINTERO_SYCL_TBB
+    tintero::intel::shutdown_prompt_parallel();
+#endif
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "Qwen4 SYCL: " << e.what() << '\n';
+#ifdef TINTERO_SYCL_TBB
+    tintero::intel::shutdown_prompt_parallel();
+#endif
     return 1;
 }
