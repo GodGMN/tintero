@@ -103,8 +103,8 @@ uses the SYCL engine, explicit Level Zero selection and longer timeouts:
 }
 ```
 
-Run the server with `ONEAPI_DEVICE_SELECTOR=level_zero:gpu` (and wrap B50
-runs in `flock /tmp/tintero-b50.lock` when the card is shared). SYCL
+Run the server with `ONEAPI_DEVICE_SELECTOR=level_zero:gpu` (and serialize
+it with other jobs, e.g. with `flock`, when the card is shared). SYCL
 `SCORE` recomputes each row, so the Q8_0 long-state 32q p50 is **44383.52 ms
 (≈44.4 s)** on the B50 (`BENCHMARKS.md` Q8_0 like-for-like table). Requests
 are serialized, so raise `decision.timeout_s` (default 600 s; the recorded
