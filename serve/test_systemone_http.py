@@ -2151,12 +2151,13 @@ class StartFailureCleanupTest(unittest.TestCase):
 
             def fake_read_ready(this, *args, **kwargs):
                 seen["proc"] = this.proc
+                time.sleep(0.2)
                 raise TimeoutError("forced _read_ready timeout")
 
             try:
                 with mock.patch.object(S.StrataEngine, "_read_ready", fake_read_ready):
                     with self.assertRaises(TimeoutError):
-                        engine.restart(start_timeout_s=5.0)
+                        engine.restart(start_timeout_s=0.05)
                 proc = seen["proc"]
                 self.assertTrue(engine.ended)
                 self.assertIsNotNone(proc.poll())
@@ -2164,6 +2165,46 @@ class StartFailureCleanupTest(unittest.TestCase):
                 self.assertTrue(proc.stdout.closed)
                 self.assertTrue(engine.log.closed)
             finally:
+                _kill_engine(engine)
+                _reap_engine(engine)
+                if hasattr(engine, "log") and hasattr(engine.log, "close"):
+                    with contextlib.suppress(Exception):
+                        engine.log.close()
+
+    def test_read_ready_timeout_without_timer_uses_generic_path(self):
+        import serve.server as S
+        with tempfile.TemporaryDirectory(prefix="systemone-generic-timeout-") as tmp:
+            tmpdir = Path(tmp)
+            exe = _script_exe(tmpdir, "fake_engine")
+            log_path = tmpdir / "engine.log"
+            # Non-decision/generative engine, no start_timeout_s timer.
+            engine = S.StrataEngine(exe, ["--model", "fake.gguf"],
+                                    log=str(log_path), start=False)
+            seen = {}
+
+            def fake_read_ready(this, *args, **kwargs):
+                seen["proc"] = this.proc
+                raise TimeoutError("forced generic read timeout")
+
+            try:
+                with mock.patch.object(S.StrataEngine, "_read_ready", fake_read_ready):
+                    with self.assertRaises(TimeoutError) as cm:
+                        engine.restart()
+                self.assertIn("forced generic read timeout", str(cm.exception))
+                self.assertNotIn("did not confirm", str(cm.exception))
+                proc = seen["proc"]
+                self.assertTrue(engine.ended)
+                self.assertTrue(engine.log.closed)
+                # Not the start-timer cleanup path: the generic path raises
+                # without killing/closing this child's pipes.
+                self.assertIsNone(proc.poll())
+                self.assertFalse(proc.stdin.closed)
+                self.assertFalse(proc.stdout.closed)
+            finally:
+                if "proc" in seen:
+                    with contextlib.suppress(Exception):
+                        proc.kill()
+                        proc.wait(timeout=5)
                 _kill_engine(engine)
                 _reap_engine(engine)
                 if hasattr(engine, "log") and hasattr(engine.log, "close"):
@@ -2182,6 +2223,7 @@ class StartFailureCleanupTest(unittest.TestCase):
 
             class RaisingGrant:
                 def confirm(self, env, info, ctx, width, stops):
+                    time.sleep(0.2)
                     raise TimeoutError("forced confirm timeout")
 
             def fake_read_ready(this, *args, **kwargs):
@@ -2192,7 +2234,7 @@ class StartFailureCleanupTest(unittest.TestCase):
                 with mock.patch.object(S.BatchGrant, "bind", return_value=RaisingGrant()), \
                         mock.patch.object(S.StrataEngine, "_read_ready", fake_read_ready):
                     with self.assertRaises(TimeoutError):
-                        engine.restart(start_timeout_s=5.0)
+                        engine.restart(start_timeout_s=0.05)
                 proc = seen["proc"]
                 self.assertTrue(engine.ended)
                 self.assertIsNotNone(proc.poll())
