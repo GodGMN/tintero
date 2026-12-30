@@ -110,6 +110,10 @@ public:
 
     void reset();
     bool supports_ablate() const;
+    // Actual per-sequence ablation flag (for callers that must preserve it).
+    bool ablate_enabled() const;
+    // Currently selected live LoRA generation (0 for base/startup weights).
+    uint64_t active_lora_generation() const;
     // Set before preparing a prompt. A change invalidates both saved checkpoints.
     void set_ablate(bool enabled);
     // Checkpoints of a prompt: after its last token, and at a chunk boundary before it.

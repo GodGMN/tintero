@@ -97,6 +97,8 @@ jobs:
           build-check/ik2_prefix_archive_test
           c++ -std=c++20 -O2 -pthread tests/glimmer_kv_store_test.cpp src/glimmer/kv_store.cpp -o build-check/glimmer_kv_store_test
           build-check/glimmer_kv_store_test
+          c++ -std=c++20 -O2 -pthread tests/glimmer_scheduler_test.cpp -o build-check/glimmer_scheduler_test
+          build-check/glimmer_scheduler_test
           c++ -std=c++20 -O2 tests/utf8_path_test.cpp -o build-check/utf8_path_test
           build-check/utf8_path_test
       - name: Q8_ROW loop-controller quantization and memory plan tests
