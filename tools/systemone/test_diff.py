@@ -950,6 +950,115 @@ class Round4FixTests(unittest.TestCase):
         self.assertTrue(all(x["gate"] == "ERROR" for x in mal))
 
 
+class CodexPr347ReviewTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.base = load_records(REF_FIXTURE)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.ref = REF_FIXTURE
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def wr(self, recs, name):
+        p = self.dir / name
+        write_records(p, recs)
+        return p
+
+    def test_score_answer_must_match_recomputed_expectation(self):
+        for mode in ("wrong", "missing"):
+            with self.subTest(mode=mode):
+                recs = copy.deepcopy(self.base)
+                rec = next(r for r in recs if r["case_index"] == 1019)
+                if mode == "wrong":
+                    rec["answers"]["q"]["score"] = 999
+                else:
+                    del rec["answers"]["q"]["score"]
+                p = self.wr(recs, f"score_{mode}.jsonl")
+                rv = run_diff(self.ref, p)
+                self.assertEqual(rv.returncode, 2, rv.stderr)
+                self.assertIn("score", rv.stderr)
+                r = run_diff(self.ref, p, "--gate", "--profile", "calibrated-v2")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("score", r.stderr + r.stdout)
+                self.assertIn("Gate result: **FAIL**", r.stdout)
+
+    def test_answer_type_must_match_question_type(self):
+        recs = copy.deepcopy(self.base)
+        rec = next(r for r in recs if r["case_index"] == 2)
+        probs = rec["answers"]["q"]["probabilities"]
+        rec["answers"]["q"] = {
+            "type": "score",
+            "score": round(1 * probs["caution"] + 2 * probs["destructive"], 2),
+            "confidence": 0.0,
+            "x_p_max": probs["destructive"],
+            "certainty": 0.0,
+            "legend": {"0": "safe", "1": "caution", "2": "destructive"},
+            "probabilities": {"0": probs["safe"], "1": probs["caution"], "2": probs["destructive"]},
+        }
+        p = self.wr(recs, "choice_as_score.jsonl")
+        rv = run_diff(self.ref, p)
+        self.assertEqual(rv.returncode, 2, rv.stderr)
+        self.assertIn("answer type", rv.stderr)
+        r = run_diff(self.ref, p, "--gate", "--profile", "calibrated-v2")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("answer type", r.stderr + r.stdout)
+        self.assertIn("Gate result: **FAIL**", r.stdout)
+
+    def test_reference_distributions_bound_to_reference_logits(self):
+        refs = copy.deepcopy(self.base)
+        tests = copy.deepcopy(self.base)
+        ref = next(r for r in refs if r["case_index"] == 503)
+        test = next(r for r in tests if r["case_index"] == 503)
+        p_yes = 1.0 / (1.0 + math.exp(-(0.1 / 0.05)))
+        p0 = [0.5, 0.5]
+        p1 = [1.0 - p_yes, p_yes]
+        ref.update({
+            "rows": [{**ref["rows"][0], "logits": [[0.0, 0.0]]}],
+            "answers": {"q": {"type": "noul", "noul": 0.5}},
+        })
+        ref["dists"]["q"].update({"p": p0, "argmax": 0})
+        test.update({
+            "rows": [{**test["rows"][0], "logits": [[0.0, 0.1]]}],
+            "answers": {"q": {"type": "noul", "noul": round(p_yes, 4)}},
+        })
+        test["dists"]["q"].update({"p": p1, "argmax": 1})
+        rp, tp = self.wr(refs, "noul_ref.jsonl"), self.wr(tests, "noul_test.jsonl")
+        honest = run_diff(rp, tp, "--gate", "--profile", "calibrated-v2")
+        self.assertEqual(honest.returncode, 1, honest.stdout + honest.stderr)
+        self.assertIn("Gate result: **FAIL**", honest.stdout)
+        # Stale reference distribution copied from the candidate must not hide Δp.
+        ref["dists"]["q"]["p"] = list(p1)
+        rp_stale = self.wr(refs, "noul_ref_stale.jsonl")
+        r = run_diff(rp_stale, tp, "--gate", "--profile", "calibrated-v2")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("reference question q: dists not bound to logits", r.stderr + r.stdout)
+        self.assertIn("Gate result: **FAIL**", r.stdout)
+
+    def test_dists_keys_must_cover_indexed_questions(self):
+        recs = copy.deepcopy(self.base)
+        rec = next(r for r in recs if r["case_index"] == 503)
+        del rec["dists"]["q"]
+        p = self.wr(recs, "missing_dists_key.jsonl")
+        r = run_diff(p, p, "--gate", "--profile", "calibrated-v2")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("dists missing indexed question 'q'", r.stderr)
+        self.assertNotIn("Gate result: **PASS**", r.stdout)
+
+    def test_empty_candidate_list_is_rejected(self):
+        cmd = [sys.executable, str(DIFF), "--ref", str(self.ref), "--gate", "--profile", "calibrated-v2"]
+        r = subprocess.run(cmd, capture_output=True, text=True, cwd=str(ROOT))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("at least one test candidate", r.stderr)
+        r2 = subprocess.run([sys.executable, str(DIFF), "--ref", str(self.ref)],
+                            capture_output=True, text=True, cwd=str(ROOT))
+        self.assertNotEqual(r2.returncode, 0)
+        self.assertIn("at least one test candidate", r2.stderr)
+
+
 @unittest.skipUnless(OPTIONS_REF.exists() and (OUT / "gguf-q8_0-full.jsonl").exists(),
                      "oracle-out is not present")
 class DequantOracleTests(unittest.TestCase):
