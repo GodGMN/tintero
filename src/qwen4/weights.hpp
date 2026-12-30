@@ -86,6 +86,7 @@ public:
         int max_context = 0;
         bool preload_projections = false;
         bool host_vocab = false;
+        bool allow_host_layers = false;
     };
     Weights(const std::string& path, SyclOptions options);
     static constexpr size_t prompt_batch = 256;
@@ -156,6 +157,19 @@ public:
                      PendingMix* pending = nullptr);
     bool mul_batch(const std::string& name, PromptInput x, Vec& result);
     Vec moe_batch(int layer, PromptInput hidden, size_t n);
+    // Dense qwen35 feed-forward: one SwiGLU per block, all three
+    // projections and the activation run on the in-order queue.
+    Vec swiglu_ffn_batch(int layer, PromptInput hidden, size_t n);
+    // Single-token dense feed-forward on the queue. Empty when the chain
+    // does not fit; the caller then reports the host activation fallback.
+    Vec dense_ffn(int layer, const Vec& hidden);
+    // A qwen35 layer without a device path would run on the host. Refuse
+    // that unless the caller explicitly allowed it, and count it for INFO.
+    void note_host_layer(const std::string& description);
+    size_t host_layers() const;
+    std::vector<std::string> host_layer_list() const;
+    size_t host_calls() const;
+    bool allow_host_layers() const;
     Vec mix_moe(int layer, const std::string& down, const std::string& up,
                 std::span<const float> normalized, size_t width, Vec& inject);
     enum class ExpertBatch { none, routed, complete };

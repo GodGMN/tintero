@@ -279,7 +279,9 @@ Vec attention_batch(Weights& weights, int layer, Weights::PromptInput hidden, in
     std::vector<std::vector<int>> selections(n);
     Vec output;
     if (!weights.attention_block(prefix, hidden, selections, state, output, partial_pools)) {
-        if (hidden.resident) return {};
+        // A dense qwen35 model can fall back through the single-token path,
+        // which reports the host layer and enforces --allow-host-layers.
+        if (hidden.resident || weights.arch().name == "qwen35") return {};
         throw std::runtime_error("Qwen4: lost device attention state");
     }
     state.positions += n;
@@ -302,6 +304,7 @@ Vec attention(Weights& weights, int layer, const Vec& hidden, int position, Atte
         ++state.positions;
         return projected;
     }
+    weights.note_host_layer(prefix + "attention");
 #endif
     selected = select_positions(weights, prefix, hidden, position, state);
     Vec qg = weights.mul(prefix + "attn_q.weight", hidden);
