@@ -24,7 +24,7 @@ tintero_option(TINTERO_ENABLE_METAL "Build for Apple Silicon with Metal" OFF
 option(TINTERO_ENABLE_SYCL "Build experimental Intel GPU projection kernels" OFF)
 tintero_option(TINTERO_BUILD_TESTS "Build numerical reference tests" ON
   MAYA_BUILD_TESTS STRATA_BUILD_TESTS BUILD_TESTING)
-# Use native wave32 WMMA for Qwen4 FP16 prompt tiles on gfx1100.
+# Use native wave32 WMMA for Qwen4 FP16 prompt tiles on gfx1100 and gfx1151.
 # Other targets and -DTINTERO_QWEN4_RDNA3_WMMA=OFF keep the portable paths.
 tintero_option(TINTERO_QWEN4_RDNA3_WMMA "Qwen4 prompt tiles on the RDNA 3 matrix core" ON
   QWEN4_MMA_RDNA3_WMMA)
@@ -81,8 +81,12 @@ set(qwen4_gpu_sources
   src/qwen4/gpu_engine.cu
   src/qwen4/hadamard.cu
 )
+set(systemone_sources
+  src/systemone/score_session.cpp
+)
 set(qwen4_sources
   ${qwen4_gpu_sources}
+  ${systemone_sources}
   src/qwen4/attention.cpp
   src/qwen4/recurrent.cpp
   src/qwen4/ple.cpp
@@ -105,13 +109,15 @@ if(TINTERO_ENABLE_HIP)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
   set_source_files_properties(${ik2_kernel_sources} ${ik2_engine_sources}
     src/ik2/ik2_draft.cu tests/ik2_kernels_test.cu tests/ik2_dflash2_test.cu ${qwen4_gpu_sources}
-    tests/qwen4_mma_emulation_test.cu tests/qwen4_top20_test.cu tests/qwen4_head_proxy_test.cu
+    tests/qwen4_mma_emulation_test.cu tests/qwen4_top20_test.cu tests/qwen4_mtp_argmax_test.cu tests/qwen4_head_proxy_test.cu
     tests/qwen4_elastic_vmm_test.cu tests/qwen4_iq_lowbit_test.cu tests/qwen4_qsa_topk_test.cu
     tests/qwen4_mma_wmma_parity_test.cu tests/qwen4_dense_wmma_parity_test.cu
-    tests/qwen4_router_fp32_test.cu tests/qwen4_prefill_fp16_test.cu tests/qwen4_mixer_test.cu
-    tests/qwen4_ple_prefill_test.cu tests/qwen4_recurrent_test.cu tests/qwen4_moe_down_test.cu tests/qwen4_splitkv_test.cu
+    tests/qwen4_router_fp32_test.cu tests/qwen4_moe_route_test.cu tests/qwen4_prefill_fp16_test.cu tests/qwen4_mixer_test.cu
+    tests/qwen4_ple_prefill_test.cu tests/qwen4_recurrent_test.cu tests/qwen4_gdn_wmma_test.cu tests/qwen4_moe_down_test.cu tests/qwen4_splitkv_test.cu
+    tests/qwen4_q6_head_test.cu
     tests/qwen4_hadamard_gpu_test.cu tests/qwen4_tq1_0_test.cu
     src/glimmer/main.cu tests/glimmer_kernels_test.cu
+    src/nemochonk/engine_hip.cu tests/nemochonk_cuda_test.cu
     PROPERTIES LANGUAGE HIP)
 else()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -159,8 +165,16 @@ target_include_directories(ik2_kernels PUBLIC src/ik2)
 add_library(ik2_draft STATIC src/ik2/ik2_draft.cu)
 target_link_libraries(ik2_draft PUBLIC ik2_kernels)
 add_executable(tintero ${ik2_engine_sources} src/ik2/ik2_cpu.cpp src/prefix_store.cpp src/persistent_prefix.cpp
-               src/prefix_archive.cpp)
+               src/prefix_archive.cpp src/json_grammar.cpp)
 target_link_libraries(tintero PRIVATE ik2_draft Threads::Threads)
+
+target_sources(tintero PRIVATE src/nemochonk/model.cpp)
+if(TINTERO_ENABLE_HIP)
+  target_sources(tintero PRIVATE src/nemochonk/engine_hip.cu src/nemochonk/protocol_hip.cpp)
+else()
+  target_sources(tintero PRIVATE src/nemochonk/engine.cu src/nemochonk/protocol.cpp)
+endif()
+target_compile_definitions(tintero PRIVATE TINTERO_NEMOCHONK=1)
 
 if(TINTERO_ENABLE_HIP)
   set(compat "${CMAKE_CURRENT_SOURCE_DIR}/include/strata/hip_compat")
@@ -188,10 +202,8 @@ if(TINTERO_ENABLE_HIP)
     set_tests_properties(glimmer_kernels_test PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 else()
-  target_sources(tintero PRIVATE ${qwen4_sources})
+  target_sources(tintero PRIVATE ${qwen4_sources} src/qwen4/pk_moe.cu)
   target_compile_definitions(tintero PRIVATE TINTERO_QWEN4_CUDA=1)
-  target_sources(tintero PRIVATE src/nemochonk/engine.cu src/nemochonk/model.cpp src/nemochonk/protocol.cpp)
-  target_compile_definitions(tintero PRIVATE TINTERO_NEMOCHONK_CUDA=1)
   target_link_libraries(tintero PRIVATE CUDA::cuda_driver)
   if(MSVC)
     # Allow CLI startup on Windows without the NVIDIA driver installed.
@@ -202,9 +214,29 @@ else()
   target_link_libraries(ik2_draft PUBLIC CUDA::cublas)
 endif()
 
+target_sources(tintero-glimmer PRIVATE src/glimmer/kv_store.cpp)
+target_link_libraries(tintero-glimmer PRIVATE Threads::Threads)
+
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|MSVC")
   find_package(OpenMP QUIET COMPONENTS CXX)
   if(OpenMP_CXX_FOUND)
+    # FindOpenMP can pair Clang's -fopenmp=libomp with GNU libgomp (MSYS2 on PATH), which has no __kmpc_* symbols.
+    include(CheckCXXSourceCompiles)
+    set(CMAKE_REQUIRED_LIBRARIES OpenMP::OpenMP_CXX)
+    check_cxx_source_compiles("
+#include <omp.h>
+int main(int argc, char**) {
+  int n = 0;
+#pragma omp parallel for num_threads(argc + 1) reduction(+:n)
+  for (int i = 0; i < 8; ++i) n += omp_get_thread_num();
+  return n < 0;
+}" TINTERO_OPENMP_LINKS)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+    if(NOT TINTERO_OPENMP_LINKS)
+      message(WARNING "OpenMP was found but does not link (${OpenMP_CXX_LIBRARIES}). Building without the AVX2 host lane.")
+    endif()
+  endif()
+  if(OpenMP_CXX_FOUND AND TINTERO_OPENMP_LINKS)
     target_sources(tintero PRIVATE src/ik2/ik2_cpu_deep.cpp)
     if(MSVC)
       set_source_files_properties(src/ik2/ik2_cpu_deep.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:precise")
@@ -227,16 +259,61 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILE
   endif()
 endif()
 
+add_library(nemochonk_cpu_experts STATIC src/nemochonk/cpu_features.cpp src/nemochonk/cpu_experts.cpp)
+target_link_libraries(nemochonk_cpu_experts PUBLIC Threads::Threads)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|MSVC")
+  if(MSVC)
+    set_source_files_properties(src/nemochonk/cpu_experts.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:precise")
+  else()
+    set_source_files_properties(src/nemochonk/cpu_experts.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  endif()
+endif()
+if(TINTERO_ENABLE_CUDA)
+  target_link_libraries(tintero PRIVATE nemochonk_cpu_experts)
+endif()
+
 if(STRATA_BUILD_TESTS)
+  add_executable(nemochonk_vision_test tests/nemochonk_vision_test.cpp)
+  add_test(NAME nemochonk_vision_test COMMAND nemochonk_vision_test)
   add_executable(nemochonk_cache_test tests/nemochonk_cache_test.cpp)
   add_test(NAME nemochonk_cache_test COMMAND nemochonk_cache_test)
+  add_executable(nemochonk_overlap_test tests/nemochonk_overlap_test.cpp)
+  add_test(NAME nemochonk_overlap_test COMMAND nemochonk_overlap_test)
+  add_executable(nemochonk_prefix_test tests/nemochonk_prefix_test.cpp src/prefix_archive.cpp)
+  target_link_libraries(nemochonk_prefix_test PRIVATE Threads::Threads)
+  add_test(NAME nemochonk_prefix_test COMMAND nemochonk_prefix_test)
+  add_executable(nemochonk_sparse_w2_test tests/nemochonk_sparse_w2_test.cpp)
+  add_test(NAME nemochonk_sparse_w2_test COMMAND nemochonk_sparse_w2_test)
+  add_executable(nemochonk_mxfp4_test tests/nemochonk_mxfp4_test.cpp)
+  target_link_libraries(nemochonk_mxfp4_test PRIVATE nemochonk_cpu_experts)
+  add_test(NAME nemochonk_mxfp4_test COMMAND nemochonk_mxfp4_test)
+  add_executable(nemochonk_doorbell_test tests/nemochonk_doorbell_test.cpp)
+  target_link_libraries(nemochonk_doorbell_test PRIVATE nemochonk_cpu_experts)
+  add_test(NAME nemochonk_doorbell_test COMMAND nemochonk_doorbell_test)
   add_executable(prefix_store_test tests/prefix_store_test.cpp src/prefix_store.cpp)
   target_link_libraries(prefix_store_test PRIVATE Threads::Threads)
   add_test(NAME prefix_store_test COMMAND prefix_store_test)
+  add_executable(ik2_prefix_points_test tests/ik2_prefix_points_test.cpp)
+  add_test(NAME ik2_prefix_points_test COMMAND ik2_prefix_points_test)
+  add_executable(ik2_prefix_archive_test tests/ik2_prefix_archive_test.cpp src/prefix_archive.cpp)
+  target_link_libraries(ik2_prefix_archive_test PRIVATE Threads::Threads)
+  add_test(NAME ik2_prefix_archive_test COMMAND ik2_prefix_archive_test)
   add_executable(prefix_archive_test tests/prefix_archive_test.cpp src/prefix_archive.cpp)
   target_link_libraries(prefix_archive_test PRIVATE Threads::Threads)
   add_test(NAME prefix_archive_test COMMAND prefix_archive_test)
+  add_executable(glimmer_kv_store_test tests/glimmer_kv_store_test.cpp src/glimmer/kv_store.cpp)
+  target_link_libraries(glimmer_kv_store_test PRIVATE Threads::Threads)
+  add_test(NAME glimmer_kv_store_test COMMAND glimmer_kv_store_test)
+  add_executable(utf8_path_test tests/utf8_path_test.cpp)
+  add_test(NAME utf8_path_test COMMAND utf8_path_test)
+  add_executable(systemone_score_session_test tests/systemone_score_session_test.cpp src/systemone/score_session.cpp)
+  add_test(NAME systemone_score_session_test COMMAND systemone_score_session_test)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(glimmer_prefix_test tests/glimmer_prefix_test.cpp)
+    add_test(NAME glimmer_prefix_test COMMAND glimmer_prefix_test)
+    add_executable(glimmer_scheduler_test tests/glimmer_scheduler_test.cpp)
+    target_link_libraries(glimmer_scheduler_test PRIVATE Threads::Threads)
+    add_test(NAME glimmer_scheduler_test COMMAND glimmer_scheduler_test)
     add_executable(persistent_prefix_test tests/persistent_prefix_test.cpp src/persistent_prefix.cpp)
     target_link_libraries(persistent_prefix_test PRIVATE Threads::Threads)
     add_test(NAME persistent_prefix_test COMMAND persistent_prefix_test)
@@ -248,6 +325,8 @@ if(STRATA_BUILD_TESTS)
     set_tests_properties(qwen4_cpu_experts_test PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   target_compile_definitions(ik2_kernels PRIVATE IK2_TEST_ATTENTION_REFERENCE)
+  add_executable(qwen4_expert_placement_test tests/qwen4_expert_placement_test.cpp)
+  add_test(NAME qwen4_expert_placement_test COMMAND qwen4_expert_placement_test)
   add_executable(qwen4_prefill_defaults_test tests/qwen4_prefill_defaults_test.cpp)
   add_test(NAME qwen4_prefill_defaults_test COMMAND qwen4_prefill_defaults_test)
   add_executable(qwen4_prefix_windows_test tests/qwen4_prefix_windows_test.cpp)
@@ -257,6 +336,8 @@ if(STRATA_BUILD_TESTS)
   add_executable(qwen4_doorbell_guard_test tests/qwen4_doorbell_guard_test.cpp)
   target_link_libraries(qwen4_doorbell_guard_test PRIVATE Threads::Threads)
   add_test(NAME qwen4_doorbell_guard_test COMMAND qwen4_doorbell_guard_test)
+  add_executable(qwen4_verify_policy_test tests/qwen4_verify_policy_test.cpp)
+  add_test(NAME qwen4_verify_policy_test COMMAND qwen4_verify_policy_test)
   add_executable(qwen4_draft_test tests/qwen4_draft_test.cpp)
   add_test(NAME qwen4_draft_test COMMAND qwen4_draft_test)
   add_executable(qwen4_vision_test tests/qwen4_vision_test.cpp)
@@ -270,6 +351,11 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME qwen4_lora_test COMMAND qwen4_lora_test)
   add_executable(qwen4_hadamard_test tests/qwen4_hadamard_test.cpp)
   add_test(NAME qwen4_hadamard_test COMMAND qwen4_hadamard_test)
+  add_executable(qwen4_gdn_wmma_host_test tests/qwen4_gdn_wmma_host_test.cpp)
+  add_test(NAME qwen4_gdn_wmma_host_test COMMAND qwen4_gdn_wmma_host_test)
+  add_executable(qwen4_dense_quant_test tests/qwen4_dense_quant_test.cpp)
+  target_link_libraries(qwen4_dense_quant_test PRIVATE Threads::Threads)
+  add_test(NAME qwen4_dense_quant_test COMMAND qwen4_dense_quant_test)
   add_executable(qwen4_draft_vocab_test tests/qwen4_draft_vocab_test.cpp)
   add_test(NAME qwen4_draft_vocab_test COMMAND qwen4_draft_vocab_test
     "${CMAKE_CURRENT_SOURCE_DIR}/data/qwen4-draft/qwen4-code-es-40960.u32"
@@ -286,9 +372,18 @@ if(STRATA_BUILD_TESTS)
   add_executable(ik2_sampler_test tests/ik2_sampler_test.cpp)
   target_include_directories(ik2_sampler_test PRIVATE src/ik2)
   add_test(NAME ik2_sampler_test COMMAND ik2_sampler_test)
+  add_executable(json_grammar_test tests/json_grammar_test.cpp src/json_grammar.cpp)
+  target_include_directories(json_grammar_test PRIVATE src)
+  add_test(NAME json_grammar_test COMMAND json_grammar_test)
   add_executable(spec_metrics_test tests/spec_metrics_test.cpp)
   target_include_directories(spec_metrics_test PRIVATE src)
   add_test(NAME spec_metrics_test COMMAND spec_metrics_test)
+  add_executable(spec_pace_test tests/spec_pace_test.cpp)
+  target_include_directories(spec_pace_test PRIVATE src src/ik2)
+  add_test(NAME spec_pace_test COMMAND spec_pace_test)
+  add_executable(hip_wmma_probe_test tests/hip_wmma_probe_test.cpp)
+  target_include_directories(hip_wmma_probe_test PRIVATE src)
+  add_test(NAME hip_wmma_probe_test COMMAND hip_wmma_probe_test)
   add_executable(head_bitplane_test tests/head_bitplane_test.cpp)
   target_include_directories(head_bitplane_test PRIVATE src)
   add_test(NAME head_bitplane_test COMMAND head_bitplane_test)
@@ -303,6 +398,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(ik2_memory_plan_test PRIVATE src/ik2)
   target_link_libraries(ik2_memory_plan_test PRIVATE Threads::Threads)
   add_test(NAME ik2_memory_plan_test COMMAND ik2_memory_plan_test)
+  add_executable(ik2_batch_prefix_test tests/ik2_batch_prefix_test.cpp)
+  add_test(NAME ik2_batch_prefix_test COMMAND ik2_batch_prefix_test)
+  add_executable(ik2_batch_checkpoints_test tests/ik2_batch_checkpoints_test.cpp)
+  add_test(NAME ik2_batch_checkpoints_test COMMAND ik2_batch_checkpoints_test)
+  add_executable(ik2_batch_queue_test tests/ik2_batch_queue_test.cpp)
+  add_test(NAME ik2_batch_queue_test COMMAND ik2_batch_queue_test)
   add_executable(ik2_coda_transcode_test tests/ik2_coda_transcode_test.cpp)
   target_include_directories(ik2_coda_transcode_test PRIVATE src/ik2)
   add_test(NAME ik2_coda_transcode_test COMMAND ik2_coda_transcode_test)
@@ -323,17 +424,42 @@ if(STRATA_BUILD_TESTS)
     add_test(NAME ik2_indexed_verify COMMAND ik2_kernels_test --indexed-verify)
     add_test(NAME ik2_projection_parity COMMAND ik2_kernels_test --projection-parity)
     add_test(NAME ik2_batch_group_moe COMMAND ik2_kernels_test --batch-group)
+    add_test(NAME ik2_batch_slabs COMMAND ik2_kernels_test --batch-slabs)
   endif()
+  if(STRATA_ENABLE_HIP)
+    set(nemo_test nemochonk_hip_test)
+  else()
+    set(nemo_test nemochonk_cuda_test)
+  endif()
+  add_executable(${nemo_test} tests/nemochonk_cuda_test.cu)
+  if(STRATA_ENABLE_HIP)
+    target_link_libraries(${nemo_test} PRIVATE ik2_kernels)
+    # These checks require real model weights and forced continuations.
+    foreach(check IN ITEMS mtp graphs)
+      add_executable(nemochonk_${check}_check EXCLUDE_FROM_ALL tools/nemochonk/check_${check}.cpp
+        src/nemochonk/engine_hip.cu src/nemochonk/model.cpp)
+      target_link_libraries(nemochonk_${check}_check PRIVATE ik2_kernels)
+    endforeach()
+  endif()
+  add_test(NAME ${nemo_test} COMMAND ${nemo_test})
+  set_tests_properties(${nemo_test} PROPERTIES SKIP_RETURN_CODE 77)
   if(STRATA_ENABLE_CUDA)
-    add_executable(nemochonk_cuda_test tests/nemochonk_cuda_test.cu)
-    add_test(NAME nemochonk_cuda_test COMMAND nemochonk_cuda_test)
-    set_tests_properties(nemochonk_cuda_test PROPERTIES SKIP_RETURN_CODE 77)
+    target_link_libraries(nemochonk_cuda_test PRIVATE nemochonk_cpu_experts)
     add_executable(qwen4_doorbell_test tests/qwen4_doorbell_test.cu)
     add_test(NAME qwen4_doorbell_test COMMAND qwen4_doorbell_test)
     set_tests_properties(qwen4_doorbell_test PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(qwen4_top20_test tests/qwen4_top20_test.cu)
     add_test(NAME qwen4_top20_test COMMAND qwen4_top20_test)
     set_tests_properties(qwen4_top20_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(qwen4_mtp_argmax_test tests/qwen4_mtp_argmax_test.cu)
+    add_test(NAME qwen4_mtp_argmax_test COMMAND qwen4_mtp_argmax_test)
+    set_tests_properties(qwen4_mtp_argmax_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(qwen4_moe_route_test tests/qwen4_moe_route_test.cu)
+    add_test(NAME qwen4_moe_route_test COMMAND qwen4_moe_route_test)
+    set_tests_properties(qwen4_moe_route_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(qwen4_pk_moe_test tests/qwen4_pk_moe_test.cu src/qwen4/pk_moe.cu)
+    add_test(NAME qwen4_pk_moe_test COMMAND qwen4_pk_moe_test)
+    set_tests_properties(qwen4_pk_moe_test PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(qwen4_head_proxy_test tests/qwen4_head_proxy_test.cu)
     add_test(NAME qwen4_head_proxy_test COMMAND qwen4_head_proxy_test)
     set_tests_properties(qwen4_head_proxy_test PROPERTIES SKIP_RETURN_CODE 77)
@@ -390,10 +516,10 @@ if(STRATA_BUILD_TESTS)
   if(STRATA_ENABLE_HIP)
     # Shared Qwen4 kernel tests through the HIP shim, plus the RDNA 3 WMMA parity checks and the
     # gfx1201 projections, mixer, PLE, recurrent and MoE kernels.
-    foreach(test qwen4_top20_test qwen4_head_proxy_test qwen4_elastic_vmm_test qwen4_iq_lowbit_test
+    foreach(test qwen4_top20_test qwen4_mtp_argmax_test qwen4_head_proxy_test qwen4_elastic_vmm_test qwen4_iq_lowbit_test
                  qwen4_qsa_topk_test qwen4_mma_wmma_parity_test qwen4_dense_wmma_parity_test
-                 qwen4_router_fp32_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_ple_prefill_test qwen4_recurrent_test
-                 qwen4_moe_down_test qwen4_splitkv_test qwen4_tq1_0_test)
+                 qwen4_router_fp32_test qwen4_moe_route_test qwen4_prefill_fp16_test qwen4_mixer_test qwen4_ple_prefill_test qwen4_recurrent_test
+                 qwen4_gdn_wmma_test qwen4_moe_down_test qwen4_q6_head_test qwen4_splitkv_test qwen4_tq1_0_test)
       add_executable(${test} tests/${test}.cu)
       target_link_libraries(${test} PRIVATE ik2_kernels)
       add_test(NAME ${test} COMMAND ${test})

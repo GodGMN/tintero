@@ -5,6 +5,26 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+- New `docs/qwen4/native-iq3-xxs-code-256k.json`: the IQ3_XXS coding preset with a 262,144-token context and inactive conversations parked in RAM. On an RTX 5060 Ti 16 GB, returning to a 233K-token conversation took 1.2 s of prompt reading instead of 95 s. [Prefix slots](docs/qwen4/README.md#concurrent-requests-and-prefix-slots).
+
+- Qwen tool calls no longer lose their arguments without a word. A parameter written as `<path>value</path>` instead of `<parameter=path>`, or a call that lost its `<function=`, is read as meant when the request's tools declare those names. Any other text in place of the parameters makes the call malformed, as it already does in GLM's form.
+
+- One multi-arch HIP image (`gfx1100`, `gfx1151`, `gfx1201`) for several containers per machine: `--build-arg TINTERO_VISION=yes` adds `tintero-vision` (CPU and HIP), `TINTERO_INSTANCE` gives each container its own prefix-cache, slot-spill and vision-cache directories, `TINTERO_VISION`, `TINTERO_START_UNLOADED`, `TINTERO_IDLE_UNLOAD_S` and `TINTERO_BACKEND` set the preset from the environment, and the Docker health check accepts a `start_unloaded` container waiting unloaded. [Multi-container service](docs/HIP-PORT.md#multi-container-service).
+
+- CMake now checks that the OpenMP it finds links. On Windows HIP with MSYS2 on `PATH`, Clang was paired with GNU libgomp and the build failed at link time with undefined `__kmpc_*` symbols; it now builds without the AVX2 host lane and warns (#286).
+
+- NemoChonk Nano reuses prompts across edits, turns and alternating conversations. It keeps recurrent states at selected positions and displaced conversations in up to 512 MiB of host RAM, and supports persistent text prefixes on disk. `TINTERO_NANO_PREFIX_MIB=0` restores the single checkpoint. [Prompt cache](docs/nemochonk/README.md#prompt-cache).
+
+- NemoChonk suffix speculation is now off by default because it can change answers, including greedy ones, and make identical runs differ. Set `TINTERO_NEMOCHONK_SPEC=1` to opt in. [Settings](docs/SETTINGS.md#speculation-pacing-and-nemochonk-suffix-drafts).
+
+- The speculation auto-pause no longer gets stuck when plain decoding becomes lastingly slower, and a slow first plain step no longer disables it. Applies to Inkling and NemoChonk.
+
+- NemoChonk sparse expert projections add their partial sums in one order for every batch size. Before, a prompt chunk or verification window rounded differently from a single-token step.
+
+- Fix `start_unloaded` rejecting a first request with `ablate`, `logit_bias`, `ignore_eos` or `logprobs`: the model loads first, then the request is checked against what the engine supports (#269).
+
+- Glimmer resident prompt reuse is now on by default in CUDA builds too (verified on an L4, sm_89), matching HIP. Set `TINTERO_GLIMMER_NO_REUSE=1` before starting the server to disable it. [Glimmer](docs/glimmer/README.md#resident-prompt-reuse).
+
 - `start_unloaded` (`--start-unloaded`): the server listens without loading the model, and the first generation request loads it. With `idle_unload_s`, one always-running server can replace socket activation, and polling `/health`, `/metrics` or the web app never loads the model. Idle unload now also ends the vision encoder. [Settings](docs/SETTINGS.md#loading-the-model-on-demand).
 - Try suffix speculation on single-stream Qwen4 text without draft weights. Set `TINTERO_QWEN4_MTP=0` and `TINTERO_QWEN4_SUFFIX_ONLY=1` and omit `--draft`.
 - Reuse Inkling text prefixes from host RAM and switch live LoRA adapters with continuous batching. CUDA also supports paged global FP8 and FP4 KV.

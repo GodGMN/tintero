@@ -33,17 +33,20 @@ struct Layer {
     Weight index_q, index_k, index_proj, q_norm, q_bias, k_norm, k_bias;
     Weight up, down;
     Weight read, pre_norm, router, bias, compress, expand, routed_norm, up_exps, down_exps;
+    size_t down_col_stride = 0;
     bool recurrent() const { return conv.data; }
     bool routed() const { return router.data; }
-    size_t pair_size() const { return up_exps.stride + down_exps.stride; }
+    size_t pair_size() const { return up_exps.stride + (down_col_stride ? down_col_stride : down_exps.stride); }
+    size_t host_pair_size() const { return up_exps.stride + down_exps.stride; }
 };
 
 struct Model {
     Weight input, output, norm, read;
     std::array<Layer, layers> block;
-    size_t fixed_bytes = 0, expert_set_bytes = 0;
+    size_t fixed_bytes = 0, expert_set_bytes = 0, host_expert_set_bytes = 0;
     float route_scale = 0;
     int max_context = 0;
+    bool sparse_w2 = false;
 
     // Called after the complete layout is validated, so a failed load never uploads partial weights.
     template<class F> void visit_dense(F&& f) {

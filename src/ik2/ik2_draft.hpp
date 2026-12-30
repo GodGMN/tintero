@@ -64,7 +64,7 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
 /// holds active * (window - 1) conditional distributions in request order.
 void propose_batch(Drafter* d, int active, const int* slots, const int* positions, const float* embeddings,
                    const uint16_t* lm_f16, int n_rows, int n_vocab, int window, int* tokens,
-                   const Draws* draws = nullptr, DraftMass* mass = nullptr);
+                   const Draws* draws = nullptr, DraftMass* mass = nullptr, float* conf = nullptr);
 /// The base logits through the target's head kept as planar Q8_0 (int8 [n_rows][C], FP16 scales [n_rows][C / 32]):
 /// propose's lm_f16 is not read then (the FP16 copy is fold()'s only).
 void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d);

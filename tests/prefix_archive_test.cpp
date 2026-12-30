@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -20,12 +21,12 @@ using Bytes = Archive::Bytes;
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(std::string(#x) + " (line " + std::to_string(__LINE__) + ")"); } while (false)
 
 namespace {
-void set_env(const char* name, const std::string& value) {
+void set_env(const char* name, const std::optional<std::string>& value) {
 #ifdef _WIN32
-    _putenv_s(name, value.c_str());
+    CHECK(_putenv_s(name, value ? value->c_str() : "") == 0);
 #else
-    if (value.empty()) unsetenv(name);
-    else setenv(name, value.c_str(), 1);
+    if (value) CHECK(setenv(name, value->c_str(), 1) == 0);
+    else CHECK(unsetenv(name) == 0);
 #endif
 }
 
@@ -114,7 +115,8 @@ int main() {
             return found;
         };
 
-        set_env("TINTERO_PREFIX_PERSIST_DIR", "");
+        set_env("TINTERO_PREFIX_SCOPE", std::nullopt);
+        set_env("TINTERO_PREFIX_PERSIST_DIR", std::nullopt);
         Archive off;
         open(off);
         CHECK(!off);
@@ -284,11 +286,82 @@ int main() {
             open(a);
             CHECK(!a.load(probe, 0, pieces).length);
         }
-        set_env("TINTERO_QWEN4_FIXTURE", "");
+        set_env("TINTERO_QWEN4_FIXTURE", std::nullopt);
+        // Two workers write the same IDs with different bytes. Neither can
+        // replace the other's checkpoint or adopt the unscoped entry.
+        Engine scoped;
+        scoped.read_again(0, 7);
+        CHECK(scoped.expected(40) != engine.expected(40));
+#ifndef _WIN32
+        // Exercise a present but empty math setting even in a clean environment.
+        const bool seed_empty = !std::getenv("CUBLAS_WORKSPACE_CONFIG");
+        if (seed_empty) set_env("CUBLAS_WORKSPACE_CONFIG", "");
+#endif
+        set_env("TINTERO_PREFIX_SCOPE", "one");
         {
             Archive a;
             open(a);
-            CHECK(a.load(probe, 0, pieces).length == 40);
+            CHECK(a && !a.load(probe, 0, pieces).length);
+            a.save(probe, 40, pieces, scoped.capture());
+        }
+        set_env("TINTERO_PREFIX_SCOPE", "two");
+        {
+            Archive a;
+            open(a);
+            CHECK(a && !a.load(probe, 0, pieces).length);
+            a.save(probe, 40, pieces, engine.capture());
+        }
+        set_env("TINTERO_PREFIX_SCOPE", "one");
+        for (auto name : {"ROCBLAS_USE_HIPBLASLT", "ROCBLAS_USE_HIPBLASLT_BATCHED",
+                          "ROCBLAS_DEFAULT_ATOMICS_MODE", "HIPBLASLT_TUNING_OVERRIDE_FILE",
+                          "CUBLAS_WORKSPACE_CONFIG", "NVIDIA_TF32_OVERRIDE"}) {
+            const char* old = std::getenv(name);
+            const auto before = old ? std::optional<std::string>(old) : std::nullopt;
+            set_env(name, before.value_or("") + "-changed");
+            Archive a;
+            open(a);
+            CHECK(a && !a.load(probe, 0, pieces).length);
+            set_env(name, before);
+        }
+        {
+            Archive a;
+            open(a);
+            CHECK(a.load(probe, 0, pieces).data == scoped.expected(40));
+        }
+#ifndef _WIN32
+        if (seed_empty) {
+            set_env("CUBLAS_WORKSPACE_CONFIG", std::nullopt);
+            Archive a;
+            open(a);
+            CHECK(a && !a.load(probe, 0, pieces).length);
+        }
+#endif
+        set_env("TINTERO_PREFIX_SCOPE", std::nullopt);
+        {
+            Archive a;
+            open(a);
+            CHECK(a.load(probe, 0, pieces).data == engine.expected(40));
+        }
+        std::puts("PASS scoped checkpoints, arithmetic settings and unscoped restart");
+        // Settings that size caches or print diagnostics keep the saved conversations.
+        for (const char* name : {"TINTERO_QWEN4_VRAM_RESERVE_MIB", "TINTERO_QWEN4_HOST_CACHE_MIB",
+                                 "TINTERO_QWEN4_SLOT_PARK_MIB", "TINTERO_QWEN4_SLOT_DISK_MIB",
+                                 "TINTERO_QWEN4_CACHE_SLOTS", "TINTERO_QWEN4_BATCH_TRACE"}) {
+            set_env(name, "1");
+            {
+                Archive a;
+                open(a);
+                CHECK(a.load(probe, 0, pieces).length == 40);
+            }
+            // A longer name is another setting.
+            set_env(name, std::nullopt);
+            set_env((std::string(name) + "_X").c_str(), "1");
+            {
+                Archive a;
+                open(a);
+                CHECK(a && !a.load(probe, 0, pieces).length);
+            }
+            set_env((std::string(name) + "_X").c_str(), std::nullopt);
         }
         // Replace a shard without changing path, size or modification time.
         const auto mtime = fs::last_write_time(model);

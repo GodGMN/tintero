@@ -150,6 +150,22 @@ __device__ __forceinline__ void store_fp4_head(const float* src, uint8_t* cache,
     block.pairs[(lane & 7) * 2 + 1] = fp4_encode(x.z * inv) | (fp4_encode(x.w * inv) << 4);
 }
 
+#ifdef STRATA_USE_HIP
+// Append and read use the same slot. For slabs, offset the pointer tables.
+// Contiguous layouts address the K and V planes directly.
+template <class KV>
+__device__ __forceinline__ void sequence_slot(KV*& k, KV*& v, uint8_t* const*& ks, uint8_t* const*& vs,
+                                               int slab_shift, size_t offset) {
+    if (slab_shift > 0) {
+        ks += offset;
+        vs += offset;
+    } else {
+        k += offset;
+        v += offset;
+    }
+}
+#endif
+
 // 1 warp (32 threads) per group across all q, k, v, r groups of T tokens
 template <class KV, bool Sequences = false>
 __global__ void prep_qkv_r_impl_kernel(float* q, const float* q_clip, const float* k_in, KV* kc, const float* v_in,
@@ -191,8 +207,12 @@ __global__ void prep_qkv_r_impl_kernel(float* q, const float* q_clip, const floa
     const int t = gid / per_tok, rem = gid % per_tok;
     if constexpr (Sequences) {
         pos0 = pos0_d[t] - t;
+#ifdef STRATA_USE_HIP
+        sequence_slot(kc, vc, k_slabs, v_slabs, slab_shift, slots[t] * slot_stride);
+#else
         kc += slots[t] * slot_stride;
         vc += slots[t] * slot_stride;
+#endif
     }
     const float tau = pos ? (1.0f + alpha * logf(fmaxf(1.0f, ((float) pos[t] + 1.0f) / n_floor))) : 1.0f;
     if (rem < H) {
@@ -2612,7 +2632,12 @@ void sequence_attention_quantized(float* q, float* r, float* gate, int ld, const
     prep_qkv_r_impl_kernel<uint8_t, true><<<T * (2 * H + 2 * KV), 32, 0, stream>>>(
         q, qclip, keys, kc, values, vc, r, rclip, T, H, KV, 128, dr, qcap, rcap, eps,
         ring ? nullptr : pos, alpha, floor, 0, ring, kscale, vscale, pos, q16, nullptr, nullptr,
+#ifdef STRATA_USE_HIP
+        0, nullptr, ld, ld, layout.paged, layout.fp4, slots, stride,
+        layout.slab_shift, layout.k_slabs, layout.v_slabs);
+#else
         0, nullptr, ld, ld, layout.paged, layout.fp4, slots, stride);
+#endif
     check("sequence KV append");
     const float scale = (1.f / sqrtf(128.f)) / kscale;
 #ifndef STRATA_USE_HIP
@@ -2632,7 +2657,7 @@ void sequence_attention_quantized(float* q, float* r, float* gate, int ld, const
     attn_decode_mma_combine_kernel<true><<<dim3(H, T), kFaD, (kFaD + splits * kWaNW) * sizeof(float), stream>>>(
         scratch, ml, splits, H, sink, 1.f / vscale, pos, 0, window, gate, out, nullptr, ld);
 #else
-    if (layout.fp4 && !use_subwave_decode())
+    if (layout.fp4 && !layout.slab_shift && !use_subwave_decode())
         sequence_fp4_split<<<dim3(H, splits, T), 128, 0, stream>>>(q, r, ld, kc, vc, stride, slots, pos, H, KV,
                                                               scale, rel, dr, extent, window, scratch, layout.paged, ring);
     else

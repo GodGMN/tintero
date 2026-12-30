@@ -22,18 +22,24 @@
 // prompt position, F32 raw files ([T][C], [T][n_vocab]) - what tools/ik2_compare.py holds against ref/inkling2.py's
 // seams.  Settings (IK2_*): docs/SETTINGS.md.
 #include "ik2_engine_internal.cuh"
+#include "ik2_batch_pool.hpp"
 #include "ik2_coda_transcode.hpp"
 #include "ik2_draft_weights.hpp"
 #include "ik2_loop_q8.hpp"
 #include "ik2_memory_plan.hpp"
+#include "ik2_prefix_archive.hpp"
+#include "ik2_prefix_points.hpp"
 #include "ik2_slot_rows.hpp"
+#include "../hip_wmma_probe.cuh"
 #include "../persistent_prefix.hpp"
+#include "../utf8_path.hpp"
 #include <cerrno>
+#include <fstream>
 #include <list>
 #ifdef TINTERO_QWEN4_CUDA
 #include "../qwen4/protocol.hpp"
 #endif
-#ifdef TINTERO_NEMOCHONK_CUDA
+#ifdef TINTERO_NEMOCHONK
 #include "../nemochonk/protocol.hpp"
 #endif
 
@@ -1330,7 +1336,7 @@ Pictures g_img;
 // kept state's key beside the ids.  -> an error's text, or empty
 std::string load_pictures(const std::string& path, const std::vector<int>& ids, int image_token, int C, Pictures& P,
                           std::vector<uint64_t>& sig) {
-    FILE* f = std::fopen(path.c_str(), "rb");
+    FILE* f = tintero::open_utf8_file(path);
     if (!f) return "cannot read the pictures' file";
     for (;;) {
         int32_t h[5];
@@ -1700,6 +1706,7 @@ struct ExpertTraffic {
     }
 };
 
+#include "ik2_batch_pages.cuh"
 #include "ik2_batch_serve.cuh"
 
 }  // namespace ik2::engine
@@ -1709,10 +1716,11 @@ int main(int argc, char** argv) {
 
     std::string model, toks, dump, draft_path;
     std::vector<std::string> lora_args;
-    bool explicit_ctx = false, explicit_chunk = false;
+    bool explicit_ctx = false, explicit_chunk = false, wmma_probe_only = false;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     int cache_slots = getenv("IK2_CACHE_SLOTS") ? std::atoi(getenv("IK2_CACHE_SLOTS")) : 1;
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
+    bool decision = false;                    // --decision: enable System One SCORE (else unknown command)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
     size_t cache_limit = SIZE_MAX, vram_limit = SIZE_MAX, ram_limit = SIZE_MAX;
     bool ram_limit_set = false;
@@ -1766,6 +1774,7 @@ int main(int argc, char** argv) {
         else if (a == "--lora") lora_args.push_back(next());
         else if (a == "--serve") serve = true;
         else if (a == "--serve-ik2") serve = true, serve_maya = false;
+        else if (a == "--decision") decision = true;
         else if (a == "--eos") {
             const std::string v = next();
             for (const char* p = v.c_str(); *p;) {
@@ -1776,8 +1785,10 @@ int main(int argc, char** argv) {
         }
         else if (a == "--image-token") image_token = std::atoi(next().c_str());
         else if (a == "--dump") dump = next();
+        else if (a == "--wmma-probe") wmma_probe_only = true;
         else die("unknown argument " + a);
     }
+    if (wmma_probe_only) return tintero::hip_wmma::run_cli_probe(0);
     if (vram_limit != SIZE_MAX && n_gpu != 1) die("--vram-gb requires one GPU");
     g_prof = getenv("IK2_PROF") && std::atoi(getenv("IK2_PROF"));
 #ifdef STRATA_USE_HIP
@@ -1790,6 +1801,17 @@ int main(int argc, char** argv) {
     g_flash = getenv("IK2_FLASH") && std::atoi(getenv("IK2_FLASH"));
     cudaDeviceProp hip_props{};
     CU(cudaGetDeviceProperties(&hip_props, 0));
+    if (tintero::hip_wmma::is_rdna4_arch(hip_props.gcnArchName)) {
+        const auto probe = tintero::hip_wmma::run_probe(0, /*honor_skip_env=*/true);
+        if (probe.status == tintero::hip_wmma::ProbeStatus::Pass) {
+            std::fprintf(stderr, "%s\n", tintero::hip_wmma::format_startup_diagnostic(probe).c_str());
+        } else if (probe.status == tintero::hip_wmma::ProbeStatus::SkippedByEnv) {
+            std::fprintf(stderr, "tintero: RDNA 4 WMMA probe skipped by TINTERO_SKIP_WMMA_PROBE=1 (%s)\n",
+                         probe.arch.c_str());
+        } else if (!probe.ok()) {
+            die(tintero::hip_wmma::format_startup_diagnostic(probe));
+        }
+    }
     std::fprintf(stderr, "ik2 HIP %s: %s prefill attention\n", hip_props.gcnArchName, g_flash ? "Wave32 WMMA" : "hipBLAS");
 #else
     g_flash = !(getenv("IK2_FLASH") && !std::atoi(getenv("IK2_FLASH")));
@@ -1885,23 +1907,29 @@ int main(int argc, char** argv) {
     const double t_start = now();
     Shards S(model);
     const auto* arch = S.get("general.architecture");
+    if (decision && (!arch || (arch->s != "qwen4exp" && arch->s != "qwen35")))
+        die("--decision is only supported for native qwen4exp/qwen35 models");
+    if (decision && !lora_args.empty())
+        die("--decision requires a base model without startup --lora (use live LoRA instead)");
     if (arch && arch->s == "nemochonk") {
-#ifdef TINTERO_NEMOCHONK_CUDA
+#ifdef TINTERO_NEMOCHONK
         if (!serve_maya || n_gpu != 1 || cache_slots != 1 || batch_width != 1 || !dump.empty() ||
             !draft_path.empty() || !lora_args.empty())
-            die("NemoChonk requires one CUDA stream and a text model without draft or LoRA");
+            die("NemoChonk requires one GPU slot and a text model without draft or LoRA");
         return nemo::run(model, toks, gen, explicit_ctx ? ctx : 4096, serve, eos_ids,
                          {vram_limit, cache_limit, ram_limit, explicit_chunk ? std::min(chunk, 512) : 128});
 #else
-        die("native NemoChonk requires a CUDA build");
+        die("native NemoChonk requires a CUDA or HIP build");
 #endif
     }
     // qwen35 is the same engine without hyper-connections, experts, PLE or sparse attention.
     if (arch && (arch->s == "qwen4exp" || arch->s == "qwen35")) {
 #ifdef TINTERO_QWEN4_CUDA
-        if (!serve_maya || n_gpu != 1 || cache_slots != 1 || batch_width != 1 || !dump.empty())
-            die("native Qwen4 requires a single CUDA stream and does not support layer dumps");
-        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args);
+        if (!serve_maya || cache_slots != 1 || batch_width != 1 || !dump.empty())
+            die("native Qwen4 does not support IK2 serving options or layer dumps");
+        if (n_gpu != 1 && !(n_gpu == 2 && arch->s == "qwen4exp"))
+            die("only Qwen4 MoE supports --gpus 2, other Qwen models require --gpus 1");
+        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args, n_gpu, decision);
 #else
         die("native Qwen4 requires a CUDA build");
 #endif
@@ -1971,6 +1999,13 @@ int main(int argc, char** argv) {
     if (physical_layers) c.n_pass = (int) key("loop.count");
     else if (S.get(a + "num_loops")) c.n_pass = (int) key("num_loops");
     if (c.n_pass < 1) die("loop count must be positive");
+    const int point_step = prefix_step(getenv("IK2_PREFIX_STEP"), chunk, ctx);
+    if (point_step < 0)
+        die("IK2_PREFIX_STEP must be zero or a multiple of --chunk below the per-slot context");
+    if (point_step && (!serve || n_gpu != 1 || batch_width != 1 || cache_slots > 4 || c.n_pass == 1 ||
+                       !draft_path.empty() || live_lora || !lora_args.empty() || env_enabled("IK2_SUFFIX") || g_sparse_decode))
+        die("IK2_PREFIX_STEP requires looped Inkling --serve, one GPU, IK2_BATCH=1, at most four cache slots, "
+            "no draft, LoRA, suffix or sparse decode");
     if (c.n_pass > 1) {
         c.core0 = (int) key("loop.core_start", "loop.start"), c.core1 = (int) key("loop.core_end", "loop.end"), c.rank = (int) key("loop.gate_rank");
         if (c.core0 <= 0 || c.core1 <= c.core0 || c.core0 % c.block || (c.core1 - c.core0) % c.block || c.rank <= 0)
@@ -2387,6 +2422,46 @@ int main(int argc, char** argv) {
 
     // Validate KV flags early so invalid combinations and memory shortfalls fail before any heavy allocation.
     const bool paged_kv = getenv("IK2_PAGED_KV") && atoi(getenv("IK2_PAGED_KV"));
+    std::unique_ptr<BatchPages> batch_pages;
+    if (const char* value = getenv("IK2_BATCH_PREFIX"); value && *value && std::strcmp(value, "off")) {
+#ifdef STRATA_USE_HIP
+        namespace bp = ik2::batch_prefix;
+        const auto env = [](const char* key) { const char* p = std::getenv(key); return p ? p : ""; };
+        const std::string_view scope = env("TINTERO_PREFIX_SCOPE");
+        const std::string_view arch = hip_props.gcnArchName;
+        if (scope.size() != 64 || scope.find_first_not_of("0123456789abcdef") != std::string_view::npos)
+            die("IK2_BATCH_PREFIX requires a dedicated, authenticated TINTERO_PREFIX_SCOPE worker");
+        if (arch.substr(0, arch.find(':')) != "gfx1201" || batch_width < 2 || batch_width > 8 ||
+            chunk != bp::chunk || ctx % bp::slab || !slot_park_mib || slot_disk_mib ||
+            c.n_visit != bp::visits || !bp::supported_visits(c.sliding, c.core0, c.core1, c.n_pass) ||
+            c.C != 2304 || c.KV != 8 || c.D != 128 || c.H != 24 ||
+            c.window != bp::chunk || g_kv_precision != KVPrecision::fp8 || g_kv_managed || paged_kv ||
+            env_enabled("IK2_KV_SLABS") || !g_flash || g_attn_mma != 3 || !env_enabled("IK2_DECODE_SUBWAVE") ||
+            (getenv("IK2_RELB") && !env_enabled("IK2_RELB")) || std::strcmp(env("ROCBLAS_USE_HIPBLASLT"), "0"))
+            die("IK2_BATCH_PREFIX requires gfx1201 Mini, IK2_BATCH=2..8, --chunk 1024, 2048-aligned context per "
+                "slot, IK2_SLOT_PARK_MIB>0, linear FP8, flash, MMA=3, subwave decode and ROCBLAS_USE_HIPBLASLT=0");
+        if (batch_draft || live_lora || !lora_args.empty() || !g_abl_r.empty() || point_step || g_sparse_decode ||
+            env_enabled("IK2_SUFFIX") || *env("TINTERO_PREFIX_PERSIST_DIR"))
+            die("IK2_BATCH_PREFIX excludes draft, LoRA, ablation, suffix, sparse attention and persistent prefixes");
+        try {
+            std::ifstream input(env("IK2_BATCH_PREFIX_FILE"));
+            bp::Options opts;
+            opts.mode = bp::parse_mode(value);
+            if (const char* p = getenv("IK2_BATCH_PREFIX_POLICY"); p && std::strcmp(p, "lru"))
+                die("IK2_BATCH_PREFIX_POLICY only supports lru");
+            if (const char* p = getenv("IK2_BATCH_PREFIX_TTL")) opts.ttl = bp::parse_ttl(p);
+            opts.budget = slot_park_mib << 20;
+            opts.trace = env_enabled("IK2_SLOT_TRACE");
+            if (const char* p = getenv("IK2_BATCH_PREFIX_DEVICE_MIB"))
+                opts.pool_pages = bp::pool_pages(p, ctx, batch_width, BatchPages::page_bytes >> 20);
+            if (vram_limit != SIZE_MAX && !opts.pool_pages)
+                die("use IK2_BATCH_PREFIX_DEVICE_MIB with an explicit --vram-gb limit");
+            batch_pages = std::make_unique<BatchPages>(opts, batch_width, input, ctx, c.n_vocab);
+        } catch (const std::exception& e) { die(e.what()); }
+#else
+        die("IK2_BATCH_PREFIX requires HIP on gfx1201");
+#endif
+    }
 #ifdef STRATA_USE_HIP
     if (g_sparse_decode && (!byte_cache(false) || (paged_kv && !packed_cache(false)) || c.D != 128 || g_attn_mma != 3))
         die("IK2_SPARSE_DECODE on HIP requires quantized global KV (fp8/fp4/fp4-global) and IK2_ATTN_MMA=3 with 128-wide heads");
@@ -2589,6 +2664,12 @@ int main(int argc, char** argv) {
         pin_in.kv_vmm_granularity = g_kv_vmm_enabled ? qwen4::ElasticBuf::min_granularity(0) : (size_t(2) << 20);
 #endif
         pin_in.kv_slabs_enabled = use_kv_slabs;
+        if (batch_pages) {
+            pin_in.batch_global_bytes = batch_pages->reserved();
+            // The grouped checkpoint store pins host payloads independently of slot exchange.
+            pin_in.batch_host_bytes = batch_pages->options.budget;
+            pin_in.batch_table_bytes = size_t(ctx / BatchPages::slab) * batch_width * BatchPages::planes * sizeof(void*);
+        }
         pin_in.kv_slab_tokens = k::kKvSlabTokens;
         pin_in.dense_q8 = dense_q8_flag;
         pin_in.gate_q8 = gate_q8;
@@ -2730,10 +2811,12 @@ int main(int argc, char** argv) {
                                                             : ctx
 #endif
                                               );
-            if (!g_kv_managed || c.sliding[l])
+            if ((!g_kv_managed && !(batch_pages && batch_pages->reserved())) || c.sliding[l])
                 kv_b += (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * cap * kv_row_bytes(c.KV * c.D, c.sliding[l]) * 2;
         }
         kv_b *= (size_t) (slot_park_host ? 1 : cache_slots);   // parked slots keep their KV in host RAM
+        if (batch_pages) kv_b += batch_pages->reserved() +
+            size_t(ctx / BatchPages::slab) * batch_width * BatchPages::planes * sizeof(void*);
         const size_t fr0 = initial_dev_mem[0].free_bytes;
         // With resident-only loading the actual post-workspace budget decides how many experts fit.
         const size_t reserve = resident_only ? size_t{256} << 20 : size_t{3} << 29;
@@ -2818,6 +2901,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     }
 
+    std::string plan_info;
     // Pre-load VRAM and host RAM feasibility check (runs before pinning experts or uploading weights).
     {
         const bool precheck_enabled = !(getenv("IK2_PRECHECK") && !std::atoi(getenv("IK2_PRECHECK")));
@@ -2901,6 +2985,22 @@ int main(int argc, char** argv) {
             std::printf("%s\n", chk.summary.c_str());
             std::fflush(stdout);
             if (!chk.ok && precheck_enabled) die(chk.error);
+            if (serve && serve_maya && precheck_enabled) {
+                plan_info = ik2::memplan::plan_info_fields(pin_in, chk, point_step, getenv("IK2_REPORT_PLAN"));
+#ifdef STRATA_USE_HIP
+                // Optional identity must neither block startup nor consume a prior runtime error.
+                if (!plan_info.empty() && hipPeekAtLastError() == hipSuccess) {
+                    char pci[64]{};
+                    int runtime = 0;
+                    if (hipDeviceGetPCIBusId(pci, sizeof(pci), d) == hipSuccess &&
+                        hipRuntimeGetVersion(&runtime) == hipSuccess && pci[0] && runtime > 0) {
+                        plan_info += std::string(" plan_pci=") + pci + " plan_hip=" + std::to_string(runtime);
+                    } else {
+                        (void)hipGetLastError();
+                    }
+                }
+#endif
+            }
         }
     }
 
@@ -3115,7 +3215,9 @@ int main(int argc, char** argv) {
         use_dev(Ly.dev);
         Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlockMax)) : ctx;
         if (byte_cache(Ly.sliding)) {
-            if (use_kv_slabs && !Ly.sliding) {
+            if (batch_pages && !Ly.sliding) {
+                BatchPages::tables(Vi, batch_width);
+            } else if (use_kv_slabs && !Ly.sliding) {
                 Vi.kv_slab_shift = k::kKvSlabShift;
                 Vi.kv_slabs_max = (Vi.kv_cap + k::kKvSlabTokens - 1) / k::kKvSlabTokens;
                 Vi.kv_slab_bytes = (size_t)k::kKvSlabTokens * kv_row_bytes(KD, false);
@@ -3179,6 +3281,7 @@ int main(int argc, char** argv) {
         Vi.h_attn = dalloc<float>(batch_width * 3 * C);
         Vi.h_mlp = dalloc<float>(batch_width * 3 * C);
     }
+    if (batch_pages) batch_pages->reserve();
     c.n_rows = (int) (S.info("output.weight")->elements() / C);
     if (!lora_stack.empty()) {
         for (const ik2::ParsedLora& item : lora_stack) {
@@ -3279,7 +3382,12 @@ int main(int argc, char** argv) {
                 kv_bytes_init += Vi.kv_slab_shift > 0 ? Vi.kv_slab_bytes * 2 : (size_t) Vi.kv_cap * row_b;
             }
         }
-        if (use_kv_slabs)
+        if (batch_pages) {
+            std::printf("kv cache: %s, %d slots, %d-row global pages (%zu MiB reserved, %s), "
+                        "%.2f GiB logical KV if all slots are full\n",
+                        kv_format_name(), batch_width, BatchPages::slab, batch_pages->reserved() >> 20,
+                        batch_pages->reserved() ? "fixed pool" : "on demand", kv_bytes_max * batch_width / 1073741824.0);
+        } else if (use_kv_slabs)
             std::printf("kv cache: %s%s, 32k on-demand slabs (%.2f GiB initial / %.2f GiB max across %d layer%s)\n",
                         kv_format_name(), paged_kv ? ", 16-token global pages" : "",
                         kv_bytes_init / 1073741824.0, kv_bytes_max / 1073741824.0, c.n_visit,
@@ -3535,12 +3643,52 @@ int main(int argc, char** argv) {
         suffix_window = 0;
 
     tintero::PersistentPrefixes persistent;
+    tintero::PrefixArchive archive;
+    PrefixRows prefix_rows;
     if (serve) {
         const std::string layout = std::string("inkling/") + kv_format_name() + "/" + std::to_string(chunk) +
                                    "/" + std::to_string(paged_kv);
-        persistent.open(S.paths, layout, ctx, c.n_vocab,
-                        n_gpu == 1 && batch_width == 1 && !use_kv_slabs && !drafter &&
-                        !live_lora && lora_args.empty() && g_abl_r.empty());
+        const bool supported = n_gpu == 1 && batch_width == 1 && !use_kv_slabs && !drafter &&
+                               !live_lora && lora_args.empty() && g_abl_r.empty();
+        const bool scoped = tintero::prefix_identity::scoped_disk();
+        if (!point_step && !scoped) {
+            persistent.open(S.paths, layout, ctx, c.n_vocab, supported);
+        } else if (const char* path = getenv("TINTERO_PREFIX_PERSIST_DIR"); path && *path) {
+#ifdef STRATA_USE_HIP
+            const std::string device = std::string("hip/") + hip_props.gcnArchName;
+            const bool identified = *hip_props.gcnArchName;
+            const bool compatible = (!point_step && c.n_pass == 1) ||
+                                    prefix_replay_compatible(hip_props.gcnArchName, getenv("ROCBLAS_USE_HIPBLASLT"));
+#else
+            cudaDeviceProp prop{};
+            const auto status = cudaGetDeviceProperties(&prop, 0);
+            if (!scoped) CU(status);
+            const std::string device = scoped ? tintero::prefix_identity::cuda_device(prop.name, prop.major, prop.minor)
+                                              : std::string("cuda/") + prop.name;
+            const bool identified = status == cudaSuccess && !device.empty();
+            const bool compatible = true;
+#endif
+            const int coda_type = transcode_active ? coda_plan.target_type : 0;
+            if (!supported || (scoped && !identified)) {
+                std::fprintf(stderr, "ik2 prefix: disk reuse disabled for this KV or model configuration\n");
+            } else if (!compatible) {
+                std::fprintf(stderr, "ik2 prefix: disk reuse disabled on gfx1201. Set ROCBLAS_USE_HIPBLASLT=0 "
+                                     "on both runs for reproducible prefill. RAM reuse is still available.\n");
+            } else if (!point_step) {
+                persistent.open(S.paths, prefix_weight_layout(layout + "/" + device, coda_type, g_dense_q8),
+                                ctx, c.n_vocab, true);
+            } else if (point_step < c.window || (paged_kv && point_step % 16)) {
+                std::fprintf(stderr, "ik2 prefix: disk reuse needs a full sliding window and whole KV pages per step\n");
+            } else {
+                for (const Visit& v : M.V) {
+                    const bool local = M.L[v.l].sliding;
+                    prefix_rows.add_visit(v.kc8 ? (void*)v.kc8 : (void*)v.kc, v.vc8 ? (void*)v.vc8 : (void*)v.vc,
+                                          kv_row_bytes(KD, local), local && v.kv_cap < ctx ? c.window : 0, KD, C);
+                }
+                archive.open(S.paths, prefix_archive_layout(layout, device, coda_type, g_dense_q8), ctx,
+                             prefix_rows.state_bytes(), true, point_step);
+            }
+        }
     }
     SlotStorage slot_storage;
     if (batch_width == 1 && (cache_slots > 1 || persistent)) {
@@ -4458,12 +4606,45 @@ int main(int argc, char** argv) {
                       total, vram, ram, total - vram - ram, cache_bytes >> 20);
         g_expert_info = buf;
         if (pool_bytes) g_expert_info += " host_pool_mib=" + std::to_string(pool_bytes >> 20);
+        g_expert_info += plan_info;
     }
     if (serve) {
         if (eos_ids.empty()) {
             if (const auto* e = S.get("tokenizer.ggml.eos_token_id")) eos_ids.push_back((int) e->u);
             eos_ids.push_back(199999);   // (Inkling 2's <|endoftext|>)
         }
+        // Extract GGUF tokenizer tables before S.files may be closed so native JSON
+        // grammar decoding can build its vocabulary index lazily on first use.
+        struct Ik2TokMeta {
+            std::string model;
+            std::vector<std::string> tokens;
+            std::vector<int32_t> token_types;
+        } tok_meta;
+        if (!S.files.empty()) {
+            if (const auto* m = S.files[0]->get("tokenizer.ggml.model")) tok_meta.model = m->s;
+            strata::MetaValue entries;
+            if (S.files[0]->get_full("tokenizer.ggml.tokens", entries)) {
+                tok_meta.tokens.reserve(entries.items.size());
+                for (const auto& item : entries.items) tok_meta.tokens.push_back(item.s);
+            }
+            strata::MetaValue types;
+            if (S.files[0]->get_full("tokenizer.ggml.token_type", types)) {
+                tok_meta.token_types.reserve(types.items.size());
+                for (const auto& item : types.items) tok_meta.token_types.push_back(static_cast<int32_t>(item.u));
+            }
+        }
+        std::unique_ptr<tintero::json_grammar::Vocab> grammar_vocab;
+        auto ensure_grammar_vocab = [&]() -> const tintero::json_grammar::Vocab& {
+            if (!grammar_vocab) {
+                if (tok_meta.tokens.empty())
+                    throw tintero::json_grammar::SchemaError("model GGUF is missing tokenizer.ggml.tokens");
+                grammar_vocab = std::make_unique<tintero::json_grammar::Vocab>(
+                    tintero::json_grammar::Vocab::from_gguf(tok_meta.tokens, tok_meta.token_types, tok_meta.model));
+                tok_meta.tokens.clear();
+                tok_meta.token_types.clear();
+            }
+            return *grammar_vocab;
+        };
         std::vector<uint8_t> embd_owned;
         if (g_fast && host_mmap && !g_managed_experts) {
             const size_t embd_bytes = (size_t) c.n_vocab * (c.C / k::block_values(M.embd_type)) * k::block_bytes(M.embd_type);
@@ -4477,42 +4658,41 @@ int main(int argc, char** argv) {
         // the answer on stdout as "@TOK id" lines then "@END reason prompt_tokens cached_tokens prompt_s gen_s".  The
         // tokens whose state the model holds are kept: a request that starts with them runs only what follows.
         double t_exp = 0;
-        // Snapshots of every short conv's history (plus sliding-layer KV windows in host RAM) at the end of a
-        // request's prompt (before its generation): an agent's next turn usually agrees with the last one up to
-        // there and no further (the model's own reply comes back re-rendered, its thinking dropped), so the state
-        // goes back to that point instead of the start. Full-layer KV needs nothing: positions rewrite cleanly.
-        struct Snap {
-            int pos = -1;
-            std::vector<float*> h;   // [layer * 4 + conv]
-            std::vector<std::vector<uint8_t>> kv_k, kv_v;
-            std::vector<float> logits;
-            std::vector<float> draft_rnn;
-        };
+        // Save short conv histories and sliding KV at the prompt end, optionally also at
+        // aligned chunk boundaries. Global rows before a checkpoint stay in place.
+        using Snap = PromptSnap;
         struct Conversation {
             std::vector<int> hist;
             std::vector<uint64_t> hist_sig;
             std::vector<float> last;
             std::vector<Snap> snaps;
+            tintero::PrefixArchive::Source disk_source;
             int snap_next = 0;
             uint64_t used = 0;
             bool ablate = false;
             uint64_t lora_generation = 0;
 
-            int checkpoint(size_t shared, size_t length) const {
-                int best = -1;
+            // A branch invalidates later snapshots. Fill holes before replacing a live one.
+            Snap& next_snapshot() {
                 for (size_t i = 0; i < snaps.size(); ++i) {
-                    const auto pos = snaps[i].pos;
-                    const bool exact = (size_t)pos == length && !snaps[i].logits.empty();
-                    if (pos >= 0 && (size_t)pos <= shared && ((size_t)pos < length || exact) &&
-                        (best < 0 || pos > snaps[best].pos)) best = (int)i;
+                    const int index = (snap_next + int(i)) % int(snaps.size());
+                    if (snaps[index].pos < 0) {
+                        snap_next = index;
+                        break;
+                    }
                 }
-                return best;
+                Snap& sn = snaps[snap_next];
+                snap_next = (snap_next + 1) % int(snaps.size());
+                return sn;
             }
         };
         std::vector<Conversation> conversations(cache_slots);
         int active_slot = 0;
         uint64_t request_order = 0;
         if (batch_width == 1) for (auto& convo : conversations) convo.snaps.resize(std::max(1, 8 / cache_slots));
+        if (point_step)
+            std::fprintf(stderr, "ik2 prefix: step=%d chunk=%d interior_limit=%zu per slot\n",
+                         point_step, chunk, conversations.front().snaps.size() - 1);
         for (auto& convo : conversations) for (auto& sn : convo.snaps) {
             sn.kv_k.resize(M.V.size());
             sn.kv_v.resize(M.V.size());
@@ -4544,10 +4724,8 @@ int main(int argc, char** argv) {
                     uint8_t* dk = Ly.kc8 ? Ly.kc8 : (uint8_t*) Ly.kc;
                     uint8_t* dv = Ly.vc8 ? Ly.vc8 : (uint8_t*) Ly.vc;
                     const size_t bytes = (size_t)w * row_b;
-                    if (save && sn.kv_k[l].size() < bytes) {
-                        sn.kv_k[l].resize(bytes);
-                        sn.kv_v[l].resize(bytes);
-                    }
+                    if (save && sn.kv_k[l].size() < bytes) sn.kv_k[l].resize(bytes);
+                    if (save && sn.kv_v[l].size() < bytes) sn.kv_v[l].resize(bytes);
                     uint8_t* hk = sn.kv_k[l].data();
                     uint8_t* hv = sn.kv_v[l].data();
                     CU(cudaMemcpyAsync(save ? hk : dk + (size_t) s0 * row_b, save ? dk + (size_t) s0 * row_b : hk,
@@ -4576,6 +4754,21 @@ int main(int argc, char** argv) {
             }
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
         };
+        auto save_snapshot = [&](Conversation& slot, int pos, const std::vector<float>* logits) {
+            Snap& sn = slot.next_snapshot();
+            try {
+                sn.pos = pos;
+                if (logits) sn.logits = *logits;
+                else sn.logits.clear();
+                snap_copy(sn, true);
+            } catch (const std::bad_alloc&) {
+                if (!point_step) throw;
+                // A window allocation can fail after earlier copies were submitted.
+                SlotStorage::sync();
+                sn.discard_windows();
+                std::fprintf(stderr, "ik2 prefix: skipping optional snapshot, out of host memory\n");
+            }
+        };
         auto clear_meta = [](Conversation& slot) {
             for (auto& sn : slot.snaps) {
                 sn.pos = -1;
@@ -4584,6 +4777,7 @@ int main(int argc, char** argv) {
             }
             slot.hist.clear();
             slot.hist_sig.clear();
+            slot.disk_source.reset();
             slot.last.clear();
             slot.used = 0;
             slot.ablate = false;
@@ -4894,8 +5088,9 @@ int main(int argc, char** argv) {
         };
         if (batch_width > 1) {
             serve_sequences(M, batch_width, ctx, chunk, image_token, eos_ids, drafter, draft_head,
-                            slot_park_mib, live_lora, lora_command, select_live_lora,
-                            [&](uint64_t id) { return id == 0 || live_loras.count(id); });
+                            slot_park_mib, batch_pages.get(), live_lora, lora_command, select_live_lora,
+                            [&](uint64_t id) { return id == 0 || live_loras.count(id); },
+                            ensure_grammar_vocab);
             pop_dump();
             return 0;
         }
@@ -5036,7 +5231,7 @@ int main(int argc, char** argv) {
             const bool drafts = drafter && g_fast && g_block;   // (the request loop's spec_on)
             const bool adaptive_suffix = !getenv("IK2_SPEC_SUFFIX") || atoi(getenv("IK2_SPEC_SUFFIX"));   // (SpecCtl::suffix_on)
             const int lookup = suffix_window > 0 || (drafts && adaptive_suffix) ? 1 : 0;
-            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d ablate_per_request=%d slot_park_mib=%zu slot_disk_mib=%zu live_lora=%d dflash=%d mtp=%d lookup=%d%s\n",
+            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d cache_slots=%d ablate=%d ablate_per_request=%d slot_park_mib=%zu slot_disk_mib=%zu live_lora=%d json_grammar=1 dflash=%d mtp=%d lookup=%d%s\n",
                         kv_format_name(), ctx, n_gpu, cache_slots, has_ablate, has_ablate,
                         slot_park_host ? slot_park_mib : 0, slot_disk_mib, live_lora ? 1 : 0, drafts && dflash ? 1 : 0,
                         drafts && !dflash ? 1 : 0, lookup, g_expert_info.c_str());
@@ -5125,6 +5320,9 @@ int main(int argc, char** argv) {
             std::string ablate_err;
             uint64_t req_lora_gen = 0;
             std::string lora_parse_err;
+            std::string json_schema_hex, grammar_err;
+            bool grammar_in_think = false;
+            int grammar_think_start = -1, grammar_think_end = -1;
             if (serve_maya) {
                 stops = eos_ids;
                 in >> max_new;
@@ -5141,6 +5339,13 @@ int main(int argc, char** argv) {
                     const std::string k = w.substr(0, eq), v = w.substr(eq + 1);
                     if (k == "seed") seed = std::atoll(v.c_str());
                     else if (k == "stop_token") stops.push_back(std::atoi(v.c_str()));
+                    else if (k == "json_schema") json_schema_hex = v;
+                    else if (k == "grammar_in_think") {
+                        if (v == "0") grammar_in_think = false;
+                        else if (v == "1") grammar_in_think = true;
+                        else grammar_err = "grammar_in_think: expected 0 or 1";
+                    } else if (k == "grammar_think_start") grammar_think_start = std::atoi(v.c_str());
+                    else if (k == "grammar_think_end") grammar_think_end = std::atoi(v.c_str());
                     else if (k == "ablate") {
                         if (v == "0") req_ablate = false;
                         else if (v == "1") req_ablate = true;
@@ -5160,6 +5365,29 @@ int main(int argc, char** argv) {
                 stops = parse_ints(stops_s);
             }
             const std::vector<int> ids = parse_ints(ids_s);
+            std::unique_ptr<tintero::json_grammar::GrammarSession> grammar;
+            if (grammar_err.empty() && !json_schema_hex.empty()) {
+                try {
+                    const std::string schema_json = tintero::json_grammar::hex_decode_schema(json_schema_hex);
+                    const auto compiled = tintero::json_grammar::CompiledSchema::compile(schema_json, false);
+                    const auto& gvocab = ensure_grammar_vocab();
+                    tintero::json_grammar::ThinkConfig tc;
+                    tc.think_start_id = grammar_think_start >= 0 ? grammar_think_start : gvocab.find_token_id("<think>");
+                    tc.think_end_id = grammar_think_end >= 0 ? grammar_think_end : gvocab.find_token_id("</think>");
+                    if (grammar_in_think) tc.mode = tintero::json_grammar::ThinkMode::InThink;
+                    else if (grammar_think_start >= 0 || grammar_think_end >= 0)
+                        tc.mode = tintero::json_grammar::ThinkMode::Optional;
+                    else tc.mode = tintero::json_grammar::ThinkMode::Disabled;
+                    grammar = std::make_unique<tintero::json_grammar::GrammarSession>(compiled, gvocab, stops, tc);
+                } catch (const std::exception& e) {
+                    grammar_err = e.what();
+                }
+            }
+            if (!grammar_err.empty()) {
+                std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0\n", grammar_err.c_str(), ids.size());
+                std::fflush(stdout);
+                continue;
+            }
             if (!ablate_err.empty()) {
                 std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0\n", ablate_err.c_str(), ids.size());
                 std::fflush(stdout);
@@ -5234,21 +5462,27 @@ int main(int argc, char** argv) {
                            (shared < candidate.hist_sig.size() ? candidate.hist_sig[shared] : 0) == sig[shared])
                         ++shared;
                 }
-                const bool can_append = live && shared == candidate.hist.size() &&
+                // In checkpoint mode a generated tail or an incomplete prefill chunk
+                // cannot stand in for the same tokens read by a cold, full chunk.
+                const bool can_append = !point_step && live && shared == candidate.hist.size() &&
                                         (shared < ids.size() || !candidate.last.empty());
-                const int checkpoint = !live ? -1 : can_append ? -1 : candidate.checkpoint(shared, ids.size());
+                const int checkpoint = !live || can_append ? -1 :
+                    prefix_checkpoint(candidate.snaps, shared, ids.size(), point_step ? chunk : 1);
                 const size_t reusable = can_append ? shared : checkpoint < 0 ? 0 : candidate.snaps[checkpoint].pos;
                 const bool preferred = reusable ? candidate.used > conversations[selected].used
                                                 : candidate.used < conversations[selected].used;
                 if (i == 0 || reusable > best_reusable || (reusable == best_reusable && preferred)) {
                     restore = checkpoint;
                     selected = i;
-                    L = shared;
+                    L = point_step ? reusable : shared;
                     best_reusable = reusable;
                 }
             }
             if (selected != active_slot) {
                 const int previous = active_slot;
+                // With no usable checkpoint this slot is only an eviction victim.
+                // Drop its packed copy before exchange can read it back from disk.
+                if (point_step && !best_reusable && slot_storage.packed) slot_storage.discard(selected);
                 const size_t incoming = slot_storage.kept(selected) ? conversations[selected].hist.size() : 0;
                 if (!slot_storage.exchange(previous, selected, conversations[previous].hist.size(), incoming)) {
                     clear_meta(conversations[selected]);
@@ -5258,7 +5492,8 @@ int main(int argc, char** argv) {
                 if (!slot_storage.kept(previous)) clear_meta(conversations[previous]);
                 active_slot = selected;
             }
-            if (restore >= 0 && cache_slots > 1) {
+            if (restore >= 0 && cache_slots > 1 &&
+                (!point_step || prefix_needs_fork(conversations[selected].snaps, L, ids.size()))) {
                 // Keep both descendants when there is space. With every slot occupied,
                 // rewind the matching chat in place so its retry cannot evict a different chat.
                 auto empty = std::find_if(conversations.begin(), conversations.end(),
@@ -5272,11 +5507,16 @@ int main(int argc, char** argv) {
                     L = checkpoint.pos;
                     empty->hist.assign(source.hist.begin(), source.hist.begin() + L);
                     empty->hist_sig.assign(source.hist_sig.begin(), source.hist_sig.begin() + std::min(L, source.hist_sig.size()));
+                    empty->disk_source.reset();
                     empty->ablate = source.ablate;
                     empty->lora_generation = source.lora_generation;
                     if (L == ids.size() && !checkpoint.logits.empty()) empty->last = checkpoint.logits;
                     else empty->last.clear();
                     for (auto& sn : empty->snaps) { sn.pos = -1; sn.logits.clear(); sn.draft_rnn.clear(); }
+                    // An older exact endpoint can fork without running prefill. Keep it
+                    // selectable here so a repeat won't rewind the longer source.
+                    if (point_step && L == ids.size() && !empty->last.empty())
+                        save_snapshot(*empty, (int) L, &empty->last);
                     if (!slot_storage.kept(selected)) clear_meta(source);
                     active_slot = target;
                 }
@@ -5286,7 +5526,6 @@ int main(int argc, char** argv) {
             auto& hist_sig = slot.hist_sig;
             auto& last = slot.last;
             auto& snaps = slot.snaps;
-            auto& snap_next = slot.snap_next;
             if (live_lora && slot.lora_generation != req_lora_gen) {
                 reset(slot);
                 slot.lora_generation = req_lora_gen;
@@ -5319,6 +5558,35 @@ int main(int argc, char** argv) {
             }
             slot.ablate = req_ablate;
             const bool persist_text = persistent && emb_path.empty() && !req_ablate;
+            const bool persist_points = archive && emb_path.empty() && !req_ablate;
+            if (slot.disk_source && slot.disk_source->length > L) slot.disk_source.reset();
+            if (persist_points && L < ids.size()) {
+                auto hit = archive.load(ids, L, std::cref(prefix_rows));
+                if (hit.length) {
+                    try {
+                        hist.reserve(hit.length);
+                        hist_sig.reserve(hit.length);
+                    } catch (const std::bad_alloc&) {
+                        hit = {};
+                        std::fprintf(stderr, "ik2 prefix: skipping disk restore, out of host memory\n");
+                    }
+                }
+                if (hit.length > L && hit.length < ids.size() && hit.length % point_step == 0) {
+                    clear_meta(slot);
+                    ensure_kv_slabs(M, int(hit.length));
+                    Snap& sn = slot.next_snapshot();
+                    if (prefix_rows.restore(sn, hit, SlotStorage::upload, SlotStorage::sync)) {
+                        snap_copy(sn, false);
+                        L = hit.length;
+                        hist.assign(ids.begin(), ids.begin() + L);
+                        hist_sig.assign(L, 0);
+                        slot.disk_source = std::move(hit.source);
+                    } else {
+                        reset(slot);
+                        L = 0;
+                    }
+                }
+            }
             bool loaded = false;
             if (persist_text && L < ids.size()) {
                 auto hit = persistent.load(ids, L, [&](size_t n, size_t boundary) {
@@ -5336,6 +5604,8 @@ int main(int argc, char** argv) {
                 }
             }
             const int cached = (int) L;
+            const auto points = prefix_points(int(ids.size()), cached, emb_path.empty() ? point_step : 0,
+                                              int(snaps.size()));
             if (live_lora && lora_cache_budget > 0) {
                 std::fprintf(stderr, "ik2 live prefix: %d reused, %zu/%zu archived bytes\n",
                              cached, saved_prefix_bytes(), lora_cache_budget);
@@ -5386,6 +5656,8 @@ int main(int argc, char** argv) {
                         forward(M, ids.data() + p0, n, (int) p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
                                 std::string(), lo, nullptr, t_exp);
                         if (last_c) last = std::move(lo);
+                        if (!points.empty() && std::binary_search(points.begin(), points.end(), int(p0 + n)))
+                            save_snapshot(slot, int(p0 + n), nullptr);
                         if (drafter) {   // (the drafter's context for these positions, from their taps)
                             ik2::draft::prefill_context(drafter, g_taps, g_taps_ld, n, (int) p0, ids.size());
                             if (last_c) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
@@ -5399,7 +5671,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (cancelled) {
+            if (cancelled || (point_step && g_cancel)) {
                 reset(slot);
                 const double elapsed = now() - t0;
                 if (spec_metrics_on) tintero::write_spec_metrics(stderr, "ik2", "serve", 0, {});
@@ -5417,19 +5689,16 @@ int main(int argc, char** argv) {
                         return pack_rows(slot_storage.regions, ids.size(), SlotStorage::download, SlotStorage::sync);
                     });
                 }
-                // Branching invalidates newer snapshots. Reuse an empty slot before evicting a shared prefix.
-                for (size_t i = 0; i < snaps.size(); ++i) {
-                    const int s_idx = (snap_next + (int)i) % (int)snaps.size();
-                    if (snaps[s_idx].pos < 0) {
-                        snap_next = s_idx;
-                        break;
-                    }
+                // Publish only after a complete prefill. Adjacent marks in an
+                // unchanged history append rows rather than copying the prefix.
+                if (persist_points) for (int pos : points) {
+                    auto mark = std::find_if(snaps.begin(), snaps.end(), [pos](const Snap& s) { return s.pos == pos; });
+                    if (mark == snaps.end()) continue;
+                    slot.disk_source = archive.save(ids, pos, std::cref(prefix_rows), [&](size_t a, size_t b, bool end) {
+                        return prefix_rows.capture(*mark, a, b, end, SlotStorage::download, SlotStorage::sync);
+                    }, slot.disk_source);
                 }
-                Snap& sn = snaps[snap_next];
-                snap_next = (snap_next + 1) % (int) snaps.size();
-                sn.pos = (int) hist.size();
-                sn.logits = last;
-                snap_copy(sn, true);
+                save_snapshot(slot, (int) hist.size(), &last);
             }
             slot.lora_generation = req_lora_gen;
             if (const char* dump_logits = std::getenv("IK2_SERVE_DUMP_LOGITS");
@@ -5470,12 +5739,35 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < g_cand.n; ++i) candidates[i] = {g_cand.val[i], g_cand.idx[i]};
                 return pick_weighted(candidates, sc, rng);
             };
+            const uint64_t grammar_seed = seed >= 0 ? static_cast<uint64_t>(seed) : 0x54494e5445524fULL;
+            auto lazy_constrain = [&](int proposed, const std::vector<float>& cpu_logits, bool was_argmax,
+                                      uint64_t pos_idx) -> int {
+                if (!grammar) return proposed;
+                std::vector<float> lazy_buf;
+                return tintero::json_grammar::lazy_check_and_redraw(
+                    *grammar, proposed, grammar_seed, pos_idx,
+                    [&]() -> const float* {
+                        if (cpu_logits.size() >= (size_t) c.n_vocab) return cpu_logits.data();
+                        download_last_logits_row(M, 0, 1, was_argmax, lazy_buf);
+                        return lazy_buf.data();
+                    },
+                    [&](const float* masked, int vocab_size, std::mt19937_64& redraw_rng) -> int {
+                        auto all_cands = logit_candidates(masked, vocab_size, sc, penalties);
+                        std::vector<std::pair<float, int>> valid;
+                        valid.reserve(all_cands.size());
+                        for (const auto& entry : all_cands) {
+                            if (std::isfinite(entry.first)) valid.push_back(entry);
+                        }
+                        if (valid.empty()) return proposed;
+                        return pick_weighted(valid, sc, redraw_rng);
+                    });
+            };
             // Penalties can move a token into the candidate set, so apply them to the full vocabulary.
             const bool use_cand = !sc.penalizes() && !(getenv("IK2_CAND") && !std::atoi(getenv("IK2_CAND")));
             bool cand = false;
             const char* reason = "length";
             int n_out = 0;
-            int greedy_tok = greedy && !last.empty() ? pick(last.data()) : -1;
+            int greedy_tok = greedy && !last.empty() ? lazy_constrain(pick(last.data()), last, false, 0) : -1;
             int pending_sample = -1;
             RowSampler suffix_sample;
             if (!device_greedy) suffix_sample = [&](const float* logits, int input) {
@@ -5493,7 +5785,7 @@ int main(int argc, char** argv) {
             };
             if (spec_on) {
                 sctl.reset_request(!greedy);
-                if (sctl.suffix_on) sctl.suffix.sync(hist.data(), hist.size(), /*verify_prefix=*/true);
+                if (sctl.suffix_on) sctl.sync_suffix(hist.data(), hist.size(), /*verify_prefix=*/true, /*is_prompt=*/true);
             }
             size_t next_placement = hist.size() + kPlacementInterval;
             for (int i = 0; i < max_new; ++i) {
@@ -5505,11 +5797,15 @@ int main(int argc, char** argv) {
                     reason = "cancelled";
                     break;
                 }
-                const int tok = greedy              ? greedy_tok
-                                : pending_sample >= 0 ? pending_sample
-                                : cand                ? pick_cand()
-                                                      : pick(last.data());
+                const int raw_tok = greedy              ? greedy_tok
+                                    : pending_sample >= 0 ? pending_sample
+                                    : cand                ? pick_cand()
+                                                          : pick(last.data());
+                const int tok = (greedy || pending_sample >= 0)
+                                    ? raw_tok
+                                    : lazy_constrain(raw_tok, last, false, static_cast<uint64_t>(n_out));
                 pending_sample = -1;
+                if (grammar) grammar->accept_token(tok);
                 ++n_out;
                 if (spec_metrics_on) pending_metrics.emit();
                 std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", tok);
@@ -5519,16 +5815,18 @@ int main(int argc, char** argv) {
                     break;
                 }
                 if (i + 1 == max_new) break;
+                const GrammarHook ghook{grammar.get(), grammar_seed, static_cast<uint64_t>(n_out), &sc, &penalties};
                 if (suffix_window && i >= suffix_at) {
                     ensure_kv_slabs(M, (int)hist.size() + suffix_window + 1);
                     std::vector<int> next;
                     tintero::SpecWindow window;
                     const int n =
                         verify_suffix(M, hist, tok, max_new - i - 1, stops, next, t_exp, suffix_stats, suffix_sample,
-                                      spec_metrics_on ? &window : nullptr);
+                                      spec_metrics_on ? &window : nullptr, grammar ? &ghook : nullptr);
                     if (n) {
                         hist.push_back(tok);
                         for (int j = 0; j < n - 1; ++j) {
+                            if (grammar) grammar->accept_token(next[j]);
                             std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
                             hist.push_back(next[j]);
                         }
@@ -5557,9 +5855,10 @@ int main(int argc, char** argv) {
                     std::vector<int> next;
                     SpecStepMetrics metrics;
                     spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next, penalties, &sctl, &hist, room,
-                              spec_metrics_on ? &metrics : nullptr);
+                              spec_metrics_on ? &metrics : nullptr, grammar ? &ghook : nullptr);
                     hist.push_back(tok);
                     for (size_t j = 0; j + 1 < next.size(); ++j) {
+                        if (grammar) grammar->accept_token(next[j]);
                         std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
                         hist.push_back(next[j]);
                     }
@@ -5585,7 +5884,7 @@ int main(int argc, char** argv) {
                     std::vector<float> lo;
                     std::vector<int> ag;
                     forward(M, &tok, 1, (int) hist.size(), false, OutMode::kArgmax, std::string(), lo, &ag, t_exp, true);
-                    greedy_tok = ag[0];
+                    greedy_tok = lazy_constrain(ag[0], lo, true, static_cast<uint64_t>(n_out));
                     last.clear();
                 } else {
                     std::vector<float> lo;
@@ -5593,13 +5892,13 @@ int main(int argc, char** argv) {
                             std::string(), lo, nullptr, t_exp, true);
                     cand = use_cand && g_cand.n >= 0;
                     last = std::move(lo);
-                    if (greedy) greedy_tok = pick(last.data());
+                    if (greedy) greedy_tok = lazy_constrain(pick(last.data()), last, false, static_cast<uint64_t>(n_out));
                 }
                 if (spec_on) {   // (the drafter's context for the token: its taps, row 0)
                     ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, 1, (int) hist.size());
                     ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, 0);
                     CU(cudaStreamSynchronize(g_s));
-                    sctl.took_plain(now() - tp0);
+                    sctl.took_plain(now() - tp0, g_last_token_captured);
                 }
                 hist.push_back(tok);
             }
@@ -5608,22 +5907,30 @@ int main(int argc, char** argv) {
                              suffix_stats.forwards, suffix_stats.inputs, suffix_stats.accepted, suffix_stats.offered);
             if (spec_on && env_enabled("IK2_STATS")) {
                 const int wtop = std::min(sctl.wmax, kBlockMax);
-                std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; suffix %llu win (%llu skip, %llu/%llu acc); win %.1f ms (2..%d:",
+                const auto& pst = sctl.pace.stats();
+                std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; "
+                             "pauses %llu (%llu tok, probes %llu/%llu); suffix %llu win (%llu skip, %llu/%llu acc); "
+                             "pace %.2f vs %.2f ms/tok; win %.1f ms (2..%d:",
                              (unsigned long long) sctl.steps, (unsigned long long) sctl.accepted,
                              (unsigned long long) sctl.drafted,
                              sctl.steps ? 1.0 + (double) sctl.accepted / sctl.steps : 0.0,
                              (unsigned long long) sctl.plain,
+                             (unsigned long long) pst.pauses_triggered, (unsigned long long) pst.paused_tokens,
+                             (unsigned long long) pst.probes_succeeded, (unsigned long long) pst.probes_started,
                              (unsigned long long) sctl.suf_steps, (unsigned long long) sctl.suf_skip,
                              (unsigned long long) sctl.suf_accepted, (unsigned long long) sctl.suf_drafted,
+                             sctl.pace.spec_ms_per_tok(), sctl.pace.serial_ms_per_tok(),
                              sctl.c[wtop] * 1e3, wtop);
                 for (int b = 2; b <= wtop; ++b) std::fprintf(stderr, " %.1f", sctl.c[b] * 1e3);
                 std::fprintf(stderr, "), plain %.1f ms\n", sctl.c_plain * 1e3);
             }
             const double decode_end = now();
-            if (spec_metrics_on)
+            if (spec_metrics_on) {
                 tintero::write_spec_metrics(stderr, "ik2", "serve", n_out,
                                            {{draft_mode, &draft_metrics}, {"adaptive_suffix", &lookup_metrics},
                                             {"suffix", &suffix_metrics}});
+                if (spec_on) tintero::write_spec_pace_metrics(stderr, "ik2", "serve", sctl.pace);
+            }
             // Fields 6-7: drafts accepted / offered by the drafter (DFlash2 or MTP, its adaptive suffix windows
             // included) plus IK2_SUFFIX's suffix verification; the two never draft the same token.
             // Fields 9-12: the request's expert-cache decode hits and lookups, then the MiB of experts it
@@ -5841,7 +6148,7 @@ int main(int argc, char** argv) {
             ctl.wmax = ik2::plan_served_block(served.max_block_tokens, batch_width, ctl.wmax).clamped_wmax;
         ctl.adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
         std::vector<int> spec_hist = prompt;
-        if (ctl.suffix_on) ctl.suffix.sync(spec_hist.data(), spec_hist.size(), /*verify_prefix=*/true);
+        if (ctl.suffix_on) ctl.sync_suffix(spec_hist.data(), spec_hist.size(), /*verify_prefix=*/true, /*is_prompt=*/true);
         int anchor = first_best, P = (int) prompt.size();
         out.push_back(anchor);
         const SampleCfg sc;
@@ -5860,7 +6167,7 @@ int main(int argc, char** argv) {
                 ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, 1, P);
                 ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, 0);
                 CU(cudaStreamSynchronize(g_s));
-                ctl.took_plain(now() - ts);
+                ctl.took_plain(now() - ts, g_last_token_captured);
                 spec_hist.push_back(anchor);
                 anchor = ag[0], P += 1;
                 out.push_back(anchor);
@@ -5883,13 +6190,19 @@ int main(int argc, char** argv) {
         }
         if (env_enabled("IK2_STATS")) {
             const int wtop = std::min(ctl.wmax, kBlockMax);
-            std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; suffix %llu win (%llu skip, %llu/%llu acc); win %.1f ms (2..%d:",
+            const auto& pst = ctl.pace.stats();
+            std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted (%.2f tok/win), %llu plain; "
+                         "pauses %llu (%llu tok, probes %llu/%llu); suffix %llu win (%llu skip, %llu/%llu acc); "
+                         "pace %.2f vs %.2f ms/tok; win %.1f ms (2..%d:",
                          (unsigned long long) ctl.steps, (unsigned long long) ctl.accepted,
                          (unsigned long long) ctl.drafted,
                          ctl.steps ? 1.0 + (double) ctl.accepted / ctl.steps : 0.0,
                          (unsigned long long) ctl.plain,
+                         (unsigned long long) pst.pauses_triggered, (unsigned long long) pst.paused_tokens,
+                         (unsigned long long) pst.probes_succeeded, (unsigned long long) pst.probes_started,
                          (unsigned long long) ctl.suf_steps, (unsigned long long) ctl.suf_skip,
                          (unsigned long long) ctl.suf_accepted, (unsigned long long) ctl.suf_drafted,
+                         ctl.pace.spec_ms_per_tok(), ctl.pace.serial_ms_per_tok(),
                          ctl.c[wtop] * 1e3, wtop);
             for (int b = 2; b <= wtop; ++b) std::fprintf(stderr, " %.1f", ctl.c[b] * 1e3);
             std::fprintf(stderr, "), plain %.1f ms\n", ctl.c_plain * 1e3);
@@ -6031,6 +6344,8 @@ int main(int argc, char** argv) {
         tintero::write_spec_metrics(stderr, "ik2", "cli", out.size(),
                                    {{mode, &draft_metrics},
                                     {"adaptive_suffix", &lookup_metrics}, {"suffix", &suffix_metrics}});
+        if (drafter && (ctl.steps || ctl.plain))
+            tintero::write_spec_pace_metrics(stderr, "ik2", "cli", ctl.pace);
     }
     if (drafter && (ctl.steps || ctl.plain)) {
         const int wtop = std::min(ctl.wmax, kBlockMax);

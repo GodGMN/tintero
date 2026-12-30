@@ -738,7 +738,10 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
     auto collect = [&] {
         cu(cudaStreamSynchronize(d->s), "propose");
         if (mass) std::copy_n(d->flash->host_mass, proposals, mass);
-        if (conf && d->flash) std::copy_n(d->flash->host_conf, proposals, conf);
+        if (conf) {
+            if (d->flash) std::copy_n(d->flash->host_conf, proposals, conf);
+            else std::fill_n(conf, proposals, 0.5f);
+        }
         std::memcpy(out, d->h_out, proposals * sizeof(int));
     };
     Drafter::PropGraph* capture = nullptr;
@@ -795,7 +798,7 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
 
 void propose_batch(Drafter* d, int active, const int* slots, const int* positions, const float* embeddings,
                    const uint16_t* lm_f16, int n_rows, int n_vocab, int window, int* tokens,
-                   const Draws* draws, DraftMass* mass) {
+                   const Draws* draws, DraftMass* mass, float* conf) {
     const int max_blk = max_block(d);
     if (window < 2 || window > max_blk)
         throw std::runtime_error("drafter: batch window out of range");
@@ -804,7 +807,8 @@ void propose_batch(Drafter* d, int active, const int* slots, const int* position
             select_slot(d, slots[i]);
             int* block = tokens + i * window;
             propose(d, block[0], embeddings + i * d->C, positions[i], lm_f16, n_rows, n_vocab, block + 1, window - 1,
-                    draws ? draws+i : nullptr, mass ? mass+i*(window-1) : nullptr);
+                    draws ? draws+i : nullptr, mass ? mass+i*(window-1) : nullptr,
+                    conf ? conf + i * (window - 1) : nullptr);
         }
         return;
     }
@@ -827,6 +831,8 @@ void propose_batch(Drafter* d, int active, const int* slots, const int* position
         df2::block(d, window - 1, active, d->d_meta + 2*active, draws != nullptr);
         if (draws) cu(cudaMemcpyAsync(d->flash->host_mass, d->flash->mass, active*(window-1)*sizeof(DraftMass),
                                      cudaMemcpyDeviceToHost, d->s), "batch probabilities");
+        cu(cudaMemcpyAsync(d->flash->host_conf, d->flash->conf, active*(window-1)*sizeof(float),
+                           cudaMemcpyDeviceToHost, d->s), "batch conf");
         cu(cudaMemcpyAsync(d->h_out, d->toks, bytes, cudaMemcpyDeviceToHost, d->s), "batch tokens");
     };
     static const bool use_graph = !getenv("IK2_DRAFT_GRAPH") || atoi(getenv("IK2_DRAFT_GRAPH"));
@@ -848,6 +854,7 @@ void propose_batch(Drafter* d, int active, const int* slots, const int* position
     } else launch();
     cu(cudaStreamSynchronize(d->s), "propose_batch");
     if (mass) std::copy_n(d->flash->host_mass, active*(window-1), mass);
+    if (conf) std::copy_n(d->flash->host_conf, active*(window-1), conf);
     std::memcpy(tokens, d->h_out, bytes);
 }
 

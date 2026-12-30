@@ -1,4 +1,6 @@
 #include "weights.hpp"
+#include "dense_quant.hpp"
+#include "expert_placement.hpp"
 #include "device_arch.cuh"
 #include "draft_vocab.hpp"
 #include "hadamard.hpp"
@@ -315,7 +317,7 @@ struct Weights::Impl {
         for (const auto& [name, t] : tensors) {
             if (t.gpu_data) continue;
             const int blk = parse_block_index(name);
-            if (blk >= total_exp_layers) continue;
+            if (blk >= total_exp_layers || (size_t(blk) < remote.size() && remote[blk])) continue;
             if (is_routed_expert_tensor(name)) experts.push_back(&t);
         }
         if (experts.empty()) return;
@@ -347,6 +349,7 @@ struct Weights::Impl {
     };
     std::vector<Upload> uploads;
     size_t expert_cache = 0;
+    std::vector<bool> remote;
     Arch arch;
     HadamardPlan hadamard;
     int draft_blocks = 0;
@@ -441,11 +444,15 @@ struct Weights::Impl {
         const size_t new_rb = size_t(t.width / 32) * (dst_type == QUANT_Q8_0 ? 34u : 18u);
         const size_t new_bytes = size_t(t.shape1) * new_rb;
         if (new_bytes >= t.total_bytes || new_bytes > budget) return false;
-        Vec f32(size_t(t.rows) * t.width);
-        unpack_rows(t, 0, t.rows, f32);
         std::vector<uint8_t> qbytes;
-        if (dst_type == QUANT_Q8_0) quantize_f32_to_q8_0(f32.data(), int(t.shape1), int(t.width), qbytes);
-        else quantize_f32_to_iq4_nl(f32.data(), int(t.shape1), int(t.width), qbytes);
+        if (dst_type == QUANT_Q8_0 && is_bf16_or_f16(t.info->type) && t.data != nullptr) {
+            quantize_bf16_f16_to_q8_0_parallel(t.data, t.info->type, int(t.shape1), int(t.width), qbytes);
+        } else {
+            Vec f32(size_t(t.rows) * t.width);
+            unpack_rows(t, 0, t.rows, f32);
+            if (dst_type == QUANT_Q8_0) quantize_f32_to_q8_0(f32.data(), int(t.shape1), int(t.width), qbytes);
+            else quantize_f32_to_iq4_nl(f32.data(), int(t.shape1), int(t.width), qbytes);
+        }
         auto buf = std::make_unique<DeviceBuffer>();
         buf->reserve(new_bytes);
         check(cudaMemcpy(buf->data, qbytes.data(), new_bytes, cudaMemcpyHostToDevice), "upload quantized dense tensor");
@@ -490,7 +497,7 @@ struct Weights::Impl {
     }
 
     int prepare_gpu(std::span<const size_t> reserve, std::span<const size_t> borrow, size_t resident_extra,
-                    bool skip_mtp) {
+                    bool skip_mtp, size_t secondary_budget) {
         if (gpu_prepared) return reserve_step;
         if (reserve.empty() || reserve.size() != borrow.size())
             throw std::invalid_argument("Qwen4: prepare_gpu needs one borrow size per reserve candidate");
@@ -558,6 +565,22 @@ struct Weights::Impl {
                 if (drop_mtp && (name.find("nextn.") != std::string::npos || name.rfind("mtp.", 0) == 0)) continue;
                 dense_names.push_back(name);
                 total_dense_bytes += kv.second.total_bytes;
+            }
+        }
+
+        if (secondary_budget) {
+            if (trunk_blocks <= 0 || trunk_blocks != active_blocks)
+                throw std::invalid_argument("Qwen4 secondary experts require a trunk without a draft head");
+            std::vector<size_t> bytes(trunk_blocks);
+            for (int l = 0; l < trunk_blocks; ++l)
+                for (const auto& name : expert_by_layer[l]) bytes[l] += get(name).total_bytes;
+            remote = place_remote_experts(bytes, secondary_budget);
+            if (std::none_of(remote.begin(), remote.end(), [](bool b) { return b; }))
+                throw std::runtime_error("Qwen4 GPU 1: not enough memory for one layer of routed experts");
+            for (int l = 0; l < trunk_blocks; ++l) {
+                if (!remote[l]) continue;
+                total_trunk_exp_bytes -= bytes[l];
+                expert_by_layer[l].clear();
             }
         }
 
@@ -640,14 +663,50 @@ struct Weights::Impl {
             if (ta.file_idx != tb.file_idx) return ta.file_idx < tb.file_idx;
             return ta.file_offset < tb.file_offset;
         });
-        const bool quant_kv_q8 = experts_will_cache && !env_flag_on("TINTERO_QWEN4_KEEP_BF16_KV_PROJ");
+        const int model_width = static_cast<int>(as_integer(metadata(arch.key("embedding_length")), arch.key("embedding_length")));
+        bool has_quantized_experts = false;
+        if (arch.moe) {
+            for (const auto& layer : expert_by_layer) {
+                for (const auto& name : layer) {
+                    if (is_non_float_quant(get(name).info->type)) {
+                        has_quantized_experts = true;
+                        break;
+                    }
+                }
+                if (has_quantized_experts) break;
+            }
+            if (!has_quantized_experts) {
+                for (const auto& name : mtp_expert_names) {
+                    if (is_non_float_quant(get(name).info->type)) {
+                        has_quantized_experts = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (const auto& name : dense_names) {
+                if (name.ends_with(".ffn_gate.weight") || name.ends_with(".ffn_down.weight")) {
+                    if (is_non_float_quant(get(name).info->type)) {
+                        has_quantized_experts = true;
+                        break;
+                    }
+                }
+            }
+        }
+        const bool quant_dense_q8 = should_quant_dense_q8(
+            model_width, has_quantized_experts,
+            !startup_lora.host.projections.empty(), !hadamard.empty(),
+            std::getenv("TINTERO_QWEN4_QUANT_DENSE_Q8"),
+            std::getenv("TINTERO_QWEN4_KEEP_BF16_KV_PROJ"),
+            std::getenv("TINTERO_QWEN4_FP32"),
+            std::getenv("TINTERO_QWEN4_DENSE_Q8"));
+        const bool quant_kv_q8 = experts_will_cache && !env_flag_on("TINTERO_QWEN4_KEEP_BF16_KV_PROJ") &&
+            !env_is_false(std::getenv("TINTERO_QWEN4_QUANT_DENSE_Q8"));
         const bool compact_mtp = experts_will_cache && env_flag_on("TINTERO_QWEN4_QUANT_MTP_IQ4");
-        int n_kv_q8 = 0, n_mtp_iq4 = 0;
+        int n_hc_q8 = 0, n_kv_q8 = 0, n_dense_q8 = 0, n_mtp_iq4 = 0;
         size_t quant_saved_bytes = 0;
         for (const auto& name : dense_names) {
             Tensor& t = get_mut(name);
-            const bool is_kv_bf16 = quant_kv_q8 && t.info->type == QUANT_BF16 && t.shape2 == 1 && (t.width % 32 == 0) &&
-                (name.ends_with(".attn_k.weight") || name.ends_with(".attn_v.weight"));
             const int blk = parse_block_index(name);
             const bool is_mtp_dense = compact_mtp && t.shape2 == 1 && t.shape1 >= 64 && t.width >= 256 && (t.width % 32 == 0) &&
                 (t.info->type == QUANT_BF16 || t.info->type == QUANT_F16 || t.info->type == QUANT_Q8_0) &&
@@ -658,16 +717,22 @@ struct Weights::Impl {
                 quant_saved_bytes += t.total_bytes - gpu_overrides[name].total_bytes;
                 continue;
             }
-            if (is_kv_bf16 && try_upload_quantized_tensor(name, t, QUANT_Q8_0, budget)) {
-                ++n_kv_q8;
+            const DenseQuantClass cls = classify_dense_q8_tensor(name, t.info->type, t.shape1, t.width, t.shape2);
+            const bool is_legacy_kv_bf16 = quant_kv_q8 && t.info->type == QUANT_BF16 && t.shape2 == 1 && (t.width % 32 == 0) &&
+                (name.ends_with(".attn_k.weight") || name.ends_with(".attn_v.weight"));
+            if (((quant_dense_q8 && cls != DenseQuantClass::None) || is_legacy_kv_bf16) &&
+                try_upload_quantized_tensor(name, t, QUANT_Q8_0, budget)) {
+                if (cls == DenseQuantClass::HyperConnection) ++n_hc_q8;
+                else if (cls == DenseQuantClass::AttnKv || is_legacy_kv_bf16) ++n_kv_q8;
+                else ++n_dense_q8;
                 quant_saved_bytes += t.total_bytes - gpu_overrides[name].total_bytes;
                 continue;
             }
             try_upload_tensor(t, budget);
         }
-        if (n_kv_q8 > 0 || n_mtp_iq4 > 0) {
-            std::fprintf(stderr, "tintero: Qwen4 load-time quant: %d attn_kv BF16->Q8_0, %d MTP dense->IQ4_NL (saved %.1f MiB VRAM)\n",
-                         n_kv_q8, n_mtp_iq4, double(quant_saved_bytes) / double(1 << 20));
+        if (n_hc_q8 > 0 || n_kv_q8 > 0 || n_dense_q8 > 0 || n_mtp_iq4 > 0) {
+            std::fprintf(stderr, "tintero: Qwen4 load-time quant: %d HC, %d attn_kv, %d dense BF16/F16->Q8_0, %d MTP dense->IQ4_NL (saved %.1f MiB VRAM)\n",
+                         n_hc_q8, n_kv_q8, n_dense_q8, n_mtp_iq4, double(quant_saved_bytes) / double(1 << 20));
         }
 
         // Priority 2: the routed experts, when all of them fit. Otherwise they stay in the file
@@ -816,6 +881,24 @@ void Weights::check_draft_tokenizer() const {
         throw std::invalid_argument("draft vocabulary token ID mapping does not match the model");
 }
 
+Weights::TokenizerMetadata Weights::tokenizer_metadata() const {
+    TokenizerMetadata out;
+    if (const auto* m = impl_->files[0]->get("tokenizer.ggml.model")) {
+        out.model = m->s;
+    }
+    strata::MetaValue entries;
+    if (impl_->files[0]->get_full("tokenizer.ggml.tokens", entries)) {
+        out.tokens.reserve(entries.items.size());
+        for (const auto& item : entries.items) out.tokens.push_back(item.s);
+    }
+    strata::MetaValue types;
+    if (impl_->files[0]->get_full("tokenizer.ggml.token_type", types)) {
+        out.token_types.reserve(types.items.size());
+        for (const auto& item : types.items) out.token_types.push_back(static_cast<int32_t>(item.u));
+    }
+    return out;
+}
+
 bool Weights::has_dflash() const {
     return impl_->dflash_file != nullptr;
 }
@@ -910,8 +993,12 @@ Vec Weights::mul(const std::string& name, const Vec& input, int expert) {
 }
 
 int Weights::prepare_gpu(std::span<const size_t> reserve, std::span<const size_t> borrow, size_t resident_extra,
-                         bool skip_mtp) {
-    return impl_->prepare_gpu(reserve, borrow, resident_extra, skip_mtp);
+                         bool skip_mtp, size_t secondary_budget) {
+    return impl_->prepare_gpu(reserve, borrow, resident_extra, skip_mtp, secondary_budget);
+}
+
+bool Weights::secondary_experts(int layer) const {
+    return size_t(layer) < impl_->remote.size() && impl_->remote[layer];
 }
 
 TensorView Weights::view(const std::string& name) const {

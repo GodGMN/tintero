@@ -96,6 +96,17 @@ def main(platform):
         engine = "build/tintero.exe" if platform == "windows" else "./build/tintero"
         run([engine, "--model", str(model), "--tokens", "1", "--gen", "1"], no_device, env)
         if platform == "windows":
+            # The server starts the bundled encoder from the preset's extensionless path, in a work directory of its own
+            from serve.server import Vision
+            vision_cfg = json.loads(Path("docs/qwen4/native-q4-k-m-vision.json").read_text(encoding="utf-8"))["vision"]
+            try:
+                Vision({**vision_cfg, "mmproj": str(Path(tmp) / "missing mmproj.gguf"), "model": str(model)}).close()
+            except RuntimeError as e:
+                if "the vision encoder did not start: ERR cannot" not in str(e):
+                    raise
+                print(f"{vision_cfg['exe']}: {e}")
+            else:
+                raise AssertionError("the image encoder started without a projector")
             run(["cmd", "/c", "START-TINTERO.bat", "--config", PRESET,
                  "--model", str(model), "--port", "0"], reached_engine, env)
             doc = subprocess.run(

@@ -150,6 +150,86 @@ bool write_synthetic_gguf(const fs::path& path, int n_layers, size_t layer_bytes
     return static_cast<bool>(out);
 }
 
+int test_batch_reservations() {
+    auto in = make_inkling2_mini_inputs();
+    in.batch_width = in.batch_rows = in.cache_slots = 8;
+    in.kv_vmm_enabled = false;
+    in.kv_format = "fp8";
+    in.kv_row_bytes_global = 1024;
+    in.chunk = 1024;
+    DeviceMemoryInfo dev{30 * kGiB, 32 * kGiB, false, false};
+    const auto ordinary = estimate_memory_plan(in, dev);
+    const size_t local = size_t(8) * 40 * 2048 * 2 * 1024;
+    const size_t global = size_t(8) * 8 * in.ctx * 2 * 1024;
+    in.batch_table_bytes = 16 * 8 * (in.ctx / 2048) * sizeof(void*);
+    const auto tables = estimate_memory_plan(in, dev);
+    if (ordinary.vram_kv_full != local + global || tables.vram_kv_full != ordinary.vram_kv_full ||
+        tables.vram_required != ordinary.vram_required + in.batch_table_bytes ||
+        tables.ram_required != ordinary.ram_required) {
+        std::fprintf(stderr, "page tables must preserve private KV and host accounting\n");
+        return 1;
+    }
+
+    in.batch_global_bytes = 768 * kMiB;
+    in.batch_host_bytes = 512 * kMiB;
+    const auto pooled = estimate_memory_plan(in, dev);
+    if (pooled.vram_kv_full != local + in.batch_global_bytes || pooled.vram_kv_initial != pooled.vram_kv_full ||
+        pooled.vram_required != tables.vram_required - global + in.batch_global_bytes ||
+        pooled.vram_expert_cache_avail != tables.vram_expert_cache_avail + global - in.batch_global_bytes ||
+        pooled.vram_work != tables.vram_work || pooled.ram_slot_park != 0 ||
+        pooled.ram_pinned_work != ordinary.ram_pinned_work + in.batch_host_bytes ||
+        pooled.ram_required != ordinary.ram_required + in.batch_host_bytes) {
+        std::fprintf(stderr, "expected one fixed pool, private local rings, tables and pinned storage\n");
+        return 1;
+    }
+    dev.free_bytes = pooled.vram_required;
+    ik2::tier::HostRamInfo ram{32 * kGiB, pooled.ram_required};
+    if (!check_memory_plan(in, dev, ram).ok) return 1;
+    --dev.free_bytes;
+    --ram.avail;
+    const auto short_by_one = check_memory_plan(in, dev, ram);
+    if (short_by_one.ok || short_by_one.vram_shortfall != 1 || short_by_one.ram_shortfall != 1) {
+        std::fprintf(stderr, "batch preflight must include both ceilings\n");
+        return 1;
+    }
+
+    for (auto bytes : {&MemoryPlanInputs::batch_global_bytes, &MemoryPlanInputs::batch_table_bytes,
+                       &MemoryPlanInputs::batch_host_bytes}) {
+        auto huge = in;
+        huge.*bytes = std::numeric_limits<size_t>::max();
+        try { estimate_memory_plan(huge, dev); return 1; }
+        catch (const std::overflow_error&) {}
+    }
+    auto invalid = [&](const MemoryPlanInputs& bad) {
+        try { estimate_memory_plan(bad, dev); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    auto bad = in;
+    bad.n_gpu = 2;
+    if (!invalid(bad)) return 1;
+    for (auto flag : {&MemoryPlanInputs::kv_managed, &MemoryPlanInputs::kv_paged,
+                      &MemoryPlanInputs::kv_vmm_enabled, &MemoryPlanInputs::kv_slabs_enabled,
+                      &MemoryPlanInputs::slot_park_host}) {
+        bad = in;
+        bad.*flag = true;
+        if (!invalid(bad)) return 1;
+    }
+    bad = in;
+    bad.batch_width = bad.cache_slots = 1;
+    if (!invalid(bad)) return 1;
+    in.batch_table_bytes = 0;
+    if (!invalid(in)) return 1;
+    in.batch_global_bytes = 0;
+    const auto host = estimate_memory_plan(in, dev);
+    if (host.vram_required != ordinary.vram_required || host.ram_required != pooled.ram_required) return 1;
+    in.host_mmap = true;
+    if (estimate_memory_plan(in, dev).ram_margin != kDefaultHostPinnedMargin) return 1;
+    in.batch_host_bytes = 0;
+    if (estimate_memory_plan(in, dev).ram_margin != kDefaultHostMinimalMargin) return 1;
+    return 0;
+}
+
 int test_memory_plan_scenarios() {
     {
         auto in = make_inkling2_mini_inputs();
@@ -164,6 +244,26 @@ int test_memory_plan_scenarios() {
             std::fprintf(stderr, "expected one device cache, two 64 MiB transfers and 16 MiB retained\n");
             return 1;
         }
+    }
+
+    // INFO is opt-in. Preserve exact byte counts above 32 bits and the configured chunk.
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.chunk = 1024;
+        MemoryCheckResult check{};
+        check.vram_required = 8589934593ULL;
+        check.ram_required = 17179869189ULL;
+        const auto info = [&](const char* flag) { return plan_info_fields(in, check, 2048, flag); };
+        if (!info(nullptr).empty() || !info("").empty() || !info("0").empty() || !info("1x").empty() ||
+            info("1") != " prefix_step=2048 chunk=1024 plan_vram_bytes=8589934593 plan_ram_bytes=17179869189") {
+            std::fprintf(stderr, "expected exact plan fields only with IK2_REPORT_PLAN=1\n");
+            return 1;
+        }
+        in.n_gpu = 2;
+        if (!info("1").empty()) return 1;
+        in.n_gpu = 1;
+        check.ok = false;
+        if (!info("1").empty()) return 1;
     }
 
     // 1a. Healthy RTX 4070 12 GB (Windows) with cuda-12gb-tiered.json (GPU-served, 32K FP4-global).
@@ -716,6 +816,7 @@ int test_gguf_page_release_and_rss() {
 }  // namespace
 
 int main() {
+    if (int rc = test_batch_reservations(); rc != 0) return rc;
     if (int rc = test_memory_plan_scenarios(); rc != 0) return rc;
     if (int rc = test_gguf_page_release_and_rss(); rc != 0) return rc;
     std::puts("memory pre-check planner and GGUF per-layer page release passed");

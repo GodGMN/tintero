@@ -19,6 +19,15 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
     return v;
 }
 
+// 0-ULP bit-exact int32 -> float conversion for |x| <= 4,194,303 without the NVIDIA XU-pipe I2F bottleneck.
+__device__ __forceinline__ float i32_to_f32_fast_dp4a(int32_t x) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    return __uint_as_float(static_cast<uint32_t>(x + 0x4B400000)) - 12582912.0f;
+#else
+    return static_cast<float>(x);
+#endif
+}
+
 // Fast Q4_K x Q8_1 __dp4a multi-token dot product (K % 256 == 0).
 // Supports arbitrary token indices (for MoE gate/up) or contiguous slots (for MoE down).
 template <int NT, bool CONTIGUOUS>
@@ -78,8 +87,8 @@ __device__ __forceinline__ void dot_q4k_q8_1_rows(const uint8_t* __restrict__ ro
             const int dh = __dp4a(qh, xh, 0);
             const float2 dsx_lo = __half22float2(xds_t[sb_lo]);
             const float2 dsx_hi = __half22float2(xds_t[sb_hi]);
-            sum[t] = fmaf(ds_lo * dsx_lo.x, static_cast<float>(dl), sum[t]);
-            sum[t] = fmaf(ds_hi * dsx_hi.x, static_cast<float>(dh), sum[t]);
+            sum[t] = fmaf(ds_lo * dsx_lo.x, i32_to_f32_fast_dp4a(dl), sum[t]);
+            sum[t] = fmaf(ds_hi * dsx_hi.x, i32_to_f32_fast_dp4a(dh), sum[t]);
             if (first_in_sub) {
                 sum[t] = fmaf(dm_lo, dsx_lo.y, sum[t]);
                 sum[t] = fmaf(dm_hi, dsx_hi.y, sum[t]);

@@ -421,6 +421,130 @@ class _AbsentNvmlReader:
 
 
 # ------------------------------------------------------------------------------------------------ tests
+class DoctorMemoryLimitsTests(unittest.TestCase):
+    def setUp(self):
+        self.files = {
+            "/proc/self/cgroup": "7:cpu:/old\n0::/shared/leaf\n",
+            "/proc/self/mountinfo": r"40 2 0:30 / /cg\040two rw - cgroup2 none rw" + "\n",
+            "/cg two/cgroup.controllers": "cpu memory io\n",
+        }
+        self.counters("/cg two/shared", 900, 1000, "max")
+        self.counters("/cg two/shared/leaf", 30, 600, 25)
+
+    def counters(self, path, current, maximum, high):
+        for key, value in (("current", current), ("max", maximum), ("high", high)):
+            self.files[f"{path}/memory.{key}"] = f"{value}\n"
+
+    def read(self, name):
+        if name not in self.files:
+            raise FileNotFoundError(name)
+        value = self.files[name]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def limits(self, host=800):
+        with mock.patch.object(sys, "platform", "linux"):
+            return D._cgroup_limits(host, read=self.read)
+
+    def test_siblings_consume_parent_budget_and_high_is_separate(self):
+        self.assertEqual(self.limits(), dict(status="limited", host_available_bytes=800,
+                                             max_headroom_bytes=100, high_headroom_bytes=0,
+                                             available_bytes=100))
+        self.assertEqual(self.limits(80)["available_bytes"], 80)
+        self.assertIsNone(self.limits(None)["available_bytes"])
+        self.counters("/cg two/shared", 1001, 1000, "max")
+        self.assertEqual(self.limits()["available_bytes"], 0)
+
+    def test_unlimited_is_distinct_from_unknown_and_zero(self):
+        self.counters("/cg two/shared", 0, "max", 25)
+        self.counters("/cg two/shared/leaf", 0, "max", "max")
+        self.assertEqual(self.limits(), dict(status="no_visible_limit", host_available_bytes=800,
+                                             max_headroom_bytes=None, high_headroom_bytes=25,
+                                             available_bytes=800))
+        self.files["/proc/self/cgroup"] = "0::/\n"
+        self.assertEqual(self.limits()["status"], "no_visible_limit")
+        self.counters("/cg two", 0, 0, "max")  # namespace root still exposes counters
+        self.assertEqual(self.limits()["status"], "partial")
+        self.assertEqual(self.limits()["available_bytes"], 0)
+
+    def test_subtree_mount_and_wider_mount(self):
+        whole = self.files["/proc/self/mountinfo"]
+        self.files["/proc/self/mountinfo"] = ("31 2 0:30 /share /wrong rw - cgroup2 none rw\n"
+                                              "30 2 0:30 /shared /sub rw - cgroup2 none rw\n")
+        self.counters("/sub/leaf", 30, 600, 25)
+        self.counters("/sub", 900, 1000, "max")
+        self.assertEqual(self.limits()["status"], "partial")
+        self.assertEqual(self.limits()["available_bytes"], 100)
+        self.files["/proc/self/mountinfo"] += whole
+        self.assertEqual(self.limits()["status"], "limited")
+
+    def test_unreadable_parent_never_reuses_leaf_usage(self):
+        for bad in (PermissionError("private"), "-1", "3.5", "max", str(1 << 64)):
+            with self.subTest(bad=bad):
+                self.files["/cg two/shared/memory.current"] = bad
+                result = self.limits()
+                self.assertEqual(result["status"], "partial")
+                self.assertEqual(result["available_bytes"], 570)
+                self.assertNotIn("private", json.dumps(result))
+        self.files["/cg two/shared/leaf/memory.max"] = "max"
+        self.assertIsNone(self.limits()["available_bytes"])
+
+    def test_missing_v1_and_unresolved_paths(self):
+        for name in ("7:memory:/shared/leaf", "0::/../private", "0::relative", "", OSError("private")):
+            self.files["/proc/self/cgroup"] = name
+            self.assertEqual(self.limits()["status"], "unavailable")
+            self.assertIsNone(self.limits()["available_bytes"])
+        self.files["/proc/self/cgroup"] = "0::/shared/leaf"
+        del self.files["/proc/self/mountinfo"]
+        self.assertEqual(self.limits()["status"], "unavailable")
+        with mock.patch.object(sys, "platform", "win32"):
+            never = mock.Mock()
+            self.assertEqual(D._cgroup_limits(123, read=never)["status"], "unsupported")
+            never.assert_not_called()
+
+    def test_opt_in_uses_one_unrounded_system_sample(self):
+        psutil = mock.Mock()
+        psutil.virtual_memory.return_value = mock.Mock(total=4096, available=123)
+        psutil.swap_memory.side_effect = OSError()
+        with mock.patch.dict(sys.modules, psutil=psutil), mock.patch.object(D, "_cgroup_limits") as probe:
+            self.assertNotIn("cgroup_v2", D.probe_memory())
+            probe.assert_not_called()
+            psutil.reset_mock()
+            D.probe_memory(memory_limits=True)
+            probe.assert_called_once_with(123)
+            psutil.virtual_memory.assert_called_once_with()
+        with mock.patch.dict(sys.modules, psutil=None), mock.patch.object(D, "os") as system, \
+                mock.patch.object(T._CpuRamFallback, "ram", return_value=(100, 145)), \
+                mock.patch.object(D, "_cgroup_limits") as probe:
+            system.name = "posix"
+            D.probe_memory(memory_limits=True)
+            probe.assert_called_once_with(45)
+
+    def test_local_probe_only_and_explicit_schema(self):
+        for args in ({"no_bench": True, "url": "http://localhost"}, {"config_path": "unused"}):
+            with self.assertRaisesRegex(ValueError, "--memory-limits"):
+                D.run_doctor(memory_limits=True, **args)
+        self.assertTrue(D.build_parser().parse_args(["--no-bench", "--memory-limits"]).memory_limits)
+        options = dict(no_bench=True, nvml_reader=_AbsentNvmlReader(), allow_nvidia_smi=False)
+        with mock.patch.object(D, "_cgroup_limits", return_value=self.limits()) as probe:
+            plain = D.run_doctor(**options)
+            probe.assert_not_called()
+            self.assertNotIn("cgroup_v2", plain["hardware"]["memory"])
+            self.assertNotIn("cgroup v2", D.render_markdown(plain))
+            report = D.run_doctor(memory_limits=True, **options)
+            probe.assert_called_once()
+        D.validate_report_schema(report)
+        md = D.render_markdown(report)
+        self.assertIn("available estimate `100`", md)
+        self.assertNotIn("/shared/leaf", md + json.dumps(report))
+        for bad in ({"path": "private"}, {"status": "private"}, {"available_bytes": True},
+                    {"max_headroom_bytes": -1}, {"high_headroom_bytes": "/private"}):
+            report["hardware"]["memory"]["cgroup_v2"] = {**self.limits(), **bad}
+            with self.assertRaisesRegex(ValueError, "cgroup_v2"):
+                D.validate_report_schema(report)
+
+
 class DoctorContextAndPromptTests(unittest.TestCase):
     def test_parse_depths(self):
         self.assertEqual(D.parse_depths("1k,8k,32k,64k,128k,256k"),
@@ -490,6 +614,80 @@ class DoctorContextAndPromptTests(unittest.TestCase):
             self.assertGreater(actual, 300)
 
 
+class DoctorSafeRuntimeEnvTests(unittest.TestCase):
+    def test_ik2_performance_knobs_are_reported_and_secrets_are_not(self):
+        # Every key below is a real engine knob (docs/SETTINGS.md, presets); doctor
+        # reports must carry them or two runs with different kernels look identical.
+        env = {
+            "IK2_BLACKWELL_NVFP4": "1",
+            "IK2_GROUP_MMA": "3",
+            "IK2_DRAFT_WIDTH": "8",
+            "IK2_DRAFT_ADAPT": "0",
+            "IK2_DFLASH2_QUANT": "q8",
+            "IK2_DFLASH2_SAMPLE": "prob",
+            "IK2_BATCH_GROUP_MOE": "2",
+            "IK2_ATTN_MMA": "3",
+            "IK2_BLOCK": "1",
+            "IK2_FAST_LOAD": "1",
+            # Not allowlisted: must never reach a shared report.
+            "IK2_MODEL_PATH": "/home/someone/models/secret.gguf",
+            "OPENAI_API_KEY": "sk-not-a-real-key",
+            "IK2_KV": "",  # empty values are dropped, not reported as set
+        }
+        out = D.safe_runtime_env(env)
+        self.assertEqual(out, {k: v for k, v in env.items()
+                               if k.startswith("IK2_") and k != "IK2_MODEL_PATH" and v})
+        self.assertTrue(set(out) <= D.SAFE_RUNTIME_ENV_KEYS)
+        self.assertEqual(D.safe_runtime_env(None), {})
+        self.assertEqual(D.safe_runtime_env("not-a-dict"), {})
+
+    def test_qwen4_graph_and_preset_knobs_are_reported(self):
+        # Graph toggles move decode by several percent and three shipped-preset
+        # keys were silently dropped, so stock-vs-coding and DGX reports hid
+        # real differences.
+        env = {
+            "TINTERO_QWEN4_NO_GRAPH": "1",
+            "TINTERO_QWEN4_CACHE_GRAPH": "0",
+            "TINTERO_QWEN4_CACHE_GRAPH_AFTER": "4",
+            "TINTERO_QWEN4_MTP_GRAPH": "0",
+            "TINTERO_QWEN4_VERIFY_GRAPH": "0",
+            "TINTERO_QWEN4_MTP_COND_GRAPH": "0",
+            "TINTERO_QWEN4_DOORBELL": "0",
+            "TINTERO_QWEN4_ZERO_COPY": "1",
+            "TINTERO_QWEN4_PREFIX_BRANCH": "1",
+            "TINTERO_QWEN4_DRAFT_PROXY": "0",
+            "TINTERO_QWEN4_DRAFT_PROXY_K": "2048",
+            "TINTERO_QWEN4_HEAD_PROXY": "1",
+            "TINTERO_QWEN4_HEAD_PROXY_BITS": "4",
+            "TINTERO_QWEN4_HEAD_PROXY_K": "64",
+            "TINTERO_QWEN4_DRAFT_N_SAMPLED": "4",
+            "TINTERO_QWEN4_EXPERT_CACHE_MIB": "8192",
+            "TINTERO_QWEN4_HOST_CACHE_MIB": "16384",
+        }
+        self.assertEqual(D.safe_runtime_env(env), env)
+
+    def test_shipped_preset_env_keys_are_allowlisted(self):
+        # Guard: a preset knob doctor drops makes two different runs look
+        # identical in a shared report (PREFIX_BRANCH/HEAD_PROXY regressed so).
+        redacted_or_excluded = {"TINTERO_QWEN4_DRAFT_VOCAB_FILE"}
+        missing = {}
+        for preset in sorted((ROOT / "docs").glob("*/*.json")):
+            data = json.loads(preset.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("env"), dict):
+                continue
+            env = data["env"]
+            dropped = sorted(set(env) - D.SAFE_RUNTIME_ENV_KEYS - redacted_or_excluded)
+            if dropped:
+                missing[preset.name] = dropped
+        self.assertEqual(
+            missing,
+            {},
+            "Preset env keys missing from doctor: add scalar flags/numbers to "
+            "SAFE_RUNTIME_ENV_KEYS, or redact path/secret keys (like "
+            "TINTERO_QWEN4_DRAFT_VOCAB_FILE) instead of allowlisting raw values.",
+        )
+
+
 class DoctorBuildVersionTests(unittest.TestCase):
     def test_version_from_metrics_prefers_the_new_key_and_reads_the_old(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(D, "MAYA_VERSION", None):
@@ -534,6 +732,70 @@ class DoctorGgufAndLogTests(unittest.TestCase):
             write_synthetic_qwen4_gguf(model_nextn, nextn_layers=1)
             self.assertTrue(D.probe_gguf(model_nextn)["has_mtp_tensors"])
 
+    def test_gpu1_profile_log_and_markdown(self):
+        lines = [
+            "Qwen4 GPU 1: 7500 MiB free after scratch (tile 512, cc 7.x), 640 MiB reserved, pinned host copies",
+            "Qwen4 GPU 1: layer 2, 256 resident experts (2097152 bytes)",
+            "Qwen4 GPU 1: layer 7, 256 resident experts (1048576 bytes)",
+            "Qwen4 GPU 1: 8192 prompt and 128 decode expert-layer rows, 832000 bytes transferred",
+            "Qwen4 GPU 1: prefill rows=8192 tiles=16 bytes=819200",
+            "Qwen4 GPU 1: prefill input_ms=0.123456 output_ms=1.500000 compute_ms=2.750000 wait_ms=0.000000",
+            "Qwen4 GPU 1: decode rows=128 tiles=128 bytes=12800",
+            "Qwen4 GPU 1: decode input_ms=0.100000 output_ms=0.200000 compute_ms=1.000000 wait_ms=0.300000",
+            "Qwen4 GPU 1: layer 4, 256 resident experts (1048576 bytes) /private/secret",
+            "Qwen4 GPU 1: exception: /private/secret",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "engine.log"
+            log.write_text("\n".join(lines), encoding="utf-8")
+            report = D.run_doctor(log_path=log, no_bench=True, nvml_reader=_AbsentNvmlReader(), allow_nvidia_smi=False)
+        D.validate_report_schema(report)
+        gpu = report["engine_diagnostics"]["gpu1"]
+        self.assertEqual(gpu["tile"], 512)
+        self.assertEqual(gpu["copy_path"], "pinned host")
+        self.assertEqual([layer["index"] for layer in gpu["layers"]], [2, 7])
+        self.assertEqual(gpu["bytes"], gpu["prefill"]["bytes"] + gpu["decode"]["bytes"])
+        self.assertEqual(gpu["prefill"]["wait_ms"], 0)
+        self.assertEqual(gpu["decode"]["compute_ms"], 1)
+        md = D.render_markdown(report)
+        self.assertIn("512 resident experts (3.0 MiB)", md)
+        self.assertIn("| prefill | 8192 | 16 | 819200 | 0.123456 | 1.5 | 2.75 | 0.0 |", md)
+        self.assertNotIn("/private/secret", json.dumps(report) + md)
+        gpu["decode"]["raw"] = "private"
+        with self.assertRaises(ValueError):
+            D.validate_report_schema(report)
+
+    def test_gpu1_old_log_restart_and_disabled_timing(self):
+        startup = "Qwen4 GPU 1: 12000 MiB free after scratch (tile 64, cc 8.x), 640 MiB reserved, cudaMemcpyPeerAsync copies"
+        legacy = startup.replace(" (tile 64, cc 8.x)", "")
+        lines = [legacy, "Qwen4 GPU 1: 10 prompt and 0 decode expert-layer rows, 128 bytes transferred"]
+        gpu = D.parse_engine_log(lines)["gpu1"]
+        self.assertEqual(gpu["copy_path"], "cudaMemcpyPeerAsync")
+        self.assertEqual(gpu["decode_rows"], 0)
+        self.assertNotIn("tile", gpu)
+        self.assertNotIn("prefill", gpu)
+        gpu = D.parse_engine_log(lines + [startup, "Qwen4 GPU 1: prefill rows=64 tiles=1 bytes=1024"])["gpu1"]
+        self.assertNotIn("bytes", gpu)
+        self.assertNotIn("input_ms", gpu["prefill"])
+        self.assertIn("| prefill | 64 | 1 | 1024 | N/A | N/A | N/A | N/A |", D._render_gpu1(gpu))
+        self.assertNotIn("gpu1", D.parse_engine_log(["Qwen4 GPU 1: unrelated"]))
+        knobs = {"TINTERO_QWEN4_GPU1_" + k: v for k, v in
+                 (("PROFILE", "1"), ("HOST", "0"), ("MIB", "4096"), ("TILE", "256"))}
+        self.assertEqual(D.safe_runtime_env(knobs), knobs)
+        self.assertEqual(D.safe_runtime_env({"TINTERO_QWEN4_GPU1_HOST": "/private/secret"}), {})
+
+    def test_mtp_confidence_and_observed_chain_lengths(self):
+        diag = D.parse_engine_log([
+            "tintero: Qwen4 MTP confidence: source=full steps=5 min_p=0.55 gate=on",
+            "qwen4 MTP chains: requested=10 shortened=7",
+            "qwen4 MTP chains: requested=3 shortened=0",
+        ])
+        self.assertEqual(diag["mtp_confidence"], {"source": "full", "steps": 5, "min_p": 0.55, "enabled": True})
+        self.assertEqual((diag["mtp_shortened"], diag["mtp_chains"]), (7, 13))
+        diag = D.parse_engine_log(["tintero: Qwen4 MTP confidence: source=proxy steps=1 min_p=0.75 gate=off"])
+        self.assertFalse(diag["mtp_confidence"]["enabled"])
+        self.assertNotIn("mtp_chains", diag)
+
     def test_parse_engine_log_extracts_allowlisted_counters_only(self):
         log_lines = [
             "SECRET_RAW_LOG_LINE C:\\Users\\Alice\\secret.gguf Bearer sk-1234567890",
@@ -566,6 +828,36 @@ class DoctorGgufAndLogTests(unittest.TestCase):
         self.assertNotIn("SECRET_RAW_LOG_LINE", raw)
         self.assertNotIn("Alice", raw)
         self.assertNotIn("sk-1234567890", raw)
+
+    def test_parse_engine_log_extracts_elastic_kv_estimated_ctx(self):
+        diag = D.parse_engine_log([
+            "tintero: Qwen4 KV cache: q4_0 (0.09 GiB mapped for 4096/262144 ctx, elastic=vmm, ~81920 est. populated ctx)",
+            "tintero: Qwen4 elastic KV note: --max-context 262144 exceeds current VRAM headroom (~81920 populated ctx estimated with q4_0 KV)",
+        ])
+        self.assertTrue(diag["available"])
+        self.assertEqual(diag["kv_cache_mode"], "q4_0")
+        self.assertEqual(diag["kv_mapped_ctx"], 4096)
+        self.assertEqual(diag["kv_max_ctx"], 262144)
+        self.assertEqual(diag["kv_elastic_mode"], "vmm")
+        self.assertEqual(diag["kv_estimated_ctx"], 81920)
+        report = {
+            "schema_version": D.SCHEMA_VERSION,
+            "tool": {"name": "tintero doctor", "version": "0.4.1"},
+            "generated_at_utc": "2026-12-24T00:00:00Z",
+            "mode": "attach",
+            "environment": {},
+            "hardware": {"cpu": {}, "memory": {}, "drivers": {}, "gpus": []},
+            "build": {},
+            "gguf": {"available": False},
+            "engine_config": {},
+            "benchmark": {"enabled": False},
+            "engine_diagnostics": diag,
+            "availability": {},
+            "comparability_notes": [],
+        }
+        D.validate_report_schema(report)
+        md = D.render_markdown(report)
+        self.assertIn("est. populated ~`81920` ctx", md)
 
     def test_parse_engine_log_surfaces_pinned_host_store_fallback_and_backoff(self):
         # 1. Windows WDDM bad allocation fallback to mmap staging
@@ -776,6 +1068,47 @@ class DoctorEndToEndAndPrivacyTests(unittest.TestCase):
         self.assertEqual(agg["peak_vram_used_mib"], 12163.0)
         self.assertEqual(agg["cold_prompt_tokens_median"], 130838.0)
 
+    def test_empty_output_even_with_timings_and_stream_without_counts(self):
+        for usage, chunks, expected in [
+            ({"completion_tokens": 0}, 0, "empty_output"),
+            ({}, 0, "empty_output"),
+            ({}, 2, None),
+        ]:
+            with self.subTest(usage=usage, chunks=chunks):
+                res = D._extract_request_result(
+                    "prefill_cold", 1, 1024,
+                    {"usage": usage, "delta_chunks": chunks, "timings": {"prompt_ms": 10, "decode_ms": 3}},
+                    None, {}, {}, {},
+                )
+                self.assertEqual(res["error_code"], expected)
+                self.assertEqual(res["status"], "error" if expected else "ok")
+
+    def test_partial_depth_reports_cold_and_reuse_failures(self):
+        state = _FakeTinteroState(max_context=4096)
+        httpd, url = start_fake_server(state)
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+        execute = D._execute_measured_request
+
+        def measured(*args, **kwargs):
+            phase, rep = kwargs["phase"], kwargs["repeat"]
+            if (phase == "prefill_cold" and rep > 1) or phase == "prefix_reuse":
+                return D._error_request_result(phase, rep, kwargs["target_prompt_tokens"], "engine_error"), None
+            return execute(*args, **kwargs)
+
+        for repeats in (1, 3):
+            with self.subTest(repeats=repeats), mock.patch.object(D, "_execute_measured_request", measured):
+                report = D.run_doctor(
+                    url=url, depths=[1024], gen_tokens=64, repeats=repeats, warmup_runs=0,
+                    run_prefix_reuse=True, nvml_reader=_AbsentNvmlReader(), allow_nvidia_smi=False,
+                )
+                depth = report["benchmark"]["depths"][0]
+                self.assertEqual(depth["status"], "partial")
+                self.assertEqual(len(depth["reuse_runs"]), 1)
+                self.assertIsNotNone(depth["summary"]["cold_prefill_tok_s_median"])
+                self.assertEqual(report["benchmark"]["decode_summary"], [])
+                self.assertIn(f"**PARTIAL** (cold 1/{repeats}, reuse 0/1 passed, engine_error)", D.render_markdown(report))
+
     def test_overflow_auto_recalibration_recovers_cleanly(self):
         state = _FakeTinteroState(max_context=2048, overflow_first_call=True)
         httpd, url = start_fake_server(state)
@@ -866,6 +1199,94 @@ class DoctorEndToEndAndPrivacyTests(unittest.TestCase):
         self.assertEqual(gpu["pcie_width_current"], 8)
         self.assertEqual(gpu["pcie_width_max"], 16)
         self.assertTrue(any("x8 (card max x16)" in w for w in hw["pcie_warnings"]))
+
+    def test_nvidia_smi_probe_reports_compute_cap_as_arch(self):
+        # SM 8.9 (L4) vs 8.6 (RTX 3090) is not derivable from the GPU name or
+        # VRAM alone; a malformed cap must stay N/A, never be guessed.
+        out = ("0, NVIDIA L4, 580.82.07, 23034, 100, 22934, 0, 40, 30, 72, "
+               "4, 4, 16, 16, 8.9\n"
+               "1, NVIDIA GeForce RTX 3090, 580.82.07, 24576, 100, 24476, 0, 40, "
+               "30, 350, 4, 4, 16, 16, [N/A]\n")
+        fake = subprocess.CompletedProcess([], 0, stdout=out, stderr="")
+        with mock.patch.object(D.subprocess, "run", return_value=fake) as run_mock:
+            driver, gpus = D._nvidia_smi_probe()
+        self.assertIn("compute_cap", run_mock.call_args[0][0][1])
+        self.assertEqual(driver, "580.82.07")
+        self.assertEqual([g["arch"] for g in gpus], ["8.9", None])
+
+    def test_nvidia_smi_probe_retries_without_an_unsupported_compute_cap(self):
+        rejected = subprocess.CompletedProcess([], 2, stdout="", stderr="Field 'compute_cap' is not a valid field to query.")
+        legacy = subprocess.CompletedProcess([], 0, stdout=(
+            "0, NVIDIA L4, 580.82.07, 23034, 100, 22934, 0, 40, 30, 72, 4, 4, 16, 16\n"), stderr="")
+        with mock.patch.object(D.subprocess, "run", side_effect=[rejected, legacy]) as run_mock:
+            driver, gpus = D._nvidia_smi_probe()
+        self.assertEqual(run_mock.call_count, 2)
+        first, second = [call.args[0][1] for call in run_mock.call_args_list]
+        self.assertEqual(first, second + ",compute_cap")
+        self.assertEqual(driver, "580.82.07")
+        self.assertEqual([(g["name"], g["arch"], g["vram_total_mib"]) for g in gpus],
+                         [("NVIDIA L4", None, 23034)])
+
+    def test_nvidia_smi_probe_keeps_normal_failure_when_both_queries_fail(self):
+        fail = subprocess.CompletedProcess([], 1, stdout="", stderr="Driver unavailable")
+        with mock.patch.object(D.subprocess, "run", return_value=fail) as run_mock:
+            self.assertEqual(D._nvidia_smi_probe(), (None, []))
+        self.assertEqual(run_mock.call_count, 2)
+
+    def test_nvidia_smi_probe_handles_quoted_gpu_name_with_comma(self):
+        out = ('0, "NVIDIA A100, PCIe", 580.82.07, 40960, 100, 40860, 0, 40, '
+               '30, 250, 4, 4, 16, 16, 8.0\n')
+        fake = subprocess.CompletedProcess([], 0, stdout=out, stderr="")
+        with mock.patch.object(D.subprocess, "run", return_value=fake):
+            driver, gpus = D._nvidia_smi_probe()
+        self.assertEqual(driver, "580.82.07")
+        self.assertEqual([(g["name"], g["arch"], g["vram_total_mib"]) for g in gpus],
+                         [("NVIDIA A100, PCIe", "8.0", 40960)])
+
+    def test_probe_hardware_uses_nvml_arch_and_falls_back_to_nvidia_smi_by_index(self):
+        class FakeNvmlReader:
+            quiet = True
+            off = False
+            skip = set()
+
+            def __init__(self, arch):
+                self._arch = arch
+
+            def call(self, req):
+                if req.get("op") == "probe":
+                    return {
+                        "ok": True,
+                        "driver_version": "580.82.07",
+                        "cuda_driver_version": "13.0",
+                        "gpus": [{
+                            "index": 0,
+                            "ok": True,
+                            "name": "NVIDIA L4",
+                            "pci": "0000:00:04",
+                            "arch": self._arch,
+                            "values": {"util": 0, "mem_used": 100 << 20, "mem_total": 23034 << 20},
+                        }],
+                    }
+                return None
+
+            def _stop(self):
+                return None
+
+        with mock.patch.object(D, "_nvidia_smi_probe") as smi_mock:
+            hw = D.probe_hardware(nvml_reader=FakeNvmlReader("8.9"), allow_nvidia_smi=True)
+        smi_mock.assert_not_called()
+        self.assertEqual(hw["gpus"][0]["arch"], "8.9")
+
+        smi_gpus = [{"index": 0, "arch": "8.9"}]
+        with mock.patch.object(D, "_nvidia_smi_probe", return_value=("580.82.07", smi_gpus)) as smi_mock:
+            hw_fallback = D.probe_hardware(nvml_reader=FakeNvmlReader(None), allow_nvidia_smi=True)
+        smi_mock.assert_called_once()
+        self.assertEqual(hw_fallback["gpus"][0]["arch"], "8.9")
+        report = D.run_doctor(no_bench=True, nvml_reader=FakeNvmlReader("8.9"), allow_nvidia_smi=False)
+        D.validate_report_schema(report)
+        md = D.render_markdown(report)
+        self.assertIn("| GPU | Vendor | Arch |", md)
+        self.assertIn("| #0 NVIDIA L4 | nvidia | 8.9 |", md)
 
     def test_schema_validator_rejects_extra_keys(self):
         report = D.run_doctor(no_bench=True, nvml_reader=_AbsentNvmlReader(), allow_nvidia_smi=False)
@@ -1088,6 +1509,7 @@ class DoctorCliAndPackagingTests(unittest.TestCase):
             "    def nvmlDeviceGetCount_v2(self, n): n._obj.value = 1; return 0\n"
             "    def nvmlDeviceGetHandleByIndex_v2(self, i, h): h._obj.value = 100; return 0\n"
             "    def nvmlDeviceGetName(self, d, buf, n): buf.value = b'Fake RTX 5060 Ti'; return 0\n"
+            "    def nvmlDeviceGetCudaComputeCapability(self, d, maj, mn): maj._obj.value = 12; mn._obj.value = 0; return 0\n"
             "    def nvmlDeviceGetCurrPcieLinkGeneration(self, d, v): v._obj.value = 4; return 0\n"
             "    def nvmlDeviceGetMaxPcieLinkGeneration(self, d, v): v._obj.value = 5; return 0\n"
             "    def nvmlDeviceGetCurrPcieLinkWidth(self, d, v): v._obj.value = 8; return 0\n"
@@ -1102,6 +1524,186 @@ class DoctorCliAndPackagingTests(unittest.TestCase):
         self.assertEqual(rep["cuda_driver_version"], "12.8")
         self.assertEqual(rep["gpus"][0]["values"]["pcie_width_max"], 8)
         self.assertEqual(rep["gpus"][0]["values"]["pcie_gen_max"], 5)
+        self.assertEqual(rep["gpus"][0]["arch"], "12.0")
+
+    def test_phase_telemetry_sampler_records_per_gpu_metrics_on_multi_gpu_host(self):
+        class FakeNvmlReader:
+            off = False
+
+            def __init__(self):
+                self.calls = []
+
+            def call(self, req):
+                self.calls.append(req)
+                return {
+                    "ok": True,
+                    "gpus": [
+                        {
+                            "util": 22.0,
+                            "mem_used": 7600 * (1 << 20),
+                            "pcie_rx_mb": 740.0,
+                            "pcie_tx_mb": 180.0,
+                            "pcie_gen": 3,
+                            "pcie_width": 8,
+                            "power": 110.0,
+                            "temp": 60.0,
+                        },
+                        {
+                            "util": 96.0,
+                            "mem_used": 7550 * (1 << 20),
+                            "pcie_rx_mb": 190.0,
+                            "pcie_tx_mb": 750.0,
+                            "pcie_gen": 3,
+                            "pcie_width": 8,
+                            "power": 165.0,
+                            "temp": 71.0,
+                        },
+                    ],
+                }
+
+        reader = FakeNvmlReader()
+        sampler = D.PhaseTelemetrySampler(nvml_reader=reader, gpu_index=0, gpu_indices=[0, 1])
+        s1 = sampler._read_once()
+        s2 = sampler._read_once()
+        self.assertEqual(reader.calls[0], {"op": "read", "idx": [0, 1]})
+        self.assertEqual(s1["gpu_util"], 22.0)
+        self.assertIn("gpus", s1)
+        self.assertEqual(set(s1["gpus"].keys()), {0, 1})
+
+        win = D.PhaseTelemetrySampler.summarize_window([s1, s2])
+        self.assertEqual(win["gpu_util_pct_mean"], 22.0)
+        self.assertIn("per_gpu", win)
+        self.assertEqual([g["index"] for g in win["per_gpu"]], [0, 1])
+        self.assertEqual(win["per_gpu"][0]["gpu_util_pct_mean"], 22.0)
+        self.assertEqual(win["per_gpu"][1]["gpu_util_pct_mean"], 96.0)
+        self.assertEqual(win["per_gpu"][1]["vram_used_mib_max"], 7550.0)
+        self.assertEqual(win["per_gpu"][1]["pcie_tx_mb_s_mean"], 750.0)
+
+        # Single-GPU runs omit per_gpu to preserve compact v1 output.
+        single_sampler = D.PhaseTelemetrySampler(nvml_reader=reader, gpu_index=0)
+        single_win = D.PhaseTelemetrySampler.summarize_window([single_sampler._read_once()])
+        self.assertNotIn("per_gpu", single_win)
+
+        # Depth aggregation and markdown rendering include per-GPU rows and pass schema validation.
+        res = D._extract_request_result(
+            "prefill_cold", 1, 8192,
+            {"wall_s": 5.0, "ttft_ms": 2000.0, "usage": {"prompt_tokens": 8192, "completion_tokens": 128},
+             "timings": {"prompt_ms": 2000.0, "decode_ms": 2500.0, "prompt_per_second": 4096.0, "predicted_per_second": 51.2},
+             "finish_reason": "length", "stream_error": False},
+            None, win, win, win,
+        )
+        agg = D._aggregate_depth([res], [])
+        self.assertIn("per_gpu", agg)
+        self.assertEqual([g["index"] for g in agg["per_gpu"]], [0, 1])
+        self.assertEqual(agg["per_gpu"][1]["prefill_gpu_util_pct_mean"], 96.0)
+        self.assertEqual(agg["per_gpu"][1]["peak_vram_used_mib"], 7550.0)
+
+        report = {
+            "schema_version": D.SCHEMA_VERSION,
+            "tool": "tintero-doctor",
+            "generated_at_utc": "2026-12-21T00:00:00Z",
+            "mode": "attach",
+            "environment": {"os_system": "Linux", "os_release": "6.8", "os_version": "6.8", "architecture": "x86_64", "python_version": "3.12"},
+            "hardware": {
+                "cpu": {"name": "Test CPU", "physical_cores": 8, "logical_threads": 16},
+                "memory": {"ram_total_gib": 32.0, "ram_used_gib": 12.0, "ram_available_gib": 20.0, "pagefile_or_swap_total_gib": 0.0, "pagefile_or_swap_used_gib": 0.0, "psutil_available": False},
+                "drivers": {"nvidia_driver_version": "580.0", "cuda_driver_version": "13.0", "amdgpu_driver_version": None, "probe_source": "nvml", "nvml_skipped_calls": []},
+                "gpus": [],
+                "gpu_count": 2,
+                "pcie_warnings": [],
+            },
+            "build": {"tintero_version": "0.4.1", "package_type": "git_checkout", "git_commit": "abc123", "git_dirty": False,
+                      "engine_binary_present": True, "engine_binary_name": "tintero", "engine_binary_size_bytes": 100,
+                      "engine_binary_sha256_prefix": "deadbeef", "build_json_version": None, "bundled_cuda_dlls": [],
+                      "server_engine_version": "qwen4-native", "server_build_info": "Tintero"},
+            "gguf": {"available": False, "unavailable_reason": "none"},
+            "engine_config": {"server_target": "loopback_http", "api_key_configured": False, "sources": []},
+            "benchmark": {
+                "enabled": True, "skipped_reason": None, "simulated_engine": False,
+                "corpus_id": D.CORPUS_ID, "corpus_seed": D.CORPUS_SEED, "sizing_method": "calibrated_chars",
+                "calibrated_chars_per_token": 4.0, "calibrated_template_overhead": 20,
+                "requested_depths": [8192], "gen_tokens": 128, "repeats": 1, "warmup_runs_requested": 0,
+                "prefix_reuse_enabled": False, "temperature": 0.0, "reasoning_effort_sent": "server-default",
+                "max_context": 32768, "warmup": [],
+                "depths": [{
+                    "nominal_depth": 8192, "status": "ok", "skip_reason": None,
+                    "target_cold_prompt_tokens": 8192, "target_reuse_prompt_tokens": None,
+                    "output_reserve_tokens": 128, "clamped_for_output_reserve": False,
+                    "cold_runs": [res], "reuse_runs": [], "summary": agg,
+                }],
+                "decode_summary": [],
+            },
+            "engine_diagnostics": {"source": "none", "available": False, "unavailable_reason": "none"},
+            "availability": {},
+            "comparability_notes": [],
+        }
+        D.validate_report_schema(report)
+        md = D.render_markdown(report)
+        self.assertIn("### Per-GPU Telemetry by Depth", md)
+        self.assertIn("| 8K | #0 | 22% / 22% |", md)
+        self.assertIn("| 8K | #1 | 96% / 96% |", md)
+
+    def test_wmma_probe_binary_parsing_and_doctor_no_bench(self):
+        parsed = D.parse_wmma_probe_line(
+            "WMMA_PROBE status=pass backend=hip arch=gfx1201 f16=6/6 iu8=6/6 elapsed_ms=0.184"
+        )
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["status"], "pass")
+        self.assertEqual(parsed["arch"], "gfx1201")
+        self.assertEqual(parsed["f16_passed"], 6)
+        self.assertEqual(parsed["iu8_passed"], 6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "tintero"
+            fake_bin.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"--wmma-probe\" ]; then\n"
+                "  echo 'WMMA_PROBE status=pass backend=hip arch=gfx1201 f16=6/6 iu8=6/6 elapsed_ms=0.210'\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+            probe = D.probe_wmma(fake_bin)
+            self.assertEqual(probe["status"], "pass")
+            self.assertEqual(probe["arch"], "gfx1201")
+
+            legacy_bin = Path(tmp) / "tintero-old"
+            legacy_bin.write_text("#!/bin/sh\necho 'tintero: unknown argument --wmma-probe' >&2\nexit 1\n",
+                                  encoding="utf-8")
+            legacy_bin.chmod(0o755)
+            old_probe = D.probe_wmma(legacy_bin)
+            self.assertEqual(old_probe["status"], "unavailable")
+            self.assertEqual(old_probe["reason"], "unsupported_by_binary")
+
+            # Verify --no-bench doctor report includes build.wmma_probe and passes schema validation.
+            cfg = Path(tmp) / "preset.json"
+            cfg.write_text(json.dumps({"exe": str(fake_bin), "backend": "hip", "args": []}), encoding="utf-8")
+            report = D.run_doctor(config_path=cfg, no_bench=True, allow_nvidia_smi=False)
+            D.validate_report_schema(report)
+            self.assertEqual(report["build"]["wmma_probe"]["status"], "pass")
+            self.assertEqual(report["build"]["wmma_probe"]["arch"], "gfx1201")
+            md = D.render_markdown(report)
+            self.assertIn("WMMA probe: `pass` (`gfx1201`, f16 `6/6`, iu8 `6/6`", md)
+
+    def test_parse_engine_log_captures_wmma_probe_lines(self):
+        diag_pass = D.parse_engine_log([
+            "tintero: RDNA 4 WMMA probe PASS (gfx1201, f16=6/6, iu8=6/6, 0.24 ms)",
+        ])
+        self.assertTrue(diag_pass["available"])
+        self.assertEqual(diag_pass["wmma_probe"]["status"], "pass")
+        self.assertEqual(diag_pass["wmma_probe"]["f16_passed"], 6)
+        self.assertEqual(diag_pass["wmma_probe"]["iu8_passed"], 6)
+
+        diag_fail = D.parse_engine_log([
+            "tintero: RDNA 4 WMMA probe FAIL (gfx1201, reason=layout_mismatch)",
+            "  f16 basis[2] A[1][0]*B[0][0]: expected (lane=0,comp=1)=1, observed (lane=16,comp=0)=1",
+        ])
+        self.assertTrue(diag_fail["available"])
+        self.assertEqual(diag_fail["wmma_probe"]["status"], "fail")
+        self.assertEqual(diag_fail["wmma_probe"]["reason"], "layout_mismatch")
+        self.assertNotIn("basis[2]", json.dumps(diag_fail))
 
 
 if __name__ == "__main__":

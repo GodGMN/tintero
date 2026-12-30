@@ -38,7 +38,7 @@ public:
     PrefixArchive();
     ~PrefixArchive();
     void open(const std::vector<std::string>& shards, const std::string& layout, size_t context,
-              size_t state_bytes, bool supported);
+              size_t state_bytes, bool supported, size_t default_step = 16384);
     explicit operator bool() const { return bool(impl); }
 
     // The longest saved start of `prompt` past `reused`, shorter than the prompt.

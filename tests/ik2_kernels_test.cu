@@ -1113,7 +1113,16 @@ void test_iq4nl_gate_cancellation() {
     std::vector<float> activations;
     for (uint16_t bits : result) activations.push_back(h2f_host(bits));
     expect("IQ4_NL cancelling gate vs FP64", activations, std::vector<double>(F, expected), 5e-4, 1e-7);
-    release({hidden, input, tokens, blobs, pool});
+    auto* counts = dev(std::vector<int>{1});
+    std::vector<int> gtok(k::kGroupMax, 0), grow(k::kGroupMax, 0);
+    auto* dgtok = dev(gtok);
+    auto* dgrow = dev(grow);
+    auto* grouped_hidden = dev_n<uint16_t>(F);
+    k::experts_gate_up_swiglu_g(blobs, counts, dgtok, dgrow, 1, k::kIQ4_NL, k::kIQ4_NL, gate_bytes, input, C, F,
+                                nullptr, nullptr, 12.f, 19.f, grouped_hidden, 0);
+    const auto grouped_result = host(grouped_hidden, F);
+    expect_true("IQ4_NL grouped cancelling gate matches flat bits", grouped_result == result);
+    release({grouped_hidden, dgrow, dgtok, counts, hidden, input, tokens, blobs, pool});
 }
 #endif
 
@@ -3164,6 +3173,96 @@ void test_sequence_attention(int depth, int rows_per_slot, bool time_graphs, boo
     CU(cudaFree(ds));
     CU(cudaFree(dp));
 }
+
+#ifdef STRATA_USE_HIP
+// Compare grouped slabs with per-row contiguous KV. Replay the same graph
+// after swapping physical pages in the tables. The middle slot is idle.
+void test_sequence_slabs(int shift, bool paged, bool packed) {
+    constexpr int H = 24, KV = 8, D = 128, dr = 16, extent = 1024, T = 4;
+    constexpr int KD = KV * D, HD = H * D, ld = 2 * HD + H * dr, splits = 32;
+    const bool dedicated = shift == k::kKvSlabShift;
+    const int size = 1 << shift, slots = dedicated ? 1 : 3, pages = dedicated ? 2 : 4;
+    const int count = pages * slots;
+    const size_t bytes = size_t(size) * (packed ? KD / 32 * sizeof(k::Fp4KvBlock) : KD);
+    const int slot[T] = {dedicated ? 0 : 2, 0, dedicated ? 0 : 2, 0};
+    auto* ids = dev(std::vector<int>(slot, slot + T));
+    auto* pos = dev<int>(dedicated ? std::vector<int>{size - 2, size - 1, size, size + 1}
+                                  : std::vector<int>{2 * size - 1, 3 * size - 1, 2 * size, 3 * size});
+    auto *keys = dev(fvec(T * KD, 3)), *values = dev(fvec(T * KD, 3));
+    auto *sink = dev(fvec(T * H)), *rel = dev(fvec(extent * dr));
+    auto *q = dev_n<float>(T * ld), *out = dev_n<float>(T * HD), *expected = dev_n<float>(T * HD);
+    auto* scratch = dev_n<float>(T * H * splits * 130);
+    auto *kc = dev_n<uint8_t>(count * bytes), *vc = dev_n<uint8_t>(count * bytes);
+    auto *pool_k = dev_n<uint8_t>(count * bytes), *pool_v = dev_n<uint8_t>(count * bytes);
+    auto **kt = dev_n<uint8_t*>(count), **vt = dev_n<uint8_t*>(count);
+    // A previous implementation appended to the flat bases even with tables.
+    // Back that entire address range so the negative control stays in bounds.
+    const size_t guard_bytes = pages * bytes + (slots - 1) * pages;
+    auto *guard_k = dev_n<uint8_t>(guard_bytes), *guard_v = dev_n<uint8_t>(guard_bytes);
+    const auto linear = paged ? k::Fp8KvLayout::global_pages(packed) :
+                        packed ? k::Fp8KvLayout::global_fp4() : k::Fp8KvLayout(0);
+    const auto slabs = k::Fp8KvLayout::global_slabs(paged, packed, shift, kt, vt);
+    cudaStream_t stream;
+    CU(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CU(cudaDeviceSynchronize());
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CU(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    k::sequence_attention_quantized(q, q + HD, q + HD + H * dr, ld, nullptr, nullptr, keys, values,
+                                    guard_k, guard_v, slabs, pages, ids, pos, T, H, KV, dr, 22, 8, 1e-6f,
+                                    0.2f, 64, 16, 32, rel, extent, 1 << 30, splits, sink, scratch, out, stream, nullptr);
+    CU(cudaStreamEndCapture(stream, &graph));
+    CU(cudaGraphInstantiate(&exec, graph, 0));
+    for (int pass = 0; pass < 2; ++pass) {
+        std::printf("slabs shift=%d paged=%d packed=%d pass=%d\n", shift, paged, packed, pass);
+        for (auto* p : {guard_k, guard_v}) CU(cudaMemsetAsync(p, 0, guard_bytes, stream));
+        std::vector<uint8_t*> ks(count), vs(count);
+        for (int i = 0; i < count; ++i) {
+            // Only the first, read-only page is shared by the two active slots.
+            const int j = i == 2 * pages ? 0 : i;
+            ks[i] = pool_k + ((j + pass) % count) * bytes;
+            vs[i] = pool_v + ((count - 1 - j + pass) % count) * bytes;
+            for (auto* p : {ks[i], kc + i * bytes}) CU(cudaMemsetAsync(p, 0x20 + j + pass, bytes, stream));
+            for (auto* p : {vs[i], vc + i * bytes}) CU(cudaMemsetAsync(p, 0x28 + j + pass, bytes, stream));
+        }
+        CU(cudaMemcpyAsync(kt, ks.data(), count * sizeof(*kt), cudaMemcpyHostToDevice, stream));
+        CU(cudaMemcpyAsync(vt, vs.data(), count * sizeof(*vt), cudaMemcpyHostToDevice, stream));
+        auto input = fvec(T * ld);
+        CU(cudaMemcpyAsync(q, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+        for (int t = 0; t < T; ++t) {
+            auto *kr = kc + slot[t] * pages * bytes, *vr = vc + slot[t] * pages * bytes;
+            auto *qr = q + t * ld, *r = qr + HD;
+            k::prep_qkv_r_fp8_at(qr, nullptr, keys + t * KD, kr, values + t * KD, vr, r, nullptr, H, KV, D,
+                                 dr, 22, 8, 1e-6f, pos + t, true, 0.2f, 64, linear, 16, 32, nullptr, stream);
+            k::attn_decode_fp8_at(qr, r, sink + t * H, kr, vr, linear, H, KV, pos + t, splits,
+                                  (1.f / std::sqrt((float)D)) / 16, 1.f / 32, rel, dr, extent, 1 << 30,
+                                  scratch, expected + t * HD, stream, r + H * dr, nullptr);
+        }
+        CU(cudaMemcpyAsync(q, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+        CU(cudaGraphLaunch(exec, stream));
+        CU(cudaStreamSynchronize(stream));
+        for (auto* p : {guard_k, guard_v}) {
+            const auto guard = host(p, guard_bytes);
+            expect_true("slab append ignores flat storage",
+                        std::all_of(guard.begin(), guard.end(), [](uint8_t v) { return !v; }));
+        }
+        bool same_k = true, same_v = true;
+        for (int i = 0; i < count; ++i) {
+            same_k &= host(ks[i], bytes) == host(kc + i * bytes, bytes);
+            same_v &= host(vs[i], bytes) == host(vc + i * bytes, bytes);
+        }
+        const auto y = host(out, T * HD), ref = host(expected, T * HD);
+        expect_true("grouped slab append and untouched pages", same_k && same_v);
+        expect_true("grouped slab replay equals contiguous attention",
+                    std::all_of(y.begin(), y.end(), [](float v) { return std::isfinite(v); }) &&
+                    !std::memcmp(y.data(), ref.data(), y.size() * sizeof(float)));
+    }
+    CU(cudaGraphExecDestroy(exec));
+    CU(cudaGraphDestroy(graph));
+    CU(cudaStreamDestroy(stream));
+    release({ids, pos, keys, values, sink, rel, q, out, expected, scratch, kc, vc, pool_k, pool_v, kt, vt, guard_k, guard_v});
+}
+#endif
 
 static_assert(k::kv_page_head(1048575, 63, 64) * (4 * sizeof(k::Fp4KvBlock)) ==
               1048576ull * 64 * 72 - 72, "FP4 page byte offsets must exceed 32 bits");
@@ -5495,7 +5594,17 @@ int main(int argc, char** argv) {
         test_indexed_verify(k::kIQ4_NL, 1);
         return g_fail ? 1 : 0;
     }
+    if (argc == 2 && !std::strcmp(argv[1], "--batch-slabs")) {
+        set_test_env("IK2_DECODE_SUBWAVE", "1");
+        set_test_env("IK2_SHARED_COMBINE", "1");
+        for (int shift : {11, k::kKvSlabShift})
+            for (bool paged : {false, true})
+                for (bool packed : {false, true})
+                    test_sequence_slabs(shift, paged, packed);
+        return g_fail ? 1 : 0;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "--batch-group")) {
+        test_iq4nl_gate_cancellation();
         for (int T : {2, 4, 16, 32, 64})
             for (int ty : {k::kIQ4_NL, k::kQ8_0, k::kNVFP4}) {
                 test_batch_groups(T, ty);

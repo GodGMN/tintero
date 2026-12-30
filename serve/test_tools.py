@@ -110,6 +110,85 @@ class GlmCalls(unittest.TestCase):
             self.assertEqual(json.loads(streamed), {"city": "Paris", "days": 3}, pieces)
 
 
+class QwenSlips(unittest.TestCase):
+    """Qwen's form with a slip: a lost `<function=`, or a parameter's name as its tag.  With names the request's tools
+    declare it is read as meant; other text is never dropped from a call without a word."""
+
+    WANT = {"city": "Paris", "days": 3}
+    BARE = "get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>"
+    NAMED = "<function=get_weather>\n<city>Paris</city>\n<days>3</days>\n</function>"
+
+    def check(self, body, name="get_weather", want=None):
+        want = self.WANT if want is None else want
+        text = "<tool_call>\n" + body + "\n</tool_call>"
+        whole = OutputParser(thinking=False, tools=TOOLS)
+        got = calls(whole.feed(text) + whole.finish())
+        self.assertEqual([(c.name, c.arguments) for c in got], [(name, want)], body)
+        for pieces in (None, 1, 3, 7):
+            ev = run(text, pieces)
+            self.assertEqual([(c.name, c.arguments) for c in calls(ev)], [(name, want)], (body, pieces))
+            self.assertEqual([e.call.name for e in ev if e.kind == "tool_start"], [name], (body, pieces))
+            streamed = "".join(e.text for e in ev if e.kind == "tool_args")
+            self.assertEqual(json.loads(streamed), want, (body, pieces))
+
+    def test_a_lost_function_tag(self):
+        self.check(self.BARE)
+
+    def test_a_parameter_name_as_its_tag(self):
+        self.check(self.NAMED)
+
+    def test_both_slips_and_the_tool_name_as_the_end_tag(self):
+        self.check("get_weather>\n<city>Paris</city>\n<days>3</days>\n</get_weather>")
+
+    def test_the_two_parameter_forms_mixed(self):
+        for body in ("<city>Paris</city>\n<parameter=days>\n3\n</parameter>",
+                     "<parameter=city>\nParis\n</parameter>\n<days>3</days>"):
+            self.check("<function=get_weather>\n" + body + "\n</function>")
+
+    def test_a_declared_name_inside_a_value_is_the_value(self):
+        self.check("<function=bash>\n<parameter=command>\necho '<command>x</command>'\n</parameter>\n</function>",
+                   "bash", {"command": "echo '<command>x</command>'"})
+
+    def test_a_tool_not_offered_stays_malformed(self):
+        body = self.BARE.replace("get_weather", "get_rain")
+        p = OutputParser(thinking=False, tools=TOOLS)
+        self.assertEqual(calls(p.feed("<tool_call>" + body + "</tool_call>") + p.finish()), [])
+        self.assertEqual(p.malformed, [body])
+
+    def check_malformed(self, params, partial):
+        body = f"<function=get_weather>{params}</function>"
+        text = f"<tool_call>{body}</tool_call>"
+        for stream, strict in ((False, False), (True, False), (True, True)):
+            for step in (1, 3, 7, len(text)):
+                with self.subTest(params=params, stream=stream, strict=strict, step=step):
+                    p = OutputParser(thinking=False, tools=TOOLS, stream_tools=stream, strict_tools=strict)
+                    ev = []
+                    for i in range(0, len(text), step):
+                        ev.extend(p.feed(text[i:i + step]))
+                    ev.extend(p.finish())
+                    self.assertEqual(p.malformed, [body])
+                    if stream:
+                        self.assertEqual([(e.call.name, e.complete) for e in ev if e.kind == "tool_call"],
+                                         [("get_weather", False)])
+                        self.assertEqual(json.loads("".join(e.text for e in ev if e.kind == "tool_args")), partial)
+                    else:
+                        self.assertEqual(calls(ev), [])
+                        self.assertIn(body, content(ev))
+
+    def test_unclosed_named_value_does_not_stream_markup(self):
+        self.check_malformed("<city>Paris<days>3</days>", {})
+        self.check_malformed("<city>Paris</city><days>3", {"city": "Paris"})
+
+    def test_text_that_is_no_parameter_is_not_dropped(self):
+        self.check_malformed("<town>Paris</town>", {})
+        self.check_malformed("<city>Paris</city><duration>3</duration>", {"city": "Paris"})
+        self.check_malformed("<town>Paris</town><parameter=days>3</parameter>", {})
+
+    def test_a_call_without_arguments_still_works(self):
+        for body in ("<function=get_weather>\n</function>", "<function=get_weather>"):
+            self.check(body, want={})
+
+
 class QuotedCalls(unittest.TestCase):
     """A call quoted in the answer's code fence or inline code is text; at the top level it is a call."""
 
@@ -385,6 +464,61 @@ class JsonMode(unittest.TestCase):
             body = {"messages": self.MESSAGES, **({"response_format": rf} if rf else {})}
             prompt, _, _ = self.prompt_for(body)
             self.assertNotIn("Return only", prompt)
+
+    def test_chat_response_format_rejects_unsupported_keywords_with_400(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, '{"city":"Paris"}', max_context=8192)
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        bad_formats = [
+            {"type": "bogus"},
+            {"type": "json_schema", "json_schema": {"name": "bad", "schema": {**self.SCHEMA, "patternProperties": {}}}},
+            {"type": "json_schema", "json_schema": {"name": "bad", "schema": {**self.SCHEMA, "not": {"type": "null"}}}},
+            {"type": "json_schema", "json_schema": {"name": "bad", "schema": {"type": "object", "properties": {"a": {"$ref": "https://example.test/x"}}}}},
+            {"type": "json_schema", "json_schema": {"name": "bad", "schema": {"type": "object", "properties": {"a": {"$ref": "#/$defs/loop"}}, "$defs": {"loop": {"items": {"$ref": "#/$defs/loop"}}}}}},
+            {"type": "json_schema", "json_schema": {"name": "bad", "strict": True, "schema": {"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": False}}},
+            {"type": "json_object", "schema": {"type": "object", "if": {"type": "object"}}},
+        ]
+        for rf in bad_formats:
+            with self.subTest(rf=rf):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    HttpToolCalls.post(self, "/v1/chat/completions", {
+                        "model": "m", "messages": self.MESSAGES, "response_format": rf})
+                self.assertEqual(ctx.exception.code, 400)
+                ctx.exception.close()
+        self.assertEqual(engine.last_prompt, [])
+
+    def test_chat_response_format_wires_native_grammar_and_tools_guard(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, '</think>\n\n{"city":"Paris"}', max_context=8192)
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        rf = {"type": "json_schema", "json_schema": {"name": "city", "strict": True, "schema": self.SCHEMA}}
+        code, out = HttpToolCalls.post(self, "/v1/chat/completions", {
+            "model": "m", "messages": self.MESSAGES, "response_format": rf})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(json.loads(engine.last_sampling["_json_schema"]), self.SCHEMA)
+
+        # Active tools suspend native JSON grammar so tool calls are not blocked.
+        tools = [{"type": "function", "function": {"name": "lookup", "description": "d",
+                  "parameters": {"type": "object", "properties": {}}}}]
+        code, out = HttpToolCalls.post(self, "/v1/chat/completions", {
+            "model": "m", "messages": self.MESSAGES, "response_format": rf, "tools": tools})
+        self.assertEqual(code, 200, out)
+        self.assertNotIn("_json_schema", engine.last_sampling)
+
+        # With tool_choice="none", tools are not offered and native JSON grammar stays active.
+        code, out = HttpToolCalls.post(self, "/v1/chat/completions", {
+            "model": "m", "messages": self.MESSAGES, "response_format": rf, "tools": tools, "tool_choice": "none"})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(json.loads(engine.last_sampling["_json_schema"]), self.SCHEMA)
 
 
 class ConditionalThinkingTools(unittest.TestCase):

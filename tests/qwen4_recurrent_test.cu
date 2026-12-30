@@ -102,6 +102,51 @@ static void test_verify_conv(const std::vector<float>& input, const std::vector<
     }
 }
 
+// Compare all four private rollback buffers as well as the packed outputs.
+// Each slot has a different ring position and guard space after its last write.
+static void test_batch_conv(const std::vector<float>& input, float* weights) {
+    constexpr int heads = 3, counts[] = {2, 3, 4, 3};
+    constexpr int ring = 4 * channels, gates = 2 * heads;
+    constexpr int slot_size = ring + 4 * (ring + channels + gates);
+    auto* positions = upload(std::vector<int>{7, 16, 5, 10});
+    std::vector<float> initial(12 * stride + 4 * slot_size, -123.0f);
+    std::memcpy(initial.data(), input.data(), 12 * stride * sizeof(float));
+    for (int r = 0; r < 4; ++r)
+        std::memcpy(initial.data() + 12 * stride + r * slot_size,
+                    input.data() + (12 + 4 * r) * stride, ring * sizeof(float));
+    auto* data = upload(initial);
+    auto* ba = upload(input);
+    qwen4::VerifyRecurrentBatch batch{};
+    int offset = 0;
+    for (int r = 0; r < 4; ++r) {
+        float* state = data + 12 * stride + r * slot_size;
+        auto& s = batch.slots[r];
+        s = {offset, counts[r], state, state + ring, state + 5 * ring,
+             state + 5 * ring + 4 * channels, nullptr, nullptr};
+        const auto* beta = ba + offset * gates;
+        auto reference = [&](auto rows) {
+            qwen4::recurrent_verify_conv4_kernel<decltype(rows)::value><<<channels / 128, 32>>>(
+                data + offset * stride, stride, state, weights, channels, positions + r, qk, eps,
+                s.snapshots, s.saved_qkv, beta, beta + heads, gates, heads, s.saved_ba);
+        };
+        if (s.count == 2) reference(std::integral_constant<int, 2>{});
+        else if (s.count == 3) reference(std::integral_constant<int, 3>{});
+        else reference(std::integral_constant<int, 4>{});
+        check(hipGetLastError());
+        offset += s.count;
+    }
+    auto expected = initial;
+    check(hipMemcpy(expected.data(), data, expected.size() * sizeof(float), hipMemcpyDeviceToHost));
+    check(hipMemcpy(data, initial.data(), initial.size() * sizeof(float), hipMemcpyHostToDevice));
+    qwen4::verify_batch_conv4_kernel<<<dim3(channels / 128, 4), 32>>>(
+        batch, data, stride, weights, channels, positions, qk, eps, ba, heads);
+    check(hipGetLastError());
+    compare("batch convolution and rollback", data, expected);
+    check(hipFree(data));
+    check(hipFree(ba));
+    check(hipFree(positions));
+}
+
 static void test_conv(std::mt19937& rng) {
     std::uniform_real_distribution<float> sample(-2, 2);
     std::vector<float> x(35 * stride), state(4 * channels), weights(4 * channels);
@@ -109,6 +154,7 @@ static void test_conv(std::mt19937& rng) {
         for (auto& v : *data) v = sample(rng);
     for (int i = 0; i < 128 * 4; ++i) weights[i] = 0.0f;
     float *in = upload(x), *ring = upload(state), *w = upload(weights);
+    test_batch_conv(x, w);
     for (int pos = 0; pos < 4; ++pos) {
         const int tokens = 32 + pos;
         std::vector<float> expected((tokens + 1) * channels, -123.0f);
@@ -264,7 +310,11 @@ static __global__ void scan(const __half* w, const __half* u, const __half* q, c
                             const __half* mat, const float* decay, float* state, float* out,
                             int heads, int tokens, int chunks) {
     if constexpr (!Reference) {
+#if defined(QWEN4_MMA_RDNA3_WMMA) && defined(__gfx1151__)
+        qwen4::recurrent_wy_scan_gfx1151(w, u, q, k, mat, decay, state, out, heads, tokens, chunks);
+#else
         qwen4::recurrent_wy_scan_rdna4(w, u, q, k, mat, decay, state, out, heads, tokens, chunks);
+#endif
         return;
     }
     const int h = blockIdx.x, row = threadIdx.x;
@@ -291,8 +341,30 @@ static __global__ void scan(const __half* w, const __half* u, const __half* q, c
     }
 }
 
-static void test_scan(std::mt19937& rng) {
-    constexpr int heads = 2, tokens = 65, chunks = 3;
+// WMMA sums FP16 products in a different order than the scalar reference.
+// Check both the FP32 state and the outputs. Padding must remain untouched.
+static void compare_wmma(const char* label, float* actual, const std::vector<float>& expected) {
+    std::vector<float> got(expected.size());
+    check(hipMemcpy(got.data(), actual, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+    double diff = 0, norm = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const double delta = double(got[i]) - expected[i];
+        if (!std::isfinite(delta) || std::abs(delta) > 0.003 || (expected[i] == -123 && delta != 0)) {
+            std::fprintf(stderr, "%s[%zu]: got %a, expected %a\n", label, i, got[i], expected[i]);
+            std::exit(1);
+        }
+        if (expected[i] == -123) continue;
+        diff += delta * delta;
+        norm += double(expected[i]) * expected[i];
+    }
+    const double relative = std::sqrt(diff / norm);
+    std::printf("%s relative L2 %.7g\n", label, relative);
+    if (!(relative < 0.002)) std::exit(1);
+}
+
+static void test_scan(std::mt19937& rng, int tokens = 65, bool native = false) {
+    constexpr int heads = 2;
+    const int chunks = (tokens + 31) / 32;
     std::uniform_real_distribution<float> sample(-0.15f, 0.15f);
     auto matrix = [&](int width) {
         std::vector<__half> data(heads * chunks * 32 * width);
@@ -312,8 +384,13 @@ static void test_scan(std::mt19937& rng) {
     check(hipGetLastError());
     check(hipMemcpy(state.data(), ref_s, state.size() * sizeof(float), hipMemcpyDeviceToHost));
     check(hipMemcpy(out.data(), ref_y, out.size() * sizeof(float), hipMemcpyDeviceToHost));
-    compare("WY output", y, out);
-    compare("WY state", s, state);
+    if (native) {
+        compare_wmma("WY output", y, out);
+        compare_wmma("WY state", s, state);
+    } else {
+        compare("WY output", y, out);
+        compare("WY state", s, state);
+    }
     for (auto p : {w, u, q, k, mat}) check(hipFree(p));
     for (auto p : {g, ref_s, ref_y, s, y}) check(hipFree(p));
 }
@@ -323,6 +400,15 @@ int main() {
     if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) return 77;
     hipDeviceProp_t prop{};
     check(hipGetDeviceProperties(&prop, 0));
+#if defined(QWEN4_MMA_RDNA3_WMMA)
+    if (std::strncmp(prop.gcnArchName, "gfx1151", 7) == 0 &&
+        (prop.gcnArchName[7] == 0 || prop.gcnArchName[7] == ':')) {
+        std::mt19937 rng(349);
+        test_solve(rng);
+        for (int n : {32, 33, 63, 64, 65, 257, 2048}) test_scan(rng, n, true);
+        return 0;
+    }
+#endif
     if (std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0) return 77;
 
     std::mt19937 rng(349);

@@ -1,8 +1,8 @@
 """tools/test_tokenizer_inkling.py - Inkling 2's pre-tokenizer, checked without a model.
 
 unsloth's Inkling-2-Small GGUFs name it two ways - "gpt-4o" (UD-Q4_K_XL) and "inkling" (UD-Q3_K_XL, a later
-conversion) - for the one split its tokenizer.json has: GPT-4o's o200k regex (O200K_PATTERN), no normalizer, BPE
-with ignore_merges.  Both names must read the same; the real 201,024-token vocabulary was checked against the
+conversion) - and community Muse Glimmer 1.5 GGUFs also use "llama4" for the same GPT-4o o200k regex (O200K_PATTERN),
+no normalizer, BPE with ignore_merges. All names must read the same; the real 201,024-token vocabulary was checked against the
 model's own tokenizer.json (tokenizers) on 442 strings with both files, all equal - no model ships here.
 """
 from __future__ import annotations
@@ -28,7 +28,7 @@ class InklingPre(unittest.TestCase):
               "tabs\tand\nnewlines\r\n  spaces   ", "emoji 👍🏽 and CJK 你好世界", "x = f(a)->b; // done"]
 
     def test_gguf_names(self):
-        self.assertEqual(O200K, ("gpt-4o", "inkling", "inkling2"))
+        self.assertEqual(O200K, ("gpt-4o", "inkling", "inkling2", "llama4"))
         tokens, merges = tiny_vocab()
         reference = Tokenizer(tokens, merges, pre="gpt-4o")
         for name in O200K:

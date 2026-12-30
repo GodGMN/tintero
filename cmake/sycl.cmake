@@ -17,6 +17,12 @@ target_link_options(tintero_sycl PUBLIC -fsycl)
 add_executable(tintero-sycl-check src/sycl/check.cpp)
 target_link_libraries(tintero-sycl-check PRIVATE tintero_sycl)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(nemo-mtp-b50 EXCLUDE_FROM_ALL src/nemochonk/mtp_b50.cpp)
+  target_compile_options(nemo-mtp-b50 PRIVATE -fsycl)
+  target_link_options(nemo-mtp-b50 PRIVATE -fsycl)
+endif()
+
 add_executable(tintero-qwen4-sycl
   src/sycl/main.cpp src/sycl/weights.cpp
   src/qwen4/attention.cpp src/qwen4/recurrent.cpp src/qwen4/moe.cpp
@@ -47,6 +53,11 @@ if(TINTERO_BUILD_TESTS)
   add_test(NAME sycl_qwen4 COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/sycl_qwen4_smoke.py
            $<TARGET_FILE:tintero-qwen4-sycl> ${sycl_test_args})
   set_tests_properties(sycl_qwen4 PROPERTIES TIMEOUT 300)
+  if(NOT TINTERO_SYCL_TEST_CPU)
+    add_test(NAME sycl_qwen35 COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/qwen35_sycl_parity.py
+             $<TARGET_FILE:tintero-qwen4-sycl> --weight-types F32 --prompt-lengths 6 --gen 2 --cache-mib 512)
+    set_tests_properties(sycl_qwen35 PROPERTIES TIMEOUT 600)
+  endif()
   if(TINTERO_SYCL_TEST_XMX)
     add_test(NAME sycl_qwen4_xmx COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/sycl_qwen4_smoke.py
              $<TARGET_FILE:tintero-qwen4-sycl> --xmx)

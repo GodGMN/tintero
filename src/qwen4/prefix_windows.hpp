@@ -2,9 +2,41 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <map>
+#include <new>
 #include <vector>
 
 namespace qwen4 {
+
+using PrefixWindows = std::map<size_t, std::vector<uint8_t>>;
+
+// A window reuses live KV rows and has no logits for a prompt ending at that position.
+inline void trim_prefix_windows(PrefixWindows& windows, size_t shared, size_t total) {
+    windows.erase(shared < total ? windows.upper_bound(shared) : windows.lower_bound(total), windows.end());
+}
+
+// The final chunk can land inside a temporary reminder. Keep the previous device
+// checkpoint before trim invalidates it, but only if this prefill will replace it.
+template<class Download>
+void backup_prefix_boundary(PrefixWindows& windows, size_t previous, size_t reused, size_t boundary,
+                            Download download) {
+    if (!previous || previous > reused || previous >= boundary || reused > boundary ||
+        windows.contains(previous)) return;
+    windows.clear();
+    try {
+        windows.emplace(previous, download(previous));
+    } catch (const std::bad_alloc&) {
+        // This optional copy can be skipped under host memory pressure.
+    }
+}
+
+// When multi-turn live resume crosses a chunk boundary during decode, prefill starts
+// past `boundary` and would otherwise leave the device checkpoint stuck at an older
+// chunk. Refresh it at `reused` (the end of the previous reply) when that happens.
+constexpr size_t live_turn_checkpoint(size_t saved_boundary, size_t reused, size_t boundary) {
+    return (boundary && saved_boundary < boundary && reused > boundary) ? reused : 0;
+}
 
 // A partial tile cannot be extended without changing the math kernel.
 // Once the chunk fills, cold prefill uses the original full chunk again.

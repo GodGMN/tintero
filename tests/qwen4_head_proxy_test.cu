@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <numeric>
 #include <random>
@@ -32,6 +33,55 @@ __global__ void exact_f32_candidates_kernel(const float* __restrict__ w,
     if (threadIdx.x == 0) cand_scores[idx] = sum;
 }
 
+#ifdef STRATA_USE_HIP
+// Compare all scores and range metadata before histogram selection. Distinct
+// query scales, including a zero row, catch cross-slot normalization mistakes.
+template <int N>
+static int test_group_screen(const HeadProxy& proxy, const float* queries) {
+    using namespace head_proxy_detail;
+    constexpr int width = 2048;
+    constexpr size_t smem = (width / 32) * 10 * sizeof(uint32_t);
+    const int vocab = proxy.vocab;
+    float* scores;
+    uint32_t* aux;
+    check(cudaMalloc(&scores, N * vocab * sizeof(float)));
+    check(cudaMalloc(&aux, N * kAuxInts * sizeof(uint32_t)));
+    uint32_t* hist;
+    check(cudaMalloc(&hist, N * kHistBins * sizeof(uint32_t)));
+    check(cudaMemset(hist, 0xff, N * kHistBins * sizeof(uint32_t)));
+    proxy_reset_aux_kernel<<<N, 256>>>(aux, hist);
+    std::vector<uint32_t> bins(N * kHistBins);
+    check(cudaMemcpy(bins.data(), hist, bins.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    check(cudaFree(hist));
+    if (std::any_of(bins.begin(), bins.end(), [](uint32_t x) { return x != 0; })) return 22;
+    proxy_gemv_dp4a_kernel<1, N><<<157, 256, N * smem>>>(
+        proxy.d_codes, proxy.d_scales, nullptr, queries, scores, aux, width, vocab);
+    std::vector<float> ref(vocab), got(vocab);
+    uint32_t range[kAuxInts], expected[kAuxInts];
+    int rc = 0;
+    for (int i = 0; i < N; ++i) {
+        proxy_reset_aux_kernel<<<1, 256>>>(proxy.d_aux, proxy.d_hist);
+        proxy_gemv_dp4a_kernel<1><<<157, 256, smem>>>(
+            proxy.d_codes, proxy.d_scales, nullptr, queries + i * width,
+            proxy.d_proxy_scores, proxy.d_aux, width, vocab);
+        check(cudaMemcpy(ref.data(), proxy.d_proxy_scores, vocab * sizeof(float), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(got.data(), scores + i * vocab, vocab * sizeof(float), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(range, aux + i * kAuxInts, sizeof(range), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(expected, proxy.d_aux, sizeof(expected), cudaMemcpyDeviceToHost));
+        if (std::memcmp(ref.data(), got.data(), vocab * sizeof(float)) ||
+            range[kAuxMaxOrd] != expected[kAuxMaxOrd] || range[kAuxMinOrd] != expected[kAuxMinOrd] ||
+            range[kAuxNonFinite] != expected[kAuxNonFinite]) {
+            std::fprintf(stderr, "grouped MTP screen mismatch N=%d row=%d\n", N, i);
+            rc = 21;
+            break;
+        }
+    }
+    check(cudaFree(aux));
+    check(cudaFree(scores));
+    return rc;
+}
+#endif
+
 static int test_proxy_case(int bits, int vocab, int width, int k_cand, int n_queries, double min_top20_recall) {
     std::mt19937 rng(bits * 1000 + vocab + width);
     std::normal_distribution<float> dist(0.0f, 0.25f);
@@ -61,6 +111,20 @@ static int test_proxy_case(int bits, int vocab, int width, int k_cand, int n_que
     });
     if (!proxy.ready()) return 10;
 
+#ifdef STRATA_USE_HIP
+    if (proxy.use_dp4a && bits == 1 && width == 2048) {
+        // Use the first four weight rows as independent inputs for the screen.
+        std::vector<float> queries(h_w.begin(), h_w.begin() + 4 * width);
+        for (int j = 0; j < 4 * width; ++j) queries[j] *= (j / width);
+        float* d_queries;
+        check(cudaMalloc(&d_queries, queries.size() * sizeof(float)));
+        check(cudaMemcpy(d_queries, queries.data(), queries.size() * sizeof(float), cudaMemcpyHostToDevice));
+        const int rc = test_group_screen<2>(proxy, d_queries) || test_group_screen<3>(proxy, d_queries) ||
+                       test_group_screen<4>(proxy, d_queries);
+        check(cudaFree(d_queries));
+        if (rc) return 21;
+    }
+#endif
     int top1_hits = 0;
     int top20_hits = 0;
     const int check_top = std::min(shortlist, vocab);

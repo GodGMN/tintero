@@ -8,16 +8,55 @@ namespace qwen4 {
 
 constexpr int kAttnSplitKVMax = 48;
 
+// Full Q8 history plus a per-sequence FP16 ring. A whole chunk is written
+// before its first query runs, so reserve that much extra space.
+constexpr int kRecentKvRows = 4096;
+constexpr int kRecentKvCapacity = kRecentKvRows + 2048;
+constexpr int kRecentKvWidth = 2 * 256;
+constexpr size_t kRecentKvBytes = size_t(kRecentKvCapacity) * 2 * kRecentKvWidth * sizeof(__half);
+
+__host__ __device__ inline int recent_kv_offset(int pos, bool value, int col) {
+    return ((pos % kRecentKvCapacity) * 2 + int(value)) * kRecentKvWidth + col;
+}
+
 #ifdef STRATA_USE_HIP
+struct RecentKV {
+    const __half* ring;
+    const int8_t* k;
+    const int8_t* v;
+    const __half* ks;
+    const __half* vs;
+    const int* position;
+
+    // QSA indexes absolute positions. Each packed vector lies within one scale group.
+    template<bool Value, typename Packed>
+    __device__ __forceinline__ Packed load(int pos, int col, int query) const {
+        Packed result;
+        if (pos > query - kRecentKvRows) {
+            __builtin_memcpy(&result, ring + recent_kv_offset(pos, Value, col), sizeof(result));
+        } else {
+            const size_t off = size_t(pos) * kRecentKvWidth + col;
+            const float scale = __half2float((Value ? vs : ks)[off / 32]);
+            __half data[sizeof(Packed) / sizeof(__half)];
+            #pragma unroll
+            for (int i = 0; i < int(sizeof(data) / sizeof(__half)); ++i)
+                data[i] = __float2half_rn(float((Value ? v : k)[off + i]) * scale);
+            __builtin_memcpy(&result, data, sizeof(result));
+        }
+        return result;
+    }
+};
+
+
 // Each Wave32 owns one query head and stages one KV position per tile.
 // Keep the cache format in LDS. One eight-position tile occupies 8 KiB.
-template<bool DoubleBuffer>
+template<bool DoubleBuffer, bool Mixed = false>
 static __global__ void attn_splitkv_decode_fp16_kernel(
         const float* __restrict__ qg, const __half* __restrict__ k_cache,
         const __half* __restrict__ v_cache, const int* __restrict__ selected,
         const int* __restrict__ visible, const int* __restrict__ use_selected,
         float* __restrict__ part_m, float* __restrict__ part_l, float* __restrict__ part_o,
-        int selected_stride, int splits) {
+        int selected_stride, int splits, RecentKV recent) {
     constexpr int heads = 16, kv_heads = 2, per_kv = heads / kv_heads;
     const int kv_head = blockIdx.x, row = blockIdx.y, split = blockIdx.z;
     const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -56,13 +95,22 @@ static __global__ void attn_splitkv_decode_fp16_kernel(
         const int j = j0 + wave;
         if (j < end) {
             const size_t pos = sel ? sel[j] : j;
-            const size_t off = (pos * kv_heads + kv_head) * 256;
-            const auto* kp = reinterpret_cast<const uint2*>(k_cache + off);
-            const auto* vp = reinterpret_cast<const uint2*>(v_cache + off);
-            s_k[wave][lane] = kp[lane];
-            s_k[wave][32 + lane] = kp[32 + lane];
-            s_v[wave][lane] = vp[lane];
-            s_v[wave][32 + lane] = vp[32 + lane];
+            if constexpr (Mixed) {
+                const int col = kv_head * 256 + lane * 4;
+                const int qpos = *recent.position + row;
+                s_k[wave][lane] = recent.load<false, uint2>(pos, col, qpos);
+                s_k[wave][32 + lane] = recent.load<false, uint2>(pos, col + 128, qpos);
+                s_v[wave][lane] = recent.load<true, uint2>(pos, col, qpos);
+                s_v[wave][32 + lane] = recent.load<true, uint2>(pos, col + 128, qpos);
+            } else {
+                const size_t off = (pos * kv_heads + kv_head) * 256;
+                const auto* kp = reinterpret_cast<const uint2*>(k_cache + off);
+                const auto* vp = reinterpret_cast<const uint2*>(v_cache + off);
+                s_k[wave][lane] = kp[lane];
+                s_k[wave][32 + lane] = kp[32 + lane];
+                s_v[wave][lane] = vp[lane];
+                s_v[wave][32 + lane] = vp[32 + lane];
+            }
         }
         __syncthreads();
 

@@ -2,6 +2,7 @@
 
 #include "weights.hpp"
 #include "vision.hpp"
+#include "verify_policy.hpp"
 
 #include <memory>
 #include <string_view>
@@ -27,11 +28,21 @@ struct DraftStep {
     int n_candidates = 0;
     int cand_ids[kMaxCandidates] = {};
     double cand_probs[kMaxCandidates] = {};
+    float confidence = 1.0f;
 };
 
 struct DraftBatch {
     std::vector<DraftStep> steps;
     bool probabilistic = false;
+
+    int confident_prefix(double threshold) const {
+        double product = 1.0;
+        for (int i = 0; i < static_cast<int>(steps.size()); ++i) {
+            product *= steps[i].confidence;
+            if (!(product >= threshold)) return i ? i : 1;
+        }
+        return static_cast<int>(steps.size());
+    }
 
     // Always verify the first proposal. Stop before a low-probability
     // sampled token because later proposals depend on that token.
@@ -51,7 +62,8 @@ struct DraftBatch {
 
 class GpuModel {
 public:
-    explicit GpuModel(Weights& weights, int max_context = 0, bool enable_mtp = true);
+    explicit GpuModel(Weights& weights, int max_context = 0, bool enable_mtp = true, int gpus = 1,
+                      int requested_slots = 1);
     ~GpuModel();
     GpuModel(const GpuModel&) = delete;
     GpuModel& operator=(const GpuModel&) = delete;
@@ -64,6 +76,13 @@ public:
         uint64_t lora_generation = 0;
         bool greedy = false;
     };
+    struct DraftRow {
+        int slot, token, count;
+        const std::vector<int>* output;
+        std::vector<int>* proposals;
+    };
+    bool can_group_drafts() const;
+    void draft_batch(const std::vector<DraftRow>& rows);
     struct VerifyRow {
         int slot;
         const int* tokens;
@@ -75,8 +94,11 @@ public:
     };
     // Maximum concurrent active sequences admitted on one GPU, independent of the
     // per-sequence speculative verification window (16 tokens).
-    static constexpr int kMaxActiveSlots = 32;
+    static constexpr int kMaxActiveSlots = 64;
     int configure_slots(int requested);
+    bool adaptive_rdna4() const;
+    // Called before resuming any request in a scheduler turn.
+    void set_batch_load(int jobs);
     void select_slot(int slot);
     void decode_batch(const std::vector<DecodeRow>& rows);
     void verify_batch(const std::vector<VerifyRow>& rows);
@@ -88,6 +110,10 @@ public:
 
     void reset();
     bool supports_ablate() const;
+    // Actual per-sequence ablation flag (for callers that must preserve it).
+    bool ablate_enabled() const;
+    // Currently selected live LoRA generation (0 for base/startup weights).
+    uint64_t active_lora_generation() const;
     // Set before preparing a prompt. A change invalidates both saved checkpoints.
     void set_ablate(bool enabled);
     // Checkpoints of a prompt: after its last token, and at a chunk boundary before it.
@@ -111,6 +137,7 @@ public:
     };
     size_t snapshot_bytes(int boundary);
     size_t checkpoint_bytes(int position);
+    std::string prefix_device_key() const;
     PrefixSnapshot snapshot_prefix(int boundary);
     void import_prefix(const PrefixSnapshot& snapshot);
     // Bytes of each KV piece of a snapshot that holds rows [0, position), in snapshot order.
@@ -133,6 +160,8 @@ public:
     // Each generated token goes through draft() / draft_multi() / draft_block() and then
     // verify() with the proposals appended. keep() says how many of the verified tokens stand.
     bool has_draft() const;
+    bool strict_draft_verify() const;
+    int mtp_verify_snapshots() const;
     bool has_dflash() const;
     int draft_max_tokens() const;
     int draft_steps() const;
@@ -148,6 +177,10 @@ public:
     DraftBatch draft_block(int token, int max_draft, double temperature = 0.0, const double* uniforms = nullptr);
     Vec verify(const int* tokens, int count, CandidateRows* top20 = nullptr, bool greedy = false);
     void keep(int kept);
+    // Cold-path lazy D2H sync for a single row of logits from the most recent
+    // step()/verify()/prefill_chunk() call. Re-projects from d_hidden if a fast
+    // head path (bitplane or head proxy) bypassed full d_logits.
+    Vec download_last_logits_row(int row = 0);
 
     // Where the routed experts are, counted once per (layer, expert): VRAM (a resident layer or a
     // cache row), else pinned host RAM, else only in the model file. host_pool_bytes is 0 without

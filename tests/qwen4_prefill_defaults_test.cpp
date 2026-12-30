@@ -2,6 +2,7 @@
 
 using qwen4::elastic_kv_min_free_bytes;
 using qwen4::elastic_pool_keep_free_bytes;
+using qwen4::estimate_elastic_kv_ctx;
 using qwen4::prefill_defaults;
 using qwen4::prefill_plan;
 using qwen4::prefill_window_rows;
@@ -111,5 +112,14 @@ constexpr std::size_t q4_need[] = {
 static_assert(pick_reserve_step(7685 * MiB, ista_reserve, q4_need, 3) == 0);
 static_assert(pick_reserve_step(5000 * MiB, ista_reserve, q4_need, 3) == 1);
 static_assert(pick_reserve_step(4400 * MiB, ista_reserve, q4_need, 3) == 2);
+
+// Elastic populated-KV headroom estimate: 12 KiB/token above the 4K floor.
+constexpr auto linear_short_bytes = [](int ctx) -> std::size_t {
+    return ctx > 4096 ? std::size_t(ctx - 4096) * 12288 : 0;
+};
+static_assert(estimate_elastic_kv_ctx(4096, 262144, 512 * MiB, 1024 * MiB, 768 * MiB, linear_short_bytes) == 69632);
+static_assert(estimate_elastic_kv_ctx(4096, 262144, 1024 * MiB, 3072 * MiB, 768 * MiB, linear_short_bytes) == 262144);
+static_assert(estimate_elastic_kv_ctx(4096, 262144, 256 * MiB, 128 * MiB, 768 * MiB, linear_short_bytes) == 4096);
+static_assert(estimate_elastic_kv_ctx(4096, 4096, 0, 0, 768 * MiB, linear_short_bytes) == 4096);
 
 int main() {}

@@ -655,6 +655,136 @@ int main() {
         }
     }
 
+    // 10. Verify DXGI adapter selection (multi-GPU LUID matching, vendor fallback, software skip, strict vendor).
+    {
+        const uint8_t luid_igpu[8] = {1, 0, 0, 0, 0, 0, 0, 0};
+        const uint8_t luid_5060ti[8] = {0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0};
+        const uint8_t luid_3090[8] = {0x9a, 0xbc, 0xde, 0xf0, 0, 0, 0, 0};
+        const uint8_t luid_sw[8] = {0xfe, 0, 0, 0, 0, 0, 0, 0};
+        const uint8_t luid_zero[8] = {};
+        const uint8_t luid_missing[8] = {0x55, 0x55, 0, 0, 0, 0, 0, 0};
+
+        ik2::tier::DxgiAdapterCandidate cands[4]{};
+        cands[0].vendor_id = 0x8086u;
+        cands[0].dedicated_memory = 128ULL << 20;
+        std::memcpy(cands[0].luid, luid_igpu, 8);
+        cands[1].vendor_id = 0x10DEu;
+        cands[1].dedicated_memory = 16ULL << 30;
+        std::memcpy(cands[1].luid, luid_5060ti, 8);
+        cands[2].vendor_id = 0x10DEu;
+        cands[2].dedicated_memory = 24ULL << 30;
+        std::memcpy(cands[2].luid, luid_3090, 8);
+        cands[3].vendor_id = 0x1414u;
+        cands[3].dedicated_memory = 64ULL << 30;
+        cands[3].is_software = true;
+        std::memcpy(cands[3].luid, luid_sw, 8);
+
+        // Exact LUID picks the 16 GB NVIDIA GPU even when a larger 24 GB NVIDIA GPU is present.
+        if (ik2::tier::select_dxgi_adapter_index(cands, 4, 0x10DEu, luid_5060ti, true) != 1) {
+            std::fprintf(stderr, "DXGI LUID match failed to select 5060 Ti\n");
+            fs::remove(tmp);
+            return 40;
+        }
+        // All-zero or missing LUID falls back to largest matching vendor (24 GB NVIDIA).
+        if (ik2::tier::select_dxgi_adapter_index(cands, 4, 0x10DEu, luid_zero, true) != 2 ||
+            ik2::tier::select_dxgi_adapter_index(cands, 4, 0x10DEu, luid_missing, true) != 2) {
+            std::fprintf(stderr, "DXGI vendor fallback failed\n");
+            fs::remove(tmp);
+            return 41;
+        }
+        // Software adapters are ignored even if their LUID matches.
+        if (ik2::tier::select_dxgi_adapter_index(cands, 4, 0x10DEu, luid_sw, true) != 2) {
+            std::fprintf(stderr, "DXGI software adapter was not skipped\n");
+            fs::remove(tmp);
+            return 42;
+        }
+        // Strict vendor requirement returns -1 instead of falling back to an unrelated vendor iGPU.
+        if (ik2::tier::select_dxgi_adapter_index(cands, 4, 0x1002u, nullptr, true) != -1) {
+            std::fprintf(stderr, "DXGI strict vendor failed to reject missing vendor\n");
+            fs::remove(tmp);
+            return 43;
+        }
+        // Non-strict mode preserves legacy fallback to the largest non-software adapter.
+        if (ik2::tier::select_dxgi_adapter_index(cands, 4, 0x1002u, nullptr, false) != 2) {
+            std::fprintf(stderr, "DXGI non-strict fallback failed\n");
+            fs::remove(tmp);
+            return 44;
+        }
+        if (ik2::tier::dxgi_node_index_from_mask(0u) != 0u ||
+            ik2::tier::dxgi_node_index_from_mask(1u) != 0u ||
+            ik2::tier::dxgi_node_index_from_mask(2u) != 1u ||
+            ik2::tier::dxgi_node_index_from_mask(8u) != 3u) {
+            std::fprintf(stderr, "DXGI node mask decoding failed\n");
+            fs::remove(tmp);
+            return 45;
+        }
+        // Non-Windows call remains a clean no-op without leaking Win32 symbols.
+        ik2::tier::Win32DxgiVram dxgi_handle;
+        ik2::tier::Win32DxgiVramInfo dxgi_info{};
+        (void)dxgi_handle.open(0x10DEu, luid_5060ti, 1u, true);
+        (void)dxgi_handle.query(dxgi_info);
+        dxgi_handle.close();
+    }
+
+    // 11. Verify an exception thrown from wait_fence_fn during reserve_demote or fetch_batch
+    //     leaves HostExpertStore slots and loc[] consistent without partial evictions or disk reads.
+    {
+        struct FenceAbort : std::runtime_error {
+            using std::runtime_error::runtime_error;
+        };
+        ik2::tier::HostExpertStore store;
+        const size_t sb0 = (eb_small[0] + eb_small[1] + eb_small[2] + 255) / 256 * 256;
+        const size_t sb1 = (eb_large[0] + eb_large[1] + eb_large[2] + 255) / 256 * 256;
+        const size_t ram_budget = 2 * sb0 + 2 * sb1;
+        bool fail_wait = false;
+        store.init({tmp.string()}, n_layers, E, locs, ram_budget, 2, true,
+                   [](size_t n) { return static_cast<uint8_t*>(ik2::tier::aligned_alloc_bytes(64, n)); },
+                   [](uint8_t* p) { ik2::tier::aligned_free_bytes(p); },
+                   [&](uint64_t) {
+                       if (fail_wait) throw FenceAbort("simulated doorbell stall in wait_fence");
+                   },
+                   4, /*always_stage=*/true);
+
+        // Fill both slots of layer 0 with fenced experts 0 and 1.
+        ik2::tier::HostExpertStore::BatchItem seed[] = {{0, 0}, {0, 1}};
+        store.fetch_batch(seed, 2, /*fence_seq=*/7, [&](int, const uint8_t*, size_t) {});
+        if (!store.has_in_ram(0, 0) || !store.has_in_ram(0, 1)) {
+            std::fprintf(stderr, "fence abort test: seed failed\n");
+            fs::remove(tmp);
+            return 46;
+        }
+
+        // Case A: reserve_demote aborts inside wait_fence -> existing owners stay intact, no reserved leak.
+        fail_wait = true;
+        bool demote_threw = false;
+        try {
+            (void)store.reserve_demote(0, 2, [](int, int) { return 100; }, 4, true, store.next_tick());
+        } catch (const FenceAbort&) {
+            demote_threw = true;
+        }
+        if (!demote_threw || !store.has_in_ram(0, 0) || !store.has_in_ram(0, 1) || store.has_in_ram(0, 2)) {
+            std::fprintf(stderr, "fence abort test: reserve_demote left inconsistent state\n");
+            fs::remove(tmp);
+            return 47;
+        }
+
+        // Case B: fetch_batch aborts inside wait_fence -> no disk read occurs and existing owners stay intact.
+        const uint64_t disk_hits_before = store.disk_hits;
+        bool fetch_threw = false;
+        ik2::tier::HostExpertStore::BatchItem miss[] = {{0, 3}};
+        try {
+            store.fetch_batch(miss, 1, /*fence_seq=*/8, [&](int, const uint8_t*, size_t) {});
+        } catch (const FenceAbort&) {
+            fetch_threw = true;
+        }
+        if (!fetch_threw || store.disk_hits != disk_hits_before ||
+            !store.has_in_ram(0, 0) || !store.has_in_ram(0, 1) || store.has_in_ram(0, 3)) {
+            std::fprintf(stderr, "fence abort test: fetch_batch read disk or corrupted state\n");
+            fs::remove(tmp);
+            return 48;
+        }
+    }
+
     fs::remove(tmp);
     std::puts("direct I/O and 3-tier host expert store passed");
     return 0;
