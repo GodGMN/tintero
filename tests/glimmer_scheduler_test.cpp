@@ -60,6 +60,8 @@ struct Engine {
     static constexpr int max_slots = 4;
     const int capacity = 8192;
     const bool tensor_cores = true;
+    const bool rdna2 = false;
+    const int prefill_chunk = rdna2 ? rdna2_prefill : prefill;
     size_t max_prefill = 0;
     Model target{8192};
     std::unique_ptr<Model> draft;
