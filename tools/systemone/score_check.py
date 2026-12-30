@@ -70,7 +70,11 @@ def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     # The cold-reference engine is always serial: its GEN command has no
     # numeric rid, and the batched reader rejects that without emitting DONE,
     # which would hang ColdEngine._read_done().
+    # Parking multiple slots also selects serve_batch, even at batch size one.
     env["TINTERO_QWEN4_BATCH"] = "1"
+    env["TINTERO_QWEN4_CACHE_SLOTS"] = "1"
+    env["TINTERO_QWEN4_SLOT_PARK_MIB"] = "0"
+    env["TINTERO_QWEN4_SLOT_DISK_MIB"] = "0"
     return env
 
 
