@@ -26,6 +26,21 @@ the mapping returned by :meth:`DecisionAdapter.capabilities`):
     supported.
 ``images`` / ``state_formats``
     Media support (``False`` here) and accepted state encodings.
+``null_state``
+    Optional bool, default ``True``.  The generic core still rejects an explicit
+    ``state: null`` as ``invalid_request`` (state must be string/object/array)
+    when this is ``True``.  When ``False``, an explicit ``state: null`` is
+    rejected earlier with ``unsupported_capability`` (media-only requests in
+    some references are not served).
+``require_question_type``
+    Optional bool, default ``False``.  When ``True`` a question that omits
+    ``"type"`` is rejected with ``400 invalid_request`` instead of using
+    ``default_question_type`` (the reference d1 checker requires ``type``).
+``readout``
+    Optional ``"rows"`` (default) or ``"set"``.  ``"rows"`` plans a
+    ``ScoreRequest`` dispatched to ``backend.score`` (SCORE v2); ``"set"``
+    plans a ``SetScoreRequest`` dispatched to ``backend.score_set`` (SETSCORE
+    v1).
 ``max_options`` / ``max_levels`` / ``limits`` / ``model_version_label`` /
 ``config_sha256`` / ``tokenizer_sha256``
     Optional capability metadata; ``limits`` is a dict with
@@ -39,7 +54,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Any
 
-from .types import Answers, ParsedRequest, ScoreRequest
+from .types import Answers, ParsedRequest, ScoreRequest, SetScoreRequest
 
 
 class DecisionAdapter(ABC):
@@ -55,8 +70,8 @@ class DecisionAdapter(ABC):
         """Return the capability description documented in this module."""
 
     @abstractmethod
-    def plan(self, request: ParsedRequest) -> tuple[ScoreRequest, Any]:
-        """Return ``(ScoreRequest, plan_state)``."""
+    def plan(self, request: ParsedRequest) -> tuple[ScoreRequest | SetScoreRequest, Any]:
+        """Return ``(ScoreRequest | SetScoreRequest, plan_state)``."""
 
     @abstractmethod
     def read(self, plan_state: Any, logits: list[list[list[float]]]) -> Answers:

@@ -69,8 +69,12 @@ struct PromptKey {
     std::vector<int> ids;
     int first = -1;
     int earliest = 0;
+    // Mindfall MongrelKV prefix isolation: isolated slots never match, alias, or leak into text prefix caches.
+    bool mongrel_kv_isolated = false;
+    uint64_t isolation_tag = 0;
 
     int match(const std::vector<int>& prompt, int chunk) const {
+        if (mongrel_kv_isolated) return 0;
         auto mismatch = std::mismatch(ids.begin(), ids.end(), prompt.begin(), prompt.end());
         const int common = int(mismatch.first - ids.begin());
         if (first >= 0 && common == int(prompt.size()) && common == int(ids.size())) return common;
@@ -82,6 +86,7 @@ struct PromptKey {
 
     // Global rows of a common start survive any later prompt or rewind.
     int common(const std::vector<int>& prompt) const {
+        if (mongrel_kv_isolated) return 0;
         return int(std::mismatch(ids.begin(), ids.end(), prompt.begin(), prompt.end()).first - ids.begin());
     }
 
@@ -89,7 +94,10 @@ struct PromptKey {
     // Zero leaves the choice to recency, so a short shared start does not
     // replace a resident conversation while another slot is free.
     int worth(int kept) const { return std::max(0, 2 * kept - int(ids.size())); }
-    int gain(const std::vector<int>& prompt, int chunk) const { return worth(match(prompt, chunk)); }
+    int gain(const std::vector<int>& prompt, int chunk) const {
+        if (mongrel_kv_isolated) return 0;
+        return worth(match(prompt, chunk));
+    }
 };
 
 } // namespace glimmer

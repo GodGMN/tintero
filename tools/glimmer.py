@@ -9,6 +9,7 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve import mongrelkv as mongrelkv_api
 from serve.glimmer import GlimmerParser, GlimmerTemplate, run_server
 
 from tools.gguf_reader import GGUFFile
@@ -118,7 +119,28 @@ def main(argv=None, prog=None):
     parser.add_argument("--parallel", type=int, choices=range(1, 5), help="resident conversation slots (serve only)")
     parser.add_argument("--port", type=int)
     parser.add_argument("--save", type=Path, help="benchmark JSON including input and output token IDs")
+    mongrelkv_api.add_cli_arguments(parser)
     args = parser.parse_args(argv)
+    try:
+        mk_policy = mongrelkv_api.policy_from_args(args)
+    except mongrelkv_api.MongrelKVRequestError as exc:
+        parser.error(str(exc))
+    mk_flags_used = (
+        mk_policy.enabled
+        or mk_policy.manifest_required
+        or bool(mk_policy.expected_model_fingerprint)
+        or bool(mk_policy.expected_tokenizer_fingerprint)
+        or bool(mk_policy.expected_adapter_fingerprint)
+        or mk_policy.max_inline_bytes != mongrelkv_api.DEFAULT_MAX_INLINE_BYTES
+        or mk_policy.max_page_bytes != mongrelkv_api.DEFAULT_MAX_PAGE_BYTES
+        or mk_policy.max_store_pages != mongrelkv_api.DEFAULT_MAX_STORE_PAGES
+        or mk_policy.max_store_bytes != mongrelkv_api.DEFAULT_MAX_STORE_BYTES
+    )
+    if mk_flags_used and not args.serve:
+        parser.error("MongrelKV options require --serve")
+    if (mk_policy.manifest_required or mk_policy.expected_model_fingerprint or mk_policy.expected_tokenizer_fingerprint
+            or mk_policy.expected_adapter_fingerprint) and not mk_policy.enabled:
+        parser.error("MongrelKV policy options require --enable-mongrel-kv-dir or --mongrel-kv-allow-inline")
     if args.parallel is not None and not args.serve:
         parser.error("--parallel requires --serve")
     if args.port is None:
