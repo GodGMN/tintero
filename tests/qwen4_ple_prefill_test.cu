@@ -70,7 +70,8 @@ int main() {
     if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) return 77;
     hipDeviceProp_t prop{};
     check(hipGetDeviceProperties(&prop, 0));
-    if (std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0) return 77;
+    if (std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0 &&
+        std::strncmp(prop.gcnArchName, "gfx1100", 7) != 0) return 77;
     for (int pos : {0, 1, 3, 6, 8, 9, 10, 1024, 260096}) test_ple(133, pos);
     // Cover a full tile and every partial set of eight outputs in each dilation phase.
     for (int tail = 0; tail < 24; ++tail) test_ple(48 + tail, 19);
