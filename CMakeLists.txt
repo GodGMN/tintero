@@ -195,6 +195,13 @@ if(TINTERO_ENABLE_HIP)
   # Glimmer takes the shim and HIP runtime from ik2_kernels.
   add_executable(tintero-glimmer EXCLUDE_FROM_ALL src/glimmer/main.cu)
   target_link_libraries(tintero-glimmer PRIVATE ik2_kernels)
+  # Native LFM3 HIP engine (separate executable; existing targets unchanged).
+  set_source_files_properties(src/hip/lfm3.cu PROPERTIES LANGUAGE HIP)
+  add_executable(tintero-lfm3-hip
+    src/hip/lfm3_main.cpp src/hip/lfm3.cu
+    src/systemone/setscore_session.cpp src/systemone/score_session.cpp)
+  target_include_directories(tintero-lfm3-hip PRIVATE src)
+  target_link_libraries(tintero-lfm3-hip PRIVATE hip::host Threads::Threads)
   if(TINTERO_BUILD_TESTS)
     add_executable(glimmer_kernels_test tests/glimmer_kernels_test.cu)
     target_link_libraries(glimmer_kernels_test PRIVATE ik2_kernels)
@@ -384,6 +391,14 @@ if(STRATA_BUILD_TESTS)
   add_executable(hip_wmma_probe_test tests/hip_wmma_probe_test.cpp)
   target_include_directories(hip_wmma_probe_test PRIVATE src)
   add_test(NAME hip_wmma_probe_test COMMAND hip_wmma_probe_test)
+  if(TINTERO_ENABLE_HIP)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+      add_test(NAME hip_lfm3 COMMAND ${Python3_EXECUTABLE}
+               ${PROJECT_SOURCE_DIR}/tests/hip_lfm3_smoke.py $<TARGET_FILE:tintero-lfm3-hip>)
+      set_tests_properties(hip_lfm3 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    endif()
+  endif()
   add_executable(head_bitplane_test tests/head_bitplane_test.cpp)
   target_include_directories(head_bitplane_test PRIVATE src)
   add_test(NAME head_bitplane_test COMMAND head_bitplane_test)
