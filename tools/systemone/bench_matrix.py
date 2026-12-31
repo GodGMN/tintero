@@ -945,9 +945,20 @@ class StdioDriver:
         argv = [str(engine), "--model", str(model_path), "--max-context", str(max_context),
                 *engine_args]
         label = device_label or PROFILE_DEFAULTS[profile]["device_label"]
-        self.transport = StdioTransport(argv, env=self.env, backend=self.backend,
-                                        device=label,
-                                        timeout=timeout)
+        # StdioTransport merges its ``env`` over os.environ.copy().  Pass the
+        # sanitized mapping as the complete environment by temporarily making
+        # it this process's environment while the transport spawns the engine,
+        # then restore immediately afterwards.
+        saved_env = os.environ.copy()
+        try:
+            os.environ.clear()
+            os.environ.update(self.env)
+            self.transport = StdioTransport(argv, env=self.env, backend=self.backend,
+                                            device=label,
+                                            timeout=timeout)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
         self.info = dict(self.transport.engine_info())
         self.pid = self.transport._proc.pid
         info_ctx = self.info.get("ctx")
@@ -1345,6 +1356,7 @@ def run_cell(cell: Cell, driver: Any, meter: EnergyMeter, ctx: DeviceContext,
     for _ in range(args.warmup):
         driver.run(cell)
 
+    t_wall0 = time.perf_counter()
     if meter.has_counter():
         e_before = meter.counter_snapshot()
         sampler = None
@@ -1364,7 +1376,6 @@ def run_cell(cell: Cell, driver: Any, meter: EnergyMeter, ctx: DeviceContext,
     sets_ms_values: list[float] = []
     cell_rids: list[str] = []
     errors: list[str] = []
-    t_wall0 = time.perf_counter()
     try:
         for _ in range(args.repeats):
             dt, timings, rid = driver.run(cell)
@@ -1684,7 +1695,8 @@ def main() -> int:
     ap.add_argument("--http", default=None, help="existing base URL or .../v1/systemone endpoint")
     ap.add_argument("--server-pid", type=int, default=None)
     ap.add_argument("--resume", action="store_true",
-                    help="reuse completed cells from an existing --out JSON if metadata matches")
+                    help="reuse completed cells from an existing --out JSON if metadata "
+                         "matches (including engine_args and effective engine_env)")
     ap.add_argument("--quantization", default="Q8_0")
     ap.add_argument("--engine-label", default=None)
     args = ap.parse_args()
@@ -1798,11 +1810,23 @@ def main() -> int:
 
     exclusive = bool(PROFILE_DEFAULTS[args.profile].get("exclusive"))
     occupancy_checks: list[dict[str, Any]] = []
-    if exclusive:
-        occupancy_checks.append(check_exclusive_device([]))
+    if exclusive and args.http is not None and not args.server_pid:
+        raise SystemExit("--server-pid is required with --http and an exclusive profile so the "
+                         "HTTP engine PID can be allowed in the occupancy check")
 
     driver: Any
     pids: list[int] = []
+    if args.http is not None and args.server_pid:
+        eng_pid = _find_engine_pid(args.server_pid, model_path, engine)
+        if eng_pid is not None:
+            pids = [eng_pid]
+        else:
+            pids = [args.server_pid]
+    if exclusive:
+        # Empty allow-list is only for a new stdio launch (engine not started yet);
+        # an existing HTTP engine's PID is resolved above and allowed here.
+        occupancy_checks.append(check_exclusive_device([] if args.http is None else pids))
+
     if args.http is None:
         driver = StdioDriver(args.profile, args.model, engine, model_path,
                              args.max_context, engine_args, env_extra, args.timeout,
@@ -1812,12 +1836,6 @@ def main() -> int:
     else:
         driver = HttpDriver(args.http, args.model, args.timeout)
         engine_max_context = driver.max_context or args.max_context
-        if args.server_pid:
-            eng_pid = _find_engine_pid(args.server_pid, model_path, engine)
-            if eng_pid is not None:
-                pids = [eng_pid]
-            else:
-                pids = [args.server_pid]
 
     meter = build_live_meter_or_close(
         driver,
@@ -1905,8 +1923,8 @@ def main() -> int:
         "engine_label": args.engine_label or (engine.name if engine is not None else args.model),
         "engine_sha256": sha256_file(engine) if engine is not None else None,
         "engine_args": engine_args,
-        "engine_env": public_engine_env(build_engine_env(args.profile, args.model, env_extra))
-        if args.http is None else {"http_server_managed": True},
+        "engine_env": public_engine_env(driver.env)
+        if isinstance(driver, StdioDriver) else {"http_server_managed": True},
         "mode": "http" if args.http else "stdio",
         "http_url": driver.url if args.http else None,
         "engine_info": driver.info if not isinstance(driver, HttpDriver) else driver.models_probe,
@@ -1957,7 +1975,8 @@ def main() -> int:
     if existing is not None:
         old = existing
         for key in ("profile", "model", "backend", "engine_sha256", "model_sha256",
-                    "tokenizer_sha256", "max_context", "parameters"):
+                    "tokenizer_sha256", "max_context", "engine_args", "engine_env",
+                    "parameters"):
             if old.get(key) != metadata.get(key):
                 raise SystemExit(f"--resume metadata mismatch for {key}; use a fresh --out")
         metadata["cells"] = dict(old.get("cells", {}))

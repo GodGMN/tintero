@@ -86,17 +86,21 @@ MODEL_NAMES = {"decider-2b": "Decider 2B", "d1-2b": "d1-2B"}
 
 def hardware_identity(result: dict) -> tuple:
     """Device identity from result metadata, falling back to the profile name."""
+    host = result.get("host")
+    host = host.strip().lower() if isinstance(host, str) and host.strip() else None
     device = result.get("device")
     if isinstance(device, dict):
+        vendor = device.get("vendor")
+        vendor = vendor.strip().lower() if isinstance(vendor, str) and vendor.strip() else None
+        device_id = device.get("device_id")
+        device_id = (device_id.strip().lower()
+                     if isinstance(device_id, str) and device_id.strip() else None)
         pci = device.get("pci_address")
         if isinstance(pci, str) and pci.strip():
-            return ("pci", pci.strip().lower())
-        device_id = device.get("device_id")
-        if isinstance(device_id, str) and device_id.strip():
-            vendor = device.get("vendor")
-            vendor = vendor.strip().lower() if isinstance(vendor, str) else ""
-            return ("device_id", vendor, device_id.strip().lower())
-    return ("profile", result.get("profile"))
+            return ("pci", host, pci.strip().lower(), vendor, device_id)
+        if device_id is not None:
+            return ("device_id", host, vendor, device_id)
+    return ("profile", host, result.get("profile"))
 
 
 def different_hardware(left: dict, right: dict) -> bool:

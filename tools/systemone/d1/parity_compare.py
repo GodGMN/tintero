@@ -84,6 +84,13 @@ def main():
     answer_mismatch_count = 0
     answer_mismatches = []
     missing_sets = []
+    missing_full_logits = []
+    full_non_finite_count = 0
+    candidate_non_finite_count = 0
+    answer_key_missing_count = 0
+    answer_key_extra_count = 0
+    answer_key_mismatches = []
+    require_full_logits = bool(args.fail_on_argmax or args.max_abs is not None)
 
     if set(ref["cases"]) != set(cand["cases"]):
         structure_mismatches.append({
@@ -132,58 +139,119 @@ def main():
                                                  "ref": list(a.shape), "candidate": list(b.shape)})
                     continue
                 slots_compared += 1
-                du = np.abs(b - a)
-                dc = np.abs((b - b.max()) - (a - a.max()))
-                entries += int(a.size)
-                cand_uncentered.extend(float(x) for x in du)
-                cand_centered.extend(float(x) for x in dc)
-                slot_max_uncentered.append(float(du.max()))
-                slot_max_centered.append(float(dc.max()))
+                entry_count = int(a.size)
+                ab_good = np.isfinite(a) & np.isfinite(b)
+                with np.errstate(invalid="ignore", over="ignore"):
+                    du_full = np.abs(b - a)
+                a_fin = a[ab_good]
+                b_fin = b[ab_good]
+                if a_fin.size:
+                    a_shift = float(np.max(a)) if np.isfinite(a).all() else float(np.max(a_fin))
+                    b_shift = float(np.max(b)) if np.isfinite(b).all() else float(np.max(b_fin))
+                    with np.errstate(invalid="ignore", over="ignore"):
+                        dc_fin = np.abs((b_fin - b_shift) - (a_fin - a_shift))
+                    good_fin = np.isfinite(du_full[ab_good]) & np.isfinite(dc_fin)
+                    du_vals = du_full[ab_good][good_fin]
+                    dc_vals = dc_fin[good_fin]
+                else:
+                    du_vals = np.empty(0)
+                    dc_vals = np.empty(0)
+                good_count = int(du_vals.size)
+                bad_count = entry_count - good_count
+                if bad_count:
+                    candidate_non_finite_count += bad_count
+                entries += entry_count
+                if good_count:
+                    cand_uncentered.extend(float(x) for x in du_vals)
+                    cand_centered.extend(float(x) for x in dc_vals)
+                    slot_max_uncentered.append(float(np.max(du_vals)))
+                    slot_max_centered.append(float(np.max(dc_vals)))
 
             r_rel = rs.get("full_logits_file")
             c_rel = cs.get("full_logits_file")
-            if r_rel and c_rel:
-                rp = ref_path.parent / r_rel
-                cp = cand_path.parent / c_rel
-                if rp.is_file() and cp.is_file():
-                    ra = np.load(rp)
-                    ca = np.load(cp)
-                    if ra.shape != ca.shape:
-                        structure_mismatches.append({"case": cid, "set": si,
-                                                     "kind": "full_logits_shape",
-                                                     "ref": list(ra.shape),
-                                                     "candidate": list(ca.shape)})
-                    else:
-                        # Stream the full-vocab delta statistics: one set at a
-                        # time (no giant Python list over all slots*vocab).
-                        full_sets_compared += 1
-                        d = np.abs(ra.astype(np.float64) - ca.astype(np.float64))
-                        full_max = max(full_max, float(d.max()))
-                        full_sum += float(d.sum())
-                        full_count += int(d.size)
-                        full_slot_max.extend(float(x) for x in d.max(axis=1))
-                        if args.fail_on_argmax:
-                            r_arg = np.argmax(ra, axis=1)
-                            c_arg = np.argmax(ca, axis=1)
-                            bad_rows = np.nonzero(r_arg != c_arg)[0]
-                            argmax_mismatch_count += int(bad_rows.size)
-                            slots_list = rs.get("slots", [])
-                            for row_idx in bad_rows:
-                                if len(argmax_mismatches) >= 100:
-                                    break
-                                row_i = int(row_idx)
-                                argmax_mismatches.append({
-                                    "case": cid,
-                                    "set": si,
-                                    "slot_position": (slots_list[row_i]
-                                                      if row_i < len(slots_list) else row_i),
-                                    "ref": int(r_arg[row_i]),
-                                    "candidate": int(c_arg[row_i]),
-                                })
-            for qname in sorted(set(rs.get("answers", {})) & set(cs.get("answers", {}))):
+            rp = ref_path.parent / r_rel if r_rel else None
+            cp = cand_path.parent / c_rel if c_rel else None
+            r_exists = bool(rp is not None and rp.is_file())
+            c_exists = bool(cp is not None and cp.is_file())
+            if require_full_logits and (not r_exists or not c_exists):
+                reasons = []
+                if not r_rel:
+                    reasons.append("reference full_logits_file absent")
+                elif not r_exists:
+                    reasons.append("reference full-logits array file missing")
+                if not c_rel:
+                    reasons.append("candidate full_logits_file absent")
+                elif not c_exists:
+                    reasons.append("candidate full-logits array file missing")
+                missing_full_logits.append({"case": cid, "set": si, "reasons": reasons})
+            if r_exists and c_exists:
+                ra = np.load(rp)
+                ca = np.load(cp)
+                if ra.shape != ca.shape:
+                    structure_mismatches.append({"case": cid, "set": si,
+                                                 "kind": "full_logits_shape",
+                                                 "ref": list(ra.shape),
+                                                 "candidate": list(ca.shape)})
+                else:
+                    # Stream the full-vocab delta statistics: one set at a
+                    # time (no giant Python list over all slots*vocab).
+                    full_sets_compared += 1
+                    ra64 = ra.astype(np.float64)
+                    ca64 = ca.astype(np.float64)
+                    bad = ~np.isfinite(ra64) | ~np.isfinite(ca64)
+                    with np.errstate(invalid="ignore", over="ignore"):
+                        d = np.abs(ra64 - ca64)
+                    bad |= ~np.isfinite(d)
+                    bad_entries = int(bad.sum())
+                    if bad_entries:
+                        full_non_finite_count += bad_entries
+                    good = ~bad
+                    if good.any():
+                        d_good = d[good]
+                        full_max = max(full_max, float(d_good.max()))
+                        full_sum += float(d_good.sum())
+                        full_count += int(d_good.size)
+                        row_max = np.where(good, d, -np.inf).max(axis=1)
+                        full_slot_max.extend(float(x) for x in row_max[np.isfinite(row_max)])
+                    if args.fail_on_argmax:
+                        r_arg = np.argmax(ra64, axis=1)
+                        c_arg = np.argmax(ca64, axis=1)
+                        bad_rows = np.nonzero(r_arg != c_arg)[0]
+                        argmax_mismatch_count += int(bad_rows.size)
+                        slots_list = rs.get("slots", [])
+                        for row_idx in bad_rows:
+                            if len(argmax_mismatches) >= 100:
+                                break
+                            row_i = int(row_idx)
+                            argmax_mismatches.append({
+                                "case": cid,
+                                "set": si,
+                                "slot_position": (slots_list[row_i]
+                                                  if row_i < len(slots_list) else row_i),
+                                "ref": int(r_arg[row_i]),
+                                "candidate": int(c_arg[row_i]),
+                            })
+            r_answers = rs.get("answers", {})
+            c_answers = cs.get("answers", {})
+            if args.fail_on_answer:
+                r_keys = set(r_answers)
+                c_keys = set(c_answers)
+                missing_keys = sorted(r_keys - c_keys)
+                extra_keys = sorted(c_keys - r_keys)
+                if missing_keys or extra_keys:
+                    answer_key_missing_count += len(missing_keys)
+                    answer_key_extra_count += len(extra_keys)
+                    if len(answer_key_mismatches) < 100:
+                        answer_key_mismatches.append({
+                            "case": cid,
+                            "set": si,
+                            "missing_in_candidate": missing_keys,
+                            "extra_in_candidate": extra_keys,
+                        })
+            for qname in sorted(set(r_answers) & set(c_answers)):
                 answers_total += 1
-                r_ans = discrete_answer(rs["answers"][qname])
-                c_ans = discrete_answer(cs["answers"][qname])
+                r_ans = discrete_answer(r_answers[qname])
+                c_ans = discrete_answer(c_answers[qname])
                 agree = r_ans == c_ans
                 answers_agree += int(agree)
                 if not agree:
@@ -206,11 +274,19 @@ def main():
         "structure_mismatch_count": len(structure_mismatches),
         "structure_mismatches": structure_mismatches[:100],
         "missing_sets": missing_sets,
+        "missing_full_logits_count": len(missing_full_logits),
+        "missing_full_logits": missing_full_logits[:100],
         "full_vocab_sets_compared": full_sets_compared,
         "full_vocab_abs_delta": {
             "n": full_count,
             "max": full_max if full_count else None,
             "mean": (full_sum / full_count) if full_count else None,
+            "non_finite_count": full_non_finite_count,
+        },
+        "non_finite": {
+            "full_vocab_count": full_non_finite_count,
+            "candidate_logits_count": candidate_non_finite_count,
+            "total_count": full_non_finite_count + candidate_non_finite_count,
         },
         "full_vocab_slot_max_abs_delta": pct(full_slot_max),
         "candidate_logits_abs_delta": pct(cand_uncentered),
@@ -233,6 +309,11 @@ def main():
             "mismatch_count": answer_mismatch_count,
             "mismatches": answer_mismatches,
         }
+        report["answer_key_mismatches"] = {
+            "missing_count": answer_key_missing_count,
+            "extra_count": answer_key_extra_count,
+            "mismatches": answer_key_mismatches,
+        }
     if args.out:
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -248,13 +329,26 @@ def main():
     print("candidate centered |d|:", {k: report["candidate_logits_centered_abs_delta"].get(k)
                                       for k in ("p95", "max", "mean")})
     print("answers:", report["answer_agreement"])
+    if require_full_logits:
+        print(f"missing full-vocab logits sets: {len(missing_full_logits)}")
+    non_finite_total = full_non_finite_count + candidate_non_finite_count
+    print(f"non-finite entries: {non_finite_total} "
+          f"(full-vocab={full_non_finite_count}, candidate={candidate_non_finite_count})")
     if args.fail_on_argmax:
         print("full-vocab argmax mismatches:", argmax_mismatch_count)
     if args.fail_on_answer:
-        print("discrete answer mismatches:", answer_mismatch_count)
+        print("discrete answer mismatches:", answer_mismatch_count,
+              f"key mismatches: missing={answer_key_missing_count}, "
+              f"extra={answer_key_extra_count}")
     failures = []
     if structure_mismatches:
         failures.append(f"structure mismatches: {len(structure_mismatches)}")
+    if require_full_logits and missing_full_logits:
+        failures.append(f"missing full-vocab logits for {len(missing_full_logits)} set(s)")
+    if non_finite_total and (args.max_abs is not None or args.fail_on_argmax):
+        failures.append(f"non-finite logits/deltas: {non_finite_total} entries "
+                        f"(full-vocab={full_non_finite_count}, "
+                        f"candidate={candidate_non_finite_count})")
     if args.max_abs is not None:
         if full_count == 0:
             failures.append("no full-vocab logits compared for --max-abs")
@@ -264,6 +358,9 @@ def main():
         failures.append(f"argmax mismatches: {argmax_mismatch_count}")
     if args.fail_on_answer and answer_mismatch_count:
         failures.append(f"answer mismatches: {answer_mismatch_count}")
+    if args.fail_on_answer and (answer_key_missing_count or answer_key_extra_count):
+        failures.append(f"answer key mismatches: missing {answer_key_missing_count}, "
+                        f"extra {answer_key_extra_count}")
     if failures:
         print("FAIL: " + "; ".join(failures), file=sys.stderr)
         raise SystemExit(1)

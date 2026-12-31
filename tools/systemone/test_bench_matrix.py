@@ -2,6 +2,7 @@
 """Unit tests for bench_matrix.py helpers, comparison labels, and rebaseline."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -38,6 +39,170 @@ class FakeMeter:
         value = self.values[min(self.i, len(self.values) - 1)]
         self.i += 1
         return {"power_w": {"card": value}}
+
+
+class FakePowerMeter:
+    method = "fake-power"
+    hwmon_dir = None
+    power_cap_w = None
+    power1_average = None
+    power_sensors = {}
+    energy_sources = {}
+    hz = 20.0
+
+    def has_counter(self):
+        return False
+
+    def has_power(self):
+        return True
+
+    def measure_idle(self, seconds):
+        return {"power_w": {"card": 0.0}}
+
+
+class FakeCtx:
+    profile = "hip"
+    backend = "hip"
+    label = "fake-device"
+    card_name = "card0"
+    pci_dir = "/sys/devices/fake"
+    pci_address = "0000:03:00.0"
+    vendor = "0x1002"
+    device_id = "0x1111"
+    hwmon = None
+
+    def read_clocks(self):
+        return {}
+
+    def read_sysfs_mem(self):
+        return {}
+
+    def sysfs_path(self, name):
+        return None
+
+
+class FakeStdioDriver:
+    def __init__(self, profile, model, engine, model_path, max_context, engine_args,
+                 env_extra, timeout, device_label=None):
+        self.profile = profile
+        self.model = model
+        self.env = B.build_engine_env(profile, model, env_extra)
+        self.max_context = max_context
+        self.info = {"decision": "1", "ctx": str(max_context)}
+        self.pid = 999999
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+    def stderr_tail(self, limit=4000):
+        return ""
+
+
+class FakeHttpDriver:
+    def __init__(self, url, model, timeout):
+        self.url = url if url.rstrip("/").endswith("/v1/systemone") else (
+            url.rstrip("/") + "/v1/systemone")
+        self.models_probe = {"data": []}
+        self.max_context = 128
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+def _invoke_bench_matrix_main(base: Path, extra_args: list[str], *,
+                              existing_doc: dict | None = None,
+                              find_engine_pid: int = 999999):
+    """Run bench_matrix.main() with synthetic assets and mocked hardware/engine."""
+    base = Path(base)
+    model_dir = base / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "tokenizer.json").write_text("{}")
+    model_path = base / "model.gguf"
+    if not model_path.exists():
+        model_path.write_bytes(b"synthetic-gguf")
+    engine_path = base / "engine.bin"
+    if not engine_path.exists():
+        engine_path.write_bytes(b"synthetic-engine")
+        engine_path.chmod(0o755)
+    out_path = base / "out.json"
+    if existing_doc is not None:
+        out_path.write_text(json.dumps(existing_doc))
+    check_calls: list[list[int]] = []
+
+    def check_exclusive(allowed):
+        allowed = sorted(int(x) for x in allowed)
+        check_calls.append(allowed)
+        return {
+            "checked_at": "fake",
+            "rocm_smi_pids": allowed,
+            "kfd_pids": allowed,
+            "allowed_pids": allowed,
+            "foreign_pids": [],
+            "rocm_smi_definitive": True,
+            "kfd_definitive": True,
+            "notes": [],
+        }
+
+    baseline = {
+        "method": "fake",
+        "hwmon": None,
+        "power_cap_w": None,
+        "seconds": 0.01,
+        "chunks": 1,
+        "chunk_seconds": 0.01,
+        "min_seconds": 0.01,
+        "max_seconds": 0.01,
+        "tolerance_w": 0.5,
+        "relative_tolerance": 0.1,
+        "stable": True,
+        "power_w": {"card": 0.0},
+        "stable_power_w": {"card": 0.0},
+        "low_mode_median_w": {"card": 0.0},
+        "min_w": {"card": 0.0},
+        "max_w": {"card": 0.0},
+        "sample_power_w": {"card": [0.0]},
+    }
+    argv = [
+        "bench_matrix.py", "--profile", "hip", "--device", "card0",
+        "--model", "decider-2b", "--model-dir", str(model_dir),
+        "--model-path", str(model_path), "--engine", str(engine_path),
+        "--out", str(out_path), "--contexts", "64", "--questions", "1",
+        "--repeats", "1", "--warmup", "0", "--idle-min-seconds", "0.01",
+        "--idle-max-seconds", "0.01", "--idle-chunk-seconds", "0.01",
+        *extra_args,
+    ]
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(sys, "argv", argv))
+        stack.enter_context(mock.patch.object(B, "enforce_profile_safety", lambda *a, **k: None))
+        stack.enter_context(mock.patch.object(B, "enforce_engine_device_visibility",
+                                              lambda *a, **k: None))
+        stack.enter_context(mock.patch.object(
+            B, "git_info", lambda: {"commit": "synthetic", "branch": "test", "dirty": False}))
+        stack.enter_context(mock.patch.object(B.DeviceContext, "detect",
+                                              return_value=FakeCtx()))
+        stack.enter_context(mock.patch.object(B, "resolve_compute_pci",
+                                              lambda ctx, req: "0000:03:00.0"))
+        meter = FakePowerMeter()
+        stack.enter_context(mock.patch.object(B, "make_energy_meter", lambda *a, **k: meter))
+        stack.enter_context(mock.patch.object(B, "measure_stable_idle_baseline",
+                                              lambda *a, **k: dict(baseline)))
+        stack.enter_context(mock.patch.object(B, "DeciderAdapter", lambda model_dir: object()))
+        stack.enter_context(mock.patch.object(B, "D1Adapter", lambda model_dir: object()))
+        stack.enter_context(mock.patch.object(B, "build_cells", lambda *a, **k: []))
+        stack.enter_context(mock.patch.object(B, "StdioDriver", FakeStdioDriver))
+        stack.enter_context(mock.patch.object(B, "HttpDriver", FakeHttpDriver))
+        stack.enter_context(mock.patch.object(B, "_find_engine_pid",
+                                              lambda *a, **k: find_engine_pid))
+        stack.enter_context(mock.patch.object(B, "check_exclusive_device", check_exclusive))
+        stack.enter_context(mock.patch.object(B, "_rocm_smi_selected", lambda ctx: None))
+        stack.enter_context(mock.patch.object(B, "sample_intel_gpu_top", lambda: None))
+        stack.enter_context(mock.patch.object(
+            B, "_memory_snapshot",
+            lambda *a, **k: {"sysfs": {}, "fdinfo": {}, "process": {}}))
+        rc = B.main()
+    return rc, out_path, check_calls
 
 
 class HarnessHelpersTest(unittest.TestCase):
@@ -461,6 +626,153 @@ class HarnessHelpersTest(unittest.TestCase):
         self.assertEqual(adapter.requests[0].model, "d1-2b")
         self.assertEqual(adapter.requests[0].questions[0].id, "state-probe")
 
+    def test_stdio_driver_passes_only_sanitized_complete_env(self):
+        with tempfile.TemporaryDirectory(prefix="bench-env-") as td:
+            base = Path(td)
+            env_out = base / "child-env.json"
+            engine = base / "fake_engine.py"
+            engine.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                f"Path({str(env_out)!r}).write_text(json.dumps(dict(os.environ)))\n"
+                "print('INFO decision=1 ctx=128', flush=True)\n"
+                "print('READY', flush=True)\n"
+                "for _ in sys.stdin:\n"
+                "    pass\n"
+            )
+            engine.chmod(0o755)
+            model = base / "model.gguf"
+            model.write_bytes(b"synthetic")
+            inherited = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "TINTERO_QWEN4_FP32": "1",
+                "TINTERO_RANDOM_UNKNOWN": "x",
+                "TINTERO_SCORE_NO_SNAPSHOT": "0",
+                "HIP_VISIBLE_DEVICES": "99",
+            }
+            with mock.patch.dict(os.environ, inherited, clear=True):
+                driver = B.StdioDriver("hip", "d1-2b", engine, model, 128, [],
+                                       {}, 10.0, device_label="fake")
+                try:
+                    child = json.loads(env_out.read_text())
+                finally:
+                    driver.close()
+            self.assertNotIn("TINTERO_QWEN4_FP32", child)
+            self.assertNotIn("TINTERO_RANDOM_UNKNOWN", child)
+            self.assertNotIn("TINTERO_SCORE_NO_SNAPSHOT", child)
+            self.assertNotIn("HIP_VISIBLE_DEVICES", child)
+            self.assertEqual(child.get("TINTERO_LFM3_MEMORY_REPORT"), "1")
+            self.assertEqual(B.public_engine_env(driver.env)["TINTERO_LFM3_MEMORY_REPORT"], "1")
+            self.assertNotIn("HIP_VISIBLE_DEVICES", B.public_engine_env(driver.env))
+
+            with mock.patch.dict(os.environ, inherited, clear=True):
+                driver2 = B.StdioDriver(
+                    "hip", "d1-2b", engine, model, 128, [],
+                    {"TINTERO_QWEN4_FP32": "0", "HIP_VISIBLE_DEVICES": "3"},
+                    10.0, device_label="fake")
+                try:
+                    child2 = json.loads(env_out.read_text())
+                finally:
+                    driver2.close()
+            self.assertEqual(child2.get("TINTERO_QWEN4_FP32"), "0")
+            self.assertEqual(child2.get("HIP_VISIBLE_DEVICES"), "3")
+
+    def _first_run_doc(self, base: Path, extra_args: list[str] | None = None) -> Path:
+        rc, out_path, _ = _invoke_bench_matrix_main(base, list(extra_args or []))
+        self.assertEqual(rc, 0)
+        doc = json.loads(out_path.read_text())
+        doc["cells"]["cell-a"] = {"cell_id": "cell-a", "synthetic": True}
+        out_path.write_text(json.dumps(doc))
+        return out_path
+
+    def test_resume_rejects_engine_env_mismatch(self):
+        with tempfile.TemporaryDirectory(prefix="bench-resume-env-") as td:
+            base = Path(td)
+            out_path = self._first_run_doc(base)
+            old_doc = json.loads(out_path.read_text())
+            self.assertEqual(old_doc["engine_env"].get("TINTERO_SCORE_NO_SNAPSHOT"), "1")
+            with self.assertRaises(SystemExit) as cm:
+                _invoke_bench_matrix_main(
+                    base, ["--resume", "--env", "TINTERO_SCORE_NO_SNAPSHOT=0"])
+            self.assertIn("engine_env", str(cm.exception))
+            self.assertEqual(json.loads(out_path.read_text()), old_doc)
+
+    def test_resume_rejects_engine_args_mismatch(self):
+        with tempfile.TemporaryDirectory(prefix="bench-resume-args-") as td:
+            base = Path(td)
+            out_path = self._first_run_doc(base)
+            old_doc = json.loads(out_path.read_text())
+            with self.assertRaises(SystemExit) as cm:
+                _invoke_bench_matrix_main(
+                    base, ["--resume", "--engine-arg=--synthetic-flag"])
+            self.assertIn("engine_args", str(cm.exception))
+            self.assertEqual(json.loads(out_path.read_text()), old_doc)
+
+    def test_wall_and_energy_start_at_same_boundary(self):
+        class ConstantPowerCounterMeter:
+            method = "fake-counter"
+            hwmon_dir = None
+            power_cap_w = None
+            energy_sources = {}
+            power_sensors = {}
+
+            def __init__(self, watts):
+                self.watts = watts
+                self.t0 = time.perf_counter()
+
+            def has_counter(self):
+                return True
+
+            def has_power(self):
+                return False
+
+            def counter_snapshot(self):
+                return {"card": int((time.perf_counter() - self.t0) * self.watts * 1e6)}
+
+        class SlowSnapCtx:
+            card_name = "card0"
+            profile = "hip"
+            backend = "hip"
+            label = "fake"
+
+            def read_clocks(self):
+                return {}
+
+            def read_sysfs_mem(self):
+                time.sleep(0.1)
+                return {}
+
+        class FastDriver:
+            def run(self, cell):
+                time.sleep(0.05)
+                return 0.05, {}, None
+
+            def stderr_tail(self, limit=4000):
+                return ""
+
+        cell = type("Cell", (), {"cell_id": "cell-a", "nq": 1, "meta": {}, "request": None})()
+        args = type("Args", (), {"warmup": 0, "repeats": 1,
+                                 "shared_device_threshold_bytes": 64 * 1024 * 1024})()
+        meter = ConstantPowerCounterMeter(100.0)
+        entry = B.run_cell(cell, FastDriver(), meter, SlowSnapCtx(), [], "hip", args,
+                           "fake", {"power_w": {"card": 100.0}}, 0)
+        net = entry["energy"]["net_joules"]["card"]
+        self.assertAlmostEqual(net, 0.0, delta=0.5)
+
+    def test_exclusive_http_allows_server_engine_pid_before_occupancy_check(self):
+        with tempfile.TemporaryDirectory(prefix="bench-http-excl-") as td:
+            rc, _out, calls = _invoke_bench_matrix_main(
+                Path(td),
+                ["--profile", "hip-exclusive", "--http", "http://127.0.0.1:1",
+                 "--server-pid", "1234"],
+                find_engine_pid=4321,
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(calls)
+            self.assertIn(4321, calls[0])
+            self.assertNotIn([], calls)
+
 
 def _cell(energy_label="card", gross=1.0, net=0.5, idle=0.01):
     return {
@@ -567,6 +879,29 @@ class ComparisonToolTest(unittest.TestCase):
         d = _result("decider-2b", "hip", "hip-exclusive")
         self.assertTrue(C.different_hardware(c, d))
         self.assertFalse(C.different_hardware(c, _result("decider-2b", "hip", "hip")))
+
+    def test_pci_identity_includes_host_and_vendor_device(self):
+        left = _result(
+            "decider-2b", "hip", "hip",
+            device={"pci_address": "0000:03:00.0", "vendor": "0x1002",
+                    "device_id": "0x1111"})
+        right = _result(
+            "decider-2b", "hip", "hip",
+            device={"pci_address": "0000:03:00.0", "vendor": "0x1002",
+                    "device_id": "0x1111"})
+        left["host"] = "host-a"
+        right["host"] = "host-b"
+        self.assertTrue(C.different_hardware(left, right))
+        right["host"] = "host-a"
+        self.assertFalse(C.different_hardware(left, right))
+        right["profile"] = "hip-exclusive"
+        self.assertFalse(C.different_hardware(left, right))
+        right["device"] = {"pci_address": "0000:03:00.0", "vendor": "0x8086",
+                           "device_id": "0x1111"}
+        self.assertTrue(C.different_hardware(left, right))
+        right["device"] = {"pci_address": "0000:03:00.0", "vendor": "0x1002",
+                           "device_id": "0x2222"}
+        self.assertTrue(C.different_hardware(left, right))
 
     def test_decider_snapshot_mode_in_headings(self):
         hip_off = _result("decider-2b", "hip", "hip-exclusive", "1")
