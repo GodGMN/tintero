@@ -316,7 +316,7 @@ struct Engine::Impl {
         const std::string arch(props.gcnArchName);
         const auto target = arch.substr(0, arch.find(':'));
         w.mv.fast_decode = target == "gfx1201" || target == "gfx1151";
-        if (limits.mtp_steps && target != "gfx1201") throw std::invalid_argument("B50 MTP requires a gfx1201 target");
+        if (limits.mtp_steps && !w.mv.fast_decode) throw std::invalid_argument("MTP requires gfx1201 or gfx1151");
 #endif
         batch = std::min(batch, ctx);
         if (limits.mtp_steps) prefill.init(batch);

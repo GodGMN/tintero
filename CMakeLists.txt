@@ -117,7 +117,7 @@ if(TINTERO_ENABLE_HIP)
     tests/qwen4_q6_head_test.cu
     tests/qwen4_hadamard_gpu_test.cu tests/qwen4_tq1_0_test.cu
     src/glimmer/main.cu tests/glimmer_kernels_test.cu
-    src/nemochonk/engine_hip.cu tests/nemochonk_cuda_test.cu
+    src/nemochonk/engine_hip.cu src/nemochonk/mtp_hip.cu tests/nemochonk_cuda_test.cu
     PROPERTIES LANGUAGE HIP)
 else()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -171,6 +171,10 @@ target_link_libraries(tintero PRIVATE ik2_draft Threads::Threads)
 target_sources(tintero PRIVATE src/nemochonk/model.cpp)
 if(TINTERO_ENABLE_HIP)
   target_sources(tintero PRIVATE src/nemochonk/engine_hip.cu src/nemochonk/protocol_hip.cpp)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(nemo-mtp-hip EXCLUDE_FROM_ALL src/nemochonk/mtp_hip.cu)
+    target_link_libraries(nemo-mtp-hip PRIVATE ik2_kernels)
+  endif()
 else()
   target_sources(tintero PRIVATE src/nemochonk/engine.cu src/nemochonk/protocol.cpp)
 endif()

@@ -107,7 +107,7 @@ struct Session {
         std::printf("INFO engine=nemochonk-native engine_kind=nemochonk model=NemoChonk gpus=%d "
                     "cache_slots=1 active_slots=1 image_input=%s dflash=0 mtp=%d logit_bias=1 "
                     "experts_total=14336 expert_cache_mib=%zu prefix_ram_mib=%zu ctx=%d\n"
-                    "READY %d stop\n", mtp ? 2 : 1, mtp ? "off" : "sve1", steps, gpu.cache_bytes() >> 20,
+                    "READY %d stop\n", mtp && !mtp->local_gpu ? 2 : 1, mtp ? "off" : "sve1", steps, gpu.cache_bytes() >> 20,
                     prefix.budget() >> 20, gpu.capacity(), gpu.capacity());
         std::fflush(stdout);
     }
@@ -381,6 +381,11 @@ int run(const std::string& path, const std::string& tokens, int generate, int co
     try {
         MtpClient worker;
         const char* head = std::getenv("NEMO_MTP_B50");
+        if (const char* local = std::getenv("NEMO_MTP_HIP"); local && *local) {
+            if (head && *head) throw std::invalid_argument("select only one NemoChonk MTP worker");
+            worker.local_gpu = true;
+            head = local;
+        }
         if (head && *head) {
             auto depth = std::getenv("NEMO_MTP_STEPS");
             limits.mtp_steps = depth ? number(depth) : 1;

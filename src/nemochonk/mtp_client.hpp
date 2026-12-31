@@ -49,6 +49,7 @@ class MtpClient {
     }
 #endif
 public:
+    bool local_gpu = false;
     OverlapMode overlap = OverlapMode::off;
     DraftPolicy policy = DraftPolicy::always;
     MtpClient() = default;
@@ -66,7 +67,7 @@ public:
     void start(const char* model, int context, int steps) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         auto dir = std::filesystem::read_symlink("/proc/self/exe").parent_path();
-        auto path = (dir / "nemo-mtp-b50").string();
+        auto path = (dir / (local_gpu ? "nemo-mtp-hip" : "nemo-mtp-b50")).string();
         std::string file = model, size = std::to_string(context);
         char* args[] = {path.data(), file.data(), size.data(), nullptr};
         int pair[2];
@@ -87,9 +88,9 @@ public:
         // the client waiting indefinitely for a second token.
         int ready = receive();
         if (ready != -4 && (overlap != OverlapMode::off || (ready != -3 && !(ready == -1 && steps == 1))))
-            throw std::runtime_error("incompatible MTP worker, rebuild nemo-mtp-b50");
+            throw std::runtime_error("incompatible MTP worker, rebuild the draft executable");
 #else
-        throw std::runtime_error("B50 MTP requires a Linux HIP build");
+        throw std::runtime_error("MTP requires a Linux HIP build");
 #endif
     }
 
