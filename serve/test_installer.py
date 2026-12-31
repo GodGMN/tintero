@@ -125,6 +125,12 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(planner.plan(hw, arguments([]))["gpu"], 1)
         self.assertTrue(planner.plan(hw, arguments(["--gpu", "0"]))["errors"])
 
+    def test_unpublished_version_requires_source_build(self):
+        with patch.object(planner, "RELEASE", "unmatched-test-release"):
+            for hw in [machine(), machine(system="Windows"), machine("gfx1100")]:
+                self.assertIsNone(planner.plan(hw, arguments([]))["asset"])
+
+    @patch.object(planner, "RELEASE", (planner.ROOT / "VERSION").read_text().strip())
     def test_release_or_build(self):
         for hw, asset in [
             (machine(system="Windows"), "windows-x86_64-cuda.zip"),

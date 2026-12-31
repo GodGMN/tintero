@@ -126,6 +126,7 @@ class WebInstallerTests(unittest.TestCase):
             patch.object(planner, "inventory", return_value=machine()),
             patch.object(planner.shutil, "disk_usage") as disk,
             patch.object(planner, "runtime_present", return_value=True),
+            patch.object(planner, "RELEASE", (planner.ROOT / "VERSION").read_text().strip()),
         ):
             disk.return_value.free = 100 * planner.GIB
             blocked = self.request("plan", opts | {"gpu": 42})
