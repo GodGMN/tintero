@@ -314,9 +314,14 @@ def union_ns(intervals: list[tuple[int, int]], lo: int, hi: int) -> int:
     return total
 
 
+def drop_unfinished(reqs: dict[int, dict[str, Any]]) -> tuple[dict[int, dict[str, Any]], int]:
+    finished = {req_id: req for req_id, req in reqs.items() if req.get("end_us") is not None}
+    return finished, len(reqs) - len(finished)
+
+
 def analyze_rocprof_run(events: list[dict[str, Any]], manifest: dict[str, Any],
                         roc_dir: Path) -> dict[str, Any]:
-    reqs = assign_requests(events, manifest)
+    reqs, unfinished_dropped = drop_unfinished(assign_requests(events, manifest))
     roc = load_rocprof_events(roc_dir)
     kernel_intervals = [(k["start"], k["end"]) for k in roc["kernels"]]
     copy_intervals = [(c["start"], c["end"]) for c in roc["copies"]]
@@ -462,6 +467,7 @@ def analyze_rocprof_run(events: list[dict[str, Any]], manifest: dict[str, Any],
         }
     return {
         "requests": list(reqs.values()),
+        "unfinished_requests_dropped": unfinished_dropped,
         "matched_kernel_requests": matched,
         "window_source": window_source,
         "total_wall_us": total_wall_us,
@@ -470,7 +476,7 @@ def analyze_rocprof_run(events: list[dict[str, Any]], manifest: dict[str, Any],
     }
 
 def analyze_sprof_run(events: list[dict[str, Any]], manifest: dict[str, Any]) -> dict[str, Any]:
-    reqs = assign_requests(events, manifest)
+    reqs, unfinished_dropped = drop_unfinished(assign_requests(events, manifest))
     for req in reqs.values():
         by_name: dict[str, dict[str, float]] = {}
         for p in req["phases"]:
@@ -502,7 +508,24 @@ def analyze_sprof_run(events: list[dict[str, Any]], manifest: dict[str, Any]) ->
             "sycl_logits_us": sum(float(s.get("us", 0.0)) for s in req["subphases"]
                                   if s["event"] == "sycl_phase" and s.get("name") == "logits_step"),
         }
-    return {"requests": list(reqs.values())}
+    return {"requests": list(reqs.values()),
+            "unfinished_requests_dropped": unfinished_dropped}
+
+
+def aggregate_marker_phases(req: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Sum each named marker phase over all invocations within one request."""
+    by_phase: dict[str, dict[str, Any]] = {}
+    for ph in (req.get("roc", {}).get("marker_phases") or []):
+        name = ph["name"]
+        slot = by_phase.setdefault(name, {
+            "total_us": 0.0, "kernel_us": 0.0, "copy_us": 0.0, "copy_bytes": 0.0,
+            "device_us": 0.0, "host_gap_us": 0.0, "sync_api_us": 0.0, "streams": set(),
+        })
+        for key in ("total_us", "kernel_us", "copy_us", "copy_bytes",
+                    "device_us", "host_gap_us", "sync_api_us"):
+            slot[key] += float(ph.get(key, 0.0))
+        slot["streams"].update(ph.get("streams") or [])
+    return by_phase
 
 
 def med(values: list[float]) -> float | None:
@@ -612,6 +635,7 @@ def main() -> int:
         report["runs"][label] = {
             "kind": kind,
             "snapshot": manifest.get("snapshot"),
+            "unfinished_requests_dropped": analyzed.get("unfinished_requests_dropped", 0),
             "matched_kernel_requests": analyzed.get("matched_kernel_requests"),
             "window_source": analyzed.get("window_source"),
             "rocprof_counts": analyzed.get("rocprof_counts"),
@@ -639,7 +663,8 @@ def main() -> int:
         report["summary"][label] = summary
         run_mode = args.mode if args.mode is not None else (
             f"snapshot={'on' if manifest.get('snapshot') else 'off'}")
-        md_lines += [f"## {label} ({kind}, {run_mode})", ""]
+        md_lines += [f"## {label} ({kind}, {run_mode})", "",
+                     f"- unfinished requests dropped: {analyzed.get('unfinished_requests_dropped', 0)}", ""]
         if kind == "rocprof":
             md_lines += [
                 f"- rocprof records: {analyzed.get('rocprof_counts')}; requests with matched kernels: "
@@ -669,14 +694,14 @@ def main() -> int:
                          "| scenario | phase | marker total | kernel | copy | copy MB | device union | host gap | sync API | streams |",
                          "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"]
             for scenario, reqs in groups.items():
-                by_phase: dict[str, list[dict[str, float]]] = {}
+                by_phase: dict[str, list[dict[str, Any]]] = {}
                 for req in reqs:
-                    for ph in (req.get("roc", {}).get("marker_phases") or []):
-                        by_phase.setdefault(ph["name"], []).append(ph)
+                    for name, aggregated in aggregate_marker_phases(req).items():
+                        by_phase.setdefault(name, []).append(aggregated)
                 for name, entries in sorted(by_phase.items()):
                     def pmed(key: str) -> float | None:
                         return med([float(e.get(key, 0.0)) for e in entries])
-                    streams = sorted({s for e in entries for s in (e.get("streams") or [])})
+                    streams = sorted({s for e in entries for s in e["streams"]})
                     md_lines.append(
                         f"| {scenario} | {name} | {fmt_ms(pmed('total_us'))} | {fmt_ms(pmed('kernel_us'))} | "
                         f"{fmt_ms(pmed('copy_us'))} | {fnum(pmed('copy_bytes') / (1024.0 * 1024.0), 2)} | "
@@ -687,9 +712,13 @@ def main() -> int:
             for scenario, reqs in groups.items():
                 by_name: dict[str, list[float]] = {}
                 for req in reqs:
+                    req_totals: dict[str, float] = {}
                     for ph in (req.get("roc", {}).get("marker_phases") or []):
                         for kname, kus in (ph.get("top_kernels") or []):
-                            by_name.setdefault(f"{ph['name']} / {kname}", []).append(float(kus))
+                            key = f"{ph['name']} / {kname}"
+                            req_totals[key] = req_totals.get(key, 0.0) + float(kus)
+                    for key, total in req_totals.items():
+                        by_name.setdefault(key, []).append(total)
                 top = sorted(((med(v) or 0.0, k) for k, v in by_name.items()), reverse=True)[:12]
                 md_lines.append(f"- **{scenario}**: " + ", ".join(
                     f"`{k}` {v / 1000.0:.2f} ms" for v, k in top))

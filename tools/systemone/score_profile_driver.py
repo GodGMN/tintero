@@ -221,31 +221,31 @@ def main() -> int:
             text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
         )
         assert proc.stdin is not None and proc.stdout is not None
-        reader = _LineReader(proc.stdout)
-
-        def read_with_deadline(what: str) -> str:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise RuntimeError(f"engine timeout waiting for {what} after {args.request_timeout:g}s "
-                                   f"(see {args.out_log})")
-            try:
-                return reader.readline(remaining)
-            except TimeoutError:
-                raise RuntimeError(f"engine timeout waiting for {what} after {args.request_timeout:g}s "
-                                   f"(see {args.out_log})") from None
-
-        deadline = time.monotonic() + args.request_timeout
-        ready = False
-        while True:
-            line = read_with_deadline("READY")
-            if not line:
-                raise RuntimeError(f"engine exited before READY (see {args.out_log})")
-            if line.startswith("READY"):
-                ready = True
-                break
-        if not ready:
-            raise RuntimeError("engine did not report READY")
         try:
+            reader = _LineReader(proc.stdout)
+
+            def read_with_deadline(what: str) -> str:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(f"engine timeout waiting for {what} after {args.request_timeout:g}s "
+                                       f"(see {args.out_log})")
+                try:
+                    return reader.readline(remaining)
+                except TimeoutError:
+                    raise RuntimeError(f"engine timeout waiting for {what} after {args.request_timeout:g}s "
+                                       f"(see {args.out_log})") from None
+
+            deadline = time.monotonic() + args.request_timeout
+            ready = False
+            while True:
+                line = read_with_deadline("READY")
+                if not line:
+                    raise RuntimeError(f"engine exited before READY (see {args.out_log})")
+                if line.startswith("READY"):
+                    ready = True
+                    break
+            if not ready:
+                raise RuntimeError("engine did not report READY")
             for item in requests:
                 t0 = time.perf_counter()
                 deadline = time.monotonic() + args.request_timeout
@@ -280,8 +280,17 @@ def main() -> int:
             proc.wait(timeout=args.timeout)
         finally:
             if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=10)
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            proc.wait(timeout=10)
+            for stream in (proc.stdin, proc.stdout):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
     # rewrite manifest with driver wall times
     write_manifest(args.manifest, args, rid_map, args.snapshot == "on")
     return 0
