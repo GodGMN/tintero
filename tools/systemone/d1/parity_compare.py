@@ -7,8 +7,8 @@ reports absolute deltas plus structure/answer agreement.  No model values are
 embedded here; records and logits are read from the paths given.
 
 Usage:
-  python -I parity_compare.py --reference .../m04-sycl/record.json \
-      --candidate .../m05-hip/record.json --out .../parity-report.json
+  python -I parity_compare.py --reference /path/to/reference/record.json \
+      --candidate /path/to/candidate/record.json --out /path/to/parity-report.json
 """
 from __future__ import annotations
 

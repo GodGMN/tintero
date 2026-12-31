@@ -370,6 +370,82 @@ class HarnessHelpersTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {B.EXCLUSIVE_DEVICE_AUTH_ENV: "1"}, clear=True):
             B.enforce_profile_safety("hip-exclusive")
 
+    def test_hip_visibility_refuses_multiple_cards_without_rocr(self):
+        cards = [
+            {"name": "card0", "dev_real": "/sys/devices/pci0000:00/0000:03:00.0",
+             "hwmons": [("hwmon0", "amdgpu", Path("/sys/class/hwmon/hwmon0"))]},
+            {"name": "card1", "dev_real": "/sys/devices/pci0000:00/0000:04:00.0",
+             "hwmons": [("hwmon1", "amdgpu", Path("/sys/class/hwmon/hwmon1"))]},
+        ]
+        with mock.patch.object(B, "_drm_cards", return_value=cards), \
+             mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(SystemExit) as cm:
+                B.enforce_engine_device_visibility("hip", {})
+            self.assertIn("ROCR_VISIBLE_DEVICES", str(cm.exception))
+            B.enforce_engine_device_visibility("hip", {"ROCR_VISIBLE_DEVICES": "0"})
+        with mock.patch.object(B, "_drm_cards", return_value=cards), \
+             mock.patch.dict(os.environ, {"ROCR_VISIBLE_DEVICES": "1"}, clear=True):
+            B.enforce_engine_device_visibility("hip", {})
+        with mock.patch.object(B, "_drm_cards", return_value=cards[:1]), \
+             mock.patch.dict(os.environ, {}, clear=True):
+            B.enforce_engine_device_visibility("hip", {})
+
+    def test_post_launch_meter_failure_closes_driver(self):
+        class FakeDriver:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        class DeadMeter:
+            def has_counter(self):
+                return False
+
+            def has_power(self):
+                return False
+
+        driver = FakeDriver()
+        with self.assertRaises(RuntimeError):
+            B.build_live_meter_or_close(driver, lambda: DeadMeter())
+        self.assertTrue(driver.closed)
+
+        driver = FakeDriver()
+        def failing_builder():
+            raise RuntimeError("sensor selection failed")
+        with self.assertRaises(RuntimeError):
+            B.build_live_meter_or_close(driver, failing_builder)
+        self.assertTrue(driver.closed)
+
+    def test_compute_pci_must_match_device(self):
+        ctx = B.DeviceContext(profile="hip", backend="hip", label="device",
+                              pci_address="0000:03:00.0")
+        self.assertEqual(B.resolve_compute_pci(ctx, None), "0000:03:00.0")
+        self.assertEqual(B.resolve_compute_pci(ctx, "0000:03:00.0"), "0000:03:00.0")
+        with self.assertRaises(SystemExit) as cm:
+            B.resolve_compute_pci(ctx, "0000:04:00.0")
+        self.assertIn("--compute-pci", str(cm.exception))
+
+    def test_energy_hwmon_must_match_device(self):
+        with mock.patch.object(B, "_hwmon_pci", return_value="0000:04:00.0"):
+            with self.assertRaises(SystemExit) as cm:
+                B.enforce_energy_hwmon_device("/sys/class/hwmon/hwmon0", "0000:03:00.0")
+            self.assertIn("--energy-hwmon", str(cm.exception))
+        with mock.patch.object(B, "_hwmon_pci", return_value="0000:03:00.0"):
+            B.enforce_energy_hwmon_device("/sys/class/hwmon/hwmon0", "0000:03:00.0")
+        with mock.patch.object(B, "_hwmon_pci", return_value=None):
+            with self.assertRaises(SystemExit):
+                B.enforce_energy_hwmon_device("/sys/class/hwmon/hwmon0", "0000:03:00.0")
+        B.enforce_energy_hwmon_device(None, "0000:03:00.0")
+
+    def test_sycl_decider_default_engine_args(self):
+        self.assertEqual(B.default_engine_args("sycl", "decider-2b", []),
+                         ["--cache-mib", "4096", "--preload-projections"])
+        self.assertEqual(B.default_engine_args("sycl", "decider-2b", ["--custom"]),
+                         ["--custom"])
+        self.assertEqual(B.default_engine_args("hip", "decider-2b", []), [])
+        self.assertEqual(B.default_engine_args("sycl", "d1-2b", []), [])
+
     def test_state_prefix_tokens_uses_public_plan(self):
         class FakeAdapter:
             def __init__(self):
@@ -415,11 +491,11 @@ def _cell(energy_label="card", gross=1.0, net=0.5, idle=0.01):
     }
 
 
-def _result(model, backend, profile, snapshot=None, energy_label="card"):
+def _result(model, backend, profile, snapshot=None, energy_label="card", device=None):
     env = {}
     if snapshot is not None:
         env["TINTERO_SCORE_NO_SNAPSHOT"] = snapshot
-    return {
+    result = {
         "model": model,
         "backend": backend,
         "profile": profile,
@@ -427,6 +503,9 @@ def _result(model, backend, profile, snapshot=None, energy_label="card"):
         "engine_env": env,
         "cells": {"cell-a": _cell(energy_label)},
     }
+    if device is not None:
+        result["device"] = device
+    return result
 
 
 class ComparisonToolTest(unittest.TestCase):
@@ -457,6 +536,37 @@ class ComparisonToolTest(unittest.TestCase):
         text = "\n".join(lines)
         self.assertIn("DIFFERENT HARDWARE — NOT A BACKEND COMPARISON", text)
         self.assertNotIn("target-hardware", text)
+
+    def test_same_profile_different_pci_is_flagged_different_hardware(self):
+        left = _result("decider-2b", "hip", "hip",
+                       device={"pci_address": "0000:03:00.0", "device_id": "0x1111"})
+        right = _result("decider-2b", "hip", "hip",
+                        device={"pci_address": "0000:04:00.0", "device_id": "0x1111"})
+        text = "\n".join(C.pair_tables(left, right, "A", "B"))
+        self.assertIn("DIFFERENT HARDWARE — NOT A BACKEND COMPARISON", text)
+        self.assertIn("0000:03:00.0", text)
+        self.assertIn("0000:04:00.0", text)
+
+    def test_different_profiles_same_card_are_not_flagged_different_hardware(self):
+        left = _result("decider-2b", "hip", "hip",
+                       device={"pci_address": "0000:03:00.0"})
+        right = _result("decider-2b", "hip", "hip-exclusive",
+                        device={"pci_address": "0000:03:00.0"})
+        text = "\n".join(C.pair_tables(left, right, "HIP", "HIP-exclusive"))
+        self.assertNotIn("DIFFERENT HARDWARE", text)
+        self.assertNotIn("NOT A BACKEND COMPARISON", text)
+
+    def test_device_id_fallback_and_profile_fallback(self):
+        a = _result("decider-2b", "hip", "hip",
+                    device={"vendor": "0x1002", "device_id": "0x1111"})
+        b = _result("decider-2b", "hip", "hip",
+                    device={"vendor": "0x1002", "device_id": "0x2222"})
+        self.assertTrue(C.different_hardware(a, b))
+        self.assertFalse(C.different_hardware(a, a))
+        c = _result("decider-2b", "hip", "hip")
+        d = _result("decider-2b", "hip", "hip-exclusive")
+        self.assertTrue(C.different_hardware(c, d))
+        self.assertFalse(C.different_hardware(c, _result("decider-2b", "hip", "hip")))
 
     def test_decider_snapshot_mode_in_headings(self):
         hip_off = _result("decider-2b", "hip", "hip-exclusive", "1")

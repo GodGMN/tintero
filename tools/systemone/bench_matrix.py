@@ -17,7 +17,9 @@ or a PCI address (e.g. ``0000:03:00.0``).  Passing ``--lock-file PATH`` also
 requires this process or an ancestor to hold a FLOCK write lock on PATH
 before any device use.  For the SYCL profile the child env defaults
 ONEAPI_DEVICE_SELECTOR=level_zero:gpu; any other device visibility must be
-passed explicitly with ``--env``.
+passed explicitly with ``--env``.  The caller's environment is otherwise
+inherited, apart from TINTERO_* keys and the HIP_VISIBLE_DEVICES,
+HIP_DEVICE_ORDINAL, GPU_DEVICE_ORDINAL and CUDA_VISIBLE_DEVICES keys.
 
 No model paths or model values are embedded.  Tokenizers/configs/GGUFs and d1
 calibration are read at runtime from the paths given on the command line;
@@ -65,6 +67,7 @@ from serve.systemone.wire import decode_score, encode_score  # noqa: E402
 from serve.systemone.wire_set import decode_set_score, encode_set_score  # noqa: E402
 from measure_score import (  # noqa: E402
     EnergyMeter,
+    _hwmon_pci,
     fdinfo_memory,
     proc_status,
     sample_intel_gpu_top,
@@ -273,6 +276,67 @@ def build_engine_env(profile: str, model: str, extra: dict[str, str] | None = No
     if extra:
         env.update(extra)
     return env
+
+
+def default_engine_args(profile: str, model: str, engine_args: list[str]) -> list[str]:
+    """Return explicit engine args, or the SYCL/Decider comparison defaults."""
+    if engine_args:
+        return list(engine_args)
+    if model == "decider-2b" and PROFILE_DEFAULTS[profile]["backend"] == "sycl":
+        return ["--cache-mib", "4096", "--preload-projections"]
+    return []
+
+
+def _amdgpu_cards(cards: list[dict] | None = None) -> list[dict]:
+    cards = _drm_cards() if cards is None else cards
+    return [c for c in cards if any(kind == "amdgpu" for _n, kind, _p in c.get("hwmons", []))]
+
+
+def enforce_engine_device_visibility(profile: str, env_extra: dict[str, str]) -> None:
+    """Refuse ambiguous HIP device visibility before launching an engine."""
+    if PROFILE_DEFAULTS[profile]["backend"] != "hip":
+        return
+    visible = env_extra.get("ROCR_VISIBLE_DEVICES")
+    if visible is None:
+        visible = os.environ.get("ROCR_VISIBLE_DEVICES")
+    if visible:
+        return
+    cards = _amdgpu_cards()
+    if len(cards) > 1:
+        names = ", ".join(f"{c['name']} ({Path(c['dev_real']).name})" for c in cards)
+        raise SystemExit(
+            f"refusing {profile} profile: {len(cards)} amdgpu cards are present ({names}) and "
+            "ROCR_VISIBLE_DEVICES is not set; pass --env ROCR_VISIBLE_DEVICES=<device> or set "
+            "ROCR_VISIBLE_DEVICES in the environment")
+
+
+def resolve_compute_pci(ctx: "DeviceContext", requested: str | None) -> str:
+    expected = (ctx.pci_address or "").strip().lower()
+    if not expected:
+        raise SystemExit(f"could not resolve a PCI address for device {ctx.card_name!r}")
+    if requested is not None:
+        norm = requested.strip().lower()
+        if not norm or norm != expected:
+            raise SystemExit(
+                f"--compute-pci {requested!r} does not match the --device PCI address "
+                f"{expected!r}; --device selects the compute GPU")
+    return expected
+
+
+def enforce_energy_hwmon_device(hwmon: str | Path | None, pci_address: str | None) -> None:
+    if hwmon is None:
+        return
+    expected = (pci_address or "").strip().lower()
+    actual = _hwmon_pci(Path(hwmon))
+    if actual is None or not expected or actual != expected:
+        raise SystemExit(
+            f"--energy-hwmon {str(hwmon)!r} maps to PCI {actual!r}, which does not match "
+            f"the device PCI address {expected or 'unknown'!r}")
+
+
+def require_energy_sensor(meter: EnergyMeter, context: str) -> None:
+    if not (meter.has_counter() or meter.has_power()):
+        raise RuntimeError(f"no energy sensor found for {context}")
 
 
 # --------------------------------------------------------------------------- device
@@ -1560,6 +1624,18 @@ def make_energy_meter(backend: str, *, energy_hz: float,
                        compute_pci=compute_pci, compute_pids=compute_pids)
 
 
+def build_live_meter_or_close(driver: Any, builder: Any) -> EnergyMeter:
+    """Build the post-launch meter; close the driver if sensor selection fails."""
+    try:
+        meter = builder()
+        if not (meter.has_counter() or meter.has_power()):
+            raise RuntimeError("no energy sensor found after engine launch")
+    except BaseException:
+        driver.close()
+        raise
+    return meter
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--profile", choices=list(PROFILE_DEFAULTS), required=True)
@@ -1631,14 +1707,15 @@ def main() -> int:
     ctx = DeviceContext.detect(args.profile, args.device)
     if args.device_label:
         ctx.label = args.device_label
-    compute_pci = args.compute_pci or ctx.pci_address
+    compute_pci = resolve_compute_pci(ctx, args.compute_pci)
+    enforce_energy_hwmon_device(args.energy_hwmon, compute_pci)
+    backend = PROFILE_DEFAULTS[args.profile]["backend"]
 
     if args.idle_only:
         meter = make_energy_meter(
-            PROFILE_DEFAULTS[args.profile]["backend"], energy_hz=args.energy_hz,
+            backend, energy_hz=args.energy_hz,
             energy_hwmon=args.energy_hwmon, compute_pci=compute_pci)
-        if not (meter.has_counter() or meter.has_power()):
-            raise RuntimeError(f"no energy sensor found for {args.profile} device {args.device}")
+        require_energy_sensor(meter, f"{args.profile} device {args.device}")
         baseline = measure_stable_idle_baseline(
             meter, min_seconds=args.idle_min_seconds, max_seconds=args.idle_max_seconds,
             chunk_seconds=args.idle_chunk_seconds, tolerance_w=args.idle_tolerance_w,
@@ -1680,6 +1757,13 @@ def main() -> int:
               f"seconds={baseline['seconds']} power_w={baseline['power_w']}", flush=True)
         return 0
 
+    env_extra = dict(pair.split("=", 1) for pair in args.env)
+    enforce_engine_device_visibility(args.profile, env_extra)
+    preflight_meter = make_energy_meter(
+        backend, energy_hz=args.energy_hz, energy_hwmon=args.energy_hwmon,
+        compute_pci=compute_pci)
+    require_energy_sensor(preflight_meter, f"{args.profile} device {args.device}")
+
     mdef = MODEL_DEFAULTS[args.model]
     if args.model_dir is None or args.model_path is None:
         raise SystemExit("--model-dir and --model-path are required unless --idle-only")
@@ -1697,8 +1781,7 @@ def main() -> int:
         engine = engine.resolve()
         if not engine.is_file():
             raise SystemExit(f"missing engine binary: {engine}")
-    engine_args = list(args.engine_arg)
-    env_extra = dict(pair.split("=", 1) for pair in args.env)
+    engine_args = default_engine_args(args.profile, args.model, list(args.engine_arg))
 
     adapter = DeciderAdapter(model_dir=str(model_dir)) if args.model == "decider-2b" else D1Adapter(model_dir=str(model_dir))
     tokenizer_path = model_dir / "tokenizer.json"
@@ -1736,12 +1819,12 @@ def main() -> int:
             else:
                 pids = [args.server_pid]
 
-    meter = make_energy_meter(
-        PROFILE_DEFAULTS[args.profile]["backend"], energy_hz=args.energy_hz,
-        energy_hwmon=args.energy_hwmon, compute_pci=compute_pci,
-        compute_pids=pids or None)
-    if not (meter.has_counter() or meter.has_power()):
-        raise RuntimeError(f"no energy sensor found for {args.profile} device {args.device}")
+    meter = build_live_meter_or_close(
+        driver,
+        lambda: make_energy_meter(
+            backend, energy_hz=args.energy_hz,
+            energy_hwmon=args.energy_hwmon, compute_pci=compute_pci,
+            compute_pids=pids or None))
     energy_label = _energy_label(meter)
 
     started = time.time()

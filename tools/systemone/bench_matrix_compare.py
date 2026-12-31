@@ -84,6 +84,38 @@ def idle_primary(cell: dict) -> Any:
 MODEL_NAMES = {"decider-2b": "Decider 2B", "d1-2b": "d1-2B"}
 
 
+def hardware_identity(result: dict) -> tuple:
+    """Device identity from result metadata, falling back to the profile name."""
+    device = result.get("device")
+    if isinstance(device, dict):
+        pci = device.get("pci_address")
+        if isinstance(pci, str) and pci.strip():
+            return ("pci", pci.strip().lower())
+        device_id = device.get("device_id")
+        if isinstance(device_id, str) and device_id.strip():
+            vendor = device.get("vendor")
+            vendor = vendor.strip().lower() if isinstance(vendor, str) else ""
+            return ("device_id", vendor, device_id.strip().lower())
+    return ("profile", result.get("profile"))
+
+
+def different_hardware(left: dict, right: dict) -> bool:
+    return hardware_identity(left) != hardware_identity(right)
+
+
+def hardware_label(result: dict) -> str:
+    device = result.get("device")
+    profile = result.get("profile")
+    if isinstance(device, dict):
+        pci = device.get("pci_address")
+        if isinstance(pci, str) and pci.strip():
+            return f"{profile} @ {pci.strip().lower()}"
+        device_id = device.get("device_id")
+        if isinstance(device_id, str) and device_id.strip():
+            return f"{profile} ({device_id.strip().lower()})"
+    return str(profile)
+
+
 def snapshot_mode(result: dict) -> str | None:
     env = result.get("engine_env") or {}
     val = env.get("TINTERO_SCORE_NO_SNAPSHOT")
@@ -216,8 +248,7 @@ def pair_tables(left: dict, right: dict, left_label: str, right_label: str,
     right_cells = right.get("cells") or {}
     common = sorted(set(left_cells) & set(right_cells),
                     key=lambda cid: cell_sort_key(left_cells[cid]))
-    diff_hw = left.get("profile") != right.get("profile")
-    profile_pair = {left.get("profile"), right.get("profile")}
+    diff_hw = different_hardware(left, right)
     if left.get("model") != right.get("model"):
         pair_title = (f"{MODEL_NAMES.get(left.get('model'), left.get('model'))} vs "
                       f"{MODEL_NAMES.get(right.get('model'), right.get('model'))}")
@@ -238,7 +269,8 @@ def pair_tables(left: dict, right: dict, left_label: str, right_label: str,
     lines = [heading, ""]
     if diff_hw:
         kind = ("This is **NOT a backend comparison**: the two runs are on different hardware/profiles "
-                f"(`{left.get('profile')}` vs `{right.get('profile')}`).")
+                f"(`{left.get('profile')}` vs `{right.get('profile')}`; "
+                f"{hardware_label(left)} vs {hardware_label(right)}).")
         lines += [f"> **WARNING: DIFFERENT HARDWARE.** {kind}", ""]
     lines += [
         f"Common cells: {len(common)}.  Ratio column is {right_label}/{left_label} "
