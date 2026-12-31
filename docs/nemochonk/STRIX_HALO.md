@@ -41,6 +41,21 @@ This file mixes IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S across l
 * The worker scores the first `NEMO_MTP_HIP_ROWS` output IDs (default 32768) and the last `NEMO_MTP_RECENT` IDs (default 0). Including recent tokens requires the full draft output matrix in memory. A positive `NEMO_MTP_MIN_GAP` ends a serial draft chain early if its top two **distinct** token logits differ by less than this value. The default 0 disables early exit.
 * With greedy sampling and serial HIP drafting, a matching text suffix can supply the draft while the worker updates its KV. Otherwise the head predicts up to `NEMO_MTP_STEPS` tokens. The full target vocabulary decides every emitted token. On rejection the engine restores the corresponding recurrent and convolution states. The MTP path caches the last prompt only and accepts text input.
 
+## Wide verification
+
+HIP accepts up to 15 suffix tokens plus one target row. The neural head still predicts at most three tokens. With serial HIP MTP and suffixes enabled, the engine first checks the committed text. If it needs a neural prediction, it temporarily indexes the predicted chain to look for a continuation, then restores the index before verification. Only target tokens enter the conversation. The default HIP suffix limit stays at three.
+
+For a 16-row ceiling, set `TINTERO_NEMOCHONK_SUFFIX_MAX_DRAFT=15` before starting the server. With hybrid drafting, matches shorter than six tokens use at most four rows. Matches of six to eleven use up to eight. Only direct matches of at least twelve can use sixteen. A neural chain shorter than three tokens can be extended to four rows including the anchor. The remaining generation budget and chunk size also bound verification. Larger windows need extra recurrent snapshots and scratch memory.
+
+For the GSQ coding profile, keep the three-step neural head and set these two variables after the build instructions above. This selects an eight-row window for strong matches. The 16-row ceiling increased the cost per cycle in these workloads.
+
+```sh
+export TINTERO_NEMOCHONK_SUFFIX_MAX_DRAFT=7
+export TINTERO_NEMOCHONK_SUFFIX_MIN_MATCH=8
+```
+
+Dense IQ prompt projections use Wave32 matrix instructions on gfx1151 and gfx1201. BF16 projections share weights across eight prompt rows. These paths also work with the default draft limit.
+
 ## Reproduce
 
 Run the following in the same shell after stopping the server. Keep one model active at a time. The harness excludes warmup and arithmetic, then divides the total number of decode steps by the sum of first-to-last token intervals. It stores prompts, generated IDs, timing and stop reasons. Review generated code in isolation.
@@ -94,6 +109,21 @@ Both engines loaded the GSQ file and Q8_0 head above. Tintero used the same spec
 The faster new-code completion time reflects different output lengths. Tintero generated 3,447 tokens and Strata generated 4,162. On editing they generated 3,103 and 3,339 respectively. Both missed the history change. Tintero also left Markdown delimiters inside the release summary. DMix remains the better tested choice for editing on this small suite.
 
 Without speculation Tintero reached 47.2 and 49.1 tok/s respectively. Both speculative runs reproduced all 6,550 output IDs and stop reasons from plain greedy decoding. The synthetic graph check passed all 13 boundaries through 1,048,576 positions. This checks capacity and rollback with synthetic KV. The suite did not process a million-token prompt.
+
+### Wide verification controls on GSQ
+
+The same suites, model, head, context and generation limits were used for the following checks. Times include prompt processing and exclude model loading. The eight-row profile is the mean of two runs. Other rows here are single runs. The unrestricted Strata row is the earlier repeat from the same-file comparison.
+
+| Engine and settings | Edit tok/s | Edit time | New code tok/s | New code time |
+| --- | ---: | ---: | ---: | ---: |
+| Strata, speculation disabled with `--spec 0` and no draft head | 52.1 | 79.3 s | 53.3 | 80.1 s |
+| Strata DMTP5, `NCX_SPEC_MAXT=4 NCX_SPEC_WIDE_T=4` | 87.4 | 53.4 s | 86.8 | 50.3 s |
+| Strata DMTP5, unrestricted | 89.4 | 52.6 s | 87.5 | 50.0 s |
+| Tintero `e6825526`, four rows, six-token match | 79.0 | 61.7 s | 83.1 | 42.9 s |
+| Tintero `e6825526`, eight rows, eight-token match | 81.3 | 60.7 s | 83.9 | 42.5 s |
+| Tintero `e6825526`, up to sixteen rows, four-token match | 80.2 | 61.2 s | 82.5 | 43.2 s |
+
+Restricting Strata to four rows reduced its editing rate by about 2 tok/s. Excluding long bursts from an unrestricted trace overstates this effect because the engine can draft again on the next cycle. Tintero's largest gain was in time to first token across the six edits, from 29.2 to 22.6 seconds. Both eight-row runs matched all 6,550 greedy output IDs and stop reasons. The expanded graph test compared logits and rollback through 1,048,576 positions with synthetic KV on both GSQ and DMix.
 
 ### Longer prompts
 
