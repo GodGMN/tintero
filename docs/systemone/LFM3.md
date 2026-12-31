@@ -41,17 +41,25 @@ fail to start if no usable GPU/device is found. There is no silent CPU path.
 
 ## Building
 
-One GPU backend is selected per CMake build directory:
+One GPU backend is selected per CMake build directory. The compiler is chosen the
+first time a build directory is configured, so pass it on that first `cmake` call:
 
 ```sh
-# HIP engine -> build/tintero-lfm3-hip
-cmake -S . -B build -DTINTERO_ENABLE_HIP=ON
+# HIP engine -> build/tintero-lfm3-hip (ROCm; set the GPU architecture you build for)
+export ROCM=/opt/rocm
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_HIP=ON \
+  -DCMAKE_PREFIX_PATH="$ROCM" -DCMAKE_HIP_COMPILER="$ROCM/llvm/bin/clang++" \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1201
 cmake --build build --target tintero-lfm3-hip
 
-# SYCL engine -> build/tintero-lfm3-sycl
-cmake -S . -B build-sycl -DTINTERO_ENABLE_SYCL=ON
+# SYCL engine -> build-sycl/tintero-lfm3-sycl (oneAPI environment loaded, icpx on PATH)
+cmake -S . -B build-sycl -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx \
+  -DTINTERO_ENABLE_SYCL=ON
 cmake --build build-sycl --target tintero-lfm3-sycl
 ```
+
+See [HIP-PORT.md](../HIP-PORT.md) and [INTEL.md](../INTEL.md) for the toolchain setup
+of each backend.
 
 `tintero-lfm3-hip` is added under `TINTERO_ENABLE_HIP`; `tintero-lfm3-sycl` is
 added by `cmake/sycl.cmake` under `TINTERO_ENABLE_SYCL`. With
