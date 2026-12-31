@@ -527,22 +527,18 @@ struct Engine::Impl {
     }
 #endif
 
-    void gdp(const Layer& b, State& s, int n, bool verify) {
+    void gdp(const Layer& b, State& s, int n, bool verify, bool fuse_gates) {
         float* snapshot = verify ? anchor.as<float>() + (s.recurrent - rec.as<float>()) : nullptr;
-        // A batched convolution can contract later samples differently.
         // Match single-token decode and retain each possible rollback point.
         constexpr int stride = recurrent_bytes / sizeof(float);
 #ifdef STRATA_USE_HIP
         if (w.mv.fast_decode && (n == 1 || verify)) {
-            // Keep each convolution identical to single-token decode.
-            // Save the anchor before the draft can overwrite its history.
-            for (int i = 0; i < n; ++i) {
-                convolution<true><<<channels/128,128,0,w.mv.stream>>>(s.history, b.conv.f32(), w.q+i*width,
-                    w.k+i*9216, w.v+i*4608, w.mixed+i*channels, 1);
-                if (i+1 < n)
-                    check(cudaMemcpyAsync(snapshot+i*stride+state_size, s.history, channels*3*sizeof(float),
-                                          cudaMemcpyDeviceToDevice, w.mv.stream));
-            }
+            // The samples for each rollback point are still in registers.
+            RecurrentGates gates{reinterpret_cast<const uint16_t*>(b.alpha.data),
+                reinterpret_cast<const uint16_t*>(b.beta.data), w.x, w.alpha, w.beta};
+            const int blocks = channels/128 + (fuse_gates ? n*heads : 0);
+            convolution<true><<<blocks,128,0,w.mv.stream>>>(s.history, b.conv.f32(), w.q, w.k, w.v,
+                w.mixed, n, snapshot ? snapshot+state_size : nullptr, stride, gates);
         } else
 #endif
         {
@@ -815,10 +811,12 @@ struct Engine::Impl {
         for (int l = 0; l < layers; ++l) {
             const Layer& b = blocks[l];
             State& s = states[l];
-            bool grouped = false;
+            bool grouped = false, fuse_gates = false;
 #ifdef STRATA_USE_HIP
             const bool sparse = !b.recurrent() && visible > index_limit;
             grouped = w.mv.can_group(b, n, sparse);
+            fuse_gates = !grouped && b.recurrent() && w.mv.fast_decode && (n == 1 || verify) &&
+                         b.alpha.type == 30 && b.beta.type == 30;
             if (grouped) {
                 read_decode<true><<<dim3(b.routed() ? 2 : 1,n),256,0,w.mv.stream>>>(w.streams, b.attn.read.f32(),
                     b.attn.norm.f32(), nullptr, b.read.f32(), b.pre_norm.f32(), w.routed, w.mv.q, w.mv.scales,
@@ -858,15 +856,17 @@ struct Engine::Impl {
                 input(b.v, w.v);
                 if (b.recurrent()) {
                     input(b.gate, w.gate);
-                    input(b.alpha, w.alpha);
-                    input(b.beta, w.beta);
+                    if (!fuse_gates) {
+                        input(b.alpha, w.alpha);
+                        input(b.beta, w.beta);
+                    }
                 } else {
                     input(b.index_k, w.mixed);
                     if (visible > index_limit) input(b.index_proj, w.alpha);
                 }
             }
             if (b.recurrent()) {
-                gdp(b, s, n, verify);
+                gdp(b, s, n, verify, fuse_gates);
             } else {
                 mqa(b, s, n, visible, position, verify, grouped);
 #ifdef STRATA_USE_HIP

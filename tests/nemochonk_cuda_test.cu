@@ -361,6 +361,44 @@ void decode_outputs_test() {
         std::generate_n(input.data, n, sample);
     }
 
+    // Compare every intermediate history against serial decode. Leave a
+    // gap between snapshots to model the intervening recurrent state.
+    constexpr int steps = 16, stride = 3*n+128;
+    Buffer<float> batch(steps*n), mixed(steps*n), snapshots(stride*steps);
+    std::generate_n(batch.data, steps*n, sample);
+    float* queries = batch.data;
+    float* keys = queries + steps*nemo::width;
+    float* values = keys + steps*9216;
+    constexpr int h = nemo::heads, w = nemo::width;
+    Buffer<uint16_t> weights(4*h*w);
+    std::generate_n(weights.data, 4*h*w, [&] {
+        float value = sample();
+        uint32_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return uint16_t(bits >> 16);
+    });
+    Buffer<float> gates(steps*4*h), expected(steps*4*h);
+    nemo::RecurrentGates projections{weights.data, weights.data+h*w, queries,
+                                    gates.data, gates.data+steps*h};
+    nemo::project_bf16<1><<<dim3(h/4,steps),dim3(32,4)>>>(weights.data, w, h, queries, expected.data, steps);
+    nemo::project_bf16<1><<<dim3(3*h/4,steps),dim3(32,4)>>>(weights.data+h*w, w, 3*h, queries,
+                                                           expected.data+steps*h, steps);
+    nemo::convolution<true><<<n/128+steps*h,128>>>(copy.data, filter.data, queries, keys, values,
+                                                  mixed.data, steps, snapshots.data, stride, projections);
+    check(cudaDeviceSynchronize());
+    if (std::memcmp(expected.data, gates.data, steps*4*h*sizeof(float)))
+        throw std::runtime_error("fused recurrent gates differ from BF16 projections");
+    for (int i = 0; i < steps; ++i) {
+        nemo::convolution<<<n/256,256>>>(history.data, filter.data, queries+i*nemo::width,
+                                         keys+i*9216, values+i*4608, ref.data, 1);
+        nemo::l2_queries_keys<<<nemo::heads*4,128>>>(ref.data);
+        check(cudaDeviceSynchronize());
+        const float* saved = i+1 == steps ? copy.data : snapshots.data+i*stride;
+        if (std::memcmp(ref.data, mixed.data+i*n, n*sizeof(float)) ||
+            std::memcmp(history.data, saved, 3*n*sizeof(float)))
+            throw std::runtime_error("verification convolution differs from serial decode");
+    }
+
     Buffer<half> cache(1280), fused(1280);
     Buffer<int> position(1);
     *position.data = 1;

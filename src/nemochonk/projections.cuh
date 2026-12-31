@@ -421,8 +421,9 @@ __global__ void project_iq_dense(const uint8_t* w, int cols, const int8_t* x, co
 // On Strix Halo a block reuses the same quantized inputs for 16 rows.
 // Each wave decodes two native IQ rows, preserving the per-row reduction.
 template<int Type, int N>
-__global__ void project_iq_shared(const uint8_t* w, int cols, const int8_t* x, const half* scales,
+__global__ void project_iq_shared(const uint8_t* w, const int8_t* x, const half* scales,
                                  float* y, int rows) {
+    constexpr int cols = width;
     constexpr int R = 2;
     const int row = (blockIdx.x * blockDim.y + threadIdx.y)*R;
     __shared__ uint4 local_x[N*width/16];
@@ -438,7 +439,7 @@ __global__ void project_iq_shared(const uint8_t* w, int cols, const int8_t* x, c
     const int stride = cols/256 * expert_block<Type>;
     auto* p = w + row * stride;
     float sums[R][N] = {};
-    #pragma unroll 1
+    #pragma unroll 2
     for (int b = 0; b < cols; b += 256, p += expert_block<Type>) {
         #pragma unroll
         for (int r = 0; r < R; ++r) {
@@ -1200,9 +1201,9 @@ struct Projections {
             }
             if (!routes && decode_rows(tokens)) {
                 dispatch_rows(tokens, [&]<int N>() {
-                    if (shared_iq && w.cols <= width && w.rows%2 == 0) {
+                    if (shared_iq && w.cols == width && w.rows%2 == 0) {
                         project_iq_shared<Type,N><<<(w.rows+15)/16,dim3(32,8),0,stream>>>(
-                            w.data, w.cols, q, scales, y, w.rows);
+                            w.data, q, scales, y, w.rows);
                         return;
                     }
                     project_iq_dense<Type,N><<<(w.rows+3)/4,dim3(32,4),0,stream>>>(

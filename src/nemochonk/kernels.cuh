@@ -400,13 +400,44 @@ __global__ void combine_decode(const float* x, const float* weights, const float
 }
 #endif
 
+struct RecurrentGates {
+    const uint16_t *alpha, *beta;
+    const float* input;
+    float *a, *b;
+};
+
 // Three previous unfiltered samples per channel persist between chunks.
 template<bool Normalize = false>
 __global__ void convolution(float* history, const float* filter, const float* q, const float* k,
-                            const float* v, float* mixed, int tokens) {
+                            const float* v, float* mixed, int tokens, float* snapshots = nullptr, int stride = 0,
+                            RecurrentGates gates = {}) {
+    // BF16 decay and update projections consume the same input as Q/K/V.
+    // Schedule them alongside the history update, one wave per scalar.
+    if constexpr (Normalize) {
+        if (blockIdx.x >= channels/128) {
+            const int wave = (blockIdx.x - channels/128)*4 + threadIdx.x/32;
+            const int t = wave/(4*heads), row = wave%(4*heads);
+            const int lane = threadIdx.x%32;
+            const auto* w = row < heads ? gates.alpha + row*width : gates.beta + (row-heads)*width;
+            float dot = 0;
+            #pragma unroll 16
+            for (int i = lane; i < width; i += 32)
+                dot = fmaf(__uint_as_float(uint32_t(w[i]) << 16), gates.input[t*width+i], dot);
+            dot = sum_warp(dot);
+            if (!lane) {
+                if (row < heads) gates.a[t*heads+row] = dot;
+                else gates.b[t*3*heads+row-heads] = dot;
+            }
+            return;
+        }
+    }
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     float a = history[c], b = history[channels+c], d = history[2*channels+c];
     const float4 w = reinterpret_cast<const float4*>(filter)[c];
+#ifdef STRATA_USE_HIP
+    // Keep the contraction order identical at every rollback point.
+    #pragma unroll 1
+#endif
     for (int t = 0; t < tokens; ++t) {
         float f = c < width ? q[t*width+c] :
                   c < 4*width ? k[t*9216+c-width] : v[t*4608+c-4*width];
@@ -418,6 +449,14 @@ __global__ void convolution(float* history, const float* filter, const float* q,
         }
         mixed[t*channels+c] = value;
         a = b; b = d; d = f;
+        if constexpr (Normalize) {
+            if (snapshots && t+1 < tokens) {
+                auto* saved = snapshots + t*stride;
+                saved[c] = a;
+                saved[channels+c] = b;
+                saved[2*channels+c] = d;
+            }
+        }
     }
     history[c] = a; history[channels+c] = b; history[2*channels+c] = d;
 }
