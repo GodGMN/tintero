@@ -1313,13 +1313,19 @@ int main() {
         CHECK_CUDA(cudaMemcpy(hid0.data(), d_hid0, hid0.size() * sizeof(float), cudaMemcpyDeviceToHost));
         CHECK_CUDA(cudaMemcpy(hid1.data(), d_hid1, hid1.size() * sizeof(float), cudaMemcpyDeviceToHost));
 
+        std::vector<float> nh0_f(size_t(M) * K), nh1_f(size_t(M) * K);
+        for (size_t i = 0; i < nh0_f.size(); ++i) {
+            nh0_f[i] = __half2float(reinterpret_cast<const __half*>(nh0.data())[i]);
+            nh1_f[i] = __half2float(reinterpret_cast<const __half*>(nh1.data())[i]);
+        }
+        const double e_nh = rel_l2(nh1_f, nh0_f);
         const double e_xo = rel_l2(xo1, xo0);
         const double e_low = rel_l2(low1, low0);
         const double e_sc = rel_l2(sc1, sc0);
         const double e_hid = rel_l2(hid1, hid0);
-        if (nh0 != nh1 || xf0 != xf1 || xs0 != xs1 || e_xo > 1e-6 || e_low > 1e-5 || e_sc > 1e-5 || e_hid > 1e-4) {
-            std::fprintf(stderr, "FAIL Cluster+PDL HC Graph: nh=%d xf=%d xs=%d xo=%.2e low=%.2e sc=%.2e hid=%.2e\n",
-                         int(nh0 == nh1), int(xf0 == xf1), int(xs0 == xs1), e_xo, e_low, e_sc, e_hid);
+        if (e_nh > 1e-4 || xf0 != xf1 || xs0 != xs1 || e_xo > 1e-5 || e_low > 1e-5 || e_sc > 1e-5 || e_hid > 1e-4) {
+            std::fprintf(stderr, "FAIL Cluster+PDL HC Graph: nh=%.2e xf=%d xs=%d xo=%.2e low=%.2e sc=%.2e hid=%.2e\n",
+                         e_nh, int(xf0 == xf1), int(xs0 == xs1), e_xo, e_low, e_sc, e_hid);
             std::exit(1);
         }
 

@@ -808,8 +808,8 @@ __device__ __forceinline__ uint32_t unpack_4bit_to_i8x4(uint32_t nib) {
 
 // SM80+ (including Blackwell sm_120a) INT8 Tensor Core batched 1-bit LM-head proxy GEMM.
 // Each warp computes 16 vocab rows x B (2..8) queries per 32-element group using a single
-// `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` instruction (zero warp reduction, 128-bit
-// coalesced loads of 16 groups/iter -> DRAM-bandwidth-bound instead of dp4a compute-bound!).
+// `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` instruction (zero warp reduction, zero weight
+// shuffles via L1-broadcast uint4/uint2 loads, dead-column skipping for B < 8, resident-wave grid).
 // Requires K % 512 == 0 (n_groups % 16 == 0) and 2 <= B <= 8.
 template <int B>
 __global__ void proxy_gemm_1bit_mma_kernel(const void* __restrict__ codes_v,
@@ -829,9 +829,11 @@ __global__ void proxy_gemm_1bit_mma_kernel(const void* __restrict__ codes_v,
 
     // Bank-conflict-free SMEM layout:
     //   s_x[g * 64 + half * 32 + tok * 4 + t4] -> lane reads s_x[g * 64 + half * 32 + lane]!
+    //   s_sc2[g * 8 + tok]  = 2.0f * x_sc
+    //   s_bias[g * 8 + tok] = -float(qsum) * x_sc
     uint32_t* s_x = smem_u32;
-    float* s_sc = reinterpret_cast<float*>(s_x + n_groups * 64);
-    int32_t* s_qsum = reinterpret_cast<int32_t*>(s_sc + n_groups * 8);
+    float* s_sc2 = reinterpret_cast<float*>(s_x + n_groups * 64);
+    float* s_bias = s_sc2 + n_groups * 8;
 
     const int total_tg = n_groups * 8;
     for (int tg = warp; tg < total_tg; tg += 8) {
@@ -839,8 +841,8 @@ __global__ void proxy_gemm_1bit_mma_kernel(const void* __restrict__ codes_v,
         const int tok = tg & 7;
         if (tok >= B) {
             if (lane == 0) {
-                s_sc[g * 8 + tok] = 0.0f;
-                s_qsum[g * 8 + tok] = 0;
+                s_sc2[g * 8 + tok] = 0.0f;
+                s_bias[g * 8 + tok] = 0.0f;
             }
             if (lane < 4) {
                 s_x[g * 64 + tok * 4 + lane] = 0u;
@@ -862,8 +864,9 @@ __global__ void proxy_gemm_1bit_mma_kernel(const void* __restrict__ codes_v,
                 qsum += __shfl_xor_sync(0xffffffffu, qsum, off);
             }
             if (lane == 0) {
-                s_sc[g * 8 + tok] = fin ? (amax * (1.0f / 127.0f)) : amax;
-                s_qsum[g * 8 + tok] = qsum;
+                const float xsc = fin ? (amax * (1.0f / 127.0f)) : amax;
+                s_sc2[g * 8 + tok] = 2.0f * xsc;
+                s_bias[g * 8 + tok] = fin ? (-static_cast<float>(qsum) * xsc) : amax;
             }
             const uint32_t b0 = static_cast<uint32_t>(q & 0xFF);
             const uint32_t b1 = static_cast<uint32_t>(__shfl_down_sync(0xffffffffu, q, 1) & 0xFF);
@@ -881,12 +884,17 @@ __global__ void proxy_gemm_1bit_mma_kernel(const void* __restrict__ codes_v,
 
     const int col0 = 2 * t4;
     const int col1 = col0 + 1;
+    const bool act0 = (col0 < B);
+    const bool act1 = (col1 < B);
     float lmax0 = -INFINITY, lmin0 = INFINITY;
     float lmax1 = -INFINITY, lmin1 = INFINITY;
     int lnf0 = 0, lnf1 = 0;
 
     const uint32_t* codes_u32 = static_cast<const uint32_t*>(codes_v);
     const int row_step = gridDim.x * 128;
+    const int sh0 = 4 * t4;
+    const int sh1 = 16 + 4 * t4;
+
     for (int row0 = (blockIdx.x * 8 + warp) * 16; row0 < vocab; row0 += row_step) {
         const int r0 = row0 + group;
         const int r1 = r0 + 8;
@@ -898,92 +906,75 @@ __global__ void proxy_gemm_1bit_mma_kernel(const void* __restrict__ codes_v,
         const __half* s1_ptr = scales + size_t(r1_c) * n_groups;
 
         float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-        const int sh0 = 4 * t4;
-        const int sh1 = 16 + 4 * t4;
 
-        for (int g16 = 0; g16 < n_groups; g16 += 16) {
-            const uint4 vc0 = __ldg(reinterpret_cast<const uint4*>(c0_ptr + g16) + t4);
-            const uint4 vc1 = __ldg(reinterpret_cast<const uint4*>(c1_ptr + g16) + t4);
-            const uint2 vs0 = __ldg(reinterpret_cast<const uint2*>(s0_ptr + g16) + t4);
-            const uint2 vs1 = __ldg(reinterpret_cast<const uint2*>(s1_ptr + g16) + t4);
+        #pragma unroll 4
+        for (int g4 = 0; g4 < n_groups; g4 += 4) {
+            // Uniform across t4=0..3: L1 broadcasts 16B codes + 8B scales with ZERO shuffles!
+            const uint4 vc0 = __ldg(reinterpret_cast<const uint4*>(c0_ptr + g4));
+            const uint4 vc1 = __ldg(reinterpret_cast<const uint4*>(c1_ptr + g4));
+            const uint2 vs0 = __ldg(reinterpret_cast<const uint2*>(s0_ptr + g4));
+            const uint2 vs1 = __ldg(reinterpret_cast<const uint2*>(s1_ptr + g4));
+            const uint32_t mc0[4] = {vc0.x, vc0.y, vc0.z, vc0.w};
+            const uint32_t mc1[4] = {vc1.x, vc1.y, vc1.z, vc1.w};
+            __half2 h0a, h0b, h1a, h1b;
+            memcpy(&h0a, &vs0.x, 4); memcpy(&h0b, &vs0.y, 4);
+            memcpy(&h1a, &vs1.x, 4); memcpy(&h1b, &vs1.y, 4);
+            const float2 f0a = __half22float2(h0a), f0b = __half22float2(h0b);
+            const float2 f1a = __half22float2(h1a), f1b = __half22float2(h1b);
+            const float sc0[4] = {f0a.x, f0a.y, f0b.x, f0b.y};
+            const float sc1[4] = {f1a.x, f1a.y, f1b.x, f1b.y};
 
             #pragma unroll
-            for (int sub = 0; sub < 4; ++sub) {
-                const int src = (group << 2) | sub;
-                const uint32_t mc0[4] = {
-                    __shfl_sync(0xffffffffu, vc0.x, src),
-                    __shfl_sync(0xffffffffu, vc0.y, src),
-                    __shfl_sync(0xffffffffu, vc0.z, src),
-                    __shfl_sync(0xffffffffu, vc0.w, src)
-                };
-                const uint32_t mc1[4] = {
-                    __shfl_sync(0xffffffffu, vc1.x, src),
-                    __shfl_sync(0xffffffffu, vc1.y, src),
-                    __shfl_sync(0xffffffffu, vc1.z, src),
-                    __shfl_sync(0xffffffffu, vc1.w, src)
-                };
-                const uint32_t ms0x = __shfl_sync(0xffffffffu, vs0.x, src);
-                const uint32_t ms0y = __shfl_sync(0xffffffffu, vs0.y, src);
-                const uint32_t ms1x = __shfl_sync(0xffffffffu, vs1.x, src);
-                const uint32_t ms1y = __shfl_sync(0xffffffffu, vs1.y, src);
-                __half2 h0a, h0b, h1a, h1b;
-                memcpy(&h0a, &ms0x, 4);
-                memcpy(&h0b, &ms0y, 4);
-                memcpy(&h1a, &ms1x, 4);
-                memcpy(&h1b, &ms1y, 4);
-                const float2 f0a = __half22float2(h0a), f0b = __half22float2(h0b);
-                const float2 f1a = __half22float2(h1a), f1b = __half22float2(h1b);
-                const float sc0[4] = {f0a.x, f0a.y, f0b.x, f0b.y};
-                const float sc1[4] = {f1a.x, f1a.y, f1b.x, f1b.y};
-
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int g = g16 + (sub << 2) + j;
-                    const uint32_t m0 = mc0[j];
-                    const uint32_t m1 = mc1[j];
-                    const uint32_t a0 = unpack_4bit_to_i8x4((m0 >> sh0) & 0xFu);
-                    const uint32_t a1 = unpack_4bit_to_i8x4((m1 >> sh0) & 0xFu);
-                    const uint32_t a2 = unpack_4bit_to_i8x4((m0 >> sh1) & 0xFu);
-                    const uint32_t a3 = unpack_4bit_to_i8x4((m1 >> sh1) & 0xFu);
-                    const uint32_t b0 = s_x[g * 64 + lane];
-                    const uint32_t b1 = s_x[g * 64 + 32 + lane];
-                    int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-                    const int32_t z = 0;
-                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
-                        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z));
-                    const float xsc0 = s_sc[g * 8 + col0];
-                    const float xsc1 = s_sc[g * 8 + col1];
-                    const int32_t qsum0 = s_qsum[g * 8 + col0];
-                    const int32_t qsum1 = s_qsum[g * 8 + col1];
-                    acc0 = fmaf(static_cast<float>(2 * d0 - qsum0), sc0[j] * xsc0, acc0);
-                    acc1 = fmaf(static_cast<float>(2 * d1 - qsum1), sc0[j] * xsc1, acc1);
-                    acc2 = fmaf(static_cast<float>(2 * d2 - qsum0), sc1[j] * xsc0, acc2);
-                    acc3 = fmaf(static_cast<float>(2 * d3 - qsum1), sc1[j] * xsc1, acc3);
+            for (int j = 0; j < 4; ++j) {
+                const int g = g4 + j;
+                const uint32_t m0 = mc0[j];
+                const uint32_t m1 = mc1[j];
+                const uint32_t a0 = unpack_4bit_to_i8x4((m0 >> sh0) & 0xFu);
+                const uint32_t a1 = unpack_4bit_to_i8x4((m1 >> sh0) & 0xFu);
+                const uint32_t a2 = unpack_4bit_to_i8x4((m0 >> sh1) & 0xFu);
+                const uint32_t a3 = unpack_4bit_to_i8x4((m1 >> sh1) & 0xFu);
+                const uint32_t b0 = s_x[g * 64 + lane];
+                const uint32_t b1 = s_x[g * 64 + 32 + lane];
+                int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                const int32_t z = 0;
+                asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+                    : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z));
+                if (act0) {
+                    const float xsc2 = s_sc2[g * 8 + col0];
+                    const float xbi  = s_bias[g * 8 + col0];
+                    acc0 = fmaf(fmaf(static_cast<float>(d0), xsc2, xbi), sc0[j], acc0);
+                    acc2 = fmaf(fmaf(static_cast<float>(d2), xsc2, xbi), sc1[j], acc2);
+                }
+                if (act1) {
+                    const float xsc2 = s_sc2[g * 8 + col1];
+                    const float xbi  = s_bias[g * 8 + col1];
+                    acc1 = fmaf(fmaf(static_cast<float>(d1), xsc2, xbi), sc0[j], acc1);
+                    acc3 = fmaf(fmaf(static_cast<float>(d3), xsc2, xbi), sc1[j], acc3);
                 }
             }
         }
 
         if (r0 < vocab) {
-            if (col0 < B) {
+            if (act0) {
                 scores[size_t(col0) * vocab + r0] = acc0;
                 if (isfinite(acc0)) { lmax0 = fmaxf(lmax0, acc0); lmin0 = fminf(lmin0, acc0); }
                 else { lnf0 = 1; }
             }
-            if (col1 < B) {
+            if (act1) {
                 scores[size_t(col1) * vocab + r0] = acc1;
                 if (isfinite(acc1)) { lmax1 = fmaxf(lmax1, acc1); lmin1 = fminf(lmin1, acc1); }
                 else { lnf1 = 1; }
             }
         }
         if (r1 < vocab) {
-            if (col0 < B) {
+            if (act0) {
                 scores[size_t(col0) * vocab + r1] = acc2;
                 if (isfinite(acc2)) { lmax0 = fmaxf(lmax0, acc2); lmin0 = fminf(lmin0, acc2); }
                 else { lnf0 = 1; }
             }
-            if (col1 < B) {
+            if (act1) {
                 scores[size_t(col1) * vocab + r1] = acc3;
                 if (isfinite(acc3)) { lmax1 = fmaxf(lmax1, acc3); lmin1 = fminf(lmin1, acc3); }
                 else { lnf1 = 1; }
@@ -1582,8 +1573,8 @@ struct HeadProxy {
         const bool want_mma = (bits == 1) && (B >= 2) && use_int8_mma &&
                               ((mma_override >= 0) ? (mma_override != 0) : head_proxy_detail::proxy_1bit_mma_enabled());
         if (want_mma) {
-            const size_t smem_bytes = size_t(n_groups) * (64 * sizeof(uint32_t) + 8 * sizeof(float) + 8 * sizeof(int32_t));
-            const int grid = std::min((vocab + 127) / 128, sm_count * 12);
+            const size_t smem_bytes = size_t(n_groups) * (64 * sizeof(uint32_t) + 8 * sizeof(float) + 8 * sizeof(float));
+            const int grid = std::min((vocab + 127) / 128, sm_count * 4);
             auto launch_mma = [&](auto b_tag) {
                 constexpr int kB = decltype(b_tag)::value;
                 head_proxy_detail::proxy_gemm_1bit_mma_kernel<kB><<<grid, 256, smem_bytes, stream>>>(
