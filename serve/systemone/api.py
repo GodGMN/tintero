@@ -283,18 +283,36 @@ def _get_backend(backends: Any, model_id: str, *, readout: str = "rows") -> Any:
     return backend
 
 
-def _resolve_model_id(body: dict[str, Any], registry: Any) -> str:
+def select_model_id(body: Any, registry: Any) -> str | None:
+    """The model id a parsed body selects, or None when it cannot be resolved.
+
+    Shared by API validation and HTTP admission so both resolve ``model`` and the
+    single-model default identically (None for non-dict bodies, an explicit empty or
+    non-string model, or a missing model when the registry does not expose one model).
+    """
+    if not isinstance(body, Mapping):
+        return None
     model = body.get("model")
     if model is None:
         ids = _registry_ids(registry)
-        if len(ids) != 1:
-            raise InvalidRequest(
-                "model is required when the registry does not expose exactly one model"
-            )
-        return ids[0]
+        if len(ids) == 1:
+            return ids[0]
+        return None
     if not isinstance(model, str) or not model:
-        raise InvalidRequest("model must be a non-empty string")
+        return None
     return model
+
+
+def _resolve_model_id(body: dict[str, Any], registry: Any) -> str:
+    selected = select_model_id(body, registry)
+    if selected is not None:
+        return selected
+    model = body.get("model")
+    if model is None:
+        raise InvalidRequest(
+            "model is required when the registry does not expose exactly one model"
+        )
+    raise InvalidRequest("model must be a non-empty string")
 
 
 def _canonical_layout(value: Any, caps: _Capabilities) -> str:

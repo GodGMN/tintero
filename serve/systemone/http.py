@@ -20,7 +20,7 @@ import json
 import sys
 from collections.abc import Mapping
 
-from .api import handle_systemone
+from .api import handle_systemone, select_model_id
 from .errors import EngineError, InvalidRequest, ModelNotLoaded, RequestTooLarge, SystemOneError
 from .types import Limits
 
@@ -164,13 +164,28 @@ def write_json(handler, status: int, payload: dict) -> None:
     handler.wfile.write(body)
 
 
+def _http_model_id(body, registry):
+    """The model id a parsed body selects, for per-model limits/admission (None if unresolved)."""
+    return select_model_id(body, registry)
+
+
 def handle_systemone_http(handler, registry, backends, *, limit: int,
-                          admission=None, max_requests: int = DEFAULT_MAX_REQUESTS) -> None:
+                          admission=None, max_requests: int = DEFAULT_MAX_REQUESTS,
+                          model_limits: Mapping[str, int] | None = None,
+                          model_admissions: Mapping[str, object] | None = None,
+                          model_max_requests: Mapping[str, int] | None = None,
+                          model_labels: Mapping[str, str] | None = None) -> None:
     """Serve one ``POST /v1/systemone`` request on a BaseHTTPRequestHandler.
 
     Reading/validating the request body happens before taking an admission slot,
     with a short body-read timeout, so a slow-body client cannot occupy every
     slot or hold it while trickling bytes.
+
+    With several decision models configured, ``model_limits`` maps each model id
+    to its raw body byte limit (the read limit is the largest of them) and
+    ``model_admissions`` / ``model_max_requests`` hold that model's admission
+    semaphore and limit.  The single-model ``limit``/``admission``/``max_requests``
+    path is unchanged.
     """
     try:
         raw = _read_body_with_timeout(handler, limit)
@@ -185,14 +200,39 @@ def handle_systemone_http(handler, registry, backends, *, limit: int,
         err = EngineError(GENERIC_ENGINE_ERROR_MESSAGE)
         write_json(handler, err.status, err.to_json())
         return
+
+    chosen_admission = admission
+    chosen_max_requests = max_requests
+    if model_limits or model_admissions is not None:
+        model_id = _http_model_id(body, registry)
+        if model_limits and model_id in model_limits:
+            model_limit = model_limits[model_id]
+            if len(raw) > model_limit:
+                handler.close_connection = True
+                err = RequestTooLarge(
+                    f"the request body is larger than {model_limit} bytes (max_request_bytes)"
+                )
+                write_json(handler, err.status, err.to_json())
+                return
+        if model_admissions is not None:
+            if model_id is not None and model_id in model_admissions:
+                chosen_admission = model_admissions[model_id]
+                chosen_max_requests = (model_max_requests or {}).get(model_id, max_requests)
+            else:
+                # Unknown or missing model: let handle_systemone produce its existing error.
+                chosen_admission = None
+
     admitted = False
-    if admission is not None:
-        if not admission.acquire(blocking=False):
+    if chosen_admission is not None:
+        if not chosen_admission.acquire(blocking=False):
             # No overloaded code exists in errors.py yet; ModelNotLoaded is the closest
             # stable 503 shape and the message names the future code.
+            model_id = _http_model_id(body, registry)
+            label = (model_labels or {}).get(model_id) if model_id is not None else None
+            ref = (f"{label}.max_requests, model {model_id!r}" if label else "decision.max_requests")
             err = ModelNotLoaded(
-                f"System One is busy: {max_requests} request(s) already in flight or queued "
-                "(decision.max_requests); retry shortly "
+                f"System One is busy: {chosen_max_requests} request(s) already in flight or queued "
+                f"({ref}); retry shortly "
                 "(candidate for a future overloaded error code)"
             )
             handler.close_connection = True
@@ -204,7 +244,7 @@ def handle_systemone_http(handler, registry, backends, *, limit: int,
         write_json(handler, status, payload)
     finally:
         if admitted:
-            admission.release()
+            chosen_admission.release()
 
 
 def systemone_model_entries(registry, backends) -> list[dict]:
