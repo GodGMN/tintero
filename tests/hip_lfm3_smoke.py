@@ -20,11 +20,14 @@ if str(ROOT / "tests") not in sys.path:
 def main() -> int:
     import sycl_lfm3_smoke as smoke
 
+    # The engine reports a missing GPU as "no usable HIP GPU" on stderr. The
+    # first checks (GGUF refusals) surface that text inside an AssertionError,
+    # later ones inside a RuntimeError, so both are mapped to a skip.
     try:
         return smoke.main("hip_lfm3")
-    except RuntimeError as exc:
+    except (RuntimeError, AssertionError) as exc:
         text = str(exc)
-        if "no usable HIP GPU" in text or "no HIP GPU" in text:
+        if "no usable HIP GPU" in text:
             print(f"SKIP: no usable HIP GPU: {text}", file=sys.stderr)
             return 77
         raise
