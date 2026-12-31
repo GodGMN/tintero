@@ -7,6 +7,7 @@
 #include <atomic>
 #include <charconv>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -21,20 +22,24 @@ int integer(std::string_view text) {
 }
 
 struct Session {
-    tintero::lfm3::Lfm3Engine engine;
+    std::optional<tintero::lfm3::Lfm3Engine> engine;
     int context;
     bool decision;
 
     Session(const std::string& path, int requested_context, bool decision_enabled)
-        : engine(path), context(0), decision(decision_enabled) {
+        : context(0), decision(decision_enabled) {
+        // Validate --max-context from the GGUF metadata before uploading any
+        // weights, so an invalid request fails without touching the device.
+        const int model_context = tintero::lfm3::Lfm3Engine::context_length_from_gguf(path);
         // Context ceiling: memory and latency have been validated on an Intel Arc
         // Pro B50 up to 16384 tokens; attention cost grows with T^2 and there is
         // no cancellation, so larger contexts are refused until measured.
         constexpr int kMaxMeasuredContext = 16384;
-        const int limit = std::min(engine.context(), kMaxMeasuredContext);
+        const int limit = std::min(model_context, kMaxMeasuredContext);
         if (requested_context < 0 || requested_context > limit)
             throw std::invalid_argument("Invalid context limit (maximum " + std::to_string(limit) + ")");
         context = requested_context ? requested_context : limit;
+        engine.emplace(path);
     }
 
     void ready() const {
@@ -65,7 +70,7 @@ struct Session {
             systemone::SetLimits limits{};
             limits.max_tokens = std::min(limits.max_tokens, context);
             systemone::handle_set_score_line(
-                line, engine.vocab(), context, limits, engine,
+                line, engine->vocab(), context, limits, *engine,
                 [](const std::string& text) { std::cout << text << std::endl; });
             return;
         }

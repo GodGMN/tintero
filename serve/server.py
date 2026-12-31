@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import array
 import collections
+import collections.abc
 import contextlib
 import copy
 import dataclasses
@@ -61,7 +62,7 @@ WEB_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'se
            "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve import attach, loop_guard  # noqa: E402
+from serve import attach, loop_guard, mongrelkv as mongrelkv_api  # noqa: E402
 from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputParser,  # noqa: E402
                             INK_CALL, INK_END, INK_MODEL, INK_TEXT, INK_THINK,
                             InklingRewriter, anthropic_to_messages, config_effort,
@@ -949,6 +950,8 @@ class StrataEngine:
         self.max_context = self.__dict__.get("max_context", 0)
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_wrap = False            # ... and WRAP: a request still thinking closes it and answers (shutdown)
+        self.can_mongrel_kv = None       # READY ... mongrel_kv (True/False once READY parsed, None before start)
+        self._pending_can_mongrel_kv = None
         self.multi = 0                   # READY ... multi=<n>: n conversations at once (requests tagged rid=<id>)
         # A restart preserves the rid counter and route table from before the Popen (assigned
         # here, not after __init__ returns) so calls during the startup window keep their routes.
@@ -1031,6 +1034,7 @@ class StrataEngine:
 
     def _publish_ready(self, ready):
         info, self.max_context, self.multi, self.can_stop, self.can_wrap = ready
+        self.can_mongrel_kv = getattr(self, "_pending_can_mongrel_kv", None)
         self.info.update(info)
         # (from midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
@@ -1068,6 +1072,7 @@ class StrataEngine:
             raise RuntimeError("the engine start was aborted")
         candidate = supervisor is not None and env is not original
         info = {}
+        self._pending_can_mongrel_kv = None
         start_timeout_s = getattr(self, "_start_timeout_s", None)
         timer = None
         timed_out = threading.Event()
@@ -1156,6 +1161,7 @@ class StrataEngine:
                     if f[0] != "READY" or len(widths) != expected:
                         raise ValueError("ambiguous engine readiness")
                 multi = next((int(n) for n in widths if n.isdigit()), 0)
+                self._pending_can_mongrel_kv = "mongrel_kv" in f[2:]
                 return info, int(f[1]), multi, "stop" in f[2:], "wrap" in f[2:]
         return info, 0, 0, False, False
 
@@ -1541,6 +1547,7 @@ class StrataEngine:
                 # and never try to join an unstarted thread on the next load.
                 self.multi, self.info, self._reader = width, info, None
                 self.can_stop = self.can_wrap = self.protocol_ready = False
+                self.can_mongrel_kv = None
             else:
                 self.info = {**info, **self.info}
             self._rids, self._routes, self._routes_lock = rids, routes, routes_lock
@@ -1760,8 +1767,17 @@ class StrataEngine:
         if has_json_grammar(self):
             keys += self.grammar_keys(sampling or {})
         system = (sampling or {}).get("_qwen4_system")
-        if not embeddings and isinstance(system, Qwen4SystemPrefix) and self.info.get("system_prefix"):
-            keys += f" system_prefix={system.tokens}:{system.template_id}"
+        mk_req = (sampling or {}).get("_mongrel_kv")
+        if mk_req is not None:
+            keys += " " + " ".join(mk_req.engine_gen_keys())
+        else:
+            cs = (sampling or {}).get("cache_salt")
+            if isinstance(cs, str) and cs:
+                esc = mongrelkv_api.escape_untrusted_cache_salt(cs)
+                if esc and not any(ord(c) <= 0x20 or ord(c) == 0x7F or c.isspace() for c in esc):
+                    keys += f" cache_salt={esc}"
+            if not embeddings and isinstance(system, Qwen4SystemPrefix) and self.info.get("system_prefix"):
+                keys += f" system_prefix={system.tokens}:{system.template_id}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             turn_mark("gen_start")
@@ -1917,6 +1933,16 @@ class StrataEngine:
     def _generate_multi(self, ids, max_new, sampling, cancel, embeddings=None):
         """generate() on an engine that runs several conversations: this request's GEN carries rid=<id>, its lines come
         back through its own queue (_route), and STOP <id> ends it alone."""
+        if (sampling or {}).get("_mongrel_kv") is not None:
+            raise mongrelkv_api.MongrelKVRequestError(
+                "unsupported_architecture",
+                "MongrelKV requires single-slot engine mode (multi-slot --parallel is unsupported)",
+            )
+        if (sampling or {}).get("cache_salt"):
+            raise mongrelkv_api.MongrelKVRequestError(
+                "unsupported_architecture",
+                "cache_salt requires single-slot engine mode (multi-slot --parallel is unsupported)",
+            )
         adapter = (sampling or {}).get("_live_lora")
         if isinstance(adapter, Adapter):
             self.ensure_lora(adapter)
@@ -2629,88 +2655,78 @@ def engine_args(cfg: dict) -> list[str]:
     return args
 
 
-def decision_config(cfg: dict) -> dict | None:
-    """Validate and normalise the optional ``"decision"`` block for System One.
-
-    The decision model is configured separately from the generative model: the
-    ``--decision`` flag is only ever added to this block's own engine args, never to
-    the config's top-level ``args``.
-    """
-    raw = cfg.get("decision") if isinstance(cfg, dict) else None
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
-        raise ValueError('"decision" must be a JSON object')
+def _normalize_decision_entry(cfg: dict, raw: dict, label: str) -> dict:
+    """Validate one decision-model config entry; ``label`` names it in errors."""
     model = raw.get("model")
     if not isinstance(model, str) or not model:
-        raise ValueError('decision.model must be a non-empty string')
+        raise ValueError(f"{label}.model must be a non-empty string")
     adapter = raw.get("adapter")
     if not isinstance(adapter, str) or not adapter:
-        raise ValueError("decision.adapter must be a non-empty string naming a registered adapter")
+        raise ValueError(f"{label}.adapter must be a non-empty string naming a registered adapter")
     from serve.systemone.registry import ADAPTERS
     if adapter not in ADAPTERS:
         known = ", ".join(sorted(ADAPTERS)) or "(none)"
-        raise ValueError(f"decision.adapter {adapter!r} is not registered; registered adapters: {known}")
+        raise ValueError(f"{label}.adapter {adapter!r} is not registered; registered adapters: {known}")
     model_dir = raw.get("model_dir")
     if model_dir is not None and (not isinstance(model_dir, str) or not model_dir):
-        raise ValueError("decision.model_dir must be a non-empty string")
+        raise ValueError(f"{label}.model_dir must be a non-empty string")
     args = raw.get("args")
     if args is not None and (not isinstance(args, list) or not all(isinstance(a, str) for a in args)):
-        raise ValueError("decision.args must be a list of strings")
+        raise ValueError(f"{label}.args must be a list of strings")
     gguf = raw.get("gguf")
     if gguf is not None and (not isinstance(gguf, str) or not gguf):
-        raise ValueError("decision.gguf must be a non-empty string")
+        raise ValueError(f"{label}.gguf must be a non-empty string")
     out_args = list(args or [])
     if gguf and "--model" not in out_args:
         out_args.extend(["--model", gguf])
     if not out_args:
-        raise ValueError("decision needs args or gguf")
+        raise ValueError(f"{label} needs args or gguf")
     if "--decision" not in out_args:
         out_args.append("--decision")
     for key in ("exe", "cwd", "log"):
         value = raw.get(key)
         if value is not None and (not isinstance(value, str) or not value):
-            raise ValueError(f"decision.{key} must be a non-empty string")
+            raise ValueError(f"{label}.{key} must be a non-empty string")
     model_sha256 = raw.get("model_sha256")
     if model_sha256 is not None:
         if not isinstance(model_sha256, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", model_sha256):
-            raise ValueError("decision.model_sha256 must be 64 hexadecimal characters")
+            raise ValueError(f"{label}.model_sha256 must be 64 hexadecimal characters")
         model_sha256 = model_sha256.lower()
     env = raw.get("env")
     if env is not None and not isinstance(env, dict):
-        raise ValueError("decision.env must be an object")
+        raise ValueError(f"{label}.env must be an object")
     timeout_s = raw.get("timeout_s")
     if timeout_s is not None:
         if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or timeout_s <= 0:
-            raise ValueError("decision.timeout_s must be a finite number > 0")
+            raise ValueError(f"{label}.timeout_s must be a finite number > 0")
         timeout_s = float(timeout_s)
     max_requests = raw.get("max_requests", 16)
     if isinstance(max_requests, bool) or not isinstance(max_requests, int) or max_requests < 1:
-        raise ValueError("decision.max_requests must be a positive integer")
+        raise ValueError(f"{label}.max_requests must be a positive integer")
     restart_failures = raw.get("restart_failures", 3)
     if isinstance(restart_failures, bool) or not isinstance(restart_failures, int) or restart_failures < 1:
-        raise ValueError("decision.restart_failures must be a positive integer")
+        raise ValueError(f"{label}.restart_failures must be a positive integer")
     restart_backoff_s = raw.get("restart_backoff_s", 30.0)
     if isinstance(restart_backoff_s, bool) or not isinstance(restart_backoff_s, (int, float)) \
             or not math.isfinite(restart_backoff_s) or restart_backoff_s <= 0:
-        raise ValueError("decision.restart_backoff_s must be a finite number > 0")
+        raise ValueError(f"{label}.restart_backoff_s must be a finite number > 0")
     restart_backoff_s = float(restart_backoff_s)
     start_timeout_s = raw.get("start_timeout_s", 120.0)
     if isinstance(start_timeout_s, bool) or not isinstance(start_timeout_s, (int, float)) \
             or not math.isfinite(start_timeout_s) or start_timeout_s <= 0:
-        raise ValueError("decision.start_timeout_s must be a finite number > 0")
+        raise ValueError(f"{label}.start_timeout_s must be a finite number > 0")
     start_timeout_s = float(start_timeout_s)
     max_response_timeouts = raw.get("max_response_timeouts", 2)
     if isinstance(max_response_timeouts, bool) or not isinstance(max_response_timeouts, int) \
             or max_response_timeouts < 1:
-        raise ValueError("decision.max_response_timeouts must be a positive integer")
+        raise ValueError(f"{label}.max_response_timeouts must be a positive integer")
     limits = raw.get("limits")
     if limits is not None:
         from serve.systemone.limits import normalize_limits
         try:
             normalize_limits(limits)
         except ValueError as exc:
-            raise ValueError(f"decision.limits: {exc}") from None
+            raise ValueError(f"{label}.limits: {exc}") from None
     return {
         "model": model,
         "adapter": adapter,
@@ -2731,7 +2747,66 @@ def decision_config(cfg: dict) -> dict | None:
         "restart_backoff_s": restart_backoff_s,
         "start_timeout_s": start_timeout_s,
         "max_response_timeouts": max_response_timeouts,
+        "_label": label,
     }
+
+
+def decision_config(cfg: dict) -> dict | None:
+    """Validate and normalise the optional single ``"decision"`` block for System One.
+
+    The decision model is configured separately from the generative model: the
+    ``--decision`` flag is only ever added to this block's own engine args, never to
+    the config's top-level ``args``.  For several decision models use the new
+    ``"decisions"`` array instead (they are mutually exclusive).
+    """
+    raw = cfg.get("decision") if isinstance(cfg, dict) else None
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError('"decision" must be a JSON object')
+    return _normalize_decision_entry(cfg, raw, "decision")
+
+
+def decisions_config(cfg: dict) -> list[dict] | None:
+    """Validate and normalise the additive ``"decisions"`` array of decision models.
+
+    Each entry takes the same fields as ``decision`` (its own engine ``exe``,
+    ``args``, ``env``, ``cwd``, adapter, model id, ``model_dir``, limits,
+    ``start_timeout_s`` and ``max_requests``).  Model ids must be unique.  A
+    config may contain ``decision`` or ``decisions``, never both.
+    """
+    if not isinstance(cfg, dict) or cfg.get("decisions") is None:
+        return None
+    if cfg.get("decision") is not None:
+        raise ValueError('config must not contain both "decision" and "decisions"')
+    raw = cfg["decisions"]
+    if not isinstance(raw, list) or not raw:
+        raise ValueError('"decisions" must be a non-empty JSON array')
+    out: list[dict] = []
+    seen: set[str] = set()
+    for index, entry in enumerate(raw):
+        label = f"decisions[{index}]"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{label} must be a JSON object")
+        normalized = _normalize_decision_entry(cfg, entry, label)
+        model = normalized["model"]
+        if model in seen:
+            raise ValueError(f"{label}.model {model!r} is duplicated; model ids must be unique")
+        seen.add(model)
+        out.append(normalized)
+    return out
+
+
+def configured_decisions(cfg: dict) -> list[dict] | None:
+    """Normalised decision-model entries from ``decisions`` or the single ``decision`` block."""
+    if not isinstance(cfg, dict):
+        return None
+    if cfg.get("decisions") is not None:
+        return decisions_config(cfg)
+    decision = decision_config(cfg)
+    if decision is None:
+        return None
+    return [decision]
 
 
 def decision_engine_args(cfg: dict, decision: dict) -> list[str]:
@@ -2791,9 +2866,10 @@ def _verify_decision_model_sha256(cfg: dict, decision: dict) -> None:
     expected = decision.get("model_sha256")
     if expected is None:
         return
+    label = decision.get("_label") or "decision"
     path = _decision_model_path(cfg, decision)
     if path is None:
-        raise ValueError("decision.model_sha256 requires a --model path or decision.gguf")
+        raise ValueError(f"{label}.model_sha256 requires a --model path or {label}.gguf")
     digest = hashlib.sha256()
     started = time.monotonic()
     try:
@@ -2801,20 +2877,22 @@ def _verify_decision_model_sha256(cfg: dict, decision: dict) -> None:
             for chunk in iter(lambda: fh.read(1024 * 1024), b""):
                 digest.update(chunk)
     except OSError as exc:
-        raise ValueError(f"decision.model_sha256: cannot read model file {path}: {exc}") from None
+        raise ValueError(f"{label}.model_sha256: cannot read model file {path}: {exc}") from None
     elapsed = time.monotonic() - started
     print(f"[tintero] System One: hashed {path} in {elapsed:.2f} s", flush=True)
     got = digest.hexdigest()
     if got != expected:
-        raise ValueError(f"decision.model_sha256 mismatch for {path}: expected {expected}, got {got}")
+        raise ValueError(f"{label}.model_sha256 mismatch for {path}: expected {expected}, got {got}")
 
 
-def start_decision_stack(cfg: dict, decision: dict, *, engine_factory=None, native_backend_factory=None):
-    """Start the separate ``--decision`` engine and build the System One registry/backends.
+def _start_decisions(cfg: dict, decisions: list[dict], *, engine_factory=None, native_backend_factory=None):
+    """Start one resident decision engine + manager per decision-model entry.
 
-    Returns ``(engine, registry, backends, max_request_bytes)`` or ``None`` when the
-    native backend client (SO-M02b) is not installed: the server still starts and
-    ``/v1/systemone`` answers 503 ``model_not_loaded``.
+    Returns ``(engines, registry, backends, model_limits)`` where ``model_limits``
+    maps model id -> raw request body limit (from that entry's ``limits``), or
+    ``None`` when the native backend client is not installed.  Adapters and
+    ``model_sha256`` are validated before any engine spawns; if a later start
+    fails, every engine already started is closed.
     """
     from serve.systemone.limits import normalize_limits
     from serve.systemone.registry import ModelRegistry
@@ -2824,54 +2902,171 @@ def start_decision_stack(cfg: dict, decision: dict, *, engine_factory=None, nati
         load_native_backend_class,
     )
 
-    limits = normalize_limits(decision.get("limits"))
     backend_cls = native_backend_factory if native_backend_factory is not None else load_native_backend_class()
     if backend_cls is None:
         print("[tintero] System One: serve/systemone/native_backend.py is not available; "
               "/v1/systemone will answer 503 model_not_loaded", flush=True)
         return None
-    exe = decision.get("exe") if decision.get("exe") is not None else cfg.get("exe")
-    if not isinstance(exe, str) or not exe:
-        raise ValueError('decision needs "exe" or a top-level "exe"')
-    args = decision_engine_args(cfg, decision)
-    env = decision_engine_env(cfg, decision)
-    cwd = decision.get("cwd") if decision.get("cwd") is not None else cfg.get("cwd")
-    log = decision.get("log") if decision.get("log") is not None else cfg.get("log")
+    prepared: list[tuple[dict, str, object, str]] = []
+    for index, decision in enumerate(decisions):
+        label = decision.get("_label") or ("decision" if len(decisions) == 1 else f"decisions[{index}]")
+        exe = decision.get("exe") if decision.get("exe") is not None else cfg.get("exe")
+        if not isinstance(exe, str) or not exe:
+            raise ValueError(f'{label} needs "exe" or a top-level "exe"')
+        prepared.append((decision, exe, normalize_limits(decision.get("limits")), label))
     registry = ModelRegistry()
-    # Build the adapter before any engine is spawned (a bad model_dir fails here).
-    registry.register_adapter(decision["model"], decision["adapter"], decision.get("model_dir"), limits)
-    registry.get(decision["model"])
-    _verify_decision_model_sha256(cfg, decision)
+    # Build every adapter and verify every model hash before any engine is spawned
+    # (a bad model_dir or hash fails before the first process starts).
+    for decision, _exe, limits, label in prepared:
+        registry.register_adapter(decision["model"], decision["adapter"], decision.get("model_dir"), limits)
+        registry.get(decision["model"])
+        _verify_decision_model_sha256(cfg, decision)
     engine_cls = engine_factory or StrataEngine
-    engine = engine_cls(exe, args, cwd=cwd, log=log, env=env,
-                        start_timeout_s=decision["start_timeout_s"])
-    # Only the separate decision engine routes/consumes SCORE response lines.
-    engine.route_score_lines = True
-    model_sha256 = decision.get("model_sha256")
-
-    def backend_factory(transport):
-        return backend_cls(transport, model_sha256=model_sha256)
-
+    engines: list = []
+    managers: list = []
+    backends: dict = {}
+    model_limits: dict[str, int] = {}
     try:
-        manager = DecisionEngineManager(
-            engine,
-            ServerScoreTransport(
-                engine,
-                timeout_s=decision.get("timeout_s"),
-                max_response_timeouts=decision.get("max_response_timeouts", DEFAULT_MAX_RESPONSE_TIMEOUTS),
-            ),
-            backend_factory,
-            max_restart_failures=decision.get("restart_failures", DEFAULT_RESTART_FAILURES),
-            restart_backoff_s=decision.get("restart_backoff_s", DEFAULT_RESTART_BACKOFF_S),
-            start_timeout_s=decision.get("start_timeout_s", DEFAULT_START_TIMEOUT_S),
-        )
+        for decision, exe, limits, label in prepared:
+            args = decision_engine_args(cfg, decision)
+            env = decision_engine_env(cfg, decision)
+            cwd = decision.get("cwd") if decision.get("cwd") is not None else cfg.get("cwd")
+            log = decision.get("log") if decision.get("log") is not None else cfg.get("log")
+            engine = engine_cls(exe, args, cwd=cwd, log=log, env=env,
+                                start_timeout_s=decision["start_timeout_s"])
+            # Only the separate decision engine routes/consumes SCORE/SETSCORE response lines.
+            engine.route_score_lines = True
+            model_sha256 = decision.get("model_sha256")
+
+            def backend_factory(transport, _model_sha256=model_sha256):
+                return backend_cls(transport, model_sha256=_model_sha256)
+
+            try:
+                manager = DecisionEngineManager(
+                    engine,
+                    ServerScoreTransport(
+                        engine,
+                        timeout_s=decision.get("timeout_s"),
+                        max_response_timeouts=decision.get("max_response_timeouts", DEFAULT_MAX_RESPONSE_TIMEOUTS),
+                    ),
+                    backend_factory,
+                    max_restart_failures=decision.get("restart_failures", DEFAULT_RESTART_FAILURES),
+                    restart_backoff_s=decision.get("restart_backoff_s", DEFAULT_RESTART_BACKOFF_S),
+                    start_timeout_s=decision.get("start_timeout_s", DEFAULT_START_TIMEOUT_S),
+                )
+                caps = registry.get(decision["model"]).capabilities()
+                if not isinstance(caps, collections.abc.Mapping):
+                    raise ValueError(f"{label}: adapter capabilities() must return a mapping")
+                adapter_readout = caps.get("readout", "rows")
+                engine_desc = manager.describe()
+                if not isinstance(engine_desc, collections.abc.Mapping):
+                    raise ValueError(f"{label}: engine describe() must return a mapping")
+                engine_readout = engine_desc.get("readout", "rows")
+                if adapter_readout != engine_readout:
+                    raise ValueError(
+                        f"{label}: adapter readout {adapter_readout!r} does not match engine readout "
+                        f"{engine_readout!r} (adapter {decision['adapter']!r}, model {decision['model']!r})"
+                    )
+            except Exception:
+                try:
+                    engine.close()
+                except Exception:
+                    pass
+                raise
+            engines.append(engine)
+            managers.append(manager)
+            backends[decision["model"]] = manager
+            model_limits[decision["model"]] = limits.max_request_bytes
     except Exception:
+        close_decision_stack(engines, managers)
+        raise
+    return engines, registry, backends, model_limits
+
+
+def start_decision_stack(cfg: dict, decision: dict, *, engine_factory=None, native_backend_factory=None):
+    """Start the separate ``--decision`` engine and build the System One registry/backends.
+
+    Single-model compatibility wrapper: returns ``(engine, registry, backends,
+    max_request_bytes)`` or ``None`` when the native backend client (SO-M02b) is
+    not installed: the server still starts and ``/v1/systemone`` answers 503
+    ``model_not_loaded``.
+    """
+    result = _start_decisions(cfg, [decision], engine_factory=engine_factory,
+                              native_backend_factory=native_backend_factory)
+    if result is None:
+        return None
+    engines, registry, backends, model_limits = result
+    return engines[0], registry, backends, model_limits[decision["model"]]
+
+
+def start_decision_stacks(cfg: dict, decisions: list[dict], *, engine_factory=None,
+                          native_backend_factory=None):
+    """Multi-model variant: returns ``(engines, registry, backends, model_limits)`` or ``None``."""
+    return _start_decisions(cfg, decisions, engine_factory=engine_factory,
+                            native_backend_factory=native_backend_factory)
+
+
+def close_decision_stack(engines, managers) -> None:
+    """Shutdown helper: stop every decision model (best effort).
+
+    ``engines`` and ``managers`` are parallel lists. A model with a manager is
+    stopped through ``manager.close()``, which ends its engine; the engine is
+    closed directly only when it has no manager (same as the single-model path).
+    """
+    engines = list(engines or ())
+    managers = list(managers or ())
+    for index in range(max(len(engines), len(managers))):
+        manager = managers[index] if index < len(managers) else None
+        engine = engines[index] if index < len(engines) else None
+        target = manager if manager is not None else engine
+        if target is None:
+            continue
         try:
-            engine.close()
+            close = getattr(target, "close", None)
+            if callable(close):
+                close()
         except Exception:
             pass
-        raise
-    return engine, registry, {decision["model"]: manager}, limits.max_request_bytes
+
+
+def wire_decision_stack(svc, cfg: dict, decisions: list[dict], stack) -> tuple[list, list]:
+    """Attach a started decision-model stack to ``svc``; returns ``(engines, managers)``.
+
+    Legacy single ``"decision"`` configs keep the old global admission/body-limit
+    fields and leave the per-model maps empty (so unknown/non-string model requests
+    still go through the shared admission semaphore).  ``"decisions"`` configs get
+    per-model limits, admission semaphores, max_requests and config labels.
+    """
+    decision_engines, systemone_registry, systemone_backends, systemone_model_limits = stack
+    decision_managers = [systemone_backends[d["model"]] for d in decisions]
+    svc.systemone_registry = systemone_registry
+    svc.systemone_backends = systemone_backends
+    legacy_single = len(decisions) == 1 and isinstance(cfg, dict) and cfg.get("decision") is not None
+    if legacy_single:
+        single = decisions[0]
+        max_bytes = systemone_model_limits[single["model"]]
+        svc.systemone_model_limits = {}
+        svc.systemone_model_admissions = {}
+        svc.systemone_model_max_requests = {}
+        svc.systemone_model_labels = {}
+        svc.systemone_max_request_bytes = max_bytes
+        svc.systemone_max_requests = single["max_requests"]
+        svc.systemone_admission = threading.BoundedSemaphore(single["max_requests"])
+    else:
+        svc.systemone_model_limits = dict(systemone_model_limits)
+        svc.systemone_model_admissions = {
+            d["model"]: threading.BoundedSemaphore(d["max_requests"]) for d in decisions
+        }
+        svc.systemone_model_max_requests = {d["model"]: d["max_requests"] for d in decisions}
+        svc.systemone_model_labels = {
+            d["model"]: d.get("_label") or f"decisions[{index}]" for index, d in enumerate(decisions)
+        }
+        svc.systemone_max_request_bytes = max(systemone_model_limits.values())
+        # Not used for admission in multi-model mode: http.py admits each request
+        # through its model's own semaphore. Set only so the shared fields exist.
+        svc.systemone_max_requests = 16
+        svc.systemone_admission = threading.BoundedSemaphore(16)
+    return decision_engines, decision_managers
 
 
 QWEN4_BUNDLED_ABLATE_REL = Path("tools") / "qwen4_ablate" / "directions" / "r2_perlayer_mean2k_pc3.f32"
@@ -3357,13 +3552,34 @@ class InklingThinkingBudget:
         return self.active and (self.remaining <= 0 or room <= len(self.close) + self.answer_reserve)
 
 
+def _mongrel_kv_supported_formats(svc) -> list[str]:
+    """Return MongrelKV wire formats natively supported by the active single-slot engine."""
+    if int(getattr(svc.engine, "multi", 0) or 0) > 0:
+        return []
+    if svc.live_lora is not None:
+        return []
+    if getattr(svc.engine, "can_mongrel_kv", None) is False:
+        return []
+    arch = str(svc.mongrel_kv_model_arch() or "").strip().lower()
+    if arch in ("qwen4", "qwen4exp"):
+        return ["mhsp"]
+    if arch in ("glimmer", "muse-glimmer"):
+        return ["mkkv"]
+    if isinstance(svc.engine, MockEngine):
+        return ["mhsp", "mkkv"]
+    return []
+
+
 class Service:
     live_lora = None
 
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
-                 fit_max_tokens: bool = False, tool_sampling_defaults: dict | None = None):
+                 fit_max_tokens: bool = False, tool_sampling_defaults: dict | None = None,
+                 mongrel_kv_policy: mongrelkv_api.MongrelKVPolicy | None = None):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.mongrel_kv_policy = mongrel_kv_policy or mongrelkv_api.MongrelKVPolicy()
+        self.mongrel_kv_store = mongrelkv_api.MongrelKVPageStore(self.mongrel_kv_policy)
         # Recent assistant thinking keyed by answer text + tool calls so clients that strip
         # reasoning_content from history still hit the KV prefix cache on follow-up turns.
         self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
@@ -3414,6 +3630,10 @@ class Service:
         self.systemone_max_request_bytes: int | None = None
         self.systemone_max_requests = 16                 # in-flight + queued admission limit
         self.systemone_admission = threading.BoundedSemaphore(16)
+        self.systemone_model_limits: dict = {}           # model id -> raw body limit (multi-model)
+        self.systemone_model_admissions: dict = {}       # model id -> per-model semaphore
+        self.systemone_model_max_requests: dict = {}     # model id -> per-model admission limit
+        self.systemone_model_labels: dict = {}           # model id -> decisions[i] config label
         self._config_lock = threading.Lock()             # serialize context and thinking budget writes
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
         self.weights = None                              # the model file: name, quantization, size (model_weights)
@@ -3486,6 +3706,73 @@ class Service:
         """Whether engine.info is the running engine's.  Before start_unloaded's first load it is empty or an earlier
         run's (unloaded_engine_facts), and during any load it is being read."""
         return not (self.loading or (self.start_unloaded and not self._loaded_once))
+
+    def mongrel_kv_model_arch(self) -> str:
+        info = getattr(self.engine, "info", None) or {}
+        kind = str(info.get("engine_kind") or info.get("engine") or "").lower()
+        if kind in ("qwen4", "qwen4-native", "qwen4exp"):
+            return "qwen4"
+        if kind == "qwen35":
+            return "qwen35"
+        if kind == "glimmer" or "glimmer" in str(getattr(self.engine, "exe", "") or "").lower():
+            return "glimmer"
+        if kind == "nemochonk" or getattr(self.template, "nemochonk", False):
+            return "nemochonk"
+        if is_ik2(self.engine) or getattr(self.template, "inkling", False):
+            return "ik2"
+        if getattr(self.template, "qwen4", False):
+            return "qwen4"
+        if getattr(self.template, "glimmer", False):
+            return "glimmer"
+        return kind or "unknown"
+
+    def validate_mongrelkv_request(self, req: dict, *, endpoint: str = "chat", owner_id: str = "public"):
+        """O(1) zero-overhead pass-through when no MongrelKV fields are present; fail-closed otherwise."""
+        if not mongrelkv_api.has_mongrel_kv_fields(req):
+            cs = req.get("cache_salt")
+            if cs is not None:
+                if not isinstance(cs, str):
+                    raise mongrelkv_api.MongrelKVRequestError("invalid_request", "cache_salt must be a string")
+                if cs:
+                    if any(ord(c) <= 0x20 or ord(c) == 0x7F or c.isspace() for c in cs):
+                        raise mongrelkv_api.MongrelKVRequestError(
+                            "invalid_request", "cache_salt cannot contain whitespace or control characters"
+                        )
+                    if int(getattr(self.engine, "multi", 0) or 0) > 0:
+                        raise mongrelkv_api.MongrelKVRequestError(
+                            "unsupported_architecture",
+                            "cache_salt requires single-slot engine mode (multi-slot --parallel is unsupported)",
+                        )
+                    arch = self.mongrel_kv_model_arch()
+                    if not isinstance(self.engine, MockEngine) and arch not in ("qwen4", "qwen35", "glimmer", "muse-glimmer"):
+                        raise mongrelkv_api.MongrelKVRequestError(
+                            "unsupported_architecture",
+                            f"cache_salt is unsupported on Tintero '{arch}' engine",
+                        )
+                    escaped = mongrelkv_api.escape_untrusted_cache_salt(cs)
+                    if owner_id != "public":
+                        escaped = f"owner:{owner_id[:16]}:{escaped}"
+                    req["cache_salt"] = escaped
+            return None
+        if int(getattr(self.engine, "multi", 0) or 0) > 0:
+            raise mongrelkv_api.MongrelKVRequestError(
+                "unsupported_architecture",
+                "MongrelKV requires single-slot engine mode (multi-slot --parallel is unsupported)",
+            )
+        if self.live_lora is not None or req.get("_live_lora") is not None:
+            raise mongrelkv_api.MongrelKVRequestError(
+                "unsupported_architecture",
+                "MongrelKV cannot be combined with live LoRA adapters",
+            )
+        return mongrelkv_api.validate_and_prepare_request(
+            req,
+            policy=self.mongrel_kv_policy,
+            store=self.mongrel_kv_store,
+            endpoint=endpoint,
+            model_arch=self.mongrel_kv_model_arch(),
+            is_mock=isinstance(self.engine, MockEngine),
+            owner_id=owner_id,
+        )
 
     def check_after_load(self, req: dict) -> None:
         """The engine's half of check_request, for a request it let through with the engine's facts unknown: the model
@@ -4155,7 +4442,7 @@ class Service:
 
         busy, ctx = bool(s.get("busy")), self.engine.max_context
         images = self.vision is not None
-        return {
+        out = {
             "service": "tintero", "model": self.model,
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
@@ -4182,6 +4469,12 @@ class Service:
                         "temp_c": hw.get("gpu_temp"), "power_w": hw.get("gpu_power")} if static.get("gpu_name") else None,
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
+        if self.mongrel_kv_policy.enabled:
+            mk_fmts = _mongrel_kv_supported_formats(self)
+            if mk_fmts:
+                out["supports_mongrel_kv_v2"] = True
+                out["mongrel_kv_formats"] = mk_fmts
+        return out
 
     def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None, media_stream=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
@@ -4267,9 +4560,18 @@ class Service:
                 raise ValueError(f"{self.model} reads pictures, not videos")
             if self.vision is None:
                 raise ValueError("this server was started without a vision encoder, so it cannot read images or videos")
-        messages = self._restore_reasoning(messages)
+        mk_req = given.get("_mongrel_kv")
+        mk_active = mk_req is not None
+        mk_span = (mk_req.pos_offset + mk_req.n_tokens) if mk_req is not None else 0
+        if mk_active:
+            kwargs = {**kwargs, "enable_thinking": False}
+            kwargs.pop("reasoning_effort", None)
+            kwargs.pop("effort", None)
+            kwargs.pop("effort_name", None)
+        isolate_reasoning = mk_active or bool(given.get("cache_salt")) or bool(self.api_key)
+        messages = self._restore_reasoning(messages) if not isolate_reasoning else messages
         ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
-        if not media:
+        if not media and not mk_active:
             hint = self._qwen4_system_prefix(messages, tools, kwargs, ids)
             if hint is not None:
                 given["_qwen4_system"] = hint
@@ -4278,7 +4580,7 @@ class Service:
             if media:
                 # The final count needs embeddings. The placeholder prompt is a lower bound.
                 if self.engine.max_context > 0:
-                    self._completion_budget(len(ids), max_new)
+                    self._completion_budget(mk_span + len(ids), max_new)
                 for _, src in media:
                     check_media_cancel(cancel)
                     Vision.check_source(src)
@@ -4286,8 +4588,8 @@ class Service:
                     preparation.enter_context(media_stream())
                 enc, combined = preparation.enter_context(self._media_embeddings(media, cancel))
                 ids = self._expand_media(ids, enc, inkling)
-            max_new = self._completion_budget(len(ids), max_new)
-            thinking = kwargs.get("enable_thinking", True) is not False
+            max_new = self._completion_budget(mk_span + len(ids), max_new)
+            thinking = False if mk_active else (kwargs.get("enable_thinking", True) is not False)
             if thinking and self.think_end_id is not None:
                 # (the engine ends at its EOS token: a marker the model quotes inside its thinking would end the turn
                 # there - run() goes on from the quote with THINK_NOTE, if the template opens the next thinking)
@@ -5164,7 +5466,12 @@ class Service:
             elif item[0] == "event" and item[1].kind == "tool_call" and item[1].call is not None:
                 tool_calls.append(item[1].call)
             elif item[0] == "done" and (item[1] or {}).get("finish") != "cancel":
-                self._remember_reasoning(ids, "".join(content_parts), tool_calls, "".join(reasoning_parts).strip())
+                if (
+                    (sampling or {}).get("_mongrel_kv") is None
+                    and not (sampling or {}).get("cache_salt")
+                    and not self.api_key
+                ):
+                    self._remember_reasoning(ids, "".join(content_parts), tool_calls, "".join(reasoning_parts).strip())
             yield item
 
     def _run_events(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
@@ -5286,7 +5593,9 @@ class Service:
                 # tokens is closed there (its next token is </think>) and the answer follows in the same decode
                 in_think = bool(thinking) and self.think_end_id is not None   # (tracked with no budget too)
                 requested_budget = (sampling or {}).get("thinking_budget")
-                think_budget = self.think_budget if requested_budget is None else requested_budget
+                think_budget = 0 if (sampling or {}).get("_mongrel_kv") is not None else (
+                    self.think_budget if requested_budget is None else requested_budget
+                )
                 ink_budget = None
                 if self.native_inkling_guard and (not thinking or think_budget > 0):
                     # Disabling reasoning takes precedence over any token allowance.
@@ -5343,8 +5652,12 @@ class Service:
                     also holds the server's own tokens (the call's result or KEEP_NOTE, a steer), which max_new - n
                     does not count: the context's room caps it too (with an unlimited max_new, prepare's room, the
                     engine rejected prompt + max_new + CTX_SLACK > context)."""
+                    mk_seg = (sampling or {}).get("_mongrel_kv")
+                    mk_span = (mk_seg.pos_offset + mk_seg.n_tokens) if mk_seg is not None else 0
                     while True:
-                        room = self.context_room(len(seg["prompt"]))
+                        room = self.context_room(mk_span + len(seg["prompt"]))
+                        if room < 1:
+                            return
                         yield from generate_segment(seg["prompt"], max(1, min(max_new - n, room)))
                         if seg["next"] is None or cancel.is_set() or self.stopping:
                             return
@@ -6250,7 +6563,14 @@ def make_handler(svc: Service):
         def _systemone(self):
             from serve.systemone.http import (DEFAULT_MAX_REQUESTS, DEFAULT_MAX_REQUEST_BYTES,
                                               handle_systemone_http)
-            max_body = getattr(svc, "systemone_max_request_bytes", None) or DEFAULT_MAX_REQUEST_BYTES
+            model_limits = getattr(svc, "systemone_model_limits", None) or {}
+            if model_limits:
+                max_body = max(model_limits.values())
+            else:
+                max_body = getattr(svc, "systemone_max_request_bytes", None) or DEFAULT_MAX_REQUEST_BYTES
+            model_admissions = getattr(svc, "systemone_model_admissions", None) or None
+            model_max_requests = getattr(svc, "systemone_model_max_requests", None) or None
+            model_labels = getattr(svc, "systemone_model_labels", None) or None
             handle_systemone_http(
                 self,
                 getattr(svc, "systemone_registry", None),
@@ -6258,6 +6578,10 @@ def make_handler(svc: Service):
                 limit=min(body_limit(), max_body),
                 admission=getattr(svc, "systemone_admission", None),
                 max_requests=getattr(svc, "systemone_max_requests", DEFAULT_MAX_REQUESTS),
+                model_limits=model_limits or None,
+                model_admissions=model_admissions,
+                model_max_requests=model_max_requests,
+                model_labels=model_labels,
             )
 
         def _llamacpp_model(self, op: str):
@@ -6470,11 +6794,80 @@ def make_handler(svc: Service):
                     raise ValueError("only background responses can be cancelled")
             self._json(200, out)
 
+        def _mongrelkv_tenant(self) -> str:
+            hdr = self.headers.get("X-MongrelKV-Tenant")
+            if hdr:
+                return hdr.strip()
+            qs = parse_qs(urlsplit(self.path).query)
+            return (qs.get("tenant_id") or ["default"])[0].strip() or "default"
+
+        def _mongrelkv_pages_put(self):
+            if not self._authorized() or self._foreign_page():
+                return
+            path = self.path.split("?")[0].rstrip("/")
+            if not path.startswith("/v1/mongrelkv/pages/"):
+                self._json(404, {"error": {"message": "not found"}})
+                return
+            page_id = path[len("/v1/mongrelkv/pages/"):]
+            try:
+                if not svc.mongrel_kv_policy.enabled:
+                    raise mongrelkv_api.MongrelKVRequestError(
+                        "security_violation", "MongrelKV is disabled; start server with --enable-mongrel-kv-dir"
+                    )
+                if not svc.mongrel_kv_policy.allow_inline:
+                    raise mongrelkv_api.MongrelKVRequestError(
+                        "security_violation", "inline MongrelKV page upload requires --mongrel-kv-allow-inline"
+                    )
+                try:
+                    n = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    raise mongrelkv_api.MongrelKVRequestError("invalid_request", "invalid Content-Length") from None
+                if n <= 0 or n > svc.mongrel_kv_policy.max_inline_bytes:
+                    raise mongrelkv_api.MongrelKVRequestError(
+                        "capacity_exceeded" if n > svc.mongrel_kv_policy.max_inline_bytes else "invalid_request",
+                        f"page payload size {n} outside [1, {svc.mongrel_kv_policy.max_inline_bytes}]",
+                    )
+                raw = self.rfile.read(n)
+                if len(raw) != n:
+                    raise mongrelkv_api.MongrelKVRequestError("invalid_request", "truncated upload body")
+                meta = svc.mongrel_kv_store.put(
+                    self._mongrelkv_tenant(), page_id, raw, owner_id=self._response_owner()
+                )
+                self._json(200, meta)
+            except mongrelkv_api.MongrelKVRequestError as e:
+                self._json(e.status_code, e.to_error_body())
+
+        def do_PUT(self):
+            path = self.path.split("?")[0].rstrip("/")
+            if path.startswith("/v1/mongrelkv/pages/"):
+                self._mongrelkv_pages_put()
+            elif self._authorized():
+                self._json(404, {"error": {"message": "not found"}})
+
         def do_DELETE(self):
             if self._foreign_page():
                 return
-            if self.path.split("?")[0].startswith("/v1/responses/"):
+            path = self.path.split("?")[0].rstrip("/")
+            if path.startswith("/v1/responses/"):
                 self._response_resource(delete=True)
+            elif path.startswith("/v1/mongrelkv/pages/"):
+                if not self._authorized():
+                    return
+                try:
+                    if not svc.mongrel_kv_policy.enabled or not svc.mongrel_kv_policy.allow_inline:
+                        raise mongrelkv_api.MongrelKVRequestError(
+                            "security_violation", "inline MongrelKV page store is disabled"
+                        )
+                    page_id = path[len("/v1/mongrelkv/pages/"):]
+                    deleted = svc.mongrel_kv_store.delete(
+                        self._mongrelkv_tenant(), page_id, owner_id=self._response_owner()
+                    )
+                    if not deleted:
+                        self._json(404, {"error": {"type": "invalid_request_error", "message": "page not found"}})
+                    else:
+                        self._json(200, {"deleted": True, "page_id": page_id})
+                except mongrelkv_api.MongrelKVRequestError as e:
+                    self._json(e.status_code, e.to_error_body())
             elif self._authorized():
                 self._json(404, {"error": {"message": "not found"}})
 
@@ -6635,6 +7028,24 @@ def make_handler(svc: Service):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
+            elif path == "/v1/mongrelkv/pages":
+                if self._authorized():
+                    try:
+                        if not svc.mongrel_kv_policy.enabled or not svc.mongrel_kv_policy.allow_inline:
+                            raise mongrelkv_api.MongrelKVRequestError(
+                                "security_violation", "inline MongrelKV page store is disabled"
+                            )
+                        self._json(
+                            200,
+                            {
+                                "object": "list",
+                                "data": svc.mongrel_kv_store.list_meta(
+                                    self._mongrelkv_tenant(), owner_id=self._response_owner()
+                                ),
+                            },
+                        )
+                    except mongrelkv_api.MongrelKVRequestError as e:
+                        self._json(e.status_code, e.to_error_body())
             else:
                 self._json(404, {"error": {"message": "not found"}})
 
@@ -6757,7 +7168,7 @@ def make_handler(svc: Service):
                     self.end_headers()
                     self.wfile.write(body)
                     return
-                if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
+                if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages") and not mongrelkv_api.has_mongrel_kv_fields(req):
                     # file parts (OpenAI file / Responses input_file / Anthropic document): their text, or a
                     # scanned PDF's pages as pictures, before anything reads the messages (serve/attach.py)
                     attach.expand_request(req, {"/v1/responses": "responses", "/v1/messages": "anthropic"}.get(
@@ -6771,6 +7182,11 @@ def make_handler(svc: Service):
                     self._anthropic(req)
                 else:
                     self._json(404, {"error": {"message": "not found"}})
+            except mongrelkv_api.MongrelKVRequestError as e:
+                if self.answer_started:
+                    self._fail(e.status_code, "invalid_request_error", e.message)
+                else:
+                    self._json(e.status_code, e.to_error_body(anthropic=path == "/v1/messages"))
             except BadBody as e:
                 self._fail(e.status, "invalid_request_error", str(e))
             except (JobError, StoreBusy) as e:
@@ -6818,6 +7234,11 @@ def make_handler(svc: Service):
             # the refusal ablation: whether the engine has a direction loaded (the Chat's switch shows only then),
             # and the default for requests that leave `ablate` out
             props["ablate"] = svc.ablate_state()
+            if svc.mongrel_kv_policy.enabled:
+                mk_fmts = _mongrel_kv_supported_formats(svc)
+                if mk_fmts:
+                    props["supports_mongrel_kv_v2"] = True
+                    props["mongrel_kv_formats"] = mk_fmts
             self._json(200, props)
 
         def _own_page(self, what) -> bool:
@@ -6862,6 +7283,7 @@ def make_handler(svc: Service):
 
         def _responses(self, req):
             owner = self._response_owner()
+            mk_req = svc.validate_mongrelkv_request(req, endpoint="responses", owner_id=owner)
             try:
                 previous = req.get("previous_response_id")
                 if previous is not None:
@@ -6879,7 +7301,18 @@ def make_handler(svc: Service):
             except KeyError:
                 return self._json(404, {"error": {"type": "invalid_request_error",
                                                  "message": "previous_response_id: stored response not found"}})
-            sampling = normalize_request(req)
+            norm_in = req
+            if mk_req is not None or "cache_salt" in req:
+                norm_in = {k: v for k, v in req.items()
+                           if k not in mongrelkv_api.MONGREL_KV_REQUEST_FIELDS and k != "cache_salt"}
+            sampling = normalize_request(norm_in)
+            if "cache_salt" in req and mk_req is None:
+                sampling["cache_salt"] = req["cache_salt"]
+            if mk_req is not None:
+                sampling["_mongrel_kv"] = mk_req
+                sampling["enable_thinking"] = False
+                for k in ("reasoning_effort", "effort", "effort_name", "thinking_budget", "max_thinking_tokens"):
+                    sampling.pop(k, None)
             if svc.live_lora is not None:
                 sampling["_live_lora"] = self._resolve_lora(req)
             validation = sampling.pop("_response_validation")
@@ -6926,6 +7359,11 @@ def make_handler(svc: Service):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
             messages, tools, kw = openai_to_messages(sampling)
+            if sampling.get("_mongrel_kv") is not None:
+                kw["_mongrel_kv"] = sampling["_mongrel_kv"]
+                kw["enable_thinking"] = False
+                for k in ("reasoning_effort", "effort", "effort_name"):
+                    kw.pop(k, None)
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -6954,11 +7392,21 @@ def make_handler(svc: Service):
                 svc.clear_embeddings()
 
         def _openai(self, req):
+            mk_req = svc.validate_mongrelkv_request(req, endpoint="chat", owner_id=self._response_owner())
             if svc.live_lora is not None:
                 req["_live_lora"] = self._resolve_lora(req)
             req["_api"] = "openai"
+            if mk_req is not None:
+                req = {**req, "_mongrel_kv": mk_req, "enable_thinking": False}
+                for k in ("reasoning_effort", "effort", "effort_name", "thinking_budget", "max_thinking_tokens"):
+                    req.pop(k, None)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, tool_links=getattr(svc.template, "tool_links", False))
+            if mk_req is not None:
+                kw["_mongrel_kv"] = mk_req
+                kw["enable_thinking"] = False
+                for k in ("reasoning_effort", "effort", "effort_name"):
+                    kw.pop(k, None)
             max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = mcp_requested(req) and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -6972,11 +7420,21 @@ def make_handler(svc: Service):
             self._chat(req, messages, tools, kw, max_new, {t["name"] for t in extra} if use_mcp else None)
 
         def _anthropic(self, req):
+            mk_req = svc.validate_mongrelkv_request(req, endpoint="anthropic", owner_id=self._response_owner())
             if svc.live_lora is not None:
                 req["_live_lora"] = self._resolve_lora(req)
             req["_api"] = "anthropic"
+            if mk_req is not None:
+                req = {**req, "_mongrel_kv": mk_req, "enable_thinking": False}
+                for k in ("reasoning_effort", "effort", "effort_name", "thinking_budget", "max_thinking_tokens"):
+                    req.pop(k, None)
             svc.check_request(req)
             messages, tools, kw = anthropic_to_messages(req)
+            if mk_req is not None:
+                kw["_mongrel_kv"] = mk_req
+                kw["enable_thinking"] = False
+                for k in ("reasoning_effort", "effort", "effort_name"):
+                    kw.pop(k, None)
             max_new = int(req.get("max_tokens") or 0)
             self._chat(req, messages, tools, kw, max_new)
 
@@ -7615,7 +8073,12 @@ def main(argv=None) -> int:
                     help="stdin is a pipe from the program that started this server (tintero.py), open while it runs: "
                          "when it closes - that program ended, however it ended - the server stops as on Ctrl+C "
                          "(on Linux also when its parent process ends)")
+    mongrelkv_api.add_cli_arguments(ap)
     a = ap.parse_args(argv)
+    try:
+        mk_policy = mongrelkv_api.policy_from_args(a)
+    except mongrelkv_api.MongrelKVRequestError as exc:
+        ap.error(str(exc))
     if a.engine in ("maya", "strata"):
         a.engine = "tintero"
     cfg = maya_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
@@ -7626,14 +8089,14 @@ def main(argv=None) -> int:
             ap.error("TINTERO_WORKER_DOMAIN requires the native server and one api_key in the server config")
     if a.api_key is None:
         a.api_key = os.environ.get("MAYA_API_KEY", "")
-    decision = None
-    if cfg.get("decision") is not None:
+    decisions = None
+    if cfg.get("decision") is not None or cfg.get("decisions") is not None:
         try:
-            decision = decision_config(cfg)
+            decisions = configured_decisions(cfg)
         except ValueError as exc:
             ap.error(str(exc))
-    decision_engine = None
-    decision_manager = None
+    decision_engines: list = []
+    decision_managers: list = []
     if a.port is None:
         a.port = cfg.get("port", DEFAULT_PORT)
     start_unloaded = bool(a.start_unloaded) or cfg.get("start_unloaded") is True
@@ -7788,7 +8251,23 @@ def main(argv=None) -> int:
                 path = path.with_suffix(".exe")
             if path.is_file():
                 exe = str(path.resolve())
-        engine = StrataEngine(exe, engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env,
+        launch_args = engine_args(cfg)
+        if mk_policy.enabled:
+            try:
+                if embedded:
+                    mongrelkv_api.apply_model_dir_base_fingerprint(model_path.parent, mk_policy)
+                elif "--model" in launch_args and launch_args.index("--model") + 1 < len(launch_args):
+                    mpath = Path(cfg.get("cwd") or ".") / launch_args[launch_args.index("--model") + 1]
+                    mongrelkv_api.apply_model_dir_base_fingerprint(mpath.parent, mk_policy)
+            except mongrelkv_api.MongrelKVRequestError as exc:
+                ap.error(f"MongrelKV model-dir base_fingerprint: {exc}")
+            mk_args = mk_policy.to_engine_args()
+            if "glimmer" in Path(exe).name.lower():
+                insert_at = 1 if (launch_args and launch_args[0] == "--serve") else 0
+                launch_args = launch_args[:insert_at] + mk_args + launch_args[insert_at:]
+            else:
+                launch_args = launch_args + mk_args
+        engine = StrataEngine(exe, launch_args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env,
                               start=not start_unloaded, **launch_options)
         load_checks = engine_load_checks(vision, template, lora_directory)
         if not start_unloaded:
@@ -7810,7 +8289,8 @@ def main(argv=None) -> int:
                   model_name=cfg.get("model_name", "inkling-2-mini" if a.engine == "tintero" else "mock"), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True,
-                  tool_sampling_defaults=tool_sampling_defaults)
+                  tool_sampling_defaults=tool_sampling_defaults,
+                  mongrel_kv_policy=mk_policy)
     if start_unloaded:
         svc.start_unloaded = svc.unloaded = True
         svc.load_checks = load_checks
@@ -7880,9 +8360,9 @@ def main(argv=None) -> int:
         gguf = Path(cfg.get("cwd") or ".") / args[args.index("--model") + 1]
         svc.weights = model_weights(gguf)
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(gguf)), daemon=True).start()
-    if decision is not None:
+    if decisions is not None:
         try:
-            stack = start_decision_stack(cfg, decision)
+            stack = start_decision_stacks(cfg, decisions)
         except Exception as exc:  # noqa: BLE001 - a bad decision setup stops the server before it listens
             if hasattr(engine, "close"):
                 try:
@@ -7896,15 +8376,13 @@ def main(argv=None) -> int:
                     pass
             ap.error(f"decision engine: {exc}")
         if stack is not None:
-            decision_engine, systemone_registry, systemone_backends, max_request_bytes = stack
-            decision_manager = systemone_backends.get(decision["model"])
-            svc.systemone_registry = systemone_registry
-            svc.systemone_backends = systemone_backends
-            svc.systemone_max_request_bytes = max_request_bytes
-            svc.systemone_max_requests = decision["max_requests"]
-            svc.systemone_admission = threading.BoundedSemaphore(decision["max_requests"])
-            print(f"[tintero] System One decision model {decision['model']} ready "
-                  f"(adapter {decision['adapter']}, max_request_bytes {max_request_bytes})", flush=True)
+            decision_engines, decision_managers = wire_decision_stack(svc, cfg, decisions, stack)
+            systemone_model_limits = stack[3]
+            for decision_entry in decisions:
+                model_id = decision_entry["model"]
+                print(f"[tintero] System One decision model {model_id} ready "
+                      f"(adapter {decision_entry['adapter']}, max_request_bytes "
+                      f"{systemone_model_limits[model_id]})", flush=True)
     if hub is not None:
         import atexit
         svc.mcp = hub
@@ -7955,10 +8433,7 @@ def main(argv=None) -> int:
         wrap_up(svc, engine)
         if hasattr(engine, "close"):
             engine.close()
-        if decision_manager is not None:
-            decision_manager.close()
-        elif decision_engine is not None:
-            decision_engine.close()
+        close_decision_stack(decision_engines, decision_managers)
         if svc.live_lora:
             svc.live_lora.close()
         if vision:

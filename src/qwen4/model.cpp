@@ -583,6 +583,10 @@ size_t Model::prefill(std::span<const int> tokens) {
     return advance_batch(tokens, nullptr);
 }
 
+void Model::profile_sync() {
+    impl_->weights.synchronize();
+}
+
 const Arch& Model::arch() const {
     return impl_->weights.arch();
 }

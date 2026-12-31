@@ -23,6 +23,7 @@ public:
 #ifdef TINTERO_SYCL
     // Advance one bounded chunk, leaving logits and sampling to the caller.
     size_t prefill(std::span<const int> tokens);
+    void profile_sync();
     int greedy_step(int token);
     const Arch& arch() const;
     size_t host_layers() const;

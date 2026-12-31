@@ -728,6 +728,10 @@ def _cap_fields(meter: EnergyMeter, mean_by_label: dict[str, float]) -> dict:
 def _energy_label(meter: EnergyMeter) -> str:
     if meter.backend == "hip" and meter.has_power():
         return AMDGPU_ENERGY_LABEL
+    if meter.backend == "sycl" and meter.has_counter():
+        labels = ", ".join(sorted(meter.energy_sources))
+        return ("Intel xe hwmon energy counter (" + labels +
+                "; card=energy1_input, pkg=energy2_input), gross, not wall-plug board power")
     if meter.has_power():
         return f"{meter.backend} package power, gross, not board power"
     return "gross card J/decision, no idle subtraction"

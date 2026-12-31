@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import unittest
 
 from serve.systemone.errors import EngineError, InvalidRequest, ModelNotLoaded, StateTooLong
@@ -198,6 +199,59 @@ class NativeSetBackendTest(unittest.TestCase):
         with self.assertRaises(InvalidRequest):
             backend.score_set(bad)
         self.assertEqual(len(t.calls), 2)
+
+    def test_score_set_last_timings_is_a_per_thread_snapshot(self):
+        request = SetScoreRequest(
+            prefix_ids=[10, 11, 12],
+            sets=[SetRow(suffix_ids=[20], q_lens=[1], slots=[3], candidate_ids=[[1, 2]])],
+        )
+
+        def response(rid, line):
+            yield f"SL {rid} 0 0 {format_logit(0.25)},{format_logit(1.25)}"
+            yield (f"SDONE {rid} sets=1 prefix_tokens=3 set_tokens=1 "
+                   f"prefill_ms={float(rid)} sets_ms={2.0 * float(rid)}")
+
+        backend = NativeBackend(FakeSetTransport(response=response))
+        first_scored = threading.Event()
+        second_scored = threading.Event()
+        seen = {}
+        errors = []
+
+        def first():
+            try:
+                backend.score_set(request)
+                first_scored.set()
+                second_scored.wait(timeout=5.0)
+                seen["first"] = backend.last_timings
+            except BaseException as exc:  # noqa: BLE001 - forwarded to the assertion
+                errors.append(exc)
+
+        def second():
+            try:
+                first_scored.wait(timeout=5.0)
+                backend.score_set(request)
+                second_scored.set()
+            except BaseException as exc:  # noqa: BLE001 - forwarded to the assertion
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=first, name="score-set-first"),
+            threading.Thread(target=second, name="score-set-second"),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5.0)
+        self.assertFalse(any(thread.is_alive() for thread in threads),
+                         "watchdog: overlapping score_set calls did not finish")
+        self.assertEqual(errors, [])
+        self.assertEqual(seen["first"], {
+            "prefill_ms": 1.0,
+            "sets_ms": 2.0,
+            "prefix_tokens": 3,
+            "set_tokens": 1,
+            "sets": 1,
+        })
 
     def test_serr_mapping_and_transport_failures(self):
         req = _set_request()

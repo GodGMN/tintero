@@ -22,6 +22,10 @@ class Lfm3Engine final : public systemone::SetScoreEngine {
 public:
     explicit Lfm3Engine(const std::string& model_path);
     ~Lfm3Engine() override;
+
+    // Read lfm3.context_length from the GGUF metadata without uploading any
+    // weights (used by the serve entry point to validate --max-context first).
+    static int context_length_from_gguf(const std::string& model_path);
     Lfm3Engine(const Lfm3Engine&) = delete;
     Lfm3Engine& operator=(const Lfm3Engine&) = delete;
 

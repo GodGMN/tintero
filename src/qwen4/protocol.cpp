@@ -13,6 +13,7 @@
 #include "../prefix_store.hpp"
 #include "../prefix_archive.hpp"
 #include "../prefix_identity.hpp"
+#include "../systemone/score_profile.hpp"
 #include "../systemone/score_session.hpp"
 #include "../utf8_path.hpp"
 
@@ -141,6 +142,7 @@ struct Request {
     uint64_t lora_generation = 0;
     std::string image_file;
     std::string system_hint;
+    std::string cache_salt;
     std::string json_schema_hex;
     std::optional<tintero::json_grammar::CompiledSchema> compiled_schema;
     bool grammar_in_think = false;
@@ -152,6 +154,11 @@ struct Request {
     int64_t seed = -1;
     VisionPrompt vision;
     std::vector<ImageKey> images;
+#ifdef TINTERO_HAVE_MONGRELKV
+    bool has_mongrel_kv = false;
+    tintero::mongrelkv::LoadRequest mk_req;
+    std::string mk_inline_b64;
+#endif
 };
 
 constexpr int kMaxVerifyTokens = 16;
@@ -232,12 +239,27 @@ public:
     }
     void prefill(const int* tokens, int count, bool want_logits) override {
         if (count <= 0) return;
+        const bool prof = systemone::profile::enabled();
+        const double t0 = prof ? systemone::profile::now_us() : 0.0;
         Vec out = gpu_.prefill_chunk(tokens, count, want_logits, -1, nullptr, -1, 0);
+        if (prof) {
+            systemone::profile::log_line(
+                "engine_phase req=%llu name=prefill_chunk tokens=%d want_logits=%d host_us=%.1f out=%zu vocab=%d",
+                static_cast<unsigned long long>(systemone::profile::current_request_id()), count,
+                want_logits ? 1 : 0, systemone::profile::now_us() - t0, out.size(), vocab_);
+        }
         if (want_logits) {
             if (out.size() == static_cast<size_t>(vocab_)) {
                 last_ = std::move(out);
             } else {
+                const double d0 = prof ? systemone::profile::now_us() : 0.0;
                 last_ = gpu_.download_last_logits_row(0);
+                if (prof) {
+                    systemone::profile::log_line(
+                        "engine_phase req=%llu name=logits_download_fallback bytes=%zu us=%.1f",
+                        static_cast<unsigned long long>(systemone::profile::current_request_id()),
+                        last_.size() * sizeof(float), systemone::profile::now_us() - d0);
+                }
             }
             if (last_.size() < static_cast<size_t>(vocab_))
                 throw std::runtime_error("Qwen4 SCORE: full logits row is shorter than vocabulary");
@@ -245,19 +267,36 @@ public:
     }
     const std::vector<float>& read_logits() const override { return last_; }
     void save_state() override {
+        const bool prof = systemone::profile::enabled();
+        const double t0 = prof ? systemone::profile::now_us() : 0.0;
         saved_pos_ = gpu_.position();
         if (saved_pos_ > 0) saved_ = gpu_.save_window_state(saved_pos_);
         else saved_.clear();
         has_saved_ = true;
+        if (prof) {
+            systemone::profile::log_line(
+                "engine_phase req=%llu name=save_state pos=%d bytes=%zu host_us=%.1f",
+                static_cast<unsigned long long>(systemone::profile::current_request_id()), saved_pos_,
+                saved_.size(), systemone::profile::now_us() - t0);
+        }
     }
     void restore_state() override {
         if (!has_saved_) throw std::logic_error("Qwen4 SCORE: restore_state before save_state");
+        const bool prof = systemone::profile::enabled();
+        const double t0 = prof ? systemone::profile::now_us() : 0.0;
         if (saved_pos_ > 0) {
             gpu_.restore_window_state(saved_pos_, saved_);
         } else {
             gpu_.reset();
         }
+        if (prof) {
+            systemone::profile::log_line(
+                "engine_phase req=%llu name=restore_state pos=%d bytes=%zu host_us=%.1f",
+                static_cast<unsigned long long>(systemone::profile::current_request_id()), saved_pos_,
+                saved_.size(), systemone::profile::now_us() - t0);
+        }
     }
+    void profile_sync() override { gpu_.profile_sync(); }
 
 private:
     GpuModel& gpu_;
@@ -397,8 +436,13 @@ struct Session {
     uint64_t prefix_lora_generation = 0;
     std::list<std::pair<Variant, Prefix>> saved_prefixes;
     std::optional<Variant> resident_prefix;
+    std::string active_cache_salt;
     uint64_t cpu_lora_generation = 0;
     mutable std::shared_ptr<const tintero::json_grammar::Vocab> grammar_vocab;
+#ifdef TINTERO_HAVE_MONGRELKV
+    tintero::mongrelkv::Policy mk_policy;
+    bool live_mongrel_kv_isolated = false;
+#endif
 
     const tintero::json_grammar::Vocab& ensure_grammar_vocab() const {
         if (!grammar_vocab) {
@@ -532,6 +576,16 @@ struct Session {
         std::putchar('\n');
         std::printf("READY %d stop", context);
         if (multi) std::printf(" multi=%d", active);
+#ifdef TINTERO_HAVE_MONGRELKV
+        if (mk_policy.enabled() && !multi && gpu_model && gpu_count == 1 && !live_lora &&
+            weights.arch().name == "qwen4exp" && !gpu_model->has_dflash() && !gpu_model->has_draft()) {
+            const auto layout = gpu_model->mongrel_kv_layout();
+            if (!layout.has_mtp && !layout.has_dflash && !layout.recent_kv &&
+                (layout.kv_mode == 0 || layout.kv_mode == 1) && layout.ple_layer_count <= 1) {
+                std::printf(" mongrel_kv");
+            }
+        }
+#endif
         std::putchar('\n');
         std::fflush(stdout);
     }
@@ -713,12 +767,24 @@ struct Session {
         }
         GenGpuState gen;
         std::string guard_error;
-        if (!capture_gen_state(gen, guard_error)) {
+        const bool score_prof = systemone::profile::enabled();
+        if (score_prof) {
+            systemone::profile::Range range("capture_gen_state");
+            const double t0 = systemone::profile::now_us();
+            const bool ok = capture_gen_state(gen, guard_error);
+            systemone::profile::log_line("cmd_phase name=capture_gen_state ok=%d us=%.1f",
+                                         ok ? 1 : 0, systemone::profile::now_us() - t0);
+            if (!ok) {
+                emit(systemone::format_serr_line(request.rid, "engine_error", guard_error));
+                return;
+            }
+        } else if (!capture_gen_state(gen, guard_error)) {
             emit(systemone::format_serr_line(request.rid, "engine_error", guard_error));
             return;
         }
         systemone::ScoreResult result;
         std::string restore_error;
+        const double score_start_us = score_prof ? systemone::profile::now_us() : 0.0;
         try {
             if (gpu_model) {
                 GpuScoreEngine engine(*gpu_model, vocab, score_snapshot);
@@ -742,12 +808,25 @@ struct Session {
             emit(systemone::format_serr_line(request.rid, "engine_error", "unknown SCORE failure"));
             return;
         }
-        if (!finish_gen_state(gen, restore_error)) {
+        const double score_done_us = score_prof ? systemone::profile::now_us() : 0.0;
+        if (score_prof) {
+            systemone::profile::log_line("cmd_phase name=run_score us=%.1f",
+                                         score_done_us - score_start_us);
+        }
+        const double restore_start_us = score_prof ? systemone::profile::now_us() : 0.0;
+        const bool restored = finish_gen_state(gen, restore_error);
+        if (score_prof) {
+            systemone::profile::log_line("cmd_phase name=restore_gen_state ok=%d us=%.1f",
+                                         restored ? 1 : 0,
+                                         systemone::profile::now_us() - restore_start_us);
+        }
+        if (!restored) {
             emit(systemone::format_serr_line(request.rid, "engine_error",
                                              "SCORE restore failed: " + restore_error));
             return;
         }
         // All logits are complete and GEN state is restored before the first SL line.
+        const double emit_start_us = score_prof ? systemone::profile::now_us() : 0.0;
         for (size_t r = 0; r < result.logits.size(); ++r) {
             for (size_t s = 0; s < result.logits[r].size(); ++s) {
                 emit(systemone::format_sl_line(request.rid, static_cast<int>(r), static_cast<int>(s),
@@ -755,6 +834,10 @@ struct Session {
             }
         }
         emit(systemone::format_sdone_line(request.rid, result));
+        if (score_prof) {
+            systemone::profile::log_line("cmd_phase name=emit_lines us=%.1f",
+                                         systemone::profile::now_us() - emit_start_us);
+        }
     }
 
     Vec step_model(int token, bool need_logits, CandidateRows* compact = nullptr, bool greedy = false) {
@@ -791,10 +874,163 @@ struct Session {
         const auto vocab = weights.dims("token_embd.weight").at(1);
         const auto start = Clock::now();
         const GpuModel::ExpertCounters experts0 = gpu_model ? gpu_model->expert_counters() : GpuModel::ExpertCounters{};
-        const size_t total = req.prompt.size();
+        size_t total = req.prompt.size();
         const size_t compute_chunk = gpu_model ? static_cast<size_t>(gpu_model->prefill_chunk_size()) : 1;
-        const bool archive = rid.empty() && live_lora && lora_cache_budget > 0;
-        const bool cache = stream && gpu_model &&
+#ifdef TINTERO_HAVE_MONGRELKV
+        const bool mk_active = req.has_mongrel_kv;
+        if (!mk_active && live_mongrel_kv_isolated) {
+            if (gpu_model) gpu_model->forget_prefix();
+            reset_model();
+            prefix = {};
+            resident_prefix.reset();
+            saved_prefixes.clear();
+            active_cache_salt.clear();
+            live_mongrel_kv_isolated = false;
+        }
+        bool mk_hydrated = false;
+        size_t mk_reused = 0;
+        if (mk_active) {
+            namespace mk = tintero::mongrelkv;
+            auto mk_throw = [](mk::Status st, const std::string& msg) -> void {
+                throw std::invalid_argument(std::string("mongrel_kv:") + mk::status_name(st) + ": " + msg);
+            };
+            if (!mk_policy.enabled())
+                mk_throw(mk::Status::Disabled, "MongrelKV is disabled (start with --enable-mongrel-kv-dir)");
+            if (!gpu_model || gpu_count != 1 || live_lora || !rid.empty())
+                mk_throw(mk::Status::UnsupportedArchitecture, "MongrelKV requires single-GPU single-slot Qwen4 CUDA");
+            if (weights.arch().name != "qwen4exp")
+                mk_throw(mk::Status::UnsupportedArchitecture,
+                         "MongrelKV MHSP requires Qwen4 (qwen4exp), not " + weights.arch().name);
+            if (req.ablate || !req.image_file.empty() || req.compiled_schema)
+                mk_throw(mk::Status::InvalidRequest, "MongrelKV cannot be combined with images, ablation, or grammar");
+            mk::LoadedPage loaded;
+            std::string err;
+            if (req.mk_req.is_inline) {
+                if (!req.mk_req.page_path.empty())
+                    mk_throw(mk::Status::InvalidRequest, "specify only one of mongrel_kv_path or mongrel_kv_b64");
+                if (!mk::base64_decode(req.mk_inline_b64, mk_policy.max_inline_bytes, req.mk_req.inline_bytes, err))
+                    mk_throw(mk::Status::InvalidRequest, err);
+            }
+            const mk::Status lst = mk::load_and_verify(mk_policy, req.mk_req, loaded, err);
+            if (lst != mk::Status::Ok) mk_throw(lst, err);
+            if (loaded.format == mk::Format::Mkkv) {
+                const mk::Status mst = mk::validate_mkkv_fail_closed(loaded.wire_bytes.data(), loaded.wire_bytes.size(), err);
+                mk_throw(mst, err);
+            }
+            if (loaded.format == mk::Format::Chsp) {
+                const mk::Status cst = mk::validate_chsp_fail_closed(
+                    loaded.wire_bytes.data(), loaded.wire_bytes.size(), mk_policy, err);
+                mk_throw(cst, err);
+            }
+            const auto layout = gpu_model->mongrel_kv_layout();
+            if (layout.has_mtp || layout.has_dflash || layout.recent_kv || (layout.kv_mode != 0 && layout.kv_mode != 1)) {
+                mk_throw(mk::Status::UnsupportedArchitecture,
+                         "MongrelKV MHSP requires Qwen4 F16/Q8 KV without MTP/DFlash2/recent-KV (set TINTERO_QWEN4_MTP=0)");
+            }
+            if (layout.ple_layer_count > 1) {
+                mk_throw(mk::Status::UnsupportedArchitecture,
+                         "MongrelKV MHSP supports at most one PLE layer (model has " +
+                             std::to_string(layout.ple_layer_count) + ")");
+            }
+            mk::Qwen4Geometry geom;
+            geom.n_layers = static_cast<uint32_t>(layout.n_layers);
+            geom.n_gdn = static_cast<uint32_t>(layout.n_gdn);
+            geom.n_qsa = static_cast<uint32_t>(layout.n_qsa);
+            geom.qsa_interval = layout.n_qsa > 0 ? static_cast<uint32_t>(layout.n_layers / layout.n_qsa) : 4u;
+            geom.hidden = static_cast<uint32_t>(layout.width);
+            geom.hc = static_cast<uint32_t>(layout.streams);
+            geom.gdn_nk = static_cast<uint32_t>(layout.ssm_key_heads);
+            geom.gdn_nv = static_cast<uint32_t>(layout.ssm_val_heads);
+            geom.gdn_dk = static_cast<uint32_t>(layout.ssm_dim);
+            geom.gdn_dv = static_cast<uint32_t>(layout.ssm_dim);
+            geom.gdn_dconv = static_cast<uint32_t>(layout.ssm_taps);
+            geom.n_kv_heads = static_cast<uint32_t>(layout.attn_kv_heads);
+            geom.head_dim = static_cast<uint32_t>(layout.attn_head_dim);
+            geom.idx_hd = static_cast<uint32_t>(layout.idx_dim);
+            geom.idx_kpool = static_cast<uint32_t>(layout.pool_size);
+            geom.ple_index = static_cast<uint32_t>(layout.ple_index);
+            geom.ple_conv_k = static_cast<uint32_t>(layout.ple_kernel);
+            geom.ple_ngram = static_cast<uint32_t>(layout.ple_dilation);
+            geom.vocab = static_cast<uint32_t>(layout.vocab);
+            geom.ple_eos = layout.ple_eos;
+
+            mk::Qwen4MhspOptions opts;
+            opts.has_ple = layout.has_any_ple;
+            opts.has_mtp = layout.has_mtp;
+            opts.has_dflash = layout.has_dflash;
+            opts.verify_prefix_token_sha256 = true;
+            opts.target_kv_mode = layout.kv_mode;
+            opts.has_recent_kv_ring = layout.recent_kv;
+
+            mk::Qwen4MhspState mk_state;
+            const mk::Status hst = mk::hydrate_qwen4_mhsp(
+                loaded.wire_bytes.data(), loaded.wire_bytes.size(), geom, opts,
+                req.mk_req.pos_offset, mk_policy, loaded.isolation_salt, mk_state, err);
+            if (hst != mk::Status::Ok) mk_throw(hst, err);
+            // Serving contract (matching tintero-glimmer): `req.prompt` carries the suffix tokens
+            // appended directly at `mk_state.n_pos` on top of the hydrated MHSP prefix snapshot.
+            if (req.prompt.empty())
+                mk_throw(mk::Status::InvalidRequest, "MHSP request requires at least 1 suffix token");
+            if (static_cast<size_t>(mk_state.n_pos) > static_cast<size_t>(context) ||
+                req.prompt.size() > static_cast<size_t>(context) - static_cast<size_t>(mk_state.n_pos) ||
+                static_cast<size_t>(req.limit) >
+                    static_cast<size_t>(context) - static_cast<size_t>(mk_state.n_pos) - req.prompt.size()) {
+                mk_throw(mk::Status::CapacityExceeded,
+                         "MHSP prefix + suffix prompt + generation limit exceeds Qwen4 context");
+            }
+            if (prefill_limit && req.prompt.size() > static_cast<size_t>(prefill_limit)) {
+                mk_throw(mk::Status::CapacityExceeded,
+                         "Qwen4 MHSP suffix prompt exceeds TINTERO_QWEN4_MAX_PREFILL");
+            }
+            std::vector<uint8_t> snap;
+            const mk::Status pst = mk::pack_qwen4_gpu_snapshot(mk_state, geom, opts, snap, err);
+            if (pst != mk::Status::Ok) mk_throw(pst, err);
+            if (snap.size() != gpu_model->checkpoint_bytes(static_cast<int>(mk_state.n_pos))) {
+                mk_throw(mk::Status::UnsupportedArchitecture,
+                         "packed MHSP snapshot size does not match Qwen4 GPU checkpoint layout");
+            }
+            // Phase 2: atomic GPU commit with strict prefix-cache isolation.
+            prefix = {};
+            resident_prefix.reset();
+            saved_prefixes.clear();
+            active_cache_salt.clear();
+            gpu_model->forget_prefix();
+            reset_model();
+            live_mongrel_kv_isolated = true;
+            gpu_model->import_prefix({std::move(snap), static_cast<int>(mk_state.n_pos), 0});
+            mk_reused = static_cast<size_t>(gpu_model->restore_prefix(GpuModel::PrefixPoint::PromptEnd));
+            if (mk_reused != mk_state.n_pos) {
+                gpu_model->forget_prefix();
+                reset_model();
+                mk_throw(mk::Status::InvalidRequest, "restored MHSP position mismatch");
+            }
+            std::vector<int> full_prompt;
+            full_prompt.reserve(static_cast<size_t>(mk_state.n_pos) + req.prompt.size());
+            for (int32_t tid : mk_state.tok_hist) full_prompt.push_back(static_cast<int>(tid));
+            full_prompt.insert(full_prompt.end(), req.prompt.begin(), req.prompt.end());
+            req.prompt = std::move(full_prompt);
+            total = req.prompt.size();
+            mk_hydrated = true;
+        }
+#else
+        constexpr bool mk_active = false;
+        constexpr bool mk_hydrated = false;
+        constexpr size_t mk_reused = 0;
+#endif
+        if (!mk_active) {
+            if (!req.cache_salt.empty() && !rid.empty())
+                throw std::invalid_argument("cache_salt requires single-slot Qwen4 mode");
+            if (req.cache_salt != active_cache_salt) {
+                if (gpu_model) gpu_model->forget_prefix();
+                reset_model();
+                prefix = {};
+                resident_prefix.reset();
+                saved_prefixes.clear();
+                active_cache_salt = req.cache_salt;
+            }
+        }
+        const bool archive = !mk_active && rid.empty() && live_lora && lora_cache_budget > 0;
+        const bool cache = !mk_active && stream && gpu_model &&
             (live_lora ? (lora_cache_budget > 0 || env_flag("TINTERO_QWEN4_PREFIX")) : env_flag("TINTERO_QWEN4_PREFIX"));
         auto& plan = req.vision;
         auto& images = req.images;
@@ -846,7 +1082,7 @@ struct Session {
         size_t prior_boundary = 0;
         // Cold and cached prefill must use identical row counts. Only subdivide
         // the final incomplete chunk. Replay it in full once it becomes complete.
-        const bool tiled = gpu_model && stream && rid.empty() && !live_lora && images.empty() &&
+        const bool tiled = !mk_active && gpu_model && stream && rid.empty() && !live_lora && images.empty() &&
             !systems.budget && !gpu_model->has_dflash() && env_flag("TINTERO_QWEN4_APPEND_END") &&
             !fork_enabled && compute_chunk >= 64 && compute_chunk % 4 == 0;
         const bool turn_resume = cache && gpu_model && rid.empty() && !live_lora && !archive &&
@@ -865,7 +1101,7 @@ struct Session {
         const size_t tail_at = tail_start + (total - tail_start) / tile * tile;
         std::vector<uint8_t> tail;
         Vec logits;
-        const auto system_key = cache && systems.budget && rid.empty() && images.empty()
+        const auto system_key = cache && req.cache_salt.empty() && systems.budget && rid.empty() && images.empty()
             ? SystemPrefixKey::parse(req.system_hint, req.prompt, chunk_sz, req.lora_generation, req.ablate)
             : SystemPrefixKey{};
         size_t shared = cache &&
@@ -875,7 +1111,7 @@ struct Session {
         // as a parked checkpoint, even when two templates emit identical IDs.
         if (shared && (prefix.system_key.position || system_key.position) &&
             (prefix.system_key != system_key || shared < system_key.tokens)) shared = 0;
-        const bool persist_text = persistent && cache && !req.ablate && req.image_file.empty() && req.system_hint.empty();
+        const bool persist_text = persistent && cache && req.cache_salt.empty() && !req.ablate && req.image_file.empty() && req.system_hint.empty();
         const auto kv_pieces = [&](size_t n) { return gpu_model->kv_pieces(int(n)); };
         // A saved start of this conversation, shorter than the prompt (the reading goes on from its
         // chunk boundary, so no logits are needed). It ends where a chunk ended.
@@ -902,7 +1138,9 @@ struct Session {
         std::vector<std::array<int, 3>> positions;
         if (cache && !images.empty()) positions.assign(plan.positions.begin(), plan.positions.begin() + total);
         size_t saved_boundary = 0;
-        if (cache && shared == total && prefix.tokens.size() == total) {
+        if (mk_hydrated) {
+            reused = mk_reused;
+        } else if (cache && shared == total && prefix.tokens.size() == total) {
             if (archive && resident_prefix != variant) gpu_model->import_prefix(prefix.snapshot);
             reused = gpu_model->restore_prefix(Point::PromptEnd);
             logits = prefix.logits;
@@ -1834,9 +2072,49 @@ struct Session {
                 if (value != "0" && value != "1")
                     throw std::invalid_argument("Qwen4 ablate: expected 0 or 1");
                 req.ablate = value == "1";
+            } else if (key == "cache_salt") {
+                req.cache_salt = value;
+            } else if (key.starts_with("mongrel_kv_")) {
+#ifdef TINTERO_HAVE_MONGRELKV
+                req.has_mongrel_kv = true;
+                if (key == "mongrel_kv_path") req.mk_req.page_path = value;
+                else if (key == "mongrel_kv_b64") {
+                    req.mk_req.is_inline = true;
+                    req.mk_inline_b64 = value;
+                }
+                else if (key == "mongrel_kv_tenant") req.mk_req.tenant_id = value;
+                else if (key == "mongrel_kv_sha256") req.mk_req.expected_sha256 = value;
+                else if (key == "mongrel_kv_pos_offset") {
+                    int64_t po = 0;
+                    const auto res = std::from_chars(value.data(), value.data() + value.size(), po);
+                    if (res.ec != std::errc{} || res.ptr != value.data() + value.size() || po < 0)
+                        throw std::invalid_argument("mongrel_kv:invalid_request: invalid mongrel_kv_pos_offset");
+                    req.mk_req.pos_offset = po;
+                } else if (key == "mongrel_kv_crc32") {
+                    uint32_t crc = 0;
+                    const auto res = std::from_chars(value.data(), value.data() + value.size(), crc, 16);
+                    if (res.ec != std::errc{} || res.ptr != value.data() + value.size())
+                        throw std::invalid_argument("mongrel_kv:invalid_request: invalid mongrel_kv_crc32");
+                    req.mk_req.check_crc32 = true;
+                    req.mk_req.expected_crc32 = crc;
+                } else {
+                    throw std::invalid_argument("mongrel_kv:invalid_request: unknown key " + key);
+                }
+#else
+                throw std::invalid_argument("mongrel_kv:disabled: built without MongrelKV support");
+#endif
             } else req.sampling.read_key(key, value.c_str());
         }
         if (image && req.image_file.empty()) throw std::invalid_argument("GENI requires an SVE1 file");
+#ifdef TINTERO_HAVE_MONGRELKV
+        if (req.has_mongrel_kv && image)
+            throw std::invalid_argument("mongrel_kv:invalid_request: multimodal GENI cannot be combined with MongrelKV");
+        if (!req.has_mongrel_kv && !req.cache_salt.empty())
+            req.cache_salt = tintero::mongrelkv::escape_standard_salt(req.cache_salt);
+#else
+        if (req.cache_salt.starts_with("mongrelkv:"))
+            req.cache_salt = "standard:" + req.cache_salt;
+#endif
         req.prompt = token_ids(std::string_view(line).substr(last + 1, end - last));
         return req;
     }
@@ -1868,6 +2146,8 @@ struct Session {
         } catch (const std::exception& e) {
             prefix = {};
             resident_prefix.reset();
+            saved_prefixes.clear();
+            active_cache_salt.clear();
             write_line("ERR", {}, "%s", e.what());
             write_line("DONE", {}, "0 0 0 0 cancel 0 0 0");
         }
@@ -2202,6 +2482,12 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             }
             try {
                 auto req = prototype.parse(cmd.line);
+#ifdef TINTERO_HAVE_MONGRELKV
+                if (req.has_mongrel_kv)
+                    throw std::invalid_argument("mongrel_kv:unsupported_architecture: MongrelKV requires single-slot Qwen4 CUDA");
+#endif
+                if (!req.cache_salt.empty())
+                    throw std::invalid_argument("cache_salt requires single-slot Qwen4 mode");
                 prototype.prepare(req);
                 const uint64_t lora_gen = req.lora_generation;
                 const int slot = bind(req);
@@ -2322,7 +2608,11 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
 
 int run(const std::string& path, const std::string& draft_path, const std::string& tokens, int generate,
         int context, bool serve, const std::vector<int>& eos, const std::vector<std::string>& lora_args, int gpus,
-        bool decision) {
+        bool decision
+#ifdef TINTERO_HAVE_MONGRELKV
+        , const tintero::mongrelkv::Policy* mk_policy
+#endif
+) {
     try {
         const bool live_lora = serve && env_flag("TINTERO_QWEN4_LIVE_LORA");
         if (live_lora && !lora_args.empty())
@@ -2366,6 +2656,9 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         session.decision = decision;
         // Test/benchmark-only knob read once at startup: force the recompute path on HIP.
         session.score_snapshot = !env_flag("TINTERO_SCORE_NO_SNAPSHOT");
+#ifdef TINTERO_HAVE_MONGRELKV
+        if (mk_policy) session.mk_policy = *mk_policy;
+#endif
         if (serve && gpu_model && gpus == 1) {
             std::string layout = "qwen4/" + std::to_string(gpu_model->prefill_chunk_size()) + "/" +
                                  std::to_string(gpu_model->has_draft());

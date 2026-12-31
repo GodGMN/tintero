@@ -423,12 +423,17 @@ struct Lfm3Engine::Impl {
         head_dim = static_cast<size_t>(meta_int(*file, "lfm3.attention.key_length"));
         const auto value_length = static_cast<size_t>(meta_int(*file, "lfm3.attention.value_length"));
         if (value_length != head_dim) throw std::runtime_error("LFM3: key/value head lengths differ");
-        context_length = static_cast<size_t>(meta_int(*file, "lfm3.context_length"));
+        const int64_t context_length_i = meta_int(*file, "lfm3.context_length");
         conv_kernel = static_cast<size_t>(meta_int(*file, "lfm3.shortconv.l_cache"));
-        window = static_cast<size_t>(meta_int(*file, "lfm3.attention.sliding_window"));
+        const int64_t window_i = meta_int(*file, "lfm3.attention.sliding_window");
+        context_length = static_cast<size_t>(context_length_i);
+        window = static_cast<size_t>(window_i);
         norm_eps = static_cast<float>(meta_num(*file, "lfm3.attention.layer_norm_rms_epsilon"));
         rope_full = static_cast<float>(meta_num(*file, "lfm3.rope.freq_base"));
         rope_swa = static_cast<float>(meta_num_or(*file, "lfm3.rope.freq_base_swa", rope_full));
+        if (window_i <= 0 || window_i > context_length_i ||
+            window_i > static_cast<int64_t>(std::numeric_limits<int>::max()))
+            throw std::runtime_error("LFM3: invalid lfm3.attention.sliding_window metadata");
         if (!n_layers || !dim || !ff || !heads || !head_dim || !context_length || !conv_kernel ||
             !window || !(norm_eps > 0.0f) || !(rope_full > 0.0f) || !(rope_swa > 0.0f))
             throw std::runtime_error("LFM3: invalid model hyperparameters");
@@ -444,6 +449,14 @@ struct Lfm3Engine::Impl {
         // Map every tensor; upload only tensors referenced by the LFM3 text backbone.
         std::unordered_map<std::string, const strata::TensorInfo*> infos;
         for (const auto& t : file->tensors()) infos.emplace(t.name, &t);
+        if (infos.find("output.weight") != infos.end())
+            throw std::runtime_error("LFM3: unsupported untied output.weight (tied token_embd head required)");
+        for (const auto& [name, info] : infos) {
+            (void)info;
+            if (name.find("shortconv") != std::string::npos &&
+                name.find("bias") != std::string::npos)
+                throw std::runtime_error("LFM3: unsupported shortconv bias tensor " + name);
+        }
 
         auto upload = [&](const std::string& name) -> const Weight* {
             auto it = weights.find(name);
@@ -857,6 +870,17 @@ void Lfm3Engine::Impl::forward(const std::vector<int>& tokens, int state_len_i,
 
 Lfm3Engine::Lfm3Engine(const std::string& model_path) : impl_(std::make_unique<Impl>(model_path)) {}
 Lfm3Engine::~Lfm3Engine() = default;
+
+int Lfm3Engine::context_length_from_gguf(const std::string& model_path) {
+    strata::GgufFile file(model_path);
+    const auto* arch = file.get("general.architecture");
+    if (!arch || arch->type != strata::MetaType::STRING || arch->s != "lfm3")
+        throw std::runtime_error("LFM3: expected a GGUF with general.architecture=lfm3");
+    const int64_t ctx = meta_int(file, "lfm3.context_length");
+    if (ctx <= 0 || ctx > static_cast<int64_t>(std::numeric_limits<int>::max()))
+        throw std::runtime_error("LFM3: invalid lfm3.context_length metadata");
+    return static_cast<int>(ctx);
+}
 
 int Lfm3Engine::vocab() const { return static_cast<int>(impl_->vocab); }
 int Lfm3Engine::context() const { return static_cast<int>(impl_->context_length); }

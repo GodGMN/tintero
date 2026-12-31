@@ -125,6 +125,68 @@ def _parse_score(line: str):
     return rid, prefix, rows
 
 
+def _parse_setscore(line: str):
+    fields = line.split(" ")
+    if fields[0] != "SETSCORE" or any(field == "" for field in fields):
+        raise ValueError("malformed SETSCORE line")
+    kv: dict[str, str] = {}
+    sets_raw: list[str] = []
+    for token in fields[1:]:
+        if "=" not in token:
+            raise ValueError(f"field without '=': {token!r}")
+        key, _, value = token.partition("=")
+        if key == "set":
+            sets_raw.append(value)
+        elif key in ("rid", "v", "prefix"):
+            if key in kv:
+                raise ValueError(f"repeated key {key!r}")
+            kv[key] = value
+        else:
+            raise ValueError(f"unknown key {key!r}")
+    for required in ("rid", "v", "prefix"):
+        if required not in kv:
+            raise ValueError(f"missing key {required!r}")
+    rid = kv["rid"]
+    if not _RID.match(rid):
+        raise ValueError(f"bad rid {rid!r}")
+    if kv["v"] != "1":
+        raise ValueError(f"unsupported version v={kv['v']!r}")
+    if not sets_raw:
+        raise ValueError("missing set")
+    prefix = _ids(kv["prefix"])
+    sets = []
+    for raw_set in sets_raw:
+        parts = raw_set.split("/")
+        if len(parts) != 4:
+            raise ValueError("malformed set")
+        q_lens_raw, slots_raw, cands_raw, suffix_raw = parts
+        q_lens = []
+        for part in q_lens_raw.split(","):
+            try:
+                value = int(part)
+            except ValueError:
+                raise ValueError(f"bad q_lens entry {part!r}") from None
+            if value < 1:
+                raise ValueError("q_lens entries must be positive")
+            q_lens.append(value)
+        slots = _ids(slots_raw)
+        candidates = [_ids(part) for part in cands_raw.split(";")]
+        suffix = _ids(suffix_raw)
+        if sum(q_lens) != len(suffix):
+            raise ValueError("q_lens sum does not match suffix length")
+        if not slots or len(slots) != len(candidates):
+            raise ValueError("slots/candidates length mismatch")
+        if any(not cands for cands in candidates):
+            raise ValueError("empty candidate list")
+        total = len(prefix) + len(suffix)
+        if any(not len(prefix) <= slot < total for slot in slots):
+            raise ValueError("slot outside set")
+        if any(a >= b for a, b in zip(slots, slots[1:])):
+            raise ValueError("slots must be strictly increasing")
+        sets.append((q_lens, slots, candidates, suffix))
+    return rid, prefix, sets
+
+
 def _logit(candidate: int, row: int, slot_index: int, slot_pos: int, prefix_len: int, suffix_len: int) -> float:
     value = ((candidate * 131 + row * 17 + slot_index * 7 + prefix_len * 3 + suffix_len * 5 + slot_pos) % 401 - 200) / 50.0
     return float(value)
@@ -144,6 +206,7 @@ def main(argv: list[str] | None = None) -> int:
     ctx = CTX
     decoy = "--fake-decoy" in argv
     noisy = "--fake-noisy" in argv
+    setscore = "--fake-setscore" in argv
     decision_mode = "--decision" in argv
     stdin_stall = "--fake-stdin-stall" in argv
     delay = 0.0
@@ -190,12 +253,25 @@ def main(argv: list[str] | None = None) -> int:
         if start_delay > 0:
             time.sleep(start_delay)
     bad_info = bool(bad_info_file and os.path.exists(bad_info_file))
-    info = (
-        "INFO engine=fake backend=hip device=fake-device model=decoy-test "
-        f"ctx={ctx}"
-    )
+    if setscore:
+        info = (
+            "INFO engine=fake-lfm3 backend=hip device=fake-device model=decoy-test "
+            f"ctx={ctx}"
+        )
+    else:
+        info = (
+            "INFO engine=fake backend=hip device=fake-device model=decoy-test "
+            f"ctx={ctx}"
+        )
     if decision_mode and not bad_info:
-        info += " decision=1 score_v=2 score_max_rows=512 score_max_slots=512 score_max_candidates=256"
+        if setscore:
+            info += (
+                " decision=1 setscore_v=1 attention=set setscore_max_questions=16 "
+                "setscore_max_slots=256 setscore_max_candidates=1024 setscore_max_sets=512 "
+                f"setscore_max_tokens={min(ctx, 128000)}"
+            )
+        else:
+            info += " decision=1 score_v=2 score_max_rows=512 score_max_slots=512 score_max_candidates=256"
     print(info, flush=True)
     print(f"READY {ctx}", flush=True)
     if stdin_stall:
@@ -207,10 +283,88 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if line.startswith("QUIT"):
             break
+        if line.startswith("SETSCORE"):
+            rid_hint = _rid_hint(line)
+            if not decision_mode:
+                print(f"SERR {rid_hint} decision_disabled SETSCORE requires --decision", flush=True)
+                continue
+            if not setscore:
+                print(f"SERR {rid_hint} invalid_request SETSCORE is not supported by this fake engine", flush=True)
+                continue
+            try:
+                rid, prefix, sets = _parse_setscore(line)
+            except ValueError as exc:
+                print(f"SERR {rid_hint} invalid_request {exc}", flush=True)
+                continue
+            if noisy:
+                print("NOTE fake noise line", flush=True)
+                print("JUNK unhandled engine line that must not accumulate", flush=True)
+            seen = list(prefix)
+            for _q_lens, _slots, _candidates, suffix in sets:
+                seen.extend(suffix)
+            if 1001 in seen:
+                print(f"SERR {rid} too_long synthetic row is too long", flush=True)
+                continue
+            if 1002 in seen:
+                print(f"SERR {rid} invalid_request synthetic invalid token", flush=True)
+                continue
+            if 1003 in seen:
+                print(f"SERR {rid} engine_error synthetic engine failure", flush=True)
+                continue
+            if 1004 in seen:
+                sys.stdout.flush()
+                os._exit(1)
+            current_delay = delay
+            if delay_file:
+                try:
+                    current_delay = max(0.0, float(open(delay_file, encoding="utf-8").read().strip() or "0"))
+                except (OSError, ValueError):
+                    current_delay = delay
+            if current_delay:
+                time.sleep(current_delay)
+            if decoy:
+                print("SL 999999999 0 0 0x0p+0", flush=True)
+                print("SDONE 999999999 sets=1 prefix_tokens=0 set_tokens=0 prefill_ms=0.0 sets_ms=0.0",
+                      flush=True)
+            first_sl = None
+            if sets:
+                _q_lens, slots, candidates, suffix = sets[0]
+                first_sl = _sl_line(rid, 0, 0, candidates[0], slots[0], len(prefix), len(suffix))
+            if 1005 in seen:
+                if first_sl:
+                    print(first_sl, flush=True)
+                print(f"SERR {rid} engine_error synthetic partial failure", flush=True)
+                continue
+            if 1006 in seen:
+                if first_sl:
+                    print(first_sl, flush=True)
+                print(f"SERR {rid} too_long synthetic partial too long", flush=True)
+                continue
+            if 1007 in seen:
+                if first_sl:
+                    print(first_sl, flush=True)
+                sys.stdout.flush()
+                os._exit(1)
+            set_tokens = sum(len(suffix) for _q_lens, _slots, _candidates, suffix in sets)
+            for set_index, (_q_lens, slots, candidates, suffix) in enumerate(sets):
+                for slot_index, (slot_pos, cands) in enumerate(zip(slots, candidates)):
+                    print(_sl_line(rid, set_index, slot_index, cands, slot_pos,
+                                   len(prefix), len(suffix)), flush=True)
+                    if line_delay:
+                        time.sleep(line_delay)
+            print(
+                f"SDONE {rid} sets={len(sets)} prefix_tokens={len(prefix)} "
+                f"set_tokens={set_tokens} prefill_ms=0.125 sets_ms=0.25",
+                flush=True,
+            )
+            continue
         if not line.startswith("SCORE"):
             continue
         if not decision_mode:
             print(f"SERR {_rid_hint(line)} decision_disabled SCORE requires --decision", flush=True)
+            continue
+        if setscore:
+            print(f"SERR {_rid_hint(line)} invalid_request SCORE is not supported by this fake engine", flush=True)
             continue
         try:
             rid, prefix, rows = _parse_score(line)
