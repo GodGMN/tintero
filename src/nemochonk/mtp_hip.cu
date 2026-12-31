@@ -10,14 +10,14 @@
 namespace {
 using namespace nemo;
 constexpr int batch = 512;
-int setting(const char* name, int fallback, int minimum, int maximum) {
+template <class T> T setting(const char* name, T fallback, T minimum, T maximum) {
     const char* value = std::getenv(name);
     if (!value)
         return fallback;
-    int n = 0;
+    T n = 0;
     const auto* end = value + std::string_view(value).size();
     auto result = std::from_chars(value, end, n);
-    if (result.ec != std::errc{} || result.ptr != end || n < minimum || n > maximum)
+    if (result.ec != std::errc{} || result.ptr != end || !(n >= minimum && n <= maximum))
         throw std::invalid_argument(std::string("invalid ") + name);
     return n;
 }
@@ -67,27 +67,50 @@ __global__ void add(float* x, const float* y, const float* z) {
 // Score the frequent vocabulary prefix and the latest token IDs in one pass.
 // Duplicate IDs have identical scores, so no host-side deduplication is needed.
 __global__ void draft_vocab(const uint8_t* output, const int8_t* x, const half* scales, int rows, const int* recent,
-                            int count, GreedyKey* best) {
+                            int count, GreedyKey* best, float* scores) {
     const int row = blockIdx.x * 4 + threadIdx.y;
     if (row >= rows + count)
         return;
     const int id = row < rows ? row : recent[row - rows];
-    const uint8_t* w = output + size_t(id) * (width / 32 * 34);
-    const int lane = threadIdx.x;
-    float sum = 0;
-#pragma unroll 4
-    for (int i = lane * 8; i < width; i += 256) {
-        const auto* part = w + (i / 32) * 34;
-        const auto* p = part + 2 + i % 32;
-        const int dot = dot4(load4(p + 4), x + i + 4, dot4(load4(p), x + i));
-        sum += __half2float(scales[i / 32]) * (iq::ld_half_aligned2(part) * dot);
+    float sum[1] = {};
+    dense_rows<1, 8>(output, id, width, x, scales, sum);
+    if (!threadIdx.x) {
+        if (scores)
+            scores[row] = sum[0];
+        atomicMax(best, greedy_key(sum[0], id));
     }
-    const float score = sum_warp(sum);
-    if (!lane)
-        atomicMax(best, greedy_key(score, id));
 }
 __global__ void unpack_id(const GreedyKey* key, int* id) { *id = ~unsigned(*key); }
+// Use the score gap between two distinct tokens. Repeated IDs in the
+// history would otherwise make even an unambiguous prediction look tied.
+__global__ void draft_gap(const float* scores, const int* id, const int* recent, int rows, int count, float* result) {
+    float first = -INFINITY, second = -INFINITY;
+    for (int i = threadIdx.x; i < rows + count; i += blockDim.x) {
+        int token = i < rows ? i : recent[i - rows];
+        if (token == *id)
+            first = fmaxf(first, scores[i]);
+        else
+            second = fmaxf(second, scores[i]);
+    }
+    __shared__ float top[8], other[8];
+    first = max_warp(first);
+    second = max_warp(second);
+    if (!(threadIdx.x & 31)) {
+        top[threadIdx.x / 32] = first;
+        other[threadIdx.x / 32] = second;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int i = 0; i < 8; ++i) {
+            first = fmaxf(first, top[i]);
+            second = fmaxf(second, other[i]);
+        }
+        *result = first - second;
+    }
+}
+
 struct Head : MtpWeights {
+    const float margin = setting("NEMO_MTP_MIN_GAP", 0.f, 0.f, 100.f);
     void finish() { check_hip(cudaDeviceSynchronize()); }
 
     float* fp(std::string name, int n, int rows = 1) {
@@ -120,6 +143,7 @@ struct Head : MtpWeights {
     float *states, *concat, *x, *a, *scores, *scratch, *temp, *weights;
 
     Head(const char* path, int ctx) : MtpWeights(path) {
+        mv.fast_decode = true;
         emb = load("token_embd", width, vocab);
 
         output = load("output", width, vocab, 1, recent ? vocab : rows);
@@ -172,7 +196,7 @@ struct Head : MtpWeights {
         a = alloc<float>(batch * width);
 
         scores = alloc<float>(std::max(ctx, 16 * index_limit));
-        scratch = alloc<float>(vocab);
+        scratch = alloc<float>(std::max(vocab, rows + std::min(ctx, recent)));
         temp = alloc<float>(selected * hidden);
         weights = alloc<float>(selected);
     }
@@ -183,7 +207,7 @@ struct Head : MtpWeights {
         ingest(pos, n);
     }
     void ingest(int pos, int n) {
-        mv.verifying = n == 2;
+        mv.verifying = n >= 2 && n <= 4;
         if (recent)
             check_hip(cudaMemcpyAsync(history + pos, tokens, n * sizeof(int), cudaMemcpyDeviceToDevice));
         join_tokens<<<n * width / 256, 256>>>(emb.data, tokens, states, concat);
@@ -198,7 +222,7 @@ struct Head : MtpWeights {
         layer_norm<<<n, 128>>>(ix, kn, kb, 128);
         store_kv<<<n, 256>>>(kv, kk, vv, ix, pos);
     }
-    void predict(int pos, int n, int step) {
+    void predict(int pos, int n, int step, bool evaluate) {
         auto in = a + (n - 1) * width, residual = x + (n - 1) * width;
         int length = pos + n;
         mv(query, in, scratch, 1);
@@ -238,16 +262,20 @@ struct Head : MtpWeights {
         const int count = std::min(recent, length);
         quantize<<<width / 256, 256>>>(in, mv.q, mv.scales, width);
         check_hip(cudaMemsetAsync(winner, 0, sizeof(GreedyKey)));
-        draft_vocab<<<(rows + count + 3) / 4, dim3(32, 4)>>>(output.data, mv.q, mv.scales, rows,
-                                                             history + length - count, count, winner);
+        draft_vocab<<<(rows + count + 3) / 4, dim3(32, 4)>>>(
+            output.data, mv.q, mv.scales, rows, history + length - count, count, winner, evaluate ? scratch : nullptr);
         unpack_id<<<1, 1>>>(winner, proposals + step);
+        if (evaluate)
+            draft_gap<<<1, 256>>>(scratch, proposals + step, history + length - count, rows, count, scores);
     }
-    void reply(int start, int count) {
-        int ids[4];
+    // Keep the worker frame fixed-size. A trailing -1 ends a short chain.
+    void reply(int start, int count, int pad = 0) {
+        int ids[4] = {-1, -1, -1, -1};
         check_hip(cudaMemcpy(ids, proposals + start, count * sizeof(int), cudaMemcpyDeviceToHost));
         for (int i = 0; i < count; ++i)
             if (ids[i] < 0 || ids[i] >= vocab)
                 throw std::runtime_error("invalid MTP prediction");
+        count += pad;
         if (std::fwrite(ids, sizeof(int), count, stdout) != size_t(count) || std::fflush(stdout))
             throw std::runtime_error("cannot send MTP predictions");
     }
@@ -257,7 +285,16 @@ struct Head : MtpWeights {
     void chain(int pos, int n, int depth, bool ahead) {
         int total = ahead ? 2 * depth + 1 : depth;
         for (int step = 0; step < total; ++step) {
-            predict(pos, n, step);
+            const bool evaluate = !ahead && margin > 0 && step + 1 < depth;
+            predict(pos, n, step, evaluate);
+            if (evaluate) {
+                float gap;
+                check_hip(cudaMemcpy(&gap, scores, sizeof(float), cudaMemcpyDeviceToHost));
+                if (gap < margin) {
+                    reply(0, step + 1, depth - step - 1);
+                    return;
+                }
+            }
             // Flush immediately so the target can verify while the draft continues.
             if (step + 1 == depth)
                 reply(0, depth);

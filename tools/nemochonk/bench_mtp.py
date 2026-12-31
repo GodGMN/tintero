@@ -47,6 +47,8 @@ def run_engine(exe, model, cases, head=None, depth=0, graphs=True, overlap=False
     env = os.environ.copy()
     env.pop("NEMO_MTP_B50", None)
     env.pop("NEMO_MTP_HIP", None)
+    if not head:
+        env.pop("TINTERO_NEMOCHONK_SPEC", None)
     env["NEMO_HIP_GRAPHS"] = str(int(graphs))
     env["NEMO_MTP_OVERLAP"] = "auto" if overlap == "auto" else str(int(overlap))
     if head:
@@ -146,6 +148,7 @@ if __name__ == "__main__":
                                       vocab=(os.getenv("NEMO_MTP_HIP_ROWS", "32768") if args.worker == "hip"
                                              else os.getenv("NEMO_MTP_VOCAB", "shortlist")) if depth else None,
                                       recent=int(os.getenv("NEMO_MTP_RECENT", "0")) if depth and args.worker == "hip" else None,
+                                      min_gap=os.getenv("NEMO_MTP_MIN_GAP") if depth and args.worker == "hip" else None,
                                       results=rows)), file=out)
         print("Matched output tokens", sum(len(row["output"]) for row in rows.values()), flush=True)
 

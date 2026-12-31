@@ -16,10 +16,12 @@
 
 namespace nemo {
 
-// Keep the SYCL runtime out of the HIP process. One private full-duplex
+// The draft runs separately on the same HIP device or on a SYCL device.
+// One private full-duplex
 // socket carries [position, count, depth], token IDs, FP32 states and
 // one reply (-1 for KV-only, otherwise one ID per step). A negative depth
 // requests a second reply containing a predicted anchor and its drafts.
+// In serial HIP mode the worker may pad a short chain with trailing -1s.
 class MtpClient {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     int fd = -1;
@@ -117,12 +119,20 @@ public:
 #endif
     }
 
-    void read_drafts(std::span<int> drafts) {
+    int read_drafts(std::span<int> drafts) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
+        int count = 0;
+        bool padded = false;
         for (int& token : drafts) {
             token = receive();
-            if (token < 0 || token >= vocab) throw std::runtime_error("invalid MTP response");
+            if (token == -1 && local_gpu && overlap == OverlapMode::off && count > 0) {
+                padded = true;
+                continue;
+            }
+            if (padded || token < 0 || token >= vocab) throw std::runtime_error("invalid MTP response");
+            ++count;
         }
+        return count;
 #else
         throw std::logic_error("MTP not available");
 #endif

@@ -159,7 +159,7 @@ struct Session {
             }
         }
         if (stream && pos == req.prompt.size()) prefix.finish(gpu, logits);
-        // The B50 rows and the carried target state follow one prompt only. After STOP start over.
+        // The draft rows and the carried target state follow one prompt only. After STOP start over.
         else if (mtp) prefix.invalidate();
         if (stream && prefix.enabled())
             std::fprintf(stderr, "NemoChonk prefix: source=%s reused=%zu/%zu restore_ms=%.1f marks=%zu ram_mib=%zu\n",
@@ -182,8 +182,10 @@ struct Session {
         MtpSelection selection(mtp ? mtp->policy : DraftPolicy::always);
         bool ahead = false, aligned = false, reuse_window = false;
         int launched = 0, reused = 0, skipped = 0;
-        const bool suffix = greedy && spec.config().enabled && images.empty();
-        if (suffix) spec.start_request(req.prompt);
+        const bool track = greedy && spec.config().enabled && images.empty();
+        const bool suffix = track && !mtp;
+        const bool hybrid = track && mtp;
+        if (track) spec.start_request(req.prompt);
         int row = 0, drafts = 0;
         for (int i = 0; i < req.limit && !stop && (i || !logits.empty()); ++i) {
             if (i && !drafts) {
@@ -215,10 +217,16 @@ struct Session {
                     if (!reuse_window || ahead) {
                         int count = int(previous.size()/width);
                         window[0] = output.back();
+                        // An exact suffix match can replace a neural proposal.
+                        // Still update the head KV with the new target states.
+                        const int copied = hybrid ? spec.suffix().propose_direct(window.data()+1,
+                            std::min(spec.config().max_draft, req.limit-i-1), spec.config().min_match) : 0;
+                        if (copied) drafts = copied;
                         mtp->update(gpu.position()+1-count, std::span(output).last(count), previous,
-                                    ahead ? -drafts : drafts);
+                                    copied ? 0 : ahead ? -drafts : drafts);
                         previous.clear();
-                        if (!reuse_window) mtp->read_drafts(std::span(window).subspan(1,drafts));
+                        if (!reuse_window && !copied)
+                            drafts = mtp->read_drafts(std::span(window).subspan(1,drafts));
                     }
                     proposed += drafts;
                     states.resize((1+drafts)*width);
@@ -238,7 +246,7 @@ struct Session {
                     }
                 } else {
                     // While paused, collect exactly the shifted target states
-                    // needed to rebuild the missing B50 KV range in one update.
+                    // needed to rebuild the missing draft KV range in one update.
                     std::span<float> state;
                     if (action == MtpSelection::Action::retain_state) {
                         previous.resize(previous.size()+width);
@@ -299,7 +307,7 @@ struct Session {
             else if (id == req.think_end) thinking = false;
             else if (thinking) ++thought;
             output.push_back(id);
-            if (suffix) spec.commit_token(id);
+            if (track) spec.commit_token(id);
             if (stream) {
                 std::printf("T %d\n", id);
                 std::fflush(stdout);
@@ -310,6 +318,7 @@ struct Session {
             }
             history.push(id);
         }
+        if (hybrid) mtp->finish_prefill();
         if (suffix && drafts) gpu.reject_draft(row-1);
         if (stop) reason = "cancel";
         double prompt_ms = ms(start,prefilled), decode_ms = ms(prefilled,Clock::now());
@@ -398,7 +407,8 @@ int run(const std::string& path, const std::string& tokens, int generate, int co
             worker.start(head, context, limits.mtp_steps);
         }
         auto cfg = SpecConfig::from_env();
-        cfg.enabled = cfg.enabled && !limits.mtp_steps && std::min(context, limits.batch) > 1;
+        const bool serial_hip = worker.local_gpu && worker.overlap == OverlapMode::off;
+        cfg.enabled = cfg.enabled && (!limits.mtp_steps || serial_hip) && std::min(context, limits.batch) > 1;
         if (cfg.enabled) {
             cfg.max_draft = std::min({cfg.max_draft, 3, context-1, limits.batch-1});
             limits.suffix_steps = cfg.max_draft;
