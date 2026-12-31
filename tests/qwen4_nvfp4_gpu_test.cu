@@ -253,6 +253,40 @@ int main() {
         std::printf("Grouped 5-expert (15 pairs): W4A32_cvt=%.2f us vs prequant_sm120a_m16n8k64=%.2f us\n",
                     ms_w4a32 * 1000.0f / G_ITERS, ms_mma * 1000.0f / G_ITERS);
 
+        // 2b2. Bit-exactness & speed check for 2-stage cp.async double-buffered verify MoE kernels!
+        {
+            ck(cudaMemset(d_slot_m, 0, size_t(pairs) * K * sizeof(float)), "zero slot async");
+            nvfp4_k::launch_quantize_rows_nvfp4(d_hid_m, d_xfp4, d_xsf, d_xouter, M, K);
+            nvfp4_k::moe_nvfp4_mma_gate_up_async_kernel<<<dim3((FF + 31) / 32, h_nact), dim3(32, 4)>>>(
+                d_gate, g_eb, d_up, g_eb, d_xfp4, d_xsf, d_xouter, d_off, d_btok, d_mid_m, K, FF, nullptr, d_act, d_nact);
+            nvfp4_k::launch_quantize_rows_nvfp4(d_mid_m, d_xfp4, d_xsf, d_xouter, pairs, FF);
+            nvfp4_k::moe_nvfp4_mma_down_slot_async_kernel<<<dim3((K + 63) / 64, h_nact), dim3(32, 4)>>>(
+                d_down, d_eb, d_xfp4, d_xsf, d_xouter, d_off, d_slot_m, FF, K, nullptr, d_act, d_nact);
+            ck(cudaDeviceSynchronize(), "sync mma async");
+            std::vector<float> async_slot(size_t(pairs) * K);
+            ck(cudaMemcpy(async_slot.data(), d_slot_m, async_slot.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h async");
+            float max_abs = 0.0f;
+            for (size_t i = 0; i < async_slot.size(); ++i) {
+                max_abs = std::max(max_abs, std::fabs(async_slot[i] - mma_slot[i]));
+            }
+            ck(cudaEventRecord(me0), "mrec_a0");
+            for (int i = 0; i < G_ITERS; ++i) {
+                nvfp4_k::launch_quantize_rows_nvfp4(d_hid_m, d_xfp4, d_xsf, d_xouter, M, K);
+                nvfp4_k::moe_nvfp4_mma_gate_up_async_kernel<<<dim3((FF + 31) / 32, h_nact), dim3(32, 4)>>>(
+                    d_gate, g_eb, d_up, g_eb, d_xfp4, d_xsf, d_xouter, d_off, d_btok, d_mid_m, K, FF, nullptr, d_act, d_nact);
+                nvfp4_k::launch_quantize_rows_nvfp4(d_mid_m, d_xfp4, d_xsf, d_xouter, pairs, FF);
+                nvfp4_k::moe_nvfp4_mma_down_slot_async_kernel<<<dim3((K + 63) / 64, h_nact), dim3(32, 4)>>>(
+                    d_down, d_eb, d_xfp4, d_xsf, d_xouter, d_off, d_slot_m, FF, K, nullptr, d_act, d_nact);
+            }
+            ck(cudaEventRecord(me1), "mrec_a1");
+            ck(cudaEventSynchronize(me1), "msync_a1");
+            float ms_async = 0.0f;
+            ck(cudaEventElapsedTime(&ms_async, me0, me1), "melapsed_a");
+            std::printf("sm_120a cp.async verify MoE vs direct: max_abs=%.3e  %.2f us (vs %.2f us direct)\n",
+                        max_abs, ms_async * 1000.0f / G_ITERS, ms_mma * 1000.0f / G_ITERS);
+            check(max_abs < 1e-5f, "cp.async verify MoE is bit-exact to direct m16n8k64");
+        }
+
         // 2c. Test TN=4/2/1 prefill tiling (expert 0 = 45 tokens -> TN=4 + TN=2; expert 1 = 19 tokens -> TN=4).
         constexpr int PM = 64;
         std::vector<float> h_phid(size_t(PM) * K);

@@ -573,6 +573,96 @@ int main() {
         return 77;
     }
 
+    // Test BF16 Tensor Core small-M GEMM (m16n8k16) + fused 1-row aux (MoE router + shexp_gate, ssm_ba, ple_proj)
+    auto test_bf16_case = [](int M, int N, int K, bool with_aux) {
+        std::vector<float> wf(size_t(N) * K), xf(size_t(M) * K), waux_f(with_aux ? K : 0);
+        for (size_t i = 0; i < wf.size(); ++i) wf[i] = det_val(i + 501) * 0.5f;
+        for (size_t i = 0; i < xf.size(); ++i) xf[i] = det_val(i + 502) * 1.5f;
+        for (size_t i = 0; i < waux_f.size(); ++i) waux_f[i] = det_val(i + 503) * 0.5f;
+        std::vector<uint16_t> w_bf16(wf.size()), waux_bf16(waux_f.size());
+        auto f32_to_bf16 = [](float f) -> uint16_t {
+            uint32_t u;
+            std::memcpy(&u, &f, 4);
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            return static_cast<uint16_t>(u >> 16);
+        };
+        auto bf16_to_f32 = [](uint16_t b) -> float {
+            uint32_t u = uint32_t(b) << 16;
+            float f;
+            std::memcpy(&f, &u, 4);
+            return f;
+        };
+        for (size_t i = 0; i < wf.size(); ++i) w_bf16[i] = f32_to_bf16(wf[i]);
+        for (size_t i = 0; i < waux_f.size(); ++i) waux_bf16[i] = f32_to_bf16(waux_f[i]);
+
+        std::vector<float> y_ref(size_t(M) * N, 0.0f), yaux_ref(with_aux ? M : 0, 0.0f);
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    acc += double(bf16_to_f32(w_bf16[size_t(n) * K + k])) * double(bf16_to_f32(f32_to_bf16(xf[size_t(m) * K + k])));
+                }
+                y_ref[size_t(m) * N + n] = static_cast<float>(acc);
+            }
+            if (with_aux) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    acc += double(bf16_to_f32(waux_bf16[k])) * double(xf[size_t(m) * K + k]);
+                }
+                yaux_ref[m] = static_cast<float>(acc);
+            }
+        }
+
+        uint8_t *d_w = nullptr, *d_waux = nullptr;
+        float *d_x = nullptr, *d_y = nullptr, *d_yaux = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_w, w_bf16.size() * 2));
+        CHECK_CUDA(cudaMalloc(&d_x, xf.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_y, y_ref.size() * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_w, w_bf16.data(), w_bf16.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_x, xf.data(), xf.size() * sizeof(float), cudaMemcpyHostToDevice));
+        if (with_aux) {
+            CHECK_CUDA(cudaMalloc(&d_waux, waux_bf16.size() * 2));
+            CHECK_CUDA(cudaMalloc(&d_yaux, size_t(M) * sizeof(float)));
+            CHECK_CUDA(cudaMemcpy(d_waux, waux_bf16.data(), waux_bf16.size() * 2, cudaMemcpyHostToDevice));
+            qwen4::nvfp4_dense::launch_bf16_mma_small_aux(d_w, size_t(K) * 2, d_waux, d_x, d_y, d_yaux, M, K, N, nullptr);
+        } else {
+            qwen4::nvfp4_dense::launch_bf16_mma_small(d_w, size_t(K) * 2, d_x, d_y, M, K, N, nullptr);
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<float> y_gpu(y_ref.size()), yaux_gpu(yaux_ref.size());
+        CHECK_CUDA(cudaMemcpy(y_gpu.data(), d_y, y_gpu.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        const double err = rel_l2(y_gpu, y_ref);
+        double err_aux = 0.0;
+        if (with_aux) {
+            CHECK_CUDA(cudaMemcpy(yaux_gpu.data(), d_yaux, yaux_gpu.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            err_aux = rel_l2(yaux_gpu, yaux_ref);
+        }
+        cudaEvent_t e0, e1;
+        CHECK_CUDA(cudaEventCreate(&e0)); CHECK_CUDA(cudaEventCreate(&e1));
+        constexpr int ITERS = 200;
+        CHECK_CUDA(cudaEventRecord(e0));
+        for (int it = 0; it < ITERS; ++it) {
+            if (with_aux) qwen4::nvfp4_dense::launch_bf16_mma_small_aux(d_w, size_t(K) * 2, d_waux, d_x, d_y, d_yaux, M, K, N, nullptr);
+            else qwen4::nvfp4_dense::launch_bf16_mma_small(d_w, size_t(K) * 2, d_x, d_y, M, K, N, nullptr);
+        }
+        CHECK_CUDA(cudaEventRecord(e1));
+        CHECK_CUDA(cudaEventSynchronize(e1));
+        float ms = 0.0f;
+        CHECK_CUDA(cudaEventElapsedTime(&ms, e0, e1));
+        const float us = ms * 1000.0f / ITERS;
+        std::printf("BF16 MMA small (%d x %d x %d%s): rel_l2=%.6f aux=%.6f  %.2f us\n",
+                    M, N, K, with_aux ? "+aux1" : "", err, err_aux, us);
+        if (err > 1e-4 || err_aux > 1e-4) { std::fprintf(stderr, "FAIL BF16 MMA small\n"); std::exit(1); }
+        CHECK_CUDA(cudaEventDestroy(e0)); CHECK_CUDA(cudaEventDestroy(e1));
+        CHECK_CUDA(cudaFree(d_w)); CHECK_CUDA(cudaFree(d_x)); CHECK_CUDA(cudaFree(d_y));
+        if (with_aux) { CHECK_CUDA(cudaFree(d_waux)); CHECK_CUDA(cudaFree(d_yaux)); }
+    };
+    test_bf16_case(8, 256, 2048, true);
+    test_bf16_case(8, 64, 2048, false);
+    test_bf16_case(8, 512, 2048, false);
+    test_bf16_case(8, 2048, 2048, false);
+    test_bf16_case(5, 256, 2048, true);
+
     test_dense_case(1, 12288, 2048, true);
     test_dense_case(1, 2048, 4096, true);
     test_dense_case(8, 12288, 2048, true);

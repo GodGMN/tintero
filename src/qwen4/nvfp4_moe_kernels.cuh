@@ -1134,6 +1134,295 @@ __global__ void moe_nvfp4_mma_down_slot_kernel(const uint8_t* __restrict__ down_
 #endif
 }
 
+#ifdef QWEN4_HAS_SM120A_FP4
+__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr));
+}
+__device__ __forceinline__ void cp_async_commit_group() {
+    asm volatile("cp.async.commit_group;\n");
+}
+__device__ __forceinline__ void cp_async_wait_group_1() {
+    asm volatile("cp.async.wait_group 1;\n");
+}
+__device__ __forceinline__ void cp_async_wait_group_0() {
+    asm volatile("cp.async.wait_group 0;\n");
+}
+#endif
+
+// Blackwell sm_120a 2-stage cp.async double-buffered Gate+Up+SwiGLU for verify (M <= 16, K <= 2048, K % 128 == 0).
+// Stages x_fp4/x_sf once in bank-conflict-free SMEM and pipelines 128-bit weight loads per warp with zero
+// CTA-wide __syncthreads() inside the K loop. Mathematically bit-exact to moe_nvfp4_mma_gate_up_kernel.
+// Grid: ((ff_dim + 31) / 32, grid_y), Block: (32, 4).
+__global__ void moe_nvfp4_mma_gate_up_async_kernel(const uint8_t* __restrict__ gate_exps, size_t g_eb,
+                                                   const uint8_t* __restrict__ up_exps, size_t u_eb,
+                                                   const uint8_t* __restrict__ x_fp4,
+                                                   const uint8_t* __restrict__ x_sf,
+                                                   const float* __restrict__ x_outer,
+                                                   const int* __restrict__ exp_offsets,
+                                                   const int* __restrict__ bucket_tok,
+                                                   float* __restrict__ moe_mid,
+                                                   int K, int ff_dim,
+                                                   const int* __restrict__ slot_of,
+                                                   const int* __restrict__ active_experts,
+                                                   const int* __restrict__ n_active) {
+#ifdef QWEN4_HAS_SM120A_FP4
+    const int exp = active_experts ? ((blockIdx.y < *n_active) ? active_experts[blockIdx.y] : -1)
+                                   : static_cast<int>(blockIdx.y);
+    if (exp < 0) return;
+    const int start = exp_offsets[exp];
+    const int end = exp_offsets[exp + 1];
+    if (start == end) return;
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y; // 0..3
+    const int tid = warp * 32 + lane;
+    const int row_base = (blockIdx.x * blockDim.y + warp) * 8;
+    const int r_in_warp = lane >> 2; // 0..7
+    const int t_sub = lane & 3;      // 0..3
+    const int row = row_base + r_in_warp;
+    if (row_base >= ff_dim) return;
+    const int safe_row = (row < ff_dim) ? row : (ff_dim - 1);
+
+    const size_t e_idx = size_t(slot_of ? slot_of[exp] : exp);
+    const uint8_t* g_slab = gate_exps + e_idx * g_eb;
+    const uint8_t* u_slab = up_exps + e_idx * u_eb;
+    const size_t fp4_rb = nvfp4::fp4_row_bytes(K);
+    const size_t sf_off = nvfp4::sf_offset(ff_dim, K);
+    const size_t sf_rb  = nvfp4::sf_row_bytes(K);
+    const size_t meta_off = nvfp4::meta_offset(ff_dim, K);
+
+    const uint8_t* g_fp4_row = g_slab + size_t(safe_row) * fp4_rb;
+    const uint8_t* u_fp4_row = u_slab + size_t(safe_row) * fp4_rb;
+    const uint8_t* g_sf_row  = g_slab + sf_off + size_t(safe_row) * sf_rb;
+    const uint8_t* u_sf_row  = u_slab + sf_off + size_t(safe_row) * sf_rb;
+    const float g_s2 = *reinterpret_cast<const float*>(g_slab + meta_off);
+    const float u_s2 = *reinterpret_cast<const float*>(u_slab + meta_off);
+
+    const int n128 = K >> 7;
+    const int fp4_v4 = static_cast<int>(fp4_rb >> 4); // uint4s per row (<= 64 for K <= 2048)
+    const int sf_u32 = static_cast<int>(sf_rb >> 2);  // uint32s per row (<= 32 for K <= 2048)
+
+    // Bank-conflict-free padded SMEM: stride 260/36/20 -> 0 bank conflicts on all LDS.32 accesses, 16B aligned.
+    alignas(16) __shared__ uint32_t s_xf[8][260];
+    alignas(16) __shared__ uint32_t s_xs[8][36];
+    alignas(16) __shared__ uint32_t s_g[2][4][8][20];
+    alignas(16) __shared__ uint32_t s_u[2][4][8][20];
+
+    for (int t0 = start; t0 < end; t0 += 8) {
+        const int cnt = min(8, end - t0);
+        // Cooperatively stage cnt <= 8 input rows (duplicated for lanes >= cnt) once per CTA.
+        const int total_xf_v4 = 8 * fp4_v4;
+        for (int idx = tid; idx < total_xf_v4; idx += 128) {
+            const int tok = idx / fp4_v4;
+            const int v = idx - tok * fp4_v4;
+            const int tid_tok = bucket_tok[(tok < cnt) ? (t0 + tok) : t0];
+            reinterpret_cast<uint4*>(&s_xf[tok][0])[v] =
+                __ldg(reinterpret_cast<const uint4*>(x_fp4 + size_t(tid_tok) * fp4_rb) + v);
+        }
+        const int total_xs_u32 = 8 * sf_u32;
+        for (int idx = tid; idx < total_xs_u32; idx += 128) {
+            const int tok = idx / sf_u32;
+            const int s = idx - tok * sf_u32;
+            const int tid_tok = bucket_tok[(tok < cnt) ? (t0 + tok) : t0];
+            s_xs[tok][s] = __ldg(reinterpret_cast<const uint32_t*>(x_sf + size_t(tid_tok) * sf_rb) + s);
+        }
+        __syncthreads();
+
+        // Prime stage 0 (warp-private 16B cp.async.cg: 4 lanes = 64B = 1 row of K=128).
+        cp_async_cg_16(&s_g[0][warp][r_in_warp][t_sub * 4], g_fp4_row + size_t(t_sub) * 16);
+        cp_async_cg_16(&s_u[0][warp][r_in_warp][t_sub * 4], u_fp4_row + size_t(t_sub) * 16);
+        cp_async_commit_group();
+
+        float acc[4] = {};
+        for (int k128 = 0; k128 < n128; ++k128) {
+            const int cur = k128 & 1;
+            const int nxt = cur ^ 1;
+            if (k128 + 1 < n128) {
+                const size_t noff = size_t(k128 + 1) * 64 + size_t(t_sub) * 16;
+                cp_async_cg_16(&s_g[nxt][warp][r_in_warp][t_sub * 4], g_fp4_row + noff);
+                cp_async_cg_16(&s_u[nxt][warp][r_in_warp][t_sub * 4], u_fp4_row + noff);
+                cp_async_commit_group();
+                cp_async_wait_group_1();
+            } else {
+                cp_async_wait_group_0();
+            }
+            __syncwarp();
+
+            const uint2 raw_sf2 = __ldg(reinterpret_cast<const uint2*>(
+                ((t_sub & 1) ? u_sf_row : g_sf_row) + size_t(k128) * 8));
+
+            #pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int k64 = (k128 << 1) + sub;
+                const uint32_t raw_sf = sub ? raw_sf2.y : raw_sf2.x;
+                const uint32_t w_scales = (raw_sf & 0x7f7f7f7fu) & ~__vcmpeq4(raw_sf, 0x7f7f7f7fu);
+                const uint32_t q0 = s_g[cur][warp][r_in_warp][sub * 8 + t_sub];
+                const uint32_t q1 = s_u[cur][warp][r_in_warp][sub * 8 + t_sub];
+                const uint32_t q2 = s_g[cur][warp][r_in_warp][sub * 8 + 4 + t_sub];
+                const uint32_t q3 = s_u[cur][warp][r_in_warp][sub * 8 + 4 + t_sub];
+                const uint32_t xq0 = s_xf[r_in_warp][k64 * 8 + t_sub];
+                const uint32_t xq1 = s_xf[r_in_warp][k64 * 8 + 4 + t_sub];
+                const uint32_t x_scales = s_xs[r_in_warp][k64];
+                mma_m16n8k64_acc_direct(acc, q0, q1, q2, q3, w_scales, xq0, xq1, x_scales);
+            }
+            __syncwarp();
+        }
+
+        if (row < ff_dim) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int local_t = t_sub * 2 + j;
+                if (local_t < cnt) {
+                    const int tid_tok = bucket_tok[t0 + local_t];
+                    const float xo = __ldg(x_outer + tid_tok);
+                    const float gv = (j ? acc[1] : acc[0]) * (g_s2 * xo);
+                    const float uv = (j ? acc[3] : acc[2]) * (u_s2 * xo);
+                    moe_mid[size_t(t0 + local_t) * ff_dim + row] = (gv * sigmoid_f(gv)) * uv;
+                }
+            }
+        }
+        if (t0 + 8 < end) __syncthreads();
+    }
+#else
+    (void)gate_exps; (void)g_eb; (void)up_exps; (void)u_eb;
+    (void)x_fp4; (void)x_sf; (void)x_outer;
+    (void)exp_offsets; (void)bucket_tok; (void)moe_mid; (void)K; (void)ff_dim;
+    (void)slot_of; (void)active_experts; (void)n_active;
+#endif
+}
+
+// Blackwell sm_120a 2-stage cp.async double-buffered Down Projection for verify (M <= 16, ff_dim <= 1024, ff_dim % 128 == 0).
+// Mathematically bit-exact to moe_nvfp4_mma_down_slot_kernel.
+// Grid: ((width + 63) / 64, grid_y), Block: (32, 4).
+__global__ void moe_nvfp4_mma_down_slot_async_kernel(const uint8_t* __restrict__ down_exps, size_t d_eb,
+                                                     const uint8_t* __restrict__ x_fp4,
+                                                     const uint8_t* __restrict__ x_sf,
+                                                     const float* __restrict__ x_outer,
+                                                     const int* __restrict__ exp_offsets,
+                                                     float* __restrict__ slot_out,
+                                                     int ff_dim, int width,
+                                                     const int* __restrict__ slot_of,
+                                                     const int* __restrict__ active_experts,
+                                                     const int* __restrict__ n_active) {
+#ifdef QWEN4_HAS_SM120A_FP4
+    const int exp = active_experts ? ((blockIdx.y < *n_active) ? active_experts[blockIdx.y] : -1)
+                                   : static_cast<int>(blockIdx.y);
+    if (exp < 0) return;
+    const int start = exp_offsets[exp];
+    const int end = exp_offsets[exp + 1];
+    if (start == end) return;
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid = warp * 32 + lane;
+    const int row_base = (blockIdx.x * blockDim.y + warp) * 16;
+    const int r_in_warp = lane >> 2; // 0..7
+    const int t_sub = lane & 3;      // 0..3
+    const int row0 = row_base + r_in_warp;
+    const int row1 = row0 + 8;
+    if (row_base >= width) return;
+    const int safe_r0 = (row0 < width) ? row0 : (width - 1);
+    const int safe_r1 = (row1 < width) ? row1 : (width - 1);
+
+    const size_t e_idx = size_t(slot_of ? slot_of[exp] : exp);
+    const uint8_t* d_slab = down_exps + e_idx * d_eb;
+    const size_t fp4_rb = nvfp4::fp4_row_bytes(ff_dim);
+    const size_t sf_off = nvfp4::sf_offset(width, ff_dim);
+    const size_t sf_rb  = nvfp4::sf_row_bytes(ff_dim);
+    const size_t meta_off = nvfp4::meta_offset(width, ff_dim);
+
+    const uint8_t* a_fp4_row = d_slab + size_t(safe_r0) * fp4_rb;
+    const uint8_t* b_fp4_row = d_slab + size_t(safe_r1) * fp4_rb;
+    const uint8_t* a_sf_row  = d_slab + sf_off + size_t(safe_r0) * sf_rb;
+    const uint8_t* b_sf_row  = d_slab + sf_off + size_t(safe_r1) * sf_rb;
+    const float d_s2 = *reinterpret_cast<const float*>(d_slab + meta_off);
+
+    const int n128 = ff_dim >> 7;
+    const int fp4_v4 = static_cast<int>(fp4_rb >> 4); // <= 32 for ff_dim <= 1024
+    const int sf_u32 = static_cast<int>(sf_rb >> 2);  // <= 16 for ff_dim <= 1024
+
+    alignas(16) __shared__ uint32_t s_xf[8][132];
+    alignas(16) __shared__ uint32_t s_xs[8][20];
+    alignas(16) __shared__ uint32_t s_a[2][4][8][20];
+    alignas(16) __shared__ uint32_t s_b[2][4][8][20];
+
+    for (int t0 = start; t0 < end; t0 += 8) {
+        const int cnt = min(8, end - t0);
+        const int total_xf_v4 = 8 * fp4_v4;
+        for (int idx = tid; idx < total_xf_v4; idx += 128) {
+            const int tok = idx / fp4_v4;
+            const int v = idx - tok * fp4_v4;
+            const int tok_slot = (tok < cnt) ? (t0 + tok) : t0;
+            reinterpret_cast<uint4*>(&s_xf[tok][0])[v] =
+                __ldg(reinterpret_cast<const uint4*>(x_fp4 + size_t(tok_slot) * fp4_rb) + v);
+        }
+        const int total_xs_u32 = 8 * sf_u32;
+        for (int idx = tid; idx < total_xs_u32; idx += 128) {
+            const int tok = idx / sf_u32;
+            const int s = idx - tok * sf_u32;
+            const int tok_slot = (tok < cnt) ? (t0 + tok) : t0;
+            s_xs[tok][s] = __ldg(reinterpret_cast<const uint32_t*>(x_sf + size_t(tok_slot) * sf_rb) + s);
+        }
+        __syncthreads();
+
+        cp_async_cg_16(&s_a[0][warp][r_in_warp][t_sub * 4], a_fp4_row + size_t(t_sub) * 16);
+        cp_async_cg_16(&s_b[0][warp][r_in_warp][t_sub * 4], b_fp4_row + size_t(t_sub) * 16);
+        cp_async_commit_group();
+
+        float acc[4] = {};
+        for (int k128 = 0; k128 < n128; ++k128) {
+            const int cur = k128 & 1;
+            const int nxt = cur ^ 1;
+            if (k128 + 1 < n128) {
+                const size_t noff = size_t(k128 + 1) * 64 + size_t(t_sub) * 16;
+                cp_async_cg_16(&s_a[nxt][warp][r_in_warp][t_sub * 4], a_fp4_row + noff);
+                cp_async_cg_16(&s_b[nxt][warp][r_in_warp][t_sub * 4], b_fp4_row + noff);
+                cp_async_commit_group();
+                cp_async_wait_group_1();
+            } else {
+                cp_async_wait_group_0();
+            }
+            __syncwarp();
+
+            const uint2 raw_sf2 = __ldg(reinterpret_cast<const uint2*>(
+                ((t_sub & 1) ? b_sf_row : a_sf_row) + size_t(k128) * 8));
+
+            #pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int k64 = (k128 << 1) + sub;
+                const uint32_t raw_sf = sub ? raw_sf2.y : raw_sf2.x;
+                const uint32_t w_scales = (raw_sf & 0x7f7f7f7fu) & ~__vcmpeq4(raw_sf, 0x7f7f7f7fu);
+                const uint32_t q0 = s_a[cur][warp][r_in_warp][sub * 8 + t_sub];
+                const uint32_t q1 = s_b[cur][warp][r_in_warp][sub * 8 + t_sub];
+                const uint32_t q2 = s_a[cur][warp][r_in_warp][sub * 8 + 4 + t_sub];
+                const uint32_t q3 = s_b[cur][warp][r_in_warp][sub * 8 + 4 + t_sub];
+                const uint32_t xq0 = s_xf[r_in_warp][k64 * 8 + t_sub];
+                const uint32_t xq1 = s_xf[r_in_warp][k64 * 8 + 4 + t_sub];
+                const uint32_t x_scales = s_xs[r_in_warp][k64];
+                mma_m16n8k64_acc_direct(acc, q0, q1, q2, q3, w_scales, xq0, xq1, x_scales);
+            }
+            __syncwarp();
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int local_t = t_sub * 2 + j;
+            if (local_t < cnt) {
+                const float sc = d_s2 * __ldg(x_outer + t0 + local_t);
+                if (row0 < width) slot_out[size_t(t0 + local_t) * width + row0] = (j ? acc[1] : acc[0]) * sc;
+                if (row1 < width) slot_out[size_t(t0 + local_t) * width + row1] = (j ? acc[3] : acc[2]) * sc;
+            }
+        }
+        if (t0 + 8 < end) __syncthreads();
+    }
+#else
+    (void)down_exps; (void)d_eb; (void)x_fp4; (void)x_sf; (void)x_outer;
+    (void)exp_offsets; (void)slot_out;
+    (void)ff_dim; (void)width; (void)slot_of; (void)active_experts; (void)n_active;
+#endif
+}
+
 // ============================================================================
 // 6. Blackwell sm_120a Fused Gate+Up+SwiGLU -> NVFP4 (Verify M<=16 & Prefill M>16)
 // Eliminates FP32 d_moe_mid DRAM roundtrip and separate quantize_rows_nvfp4 launch!

@@ -94,4 +94,15 @@ void launch_nvfp4_mma_prefill(const uint8_t* w_slab,
                               const uint8_t* x_fp4, const uint8_t* x_sf, const float* x_outer,
                               float* y, int M, int N, int K, cudaStream_t s);
 
+// M=2..8 BF16 Tensor Core (m16n8k16) small-M GEMM for BF16 projections (router, ssm_ba, qsa_idx_q, ple_proj).
+void launch_bf16_mma_small(const uint8_t* w_bf16, size_t row_bytes,
+                           const float* x, float* y,
+                           int M, int K, int N, cudaStream_t s);
+
+// M=2..8 BF16 Tensor Core small-M GEMM with fused 1-row auxiliary output (MoE router + shared-expert gate).
+void launch_bf16_mma_small_aux(const uint8_t* w_bf16, size_t row_bytes,
+                               const uint8_t* w_aux_bf16,
+                               const float* x, float* y, float* y_aux,
+                               int M, int K, int N, cudaStream_t s);
+
 } // namespace qwen4::nvfp4_dense

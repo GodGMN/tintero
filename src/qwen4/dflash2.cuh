@@ -2,6 +2,7 @@
 
 #include "top20.cuh"
 #include "weights.hpp"
+#include "../q4k.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -136,6 +137,7 @@ __global__ void capture_tap_kernel(const float* __restrict__ hidden, float* __re
 }
 
 // RMSNorm per row: out[r, i] = x[r, i] * rsqrt(mean(x[r]^2) + eps) * w[i].
+// Uses vectorized float4 loads/stores when dim % 4 == 0 (up to 16 warps = 512 threads).
 __global__ void rmsnorm_rows_kernel(const float* __restrict__ x, const float* __restrict__ w,
                                     float* __restrict__ out, int rows, int dim, float eps) {
     const int r = blockIdx.x;
@@ -148,24 +150,47 @@ __global__ void rmsnorm_rows_kernel(const float* __restrict__ x, const float* __
     const int nwarps = blockDim.x >> 5;
 
     float sq = 0.0f;
-    for (int i = tid; i < dim; i += blockDim.x) {
-        const float v = xr[i];
-        sq = fmaf(v, v, sq);
+    if ((dim & 3) == 0) {
+        const int n4 = dim >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        for (int i = tid; i < n4; i += blockDim.x) {
+            const float4 v = __ldg(x4 + i);
+            sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
+        }
+    } else {
+        for (int i = tid; i < dim; i += blockDim.x) {
+            const float v = xr[i];
+            sq = fmaf(v, v, sq);
+        }
     }
     sq = warp_sum(sq);
-    __shared__ float s_sum[8];
+    __shared__ float s_sum[16];
     __shared__ float s_inv;
     if (lane == 0) s_sum[warp] = sq;
     __syncthreads();
-    if (tid == 0) {
-        float tot = 0.0f;
-        for (int k = 0; k < nwarps; ++k) tot += s_sum[k];
-        s_inv = rsqrtf(tot / float(dim) + eps);
+    if (warp == 0) {
+        float tot = (lane < nwarps) ? s_sum[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, off);
+        if (lane == 0) s_inv = rsqrtf(tot / float(dim) + eps);
     }
     __syncthreads();
     const float inv = s_inv;
-    for (int i = tid; i < dim; i += blockDim.x) {
-        yr[i] = xr[i] * inv * w[i];
+    if ((dim & 3) == 0) {
+        const int n4 = dim >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        float4* y4 = reinterpret_cast<float4*>(yr);
+        for (int i = tid; i < n4; i += blockDim.x) {
+            const float4 xv = __ldg(x4 + i);
+            const float4 wv = __ldg(w4 + i);
+            y4[i] = make_float4(xv.x * inv * wv.x, xv.y * inv * wv.y,
+                                xv.z * inv * wv.z, xv.w * inv * wv.w);
+        }
+    } else {
+        for (int i = tid; i < dim; i += blockDim.x) {
+            yr[i] = xr[i] * inv * w[i];
+        }
     }
 }
 
@@ -275,6 +300,54 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
                               float* __restrict__ out, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = d_silu(g[i]) * u[i];
+}
+
+// Fused pre-block DFlash2 causal dynamic grouped conv -> direct Q8_1 quantization.
+// Eliminates FP32 d_df_conv_out roundtrip and 10 quantize_to_q8_1 launches per draft step!
+// Grid: ((dim / 32 + 3) / 4, B), Block: (32, 4).
+__global__ void dflash2_conv_q8_1_kernel(const float* __restrict__ h,
+                                         const float* __restrict__ dyn,
+                                         const float* __restrict__ base,
+                                         int8_t* __restrict__ q_out,
+                                         __half2* __restrict__ ds_out,
+                                         int B, int dim, int kernel_size, int group_size) {
+    const int t = blockIdx.y;
+    const int blk_in_row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int n_blks_row = dim >> 5;
+    if (t >= B || blk_in_row >= n_blks_row) return;
+    const int lane = threadIdx.x;
+    const int c = (blk_in_row << 5) + lane;
+    const int n_groups = dim / group_size;
+    const int g = c / group_size;
+    float sum = 0.0f;
+    for (int tap = 0; tap < kernel_size; ++tap) {
+        if (t >= tap) {
+            const float w_base = __ldg(base + size_t(tap) * dim + c);
+            const float w_dyn = __ldg(dyn + ((size_t(t) * 2) * kernel_size + tap) * n_groups + g);
+            sum = fmaf(w_base + w_dyn, __ldg(h + size_t(t - tap) * dim + c), sum);
+        }
+    }
+    const int global_blk = t * n_blks_row + blk_in_row;
+    tintero::q4k::store_q8_1_value(sum, global_blk, q_out, ds_out);
+}
+
+// Fused packed SwiGLU [B, 2 * ff_dim] -> direct Q8_1 quantization [B * ff_dim / 32].
+// Eliminates FP32 d_df_ff_g roundtrip and 5 quantize_to_q8_1 launches per draft step!
+// Grid: ((ff_dim / 32 + 3) / 4, B), Block: (32, 4).
+__global__ void swiglu_packed_q8_1_kernel(const float* __restrict__ gu,
+                                          int8_t* __restrict__ q_out,
+                                          __half2* __restrict__ ds_out,
+                                          int B, int ff_dim) {
+    const int t = blockIdx.y;
+    const int blk_in_row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int n_blks_row = ff_dim >> 5;
+    if (t >= B || blk_in_row >= n_blks_row) return;
+    const int lane = threadIdx.x;
+    const int i = (blk_in_row << 5) + lane;
+    const float* row = gu + size_t(t) * size_t(2 * ff_dim);
+    const float val = d_silu(__ldg(row + i)) * __ldg(row + ff_dim + i);
+    const int global_blk = t * n_blks_row + blk_in_row;
+    tintero::q4k::store_q8_1_value(val, global_blk, q_out, ds_out);
 }
 
 // SwiGLU over row-interleaved packed [gate, up] of shape [B, 2 * ff_dim] -> [B, ff_dim].
