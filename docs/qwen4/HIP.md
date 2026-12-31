@@ -42,7 +42,7 @@ cmake --build build-hip -j --target tintero qwen4_mma_emulation_test qwen4_top20
   qwen4_prefill_fp16_test qwen4_mixer_test qwen4_ple_prefill_test qwen4_recurrent_test qwen4_moe_down_test
 ```
 
-`TINTERO_QWEN4_RDNA3_WMMA` is on by default for HIP. The fast path is limited to `gfx1100`; other targets keep the portable paths. Configure with `-DTINTERO_QWEN4_RDNA3_WMMA=OFF` to turn off all native WMMA tiles, or set `TINTERO_QWEN4_DENSE_WMMA=0` to disable only the dense projection tiles at runtime.
+`TINTERO_QWEN4_RDNA3_WMMA` is on by default for HIP. The fast path covers `gfx1100`, `gfx1101` and `gfx1151`; other targets keep the portable paths. The `gfx1100` defaults and device kernels also apply to `gfx1101` (RX 7700 XT / 7800 XT). Configure with `-DTINTERO_QWEN4_RDNA3_WMMA=OFF` to turn off all native WMMA tiles, or set `TINTERO_QWEN4_DENSE_WMMA=0` to disable only the dense projection tiles at runtime.
 
 Every dense projection of a prefill chunk larger than 128 tokens now takes the same product whichever plan drives it: `dense_base_linear` hands the projections whose input is not the hidden state (`o_proj`, `ssm_out`, `down_shexp`) to the tile only when the windowed FP16 cache is on, so `launch_linear` takes the same decision for the rest instead of running hipBLAS. Without that, a cached-prefix prefill compared a windowed chunk against a single-chunk one and the prompt logits stopped being bit-identical to a cold prefill above 128 tokens per chunk, which is what `tools/qwen4_gpu_parity.py`'s `chunks of 130` cases check.
 

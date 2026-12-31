@@ -9,7 +9,7 @@ namespace qwen4 {
 // Within a quad the DPP permutations swap pairs (2) or neighbours (1).
 template<int Offset>
 __device__ __forceinline__ float mixer_wave_sum(float value) {
-#if defined(__gfx1201__) || defined(__gfx1100__)
+#if defined(__gfx1201__) || (defined(__gfx1100__) || defined(__gfx1101__))
     int bits = __float_as_int(value);
     if constexpr (Offset < 4)
         bits = __builtin_amdgcn_mov_dpp(bits, Offset == 2 ? 0x4e : 0xb1, 0xf, 0xf, false);
@@ -440,7 +440,7 @@ static __global__ void mixer_rmsnorm_fp16_kernel(
         }
         if (tid % 32 == 0) partial[r][tid / 32] = sum;
     }
-#if (defined(__gfx1201__) || defined(__gfx1100__)) && defined(__CLK_LOCAL_MEM_FENCE)
+#if (defined(__gfx1201__) || (defined(__gfx1100__) || defined(__gfx1101__))) && defined(__CLK_LOCAL_MEM_FENCE)
     // Only the partial sums pass between waves.
     if constexpr (Tokens > 1) __work_group_barrier(__CLK_LOCAL_MEM_FENCE);
     else __syncthreads();

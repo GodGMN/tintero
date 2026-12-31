@@ -128,7 +128,7 @@ __global__ void __launch_bounds__(256, 2) narrow_k64_gemm_kernel(const __half* _
                                                               const __half* __restrict__ x,
                                                               float* __restrict__ y,
                                                               int M, int N, int K, int stride = 0) {
-#if defined(__gfx1151__) || defined(__gfx1100__)
+#if defined(__gfx1151__) || (defined(__gfx1100__) || defined(__gfx1101__))
     if (!stride) stride = K;
     constexpr int kS = 72;
     __shared__ __align__(16) __half s_w[64][kS];
@@ -182,7 +182,7 @@ __global__ void __launch_bounds__(256) wide_gemm_kernel(const __half* __restrict
                                                         const __half* __restrict__ x,
                                                         float* __restrict__ y,
                                                         int N, int K, int stride, int M = 0) {
-#if defined(__gfx1151__) || defined(__gfx1100__)
+#if defined(__gfx1151__) || (defined(__gfx1100__) || defined(__gfx1101__))
     static_assert(Step == 32 || Step == 64);
     constexpr int pitch = Step + 8;
     __shared__ __align__(16) __half weights[256][pitch];
@@ -251,7 +251,7 @@ constexpr bool wide_shape(int M, int N, int K, int step) {
 
 constexpr bool supported_arch(std::string_view arch) {
     arch = arch.substr(0, arch.find(':'));
-    return arch == "gfx1100" || arch == "gfx1151";
+    return arch == "gfx1100" || arch == "gfx1101" || arch == "gfx1151";
 }
 
 // Use the launch stream's device, not the thread's current device: the latter can differ on mixed HIP systems.
@@ -267,7 +267,7 @@ inline bool available(cudaStream_t stream = nullptr, bool* is_gfx1151 = nullptr,
         if (hipGetDeviceProperties(&properties, device) != hipSuccess) return false;
         supported = supported_arch(properties.gcnArchName);
         gfx1151 = supported && std::strncmp(properties.gcnArchName, "gfx1151", 7) == 0;
-        gfx1100 = supported && std::strncmp(properties.gcnArchName, "gfx1100", 7) == 0;
+        gfx1100 = supported && (std::strncmp(properties.gcnArchName, "gfx1100", 7) == 0 || std::strncmp(properties.gcnArchName, "gfx1101", 7) == 0);
         cached_device = device;
     }
     if (is_gfx1151) *is_gfx1151 = gfx1151;

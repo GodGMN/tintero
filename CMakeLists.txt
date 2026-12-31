@@ -25,7 +25,7 @@ option(TINTERO_ENABLE_SYCL "Build experimental Intel GPU projection kernels" OFF
 tintero_option(TINTERO_BUILD_TESTS "Build numerical reference tests" ON
   MAYA_BUILD_TESTS STRATA_BUILD_TESTS BUILD_TESTING)
 option(TINTERO_BUILD_MONGRELKV "Build tintero_mongrelkv (Mindfall MongrelKV v1/v2 adapter)" ON)
-# Use native wave32 WMMA for Qwen4 FP16 prompt tiles on gfx1100 and gfx1151.
+# Use native wave32 WMMA for Qwen4 FP16 prompt tiles on gfx1100, gfx1101 and gfx1151.
 # Other targets and -DTINTERO_QWEN4_RDNA3_WMMA=OFF keep the portable paths.
 tintero_option(TINTERO_QWEN4_RDNA3_WMMA "Qwen4 prompt tiles on the RDNA 3 matrix core" ON
   QWEN4_MMA_RDNA3_WMMA)

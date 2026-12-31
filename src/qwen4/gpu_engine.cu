@@ -932,7 +932,7 @@ __device__ __forceinline__ void dot_quant_rows(const uint8_t* __restrict__ row, 
 
     if constexpr (Q == QUANT_F32) {
         const float* w = reinterpret_cast<const float*>(row);
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__))
         if ((K & 127) == 0 && (reinterpret_cast<uintptr_t>(w) & 15) == 0) {
             bool aligned = true;
             #pragma unroll
@@ -1988,7 +1988,7 @@ __device__ __forceinline__ void dot_q5k_q8_1_rows(const uint8_t* __restrict__ ro
     const int bit_lo = 2 * pair;
     const int bit_hi = bit_lo + 1;
 
-#if defined(__gfx1201__) || defined(__gfx1100__)
+#if defined(__gfx1201__) || (defined(__gfx1100__) || defined(__gfx1101__))
     // Overlap loads from two consecutive blocks without reordering the FMAs.
     #pragma clang loop unroll_count(Width ? 2 : 1)
 #endif
@@ -2005,7 +2005,7 @@ __device__ __forceinline__ void dot_q5k_q8_1_rows(const uint8_t* __restrict__ ro
         const uint32_t shift = (pair & 1) * 16;
         const unsigned a = header.y >> shift, c = header.z >> shift, e = header.w >> shift;
         unsigned ss, mm;
-#if defined(__gfx1201__) || defined(__gfx1100__)
+#if defined(__gfx1201__) || (defined(__gfx1100__) || defined(__gfx1101__))
         if constexpr (Width == 4096 || (Width == 2048 && NT >= 4)) {
             // Select the header layout without splitting Wave32 into two execution masks.
             const unsigned mask = -unsigned(pair >= 2);
@@ -2082,7 +2082,7 @@ __device__ __forceinline__ void dot_q6k_q8_1_rows(const uint8_t* __restrict__ ro
     const int first = 4 * half + sub;
     const int second = first + 2;
 
-#if defined(__gfx1201__) || defined(__gfx1100__)
+#if defined(__gfx1201__) || (defined(__gfx1100__) || defined(__gfx1101__))
     // Overlap loads from two consecutive blocks without reordering the FMAs.
     #pragma clang loop unroll_count(Width ? 2 : 1)
 #endif
@@ -2115,7 +2115,7 @@ __device__ __forceinline__ void dot_q6k_q8_1_rows(const uint8_t* __restrict__ ro
             const int x1 = *reinterpret_cast<const int*>(xq_t + off1);
             const int x2 = *reinterpret_cast<const int*>(xq_t + off2);
             float dx1, dx2;
-#if defined(__gfx1201__) || defined(__gfx1100__)
+#if defined(__gfx1201__) || (defined(__gfx1100__) || defined(__gfx1101__))
             if constexpr (Width == 4096 && NT <= 3) {
                 // Both subgroups use the same four Q8_1 scale/sum pairs.
                 uint4 vals;
@@ -3519,7 +3519,7 @@ __global__ void hc_up_reduce_wmma_kernel(const __half* __restrict__ low,
                                          const __half* __restrict__ weights,
                                          const __half* __restrict__ norm,
                                          float* __restrict__ hidden, __half* __restrict__ hidden_f16, int M) {
-#if defined(__gfx1151__) || defined(__gfx1100__)
+#if defined(__gfx1151__) || (defined(__gfx1100__) || defined(__gfx1101__))
     constexpr int width = 2048, rank = 256;
     const int tid = threadIdx.x, p = tid & 15, col = blockIdx.x * 16 + p;
     const int first = blockIdx.y * 64, row = tid >> 1, half_col = (tid & 1) * 16;
@@ -4564,7 +4564,7 @@ __global__ void recurrent_deltanet_chunk_kernel(const float* __restrict__ qkv_ba
                                                 float* __restrict__ raw_out,
                                                 int dim, int key_heads, int value_heads, int M,
                                                 float* __restrict__ saved_s0 = nullptr) {
-#if (defined(__gfx1151__) || defined(__gfx1100__)) && defined(QWEN4_MMA_RDNA3_WMMA)
+#if (defined(__gfx1151__) || (defined(__gfx1100__) || defined(__gfx1101__))) && defined(QWEN4_MMA_RDNA3_WMMA)
     constexpr int max_rows = prefill_chunk_limit(true);
 #else
     constexpr int max_rows = prefill_chunk_limit(false);
@@ -4805,7 +4805,7 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
         const int r_base = (warp & 1) * 16;
         const int r0 = r_base + group;
         const __half (*lhs)[136] = is_qk ? s_qv : s_k;
-#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA) && (defined(__gfx1151__) || defined(__gfx1100__))
+#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA) && (defined(__gfx1151__) || (defined(__gfx1100__) || defined(__gfx1101__)))
         // The two native accumulators cover the whole 16x32 Gram strip.
         const int p = lane & 15;
         qwen4::mma_emu::WmmaFloat8 dot[2] = {};
@@ -4921,7 +4921,7 @@ __global__ void recurrent_wy_prep_kernel(const float* __restrict__ qkv_base, siz
     }
     __syncthreads();
 
-#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA) && (defined(__gfx1151__) || defined(__gfx1100__))
+#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA) && (defined(__gfx1151__) || (defined(__gfx1100__) || defined(__gfx1101__)))
     // Compute T times the two 32x128 operands. Each wave owns 16x64 results.
     const int p = lane & 15, rb = (warp >> 1) * 16, cb = (warp & 1) * 64;
     for (int pass = 0; pass < 2; ++pass) {
@@ -5165,7 +5165,7 @@ __global__ void QWEN4_RDNA2_LAUNCH_BOUNDS(128) recurrent_wy_scan_kernel(const __
                                          const __half* __restrict__ wy_M, const float* __restrict__ wy_g_end,
                                          float* __restrict__ state_mem, float* __restrict__ raw_out,
                                          int value_heads, int M, int n_chunks) {
-#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA) && (defined(__gfx1151__) || defined(__gfx1100__))
+#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA) && (defined(__gfx1151__) || (defined(__gfx1100__) || defined(__gfx1101__)))
     recurrent_wy_scan_gfx1151(wy_W, wy_U, wy_Qs, wy_Ks, wy_M, wy_g_end, state_mem, raw_out, value_heads, M, n_chunks);
 #elif QWEN4_DEVICE_RDNA2_SDOT4
     recurrent_wy_scan_rdna2(wy_W, wy_U, wy_Qs, wy_Ks, wy_M, wy_g_end, state_mem, raw_out, value_heads, M, n_chunks);
@@ -5771,7 +5771,7 @@ __global__ void qsa_pool_update_chunk_kernel(const float* __restrict__ raw_k, fl
 // Collapse the four positive scores before writing global memory.
 __global__ void qsa_score_gfx1151(const __half* __restrict__ keys, const __half* __restrict__ queries,
                                   float* __restrict__ scores, int rows, int pools) {
-#if defined(__gfx1151__) || defined(__gfx1100__)
+#if defined(__gfx1151__) || (defined(__gfx1100__) || defined(__gfx1101__))
     const int tid = threadIdx.x, p = tid & 15, wave = tid >> 5;
     const int first = blockIdx.x * 64, m0 = blockIdx.y * 16;
     const int r = tid >> 1, col = (tid & 1) * 16;
@@ -7820,7 +7820,7 @@ __global__ void moe_grouped_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gat
     const int end = exp_offsets[exp + 1];
     if (start == end) return;
     int row = blockIdx.x * blockDim.y + threadIdx.y;
-#if defined(__gfx1201__) || defined(__gfx1100__)
+#if defined(__gfx1201__) || (defined(__gfx1100__) || defined(__gfx1101__))
     // One Wave32 owns a row, so its weight address is uniform.
     if constexpr (Verify2048) row = __builtin_amdgcn_readfirstlane(row);
 #endif
@@ -8725,7 +8725,7 @@ __global__ void __launch_bounds__(128, 4) moe_grouped_sep_gate_up_verify_kernel(
     const int end = exp_offsets[exp + 1];
     if (start == end) return;
     int row = (blockIdx.x * blockDim.y + threadIdx.y) * RowsPerWave;
-#if defined(__gfx1201__) || defined(__gfx1100__)
+#if defined(__gfx1201__) || (defined(__gfx1100__) || defined(__gfx1101__))
     row = __builtin_amdgcn_readfirstlane(row);
 #endif
     if (row >= 512) return;
@@ -8901,7 +8901,7 @@ __global__ void moe_grouped_down_slot_kernel(const uint8_t* __restrict__ down_ex
     const int end = exp_offsets[exp + 1];
     if (start == end) return;
     int row = (blockIdx.x * blockDim.y + threadIdx.y) * RowsPerWave;
-#if defined(__gfx1201__) || defined(__gfx1100__)
+#if defined(__gfx1201__) || (defined(__gfx1100__) || defined(__gfx1101__))
     if constexpr (Verify2048) row = __builtin_amdgcn_readfirstlane(row);
 #endif
     if (row >= width) return;
@@ -8912,7 +8912,7 @@ __global__ void moe_grouped_down_slot_kernel(const uint8_t* __restrict__ down_ex
         // Adjacent output rows share the same 512 FP32 activations.
         // Adjacent slots in the same bucket also share decoded IQ
         // weights. Preserve exact FP32 block accumulations for each slot.
-#if defined(__gfx1100__)
+#if (defined(__gfx1100__) || defined(__gfx1101__))
         if constexpr (Packed && (Q == QUANT_IQ3_XXS || iq_lowbit::is_type(Q))) {
             constexpr size_t bb = (Q == QUANT_IQ3_XXS) ? 98 : iq_lowbit::block_bytes(Q);
             auto decode_blk = [&](const uint8_t* blk, float& db, float w[8]) {
@@ -9532,7 +9532,7 @@ __device__ __forceinline__ void expert_product(const __half* weight, const __hal
 // Only shared memory is exchanged between waves. Each block owns disjoint
 // output rows and the inputs remain read-only for the duration of the launch.
 __device__ __forceinline__ void expert_tile_barrier() {
-#if (defined(__gfx1151__) || defined(__gfx1100__)) && defined(__CLK_LOCAL_MEM_FENCE)
+#if (defined(__gfx1151__) || (defined(__gfx1100__) || defined(__gfx1101__))) && defined(__CLK_LOCAL_MEM_FENCE)
     __work_group_barrier(__CLK_LOCAL_MEM_FENCE);
 #else
     __syncthreads();
@@ -9565,7 +9565,7 @@ __global__ void __launch_bounds__(256) moe_halo_kernel(
     const uint8_t* weights, const uint8_t* up, size_t row_bytes, size_t expert_bytes,
     const __half* input, const int* offsets, const int* bucket, const int* slots,
     int experts, int K, int width, __half* mid, float* output) {
-#if defined(__gfx1151__) || defined(__gfx1100__)
+#if defined(__gfx1151__) || (defined(__gfx1100__) || defined(__gfx1101__))
     static_assert(Tokens == 64 || Tokens == 128);
     constexpr int groups = Tokens / 32;
     constexpr int stride = 72;
@@ -12875,7 +12875,7 @@ __global__ void flash_q8_gfx1151(const __half* __restrict__ qg, const float* __r
                                 const __half* __restrict__ ks, const __half* __restrict__ vs,
                                 const int* __restrict__ visible, float* __restrict__ out,
                                 int M, int kv_heads) {
-#if defined(__gfx1151__) || defined(__gfx1100__)
+#if defined(__gfx1151__) || (defined(__gfx1100__) || defined(__gfx1101__))
     using qwen4::mma_emu::WmmaFloat8;
     using qwen4::mma_emu::wmma_product_16;
     constexpr int D = 256, H = 8;
@@ -12968,7 +12968,7 @@ __global__ void flash_q8_gfx1151(const __half* __restrict__ qg, const float* __r
 #endif
 }
 
-#if defined(__gfx1151__) || defined(__gfx1100__)
+#if defined(__gfx1151__) || (defined(__gfx1100__) || defined(__gfx1101__))
 __device__ __forceinline__ qwen4::mma_emu::WmmaHalf16 i8x16_to_wmma_f16(uint4 raw) {
     using qwen4::mma_emu::WmmaHalf16;
     using Half2 = _Float16 __attribute__((ext_vector_type(2)));
@@ -13002,7 +13002,7 @@ __global__ void __launch_bounds__(128) flash_q8_sparse_rdna3(
         const int* __restrict__ selected, const int* __restrict__ visible,
         const int* __restrict__ use_selected, float* __restrict__ out,
         int kv_heads, int selected_stride) {
-#if defined(__gfx1151__) || defined(__gfx1100__)
+#if defined(__gfx1151__) || (defined(__gfx1100__) || defined(__gfx1101__))
     using qwen4::mma_emu::WmmaHalf16;
     using qwen4::mma_emu::WmmaFloat8;
     constexpr int D = 256, H = 8;
@@ -13366,7 +13366,7 @@ __global__ void gemv_q5k_q8_1_multi_rows_kernel(const uint8_t* __restrict__ w, s
                                                 const int8_t* __restrict__ xq, const __half2* __restrict__ xds,
                                                 float* __restrict__ y, int K, int N) {
     int row = blockIdx.x * blockDim.y + threadIdx.y;
-#if defined(__gfx1201__) || defined(__gfx1100__)
+#if defined(__gfx1201__) || (defined(__gfx1100__) || defined(__gfx1101__))
     if constexpr ((Width == 2048 && (NT == 3 || NT >= 5)) || (Width == 4096 && NT >= 5))
         row = __builtin_amdgcn_readfirstlane(row);
 #endif
@@ -13384,7 +13384,7 @@ __global__ void gemv_q6k_q8_1_multi_rows_kernel(const uint8_t* __restrict__ w, s
                                                 const int8_t* __restrict__ xq, const __half2* __restrict__ xds,
                                                 float* __restrict__ y, int K, int N) {
     int row = blockIdx.x * blockDim.y + threadIdx.y;
-#if defined(__gfx1201__) || defined(__gfx1100__)
+#if defined(__gfx1201__) || (defined(__gfx1100__) || defined(__gfx1101__))
     if constexpr (Width == 2048 && NT >= 6) row = __builtin_amdgcn_readfirstlane(row);
 #endif
     if (row >= N) return;
@@ -13474,7 +13474,7 @@ __global__ void verify_k_rows_kernel(const uint8_t* __restrict__ weights, size_t
     constexpr bool q6 = Q == QUANT_Q6_K;
     constexpr int block_bytes = q6 ? 210 : Q == QUANT_Q4_K ? 144 : Q == QUANT_Q5_K ? 176 : 136;
     int row = (blockIdx.x * blockDim.y + threadIdx.y) * NR;
-#if defined(__gfx1201__) || defined(__gfx1100__)
+#if defined(__gfx1201__) || (defined(__gfx1100__) || defined(__gfx1101__))
     row = __builtin_amdgcn_readfirstlane(row);
 #endif
     if (row >= N) return;
@@ -14975,10 +14975,10 @@ struct GpuModel::Impl {
 #if defined(QWEN4_MMA_RDNA3_WMMA)
             const std::string_view arch_name(prop.gcnArchName);
             const std::string_view arch_short = arch_name.substr(0, arch_name.find(':'));
-            gfx1151_wmma = (arch_short == "gfx1151" || arch_short == "gfx1100");
+            gfx1151_wmma = (arch_short == "gfx1151" || arch_short == "gfx1100" || arch_short == "gfx1101");
 #endif
             rdna2 = std::strncmp(prop.gcnArchName, "gfx103", 6) == 0;
-            gfx1100 = std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0;
+            gfx1100 = std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0 || std::strncmp(prop.gcnArchName, "gfx1101", 7) == 0;
             gfx1201 = std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0;
             if (gfx1100) {
                 const int g_set = env_tristate("TINTERO_QWEN4_MTP_GRAPH");
@@ -15036,7 +15036,7 @@ struct GpuModel::Impl {
             cudaDeviceProp prop{};
             if (no_wy_override < 0 && cudaGetDeviceProperties(&prop, device_id) == cudaSuccess) {
                 const std::string_view arch(prop.gcnArchName);
-                prefer_chunked_recurrent = !gfx1151_wmma && arch.substr(0, arch.find(':')) == "gfx1100";
+                prefer_chunked_recurrent = !gfx1151_wmma && (arch.substr(0, arch.find(':')) == "gfx1100" || arch.substr(0, arch.find(':')) == "gfx1101");
             }
             hip_gdn_wmma = qwen4::gdn_wmma::available(stream) && env_flag("TINTERO_QWEN4_HIP_GDN_WMMA");
         }

@@ -117,6 +117,7 @@ static void bench(int M, int N, int K) {
 static_assert(qwen4::dense_wmma::supported_arch("gfx1151"));
 static_assert(qwen4::dense_wmma::supported_arch("gfx1151:xnack-"));
 static_assert(qwen4::dense_wmma::supported_arch("gfx1100"));
+static_assert(qwen4::dense_wmma::supported_arch("gfx1101"));
 static_assert(!qwen4::dense_wmma::supported_arch("gfx11510"));
 static_assert(!qwen4::dense_wmma::supported_arch("gfx1150"));
 
