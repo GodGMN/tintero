@@ -32,7 +32,7 @@ printf '%s  %s\n' b989bc6f1353aae89e4678e8c46031fb3d699c4a245674e8d875a4c1f46b79
 python3 -m serve.server --engine tintero --config docs/nemochonk/gsq-hip-1m.json --model "$GGUF"
 ```
 
-This file mixes IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S across layers. The HIP loader also handles BF16 token embeddings and projections, FP32 residual mixing and the FP32 indexer projection. On gfx1151 and gfx1201, when the configured memory budget permits, it expands dense IQ3 codebook entries once at load time. Each 256-weight block uses 136 bytes with the original levels and scales. Routed experts retain their on-disk representation and require 23,076 MiB when fully resident. The file stays unchanged.
+This file mixes IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S across layers. The HIP loader also handles BF16 token embeddings and projections, FP32 residual mixing and the FP32 indexer projection. On gfx1151, dense IQ3 stays in the GGUF layout (98 or 110 bytes per 256 weights). During decode, a block shares the quantized input across 16 output rows for matrices up to 3072 columns wide. For routed layers with Q8_0 compression and a separate shared projection, the loader checks every FP32 router weight before storing it in BF16. If any low bits would be lost, the entire matrix stays in FP32. Routing still accumulates in FP32. On gfx1201, when the configured memory budget permits, the loader expands dense IQ3 to 136 bytes per block with the original levels and scales. Routed experts retain their on-disk representation and require 23,076 MiB when fully resident. The file stays unchanged.
 
 ## What changes the rate
 
@@ -43,13 +43,14 @@ This file mixes IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S across l
 
 ## Wide verification
 
-HIP accepts up to 15 suffix tokens plus one target row. The neural head still predicts at most three tokens. With serial HIP MTP and suffixes enabled, the engine first checks the committed text. If it needs a neural prediction, it temporarily indexes the predicted chain to look for a continuation, then restores the index before verification. Only target tokens enter the conversation. The default HIP suffix limit stays at three.
+HIP accepts up to 15 suffix tokens plus one target row. With a local HIP head and overlap disabled, `NEMO_MTP_STEPS` accepts 1 through 7. Rebuild both binaries together. Lookahead and the B50 worker still support at most three drafts. With serial HIP MTP and suffixes enabled, the engine first checks the committed text. If it needs a neural prediction, it temporarily indexes the predicted chain to look for a continuation, then restores the index before verification. Only target tokens enter the conversation. The default HIP suffix limit stays at three.
 
 For a 16-row ceiling, set `TINTERO_NEMOCHONK_SUFFIX_MAX_DRAFT=15` before starting the server. With hybrid drafting, matches shorter than six tokens use at most four rows. Matches of six to eleven use up to eight. Only direct matches of at least twelve can use sixteen. A neural chain shorter than three tokens can be extended to four rows including the anchor. The remaining generation budget and chunk size also bound verification. Larger windows need extra recurrent snapshots and scratch memory.
 
-For the GSQ coding profile, keep the three-step neural head and set these two variables after the build instructions above. This selects an eight-row window for strong matches. The 16-row ceiling increased the cost per cycle in these workloads.
+For the GSQ coding profile, set these variables after the build instructions above. Five neural steps and a gap of 3.5 gave the shortest combined time across the two suites in the five-step runs. Strong suffix matches use an eight-row window. Use three steps and a gap of 2.5 to reproduce the earlier eight-row measurements. The 16-row ceiling increased the cost per cycle in these workloads.
 
 ```sh
+export NEMO_MTP_STEPS=5 NEMO_MTP_MIN_GAP=3.5
 export TINTERO_NEMOCHONK_SUFFIX_MAX_DRAFT=7
 export TINTERO_NEMOCHONK_SUFFIX_MIN_MATCH=8
 ```
@@ -66,7 +67,7 @@ env -u NEMO_MTP_HIP -u TINTERO_NEMOCHONK_SPEC python3 "$bench" "$GGUF" \
   --exe build-hip/tintero --out plain.jsonl
 python3 "$bench" "$GGUF" --exe build-hip/tintero --reference plain.jsonl --out draft.jsonl
 python3 tools/nemochonk/bench_mtp.py "$GGUF" --exe build-hip/tintero --worker hip \
-  --context 1048576 --head "$head" --steps 1 2 3 --out parity.jsonl
+  --context 1048576 --head "$head" --steps 1 2 3 4 5 6 7 --out parity.jsonl
 cmake --build build-hip --target nemochonk_graphs_check nemochonk_capacity_check
 build-hip/nemochonk_graphs_check "$GGUF" --synthetic
 build-hip/nemochonk_capacity_check "$GGUF"
@@ -124,6 +125,23 @@ The same suites, model, head, context and generation limits were used for the fo
 | Tintero `e6825526`, up to sixteen rows, four-token match | 80.2 | 61.2 s | 82.5 | 43.2 s |
 
 Restricting Strata to four rows reduced its editing rate by about 2 tok/s. Excluding long bursts from an unrestricted trace overstates this effect because the engine can draft again on the next cycle. Tintero's largest gain was in time to first token across the six edits, from 29.2 to 22.6 seconds. Both eight-row runs matched all 6,550 greedy output IDs and stop reasons. The expanded graph test compared logits and rollback through 1,048,576 positions with synthetic KV on both GSQ and DMix.
+
+### Native IQ decode on Strix Halo
+
+These single runs used the same prompts, settings and GGUF as the wide verification controls. Each rate counts decode steps after the first token. Times include prompt processing and exclude model loading. The Strata DMTP5 row is the unrestricted control above. The other Strata row is a repeat with speculation disabled.
+
+| Engine and settings | Edit tok/s | Edit time | New code tok/s | New code time |
+| --- | ---: | ---: | ---: | ---: |
+| Tintero `723955bb`, no drafts | 47.30 | 88.15 s | 49.20 | 71.44 s |
+| Tintero `b2af8c88`, no drafts | 52.49 | 83.36 s | 54.75 | 64.44 s |
+| Strata HIP Halo 0.1.99, no drafts | 51.91 | 79.45 s | 53.25 | 80.47 s |
+| Tintero `b2af8c88`, five steps, gap 2.5 | 81.71 | 62.42 s | 88.21 | 40.62 s |
+| Tintero `b2af8c88`, five steps, gap 3.5 | 82.50 | 61.84 s | 88.12 | 40.66 s |
+| Strata HIP Halo 0.1.99, DMTP5 | 89.41 | 52.65 s | 87.48 | 49.97 s |
+
+The new Tintero runs reproduced all 6,550 output IDs and stop reasons from the previous greedy baseline. Tintero passed four edits and all seven new functions. Strata passed five edits and all seven new functions. Output lengths differ between engines.
+
+The sum of first-token latencies for the six edits rose from 22.68 to 24.36 seconds without drafting. That cost also affects speculative runs. Compared with the earlier eight-row profile, five-step drafting saved time on new functions and took longer overall on edits. On edits at a gap of 3.5 Tintero emitted 2.56 tokens per 30.97 ms cycle compared with 2.74 per 30.66 ms for Strata. The small differences in rates should be checked again on other prompts.
 
 ### Longer prompts
 
