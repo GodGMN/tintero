@@ -131,10 +131,22 @@ __device__ __forceinline__ void q6_store(const uint8_t* w, int cols, const int8_
         if (!threadIdx.x) y[t*rows + row] = sum[t];
 }
 
+template<class Run>
+inline void dispatch_rows(int n, Run run) {
+    switch (n) {
+    case 1: run.template operator()<1>(); break;
+    case 2: run.template operator()<2>(); break;
+    case 3: run.template operator()<3>(); break;
+    case 4: run.template operator()<4>(); break;
+    default: throw std::invalid_argument("invalid verification width");
+    }
+}
+
+template<int N>
 __global__ void project_q6_verify(const uint8_t* w, int cols, const int8_t* x, const half* scales,
                                   float* y, int rows) {
     const int row = blockIdx.x * 4 + threadIdx.y;
-    if (row < rows) q6_store<2>(w, cols, x, scales, y, rows, row);
+    if (row < rows) q6_store<N>(w, cols, x, scales, y, rows, row);
 }
 
 struct DecodeTarget {
@@ -800,7 +812,7 @@ struct Projections {
     }
 
     bool decode_rows(int n) const {
-        return fast_decode && (n == 1 || (verifying && n == 2));
+        return fast_decode && (n == 1 || (verifying && n >= 2 && n <= 4));
     }
 
     bool can_group(const Layer& b, int tokens, bool sparse) const {
@@ -846,8 +858,7 @@ struct Projections {
             else
                 project_q6_pair<false,N><<<rows/4,dim3(32,4),0,stream>>>(q, scales, up, compress, nullptr, nullptr, nullptr);
         };
-        if (tokens == 2) run.template operator()<2>();
-        else run.template operator()<1>();
+        dispatch_rows(tokens, run);
         return true;
     }
 #endif
@@ -881,7 +892,7 @@ struct Projections {
         auto launch = [&]<int Type, int Tile>() {
 #ifdef STRATA_USE_HIP
             if constexpr (Type == 16 || Type == 17 || Type == 18) {
-                if (fast_decode && routes && (tokens == selected || (verifying && tokens == 2*selected))) {
+                if (fast_decode && routes && (tokens == selected || (verifying && tokens <= 4*selected))) {
                     if (w.cols == latent && w.rows == hidden && fanout == selected) {
                         project_iq_decode<Type, latent><<<dim3(hidden/8,tokens),dim3(16,8),0,stream>>>(
                             routes, q, scales, y);
@@ -909,8 +920,10 @@ struct Projections {
             break;
         case 14:
 #ifdef STRATA_USE_HIP
-            if (fast_decode && verifying && tokens == 2 && !routes && fanout == 1 && w.stride == size_t(w.rows)*(w.cols/256*210)) {
-                project_q6_verify<<<(w.rows+3)/4,dim3(32,4),0,stream>>>(w.data, w.cols, q, scales, y, w.rows);
+            if (fast_decode && verifying && tokens <= 4 && !routes && fanout == 1 && w.stride == size_t(w.rows)*(w.cols/256*210)) {
+                dispatch_rows(tokens, [&]<int N>() {
+                    project_q6_verify<N><<<(w.rows+3)/4,dim3(32,4),0,stream>>>(w.data, w.cols, q, scales, y, w.rows);
+                });
                 break;
             }
             if (fast_decode && tokens >= 8 && w.rows % 16 == 0 && !routes && fanout == 1) {

@@ -414,8 +414,7 @@ struct Engine::Impl {
                 w.streams, reinterpret_cast<const half*>(residual.mix.data), residual.write.f32(),
                 Cols == latent ? w.out : nullptr);
         };
-        if (n == 2) run.template operator()<2>();
-        else run.template operator()<1>();
+        dispatch_rows(n, run);
     }
 #endif
 
@@ -432,7 +431,7 @@ struct Engine::Impl {
                 convolution<true><<<channels/128,128,0,w.mv.stream>>>(s.history, b.conv.f32(), w.q+i*width,
                     w.k+i*9216, w.v+i*4608, w.mixed+i*channels, 1);
                 if (i+1 < n)
-                    check(cudaMemcpyAsync(snapshot+state_size, s.history, channels*3*sizeof(float),
+                    check(cudaMemcpyAsync(snapshot+i*stride+state_size, s.history, channels*3*sizeof(float),
                                           cudaMemcpyDeviceToDevice, w.mv.stream));
             }
         } else
@@ -725,8 +724,7 @@ struct Engine::Impl {
                     w.mv.grouped_decode<N>(b, w.q, w.k, w.v, w.gate, b.recurrent() ? w.alpha : w.extra,
                                            b.recurrent() ? w.beta : (sparse ? w.alpha : nullptr), sparse ? w.mixed : nullptr);
                 };
-                if (n == 2) project.template operator()<2>();
-                else project.template operator()<1>();
+                dispatch_rows(n, project);
             } else
 #endif
             {
@@ -788,8 +786,7 @@ struct Engine::Impl {
                     project_router_down<N><<<N+width/4,dim3(32,4),0,w.mv.stream>>>(
                         b.down.data, w.mv.q, w.mv.scales, w.out, routes);
                 };
-                if (n == 2) down_router.template operator()<2>();
-                else down_router.template operator()<1>();
+                dispatch_rows(n, down_router);
             } else
 #endif
                 down(b.down, w.ff, w.out, n);
