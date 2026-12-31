@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -476,13 +477,24 @@ def build(hip_dir: Path, sycl_dir: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
+def resolve_dir(ap: argparse.ArgumentParser, value: Path | None, env_name: str, flag: str) -> Path:
+    if value is not None:
+        return value
+    env_value = os.environ.get(env_name)
+    if env_value:
+        return Path(env_value)
+    ap.error(f"{flag} or {env_name} is required (no default)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--hip-dir", type=Path, default=Path("/mnt/pny/Modelos/systemone-ref/m04-bench-out"))
-    ap.add_argument("--sycl-dir", type=Path, default=Path("/mnt/pny/Modelos/systemone-ref/m06-sycl-bench-out"))
+    ap.add_argument("--hip-dir", type=Path, default=None)
+    ap.add_argument("--sycl-dir", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[2] / "docs/systemone/BENCHMARKS.md")
     args = ap.parse_args()
-    text = build(args.hip_dir, args.sycl_dir)
+    hip_dir = resolve_dir(ap, args.hip_dir, "M06_HIP_BENCH_DIR", "--hip-dir")
+    sycl_dir = resolve_dir(ap, args.sycl_dir, "M06_SYCL_BENCH_DIR", "--sycl-dir")
+    text = build(hip_dir, sycl_dir)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(text, encoding="utf-8")
     print(f"wrote {args.out} ({len(text)} bytes)")

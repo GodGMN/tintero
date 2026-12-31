@@ -163,18 +163,20 @@ HTTP concurrency settings: HIP requests=10, questions=1; SYCL requests=10, quest
 
 ## Source files (sha256)
 
+These files are local benchmark outputs and are not committed to the repository; the paths use neutral placeholders for the local output directories.
+
 | file | sha256 |
 | --- | --- |
-| `/mnt/pny/Modelos/systemone-ref/m04-bench-out/bench/hip-q4km-concurrency.json` | `47a3ca516af8e2447d8dd1aa23b6db7aff8c7ef84092167ea7babf5fb661705e` |
-| `/mnt/pny/Modelos/systemone-ref/m04-bench-out/bench/hip-q4km-snapshot-off.json` | `79173dc29fe918539c40769761dc99b826da38feeb90b754940813e5126f52d4` |
-| `/mnt/pny/Modelos/systemone-ref/m04-bench-out/bench/hip-q4km-snapshot-on.json` | `83da8c6e2bc299069b85f8db5247aedf5592b287a82137be09a75d9b937781eb` |
-| `/mnt/pny/Modelos/systemone-ref/m04-bench-out/bench/hip-q8_0-concurrency.json` | `02b1166fcd50f586b95c0e688dd4502c854bd0888a480ac18eee84c4364f33bf` |
-| `/mnt/pny/Modelos/systemone-ref/m04-bench-out/bench/hip-q8_0-snapshot-off.json` | `c18379cb7ebfb40c7ca9acdd87f7617c3f5e6a99047224be06210720323b180b` |
-| `/mnt/pny/Modelos/systemone-ref/m04-bench-out/bench/hip-q8_0-snapshot-on.json` | `cf233c28f194756b43b2a5307abd015ea9d3c5413e1f0e00fa873eefd8ca1da8` |
-| `/mnt/pny/Modelos/systemone-ref/m04-bench-out/summary.json` | `14cc03989afa5e3eeed8f1fa00d568b8bcdb6b4b0be3ca5c275cc01bff0eacfc` |
-| `/mnt/pny/Modelos/systemone-ref/m06-sycl-bench-out/bench/sycl-q4km-concurrency.json` | `91216d32fc8ba66d99045faf7d2f9d67fd30237c51a775ff06b1bffa76b82298` |
-| `/mnt/pny/Modelos/systemone-ref/m06-sycl-bench-out/bench/sycl-q4km-snapshot-off.json` | `2cb7b1ff80a9b4085f0e96bda763354fd7300495b16ecdaa1038539c0b3e5ac0` |
-| `/mnt/pny/Modelos/systemone-ref/m06-sycl-bench-out/bench/sycl-q8_0-concurrency.json` | `a30a5743b870a85ee9a9eb682315aa25126c10203b1cfdb9ffdc5ec005b47a6c` |
-| `/mnt/pny/Modelos/systemone-ref/m06-sycl-bench-out/bench/sycl-q8_0-snapshot-off.json` | `4c0d93f7298e23c47f4c28a5506ffb8aaf43cb1153215b6739531c8c0a1f1283` |
-| `/mnt/pny/Modelos/systemone-ref/m06-sycl-bench-out/summary.json` | `8bdc466d56392a035cbac96a2520d0dc4ef4d33febd32c92338323f24badadd9` |
+| `<m04-bench-out>/bench/hip-q4km-concurrency.json` | `47a3ca516af8e2447d8dd1aa23b6db7aff8c7ef84092167ea7babf5fb661705e` |
+| `<m04-bench-out>/bench/hip-q4km-snapshot-off.json` | `79173dc29fe918539c40769761dc99b826da38feeb90b754940813e5126f52d4` |
+| `<m04-bench-out>/bench/hip-q4km-snapshot-on.json` | `83da8c6e2bc299069b85f8db5247aedf5592b287a82137be09a75d9b937781eb` |
+| `<m04-bench-out>/bench/hip-q8_0-concurrency.json` | `02b1166fcd50f586b95c0e688dd4502c854bd0888a480ac18eee84c4364f33bf` |
+| `<m04-bench-out>/bench/hip-q8_0-snapshot-off.json` | `c18379cb7ebfb40c7ca9acdd87f7617c3f5e6a99047224be06210720323b180b` |
+| `<m04-bench-out>/bench/hip-q8_0-snapshot-on.json` | `cf233c28f194756b43b2a5307abd015ea9d3c5413e1f0e00fa873eefd8ca1da8` |
+| `<m04-bench-out>/summary.json` | `14cc03989afa5e3eeed8f1fa00d568b8bcdb6b4b0be3ca5c275cc01bff0eacfc` |
+| `<m06-sycl-bench-out>/bench/sycl-q4km-concurrency.json` | `91216d32fc8ba66d99045faf7d2f9d67fd30237c51a775ff06b1bffa76b82298` |
+| `<m06-sycl-bench-out>/bench/sycl-q4km-snapshot-off.json` | `2cb7b1ff80a9b4085f0e96bda763354fd7300495b16ecdaa1038539c0b3e5ac0` |
+| `<m06-sycl-bench-out>/bench/sycl-q8_0-concurrency.json` | `a30a5743b870a85ee9a9eb682315aa25126c10203b1cfdb9ffdc5ec005b47a6c` |
+| `<m06-sycl-bench-out>/bench/sycl-q8_0-snapshot-off.json` | `4c0d93f7298e23c47f4c28a5506ffb8aaf43cb1153215b6739531c8c0a1f1283` |
+| `<m06-sycl-bench-out>/summary.json` | `8bdc466d56392a035cbac96a2520d0dc4ef4d33febd32c92338323f24badadd9` |
 

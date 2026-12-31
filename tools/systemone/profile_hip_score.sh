@@ -15,16 +15,34 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-OUT="${M06_PROFILE_OUT:-/mnt/pny/Modelos/systemone-ref/m06-hip-profile}"
+
+require_env() {
+    local name="$1"
+    if [[ -z "${!name:-}" ]]; then
+        echo "refusing: $name is required (no default)" >&2
+        exit 2
+    fi
+}
+require_env M06_PROFILE_OUT
+require_env M06_MODEL
+require_env M06_MODEL_DIR
+
+HIP_DEVICE="${TINTERO_HIP_DEVICE:-${ROCR_VISIBLE_DEVICES:-}}"
+if [[ -z "$HIP_DEVICE" ]]; then
+    echo "refusing: set TINTERO_HIP_DEVICE or ROCR_VISIBLE_DEVICES to select the HIP device (never guessed)" >&2
+    exit 2
+fi
+
+OUT="$M06_PROFILE_OUT"
 ENGINE="${M06_HIP_ENGINE:-$ROOT/build-hip/tintero}"
-MODEL="${M06_MODEL:-/mnt/pny/Modelos/decider-2b-v12/decider-2b-v12-Q8_0.gguf}"
-MODEL_DIR="${M06_MODEL_DIR:-/mnt/pny/Modelos/decider-2b-v12}"
-PY="${M06_PY:-/mnt/pny/Modelos/systemone-ref/venv-ref/bin/python}"
+MODEL="$M06_MODEL"
+MODEL_DIR="$M06_MODEL_DIR"
+PY="${M06_PY:-python3}"
 ROCPROF="${ROCPROF_BIN:-/opt/rocm/bin/rocprofv3}"
 REPEATS="${M06_REPEATS:-3}"
 WARMUP="${M06_WARMUP:-1}"
 LOCK="/tmp/tintero-r9700.lock"
-export ROCR_VISIBLE_DEVICES="${ROCR_VISIBLE_DEVICES:-GPU-2efd8f23eda6409f}"
+export ROCR_VISIBLE_DEVICES="$HIP_DEVICE"
 export TINTERO_QWEN4_MTP=0
 
 for path in "$ENGINE" "$MODEL" "$PY" "$ROCPROF"; do

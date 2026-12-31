@@ -131,10 +131,11 @@ never touches systemd):
 tools/systemone/profile_hip_score.sh
 ```
 
-Environment overrides: `M06_PROFILE_OUT` (default
-`/mnt/pny/Modelos/systemone-ref/m06-hip-profile`), `M06_HIP_ENGINE` (default
-`build-hip/tintero`), `M06_MODEL`, `M06_MODEL_DIR`, `M06_PY`, `ROCPROF_BIN`,
-`M06_REPEATS` (default 3), `M06_WARMUP` (default 1).
+Required environment variables: `M06_PROFILE_OUT`, `M06_MODEL`,
+`M06_MODEL_DIR`, and a HIP device selection via `TINTERO_HIP_DEVICE` or
+`ROCR_VISIBLE_DEVICES` (the script refuses rather than guessing). Optional:
+`M06_HIP_ENGINE` (default `build-hip/tintero`), `M06_PY` (default `python3`),
+`ROCPROF_BIN`, `M06_REPEATS` (default 3), `M06_WARMUP` (default 1).
 
 The script:
 
@@ -167,7 +168,7 @@ The second R9700 window ran `profile_hip_score.sh` at upstream `8bf137da`
 (00:57–00:59; production restored afterwards); in this PR that commit is the
 cherry-picked `afd5a9fc`, whose instrumentation/tools files are byte-identical
 to `8bf137da`.  Outputs:
-`/mnt/pny/Modelos/systemone-ref/m06-hip-profile-rerun/`; log
+`<m06-hip-profile-rerun>/`; log
 `../m06-hip-profile-rerun.log`; `profile.json` sha256
 `0463526a5b27a21c7fa5ef014251baeafaf7ae77cec35ea4de3a91049947b992`,
 `profile.md` sha256 `1d7f2474475617f25c602482215f961b10d5d1fd74f9c7aa6e8c850db999d47a`.
@@ -309,7 +310,7 @@ All validation used `ROCR_VISIBLE_DEVICES=1` (Ryzen 9900X iGPU, gfx1036;
 engine built for gfx1036 only in `build-hip-igpu/tintero`), Decider Q8_0 with
 `--max-context 2048`, `TINTERO_QWEN4_MTP=0`, `TINTERO_SCORE_PROFILE=1`,
 warm-up 1 + 3 timed distinct teacher states per scenario; outputs in
-`/mnt/pny/Modelos/systemone-ref/m06-hip-profile-igpu/` (`profile.md` /
+`<m06-hip-profile-igpu>/` (`profile.md` /
 `profile.json`).  Every kernel in every trace is `Agent 2` (gfx1036); the
 R9700 agent has no runtime visibility.
 
@@ -374,7 +375,7 @@ stderr empty when unset), an old-vs-new SYCL binary default-output check
 (bit-identical stdout and INFO/READY), and a B50 profile run under
 `/tmp/tintero-b50.lock` with `TINTERO_SCORE_PROFILE=1` (Q8_0, teacher states,
 warm-up 1 + 2 timed, short/long × 1q/8q; output in
-`/mnt/pny/Modelos/systemone-ref/m06-sycl-profile/report.md`).
+`<m06-sycl-profile>/report.md`).
 
 SYCL does **not** show the HIP short-prefix fixed-cost anomaly: per-row time
 scales with prefix tokens (short 1q ~155 ms vs long 1q ~1.38 s).  The fixed
