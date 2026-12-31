@@ -33,6 +33,7 @@ import json
 import math
 import os
 import queue
+import select
 import shutil
 import signal
 import socket
@@ -914,20 +915,26 @@ class StrataEngine:
     (`temperature=F top_p=F top_k=N seed=N`, the engine's own spelling).  An absent temperature keeps the
     engine's default. The server sends `temperature=0` for an explicit greedy request.
     """
+    _END_LOCK = threading.Lock()                        # orders a reader's EOF against restart()'s reset
 
     gpu_busy = None   # () -> bool: the engine's GPUs are working (the service's telemetry); kept across restarts
     multi = 0         # READY ... multi=<n> (set per start; the class default for engines built without __init__)
+    route_score_lines = False   # True only on the separate --decision engine (start_decision_stack)
     _supervisor = None
     _managed_batch = False
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
-                 env: dict | None = None, start: bool = True, *, memory=None, supervisor=None):
-        """start=False (start_unloaded): everything but the process; restart() starts it, as after an idle unload."""
+                 env: dict | None = None, start: bool = True, start_timeout_s: float | None = None, *,
+                 memory=None, supervisor=None):
+        """start=False (start_unloaded): everything but the process; restart() starts it, as after an idle unload.
+        ``start_timeout_s`` bounds launch->READY only (None keeps the generative engine's old unbounded start)."""
         self.protocol_ready = False
         if memory is not None and supervisor is not None:
             raise ValueError("shadow observation and apply are mutually exclusive")
         self._memory = memory
         self._supervisor = supervisor
+        if not hasattr(self, "_abort_start_requested"):
+            self._abort_start_requested = False
         self._loaded_loras = set()
         self._lora_lock = threading.Lock()
         self._lora_replies: queue.Queue = queue.Queue()
@@ -945,10 +952,17 @@ class StrataEngine:
         self.can_mongrel_kv = None       # READY ... mongrel_kv (True/False once READY parsed, None before start)
         self._pending_can_mongrel_kv = None
         self.multi = 0                   # READY ... multi=<n>: n conversations at once (requests tagged rid=<id>)
-        self._routes: dict[int, queue.Queue] = {}       # rid -> its lines (multi)
-        self._routes_lock = threading.Lock()
+        # A restart preserves the rid counter and route table from before the Popen (assigned
+        # here, not after __init__ returns) so calls during the startup window keep their routes.
+        preserved_routing = getattr(self, "_preserve_routing", None)
+        if preserved_routing is not None:
+            self._rids, self._routes, self._routes_lock = preserved_routing
+            self._preserve_routing = None
+        else:
+            self._routes: dict[int, queue.Queue] = {}       # rid -> its lines (multi)
+            self._routes_lock = threading.Lock()
+            self._rids = itertools.count(1)
         self._stdin_lock = threading.Lock()
-        self._rids = itertools.count(1)
         self._tls = threading.local()                   # the request this thread is generating (pause())
         self.last = {}
         self._worker_env = WorkerEnvironment.bound(env, self.__dict__.get("_worker_env"))
@@ -979,8 +993,20 @@ class StrataEngine:
                 # An observation or its sink can fail independently of a valid launch.
                 # Never catch an authorization or engine error in this block.
                 pass
-        self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
+        if start_timeout_s is not None:
+            if isinstance(start_timeout_s, bool) or not isinstance(start_timeout_s, (int, float)) \
+                    or not math.isfinite(start_timeout_s) or start_timeout_s <= 0:
+                raise ValueError("start_timeout_s must be a finite number > 0")
+            start_timeout_s = float(start_timeout_s)
+        self._start_timeout_s = start_timeout_s
         loading = threading.Event()                     # set once READY: the narrator below stops
+        self.log = subprocess.DEVNULL
+        if self._abort_start_requested:
+            self.proc = NoProcess()
+            self.ended = True
+            loading.set()
+            raise RuntimeError("the engine start was aborted")
+        self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
         if log:
             threading.Thread(target=narrate_start, args=(loading,), daemon=True).start()
         try:
@@ -1030,29 +1056,85 @@ class StrataEngine:
                                          **({"pass_fds": pass_fds} if pass_fds else {}))
             if started is not None:
                 started(self.proc)
+        def cleanup_failed_worker():
+            self.ended = True
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                self.proc.kill()
+                self.proc.wait(timeout=20)
+            for pipe in (getattr(self.proc, "stdin", None), getattr(self.proc, "stdout", None)):
+                if pipe is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        pipe.close()
+
+        if self._abort_start_requested:
+            cleanup_failed_worker()
+            raise RuntimeError("the engine start was aborted")
         candidate = supervisor is not None and env is not original
         info = {}
         self._pending_can_mongrel_kv = None
+        start_timeout_s = getattr(self, "_start_timeout_s", None)
+        timer = None
+        timed_out = threading.Event()
+        timer_done = threading.Event()
+        timer_guard = threading.Lock()
+        if start_timeout_s is not None:
+            launch_proc = self.proc
+
+            def on_timeout():
+                with timer_guard:
+                    if timer_done.is_set():
+                        return
+                    timed_out.set()
+                    # Kill only the Popen launched by this start; never touch a newer
+                    # engine or the abort flag after timer_done.
+                    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                        launch_proc.kill()
+                        launch_proc.wait(timeout=20)
+
+            timer = threading.Timer(start_timeout_s, on_timeout)
+            timer.daemon = True
+            timer.start()
         try:
-            source = supervisor.handshake(self.proc) if pass_fds else self.proc.stdout
-            ready = self._read_ready(source, info, candidate)
-            _, ctx, multi, stop, _ = ready
-            if self._batch_grant:
-                self._batch_grant.confirm(env, info, ctx, multi, stop)
-            elif not candidate and info.get("batch_prefix") not in (None, "off", 0):
-                raise ValueError("unexpected batch prefix policy")
-        except Exception:
-            # The transaction drains a failed child, including an original
-            # fallback. A manual grant still owns its own cleanup.
-            if supervisor is not None or (not self._batch_grant and "batch_prefix" not in info):
-                raise
             try:
-                self.proc.kill()
-                self.proc.wait(timeout=20)
-            finally:
-                self.proc.stdin.close()
-                self.proc.stdout.close()
-            raise RuntimeError("engine did not confirm the requested batch prefix policy") from None
+                source = supervisor.handshake(self.proc) if pass_fds else self.proc.stdout
+                ready = self._read_ready(source, info, candidate)
+                if timed_out.is_set():
+                    raise TimeoutError(f"the engine did not become ready within {start_timeout_s:g} s")
+                _, ctx, multi, stop, _ = ready
+                if self._batch_grant:
+                    self._batch_grant.confirm(env, info, ctx, multi, stop)
+                    if timed_out.is_set():
+                        raise TimeoutError(f"the engine did not become ready within {start_timeout_s:g} s")
+                elif not candidate and info.get("batch_prefix") not in (None, "off", 0):
+                    raise ValueError("unexpected batch prefix policy")
+            except Exception as exc:
+                # Only a real start-timer expiry gets the timeout cleanup path.
+                if isinstance(exc, TimeoutError) and timed_out.is_set():
+                    raise
+                # The transaction drains a failed child, including an original
+                # fallback. A manual grant still owns its own cleanup.
+                if supervisor is not None or (not self._batch_grant and "batch_prefix" not in info):
+                    raise
+                self.ended = True
+                try:
+                    self.proc.kill()
+                    self.proc.wait(timeout=20)
+                finally:
+                    self.proc.stdin.close()
+                    self.proc.stdout.close()
+                raise RuntimeError("engine did not confirm the requested batch prefix policy") from None
+        except TimeoutError:
+            if timed_out.is_set():
+                cleanup_failed_worker()
+            raise
+        finally:
+            with timer_guard:
+                timer_done.set()
+            if timer is not None:
+                timer.cancel()
+        if timed_out.is_set():
+            cleanup_failed_worker()
+            raise TimeoutError(f"the engine did not become ready within {start_timeout_s:g} s")
         if ctx <= 0:
             raise RuntimeError("the engine exited before it was ready" + (f" (see {log})" if log else ""))
         return ready
@@ -1133,6 +1215,13 @@ class StrataEngine:
                 self.end_reason = m.group(1).strip() if m else ""
                 self.ended = True
                 continue
+            if getattr(self, "route_score_lines", False):
+                if line.startswith(self._SCORE_TAGGED):
+                    self._route(line)                   # routed by rid, or dropped: never the shared queue
+                    continue
+                if line.startswith("NOTE "):
+                    print("[tintero] " + line[5:].strip(), flush=True)
+                continue                                # decision engine has no GEN reader on `lines`
             if self.multi and self._route(line):
                 continue
             lines.put(line)
@@ -1140,28 +1229,50 @@ class StrataEngine:
             proc.stdout.close()
         if proc is not self.proc:                       # an engine already replaced: the running one is not ended
             return
-        self.ended = True                               # its output closed: it is gone, even before the OS says so
+        with StrataEngine._END_LOCK:
+            # restart() may have reset `ended` for the next engine between the check above and here
+            # (the new process is not in self.proc until it is spawned): a retired engine's late EOF
+            # must not mark the engine that is starting as ended.
+            if proc is not self.proc or proc is getattr(self, "_retired_proc", None):
+                return
+            self.ended = True                           # its output closed: it is gone, even before the OS says so
+            # Who was waiting on THIS engine, taken now: once the lock is released restart() can retire it and
+            # the next engine can open routes (the route table goes on across a restart), which must not get
+            # this engine's EOF.
+            lora_replies = getattr(self, "_lora_replies", None)
+            with self._routes_lock:
+                waiting = list(self._routes.values())
         lines.put(None)
-        lora_replies = getattr(self, "_lora_replies", None)
         if lora_replies is not None:
             lora_replies.put(None)
-        with self._routes_lock:
-            for q in self._routes.values():
-                q.put(None)
+        for q in waiting:
+            q.put(None)
 
     _TAGGED = ("T ", "PP ", "DONE ", "ERR ")
+    _SCORE_TAGGED = ("SL ", "SDONE ", "SERR ")
 
     def _route(self, line: str) -> bool:
         """Several conversations at once: a request's own lines (T / PP / DONE / ERR <rid> ...) go to its queue, the
-        engine's (STAT, NOTE) are handled here; True when the line was taken."""
-        if line.startswith(self._TAGGED):
+        engine's (STAT, NOTE) are handled here; True when the line was taken.  On the decision engine only
+        (route_score_lines), System One SCORE responses (SL / SDONE / SERR <rid> ...) use the same tagged,
+        rid-routed set; the generative engine's routing is unchanged."""
+        score_line = getattr(self, "route_score_lines", False) and line.startswith(self._SCORE_TAGGED)
+        if line.startswith(self._TAGGED) or score_line:
             f = line.split(None, 2)
-            if len(f) >= 2 and f[1].isdigit():
+            if len(f) >= 2:
+                if f[1].isdigit():
+                    key = int(f[1])
+                elif score_line:
+                    key = f[1]
+                else:
+                    return False
                 with self._routes_lock:
-                    q = self._routes.get(int(f[1]))
+                    q = self._routes.get(key)
                 if q is not None:
                     q.put(line)
                     return True
+                if score_line:
+                    return True                              # a request already gone: dropped
                 return line.startswith(("T ", "PP ", "DONE "))   # a request already gone: dropped
             return False
         if line.startswith(("LORA_OK ", "LORA_ERR ")):
@@ -1173,6 +1284,111 @@ class StrataEngine:
             print("[tintero] " + line[5:].strip(), flush=True)
             return True
         return False
+
+    @staticmethod
+    def _route_key(rid):
+        return int(rid) if isinstance(rid, str) and rid.isdigit() else rid
+
+    def next_rid(self) -> str:
+        """A fresh decimal rid from the same counter GEN multi uses (no SCORE/GEN collisions)."""
+        return str(next(self._rids))
+
+    def open_route(self, rid: str) -> queue.Queue:
+        """A per-rid line queue for tagged responses (System One SL / SDONE / SERR)."""
+        q: queue.Queue = queue.Queue()
+        key = self._route_key(rid)
+        with self._routes_lock:
+            self._routes[key] = q
+            if getattr(self, "ended", False):         # the pump already finished: it will put no None for us
+                q.put(None)
+        return q
+
+    def close_route(self, rid: str, q: queue.Queue) -> None:
+        key = self._route_key(rid)
+        with self._routes_lock:
+            if self._routes.get(key) is q:           # (a restarted engine's table may hold another one)
+                del self._routes[key]
+
+    def write_command(self, line: str) -> None:
+        """Write one complete protocol line on stdin (serialised across HTTP workers)."""
+        with self._stdin_lock:
+            if self.proc.stdin is None:
+                raise OSError("the engine stdin is closed")
+            self.proc.stdin.write(line.rstrip("\r\n") + "\n")
+            self.proc.stdin.flush()
+
+    def _break_stdin(self, reason: str) -> None:
+        """Break the engine after an incomplete stdin write so the next request restarts it.
+
+        Caller holds ``_stdin_lock`` (or timed out trying to get it): marking ended and
+        killing the process closes the pipe read end, so any writer blocked on the broken
+        command unblocks with EPIPE instead of holding the lock forever."""
+        print(f"[tintero] {reason}", flush=True)
+        self.ended = True
+        try:
+            if self.proc.poll() is None:
+                self.proc.kill()
+        except (AttributeError, OSError):
+            pass
+
+    def write_command_deadline(self, line: str, deadline: float) -> None:
+        """Write one complete protocol line on stdin within ``deadline`` (monotonic seconds).
+
+        Used by System One SCORE, whose line can exceed the pipe buffer.  Wait on select()
+        with the remaining time and write at most PIPE_BUF bytes so a stalled engine cannot
+        hold ``_stdin_lock`` past the deadline.  On timeout, partial write or error the
+        engine is broken (``_break_stdin``); write_command (chat/GEN) is unchanged."""
+        data = (line.rstrip("\r\n") + "\n").encode("utf-8")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out before writing to the engine stdin")
+        if not self._stdin_lock.acquire(timeout=remaining):
+            # Another writer (chat/GEN) still holds the lock.  Nothing of this line was
+            # written, so the stream is intact: give up on this request only and leave
+            # the engine, and whoever holds the lock, alone.
+            exc = TimeoutError("timed out waiting for the engine stdin lock")
+            exc.engine_intact = True
+            raise exc
+        try:
+            if self.proc.stdin is None:
+                raise OSError("the engine stdin is closed")
+            try:
+                fd = self.proc.stdin.fileno()
+            except (AttributeError, OSError, ValueError) as exc:
+                raise OSError(f"the engine stdin is closed: {exc}") from None
+            view = memoryview(data)
+            total = 0
+            chunk = getattr(select, "PIPE_BUF", 4096)
+            while view:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._break_stdin(f"SCORE write timed out after {total} of {len(data)} bytes "
+                                      "(partial line on stdin)")
+                    raise TimeoutError("timed out writing the SCORE request to the engine stdin")
+                try:
+                    _, writable, _ = select.select([], [fd], [], remaining)
+                except (OSError, ValueError) as exc:
+                    self._break_stdin(f"SCORE write failed after {total} of {len(data)} bytes: {exc}")
+                    raise OSError(f"the engine stdin failed: {exc}") from None
+                if not writable:
+                    self._break_stdin(f"SCORE write timed out after {total} of {len(data)} bytes "
+                                      "(partial line on stdin)")
+                    raise TimeoutError("timed out writing the SCORE request to the engine stdin")
+                try:
+                    written = os.write(fd, view[:chunk])
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except (BrokenPipeError, OSError, ValueError) as exc:
+                    self._break_stdin(f"SCORE write failed after {total} of {len(data)} bytes: {exc}")
+                    raise OSError(f"the engine stdin failed: {exc}") from None
+                if written <= 0:
+                    self._break_stdin(f"SCORE write failed after {total} of {len(data)} bytes "
+                                      "(stdin write made no progress)")
+                    raise OSError("the engine stdin failed: write made no progress")
+                total += written
+                view = view[written:]
+        finally:
+            self._stdin_lock.release()
 
     def death_note(self) -> str:
         """Why the engine most likely ended, from the end of its log: its own watchdog (issue #29), a GPU's fault it
@@ -1259,6 +1475,7 @@ class StrataEngine:
     def abort_start(self):
         """The server stops while restart() is still waiting for READY: end that half-started engine now (its start
         then fails), so nothing is left holding the GPU."""
+        self._abort_start_requested = True
         if self._supervisor:
             with self._supervisor.lifecycle:
                 self._supervisor.cancel.set()
@@ -1277,8 +1494,10 @@ class StrataEngine:
         except subprocess.TimeoutExpired:
             return None
 
-    def restart(self):
-        """Start the engine again (the same command) after it died; the new process has its own line queue."""
+    def restart(self, start_timeout_s: float | None = None):
+        """Start the engine again (the same command) after it died; the new process has its own line queue.
+        ``start_timeout_s`` (optional; manager-only) bounds launch->READY after the old process is gone."""
+        self._abort_start_requested = False
         try:
             self.proc.kill()
             self.proc.wait(timeout=20)
@@ -1302,17 +1521,18 @@ class StrataEngine:
             for q in self._routes.values():
                 q.put(None)
         info = dict(self.info)
-        # The rid counter and the routes go on across the start: __init__ makes a new counter (from 1) and a new
-        # table, and a request that comes in while the old ones are still unwinding would then be given the number of
-        # one of them - its lines went to THAT request's queue, the request whose number it took popped its entry, and
-        # it waited for its own lines for ever, holding its place in the FIFO (four of those under --parallel and no
-        # request starts any more, the queue filling with requests nothing ever takes: the engine restart was the
-        # trigger, the silent wait the bug).
+        # The rid counter and the route table go on across the start and are installed
+        # before Popen (see __init__), so a request in the startup window keeps its rid
+        # and its route instead of seeing a temporary fresh table/counter.
         rids, routes, routes_lock = self._rids, self._routes, self._routes_lock
         ctx, width = self.max_context, self.multi
-        self.ended, self.end_reason = False, ""
+        with StrataEngine._END_LOCK:                    # (see _pump: the old reader may be at its EOF right now)
+            self._retired_proc = self.proc
+            self.ended, self.end_reason = False, ""
+        self._preserve_routing = (rids, routes, routes_lock)
         try:
-            self.__init__(*self.spawn, memory=self._memory, supervisor=self._supervisor)
+            self.__init__(*self.spawn, start_timeout_s=start_timeout_s,
+                          memory=self._memory, supervisor=self._supervisor)
         except Exception:
             if getattr(self, "_worker_env", None) is not None:
                 self.ended = True
@@ -1330,7 +1550,9 @@ class StrataEngine:
             else:
                 self.info = {**info, **self.info}
             self._rids, self._routes, self._routes_lock = rids, routes, routes_lock
+            self._preserve_routing = None
             raise
+        self._preserve_routing = None
         self._rids, self._routes, self._routes_lock = rids, routes, routes_lock
         if not self._supervisor:
             self.info = {**info, **self.info}
@@ -2432,6 +2654,251 @@ def engine_args(cfg: dict) -> list[str]:
     return args
 
 
+def decision_config(cfg: dict) -> dict | None:
+    """Validate and normalise the optional ``"decision"`` block for System One.
+
+    The decision model is configured separately from the generative model: the
+    ``--decision`` flag is only ever added to this block's own engine args, never to
+    the config's top-level ``args``.
+    """
+    raw = cfg.get("decision") if isinstance(cfg, dict) else None
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError('"decision" must be a JSON object')
+    model = raw.get("model")
+    if not isinstance(model, str) or not model:
+        raise ValueError('decision.model must be a non-empty string')
+    adapter = raw.get("adapter")
+    if not isinstance(adapter, str) or not adapter:
+        raise ValueError("decision.adapter must be a non-empty string naming a registered adapter")
+    from serve.systemone.registry import ADAPTERS
+    if adapter not in ADAPTERS:
+        known = ", ".join(sorted(ADAPTERS)) or "(none)"
+        raise ValueError(f"decision.adapter {adapter!r} is not registered; registered adapters: {known}")
+    model_dir = raw.get("model_dir")
+    if model_dir is not None and (not isinstance(model_dir, str) or not model_dir):
+        raise ValueError("decision.model_dir must be a non-empty string")
+    args = raw.get("args")
+    if args is not None and (not isinstance(args, list) or not all(isinstance(a, str) for a in args)):
+        raise ValueError("decision.args must be a list of strings")
+    gguf = raw.get("gguf")
+    if gguf is not None and (not isinstance(gguf, str) or not gguf):
+        raise ValueError("decision.gguf must be a non-empty string")
+    out_args = list(args or [])
+    if gguf and "--model" not in out_args:
+        out_args.extend(["--model", gguf])
+    if not out_args:
+        raise ValueError("decision needs args or gguf")
+    if "--decision" not in out_args:
+        out_args.append("--decision")
+    for key in ("exe", "cwd", "log"):
+        value = raw.get(key)
+        if value is not None and (not isinstance(value, str) or not value):
+            raise ValueError(f"decision.{key} must be a non-empty string")
+    model_sha256 = raw.get("model_sha256")
+    if model_sha256 is not None:
+        if not isinstance(model_sha256, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", model_sha256):
+            raise ValueError("decision.model_sha256 must be 64 hexadecimal characters")
+        model_sha256 = model_sha256.lower()
+    env = raw.get("env")
+    if env is not None and not isinstance(env, dict):
+        raise ValueError("decision.env must be an object")
+    timeout_s = raw.get("timeout_s")
+    if timeout_s is not None:
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("decision.timeout_s must be a finite number > 0")
+        timeout_s = float(timeout_s)
+    max_requests = raw.get("max_requests", 16)
+    if isinstance(max_requests, bool) or not isinstance(max_requests, int) or max_requests < 1:
+        raise ValueError("decision.max_requests must be a positive integer")
+    restart_failures = raw.get("restart_failures", 3)
+    if isinstance(restart_failures, bool) or not isinstance(restart_failures, int) or restart_failures < 1:
+        raise ValueError("decision.restart_failures must be a positive integer")
+    restart_backoff_s = raw.get("restart_backoff_s", 30.0)
+    if isinstance(restart_backoff_s, bool) or not isinstance(restart_backoff_s, (int, float)) \
+            or not math.isfinite(restart_backoff_s) or restart_backoff_s <= 0:
+        raise ValueError("decision.restart_backoff_s must be a finite number > 0")
+    restart_backoff_s = float(restart_backoff_s)
+    start_timeout_s = raw.get("start_timeout_s", 120.0)
+    if isinstance(start_timeout_s, bool) or not isinstance(start_timeout_s, (int, float)) \
+            or not math.isfinite(start_timeout_s) or start_timeout_s <= 0:
+        raise ValueError("decision.start_timeout_s must be a finite number > 0")
+    start_timeout_s = float(start_timeout_s)
+    max_response_timeouts = raw.get("max_response_timeouts", 2)
+    if isinstance(max_response_timeouts, bool) or not isinstance(max_response_timeouts, int) \
+            or max_response_timeouts < 1:
+        raise ValueError("decision.max_response_timeouts must be a positive integer")
+    limits = raw.get("limits")
+    if limits is not None:
+        from serve.systemone.limits import normalize_limits
+        try:
+            normalize_limits(limits)
+        except ValueError as exc:
+            raise ValueError(f"decision.limits: {exc}") from None
+    return {
+        "model": model,
+        "adapter": adapter,
+        "model_dir": model_dir,
+        "gguf": gguf,
+        "args": out_args,
+        "exe": raw.get("exe"),
+        "cwd": raw.get("cwd"),
+        "log": raw.get("log"),
+        "gpu": raw.get("gpu"),
+        "backend": raw.get("backend"),
+        "env": env,
+        "limits": limits,
+        "model_sha256": model_sha256,
+        "timeout_s": timeout_s,
+        "max_requests": max_requests,
+        "restart_failures": restart_failures,
+        "restart_backoff_s": restart_backoff_s,
+        "start_timeout_s": start_timeout_s,
+        "max_response_timeouts": max_response_timeouts,
+    }
+
+
+def decision_engine_args(cfg: dict, decision: dict) -> list[str]:
+    args = list(decision["args"])
+    gpu = decision.get("gpu") if decision.get("gpu") is not None else cfg.get("gpu")
+    gpu_count = len(gpu_list({"gpu": gpu}))
+    if gpu_count > 1 and "--gpus" not in args:
+        args += ["--gpus", str(gpu_count)]
+    return args
+
+
+def decision_engine_env(cfg: dict, decision: dict) -> dict:
+    """Environment for the decision engine: process env minus generative worker identity,
+    plus explicit ``decision.env``.
+
+    The generative config's top-level ``"env"`` is intentionally not inherited.
+    Inherited worker-domain, prefix-scope/persistence and IK2_* (including
+    IK2_BATCH_PREFIX*) variables are stripped so the decision engine never joins
+    the generative worker's scoped identity. A domain set only in ``cfg["env"]``
+    is not inherited either: the decision engine stays unscoped by design.
+    """
+    env = dict(os.environ)
+    for name in (DOMAIN, SCOPE, "TINTERO_PREFIX_PERSIST_DIR"):
+        env.pop(name, None)
+    for name in [key for key in env if key.startswith("IK2_")]:
+        env.pop(name, None)
+    gpu = decision.get("gpu") if decision.get("gpu") is not None else cfg.get("gpu")
+    backend = decision.get("backend") if decision.get("backend") is not None else cfg.get("backend")
+    gpus = gpu_list({"gpu": gpu})
+    if gpus and backend == "hip":
+        env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpus)
+    elif gpus and backend != "metal":
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpus)
+    if isinstance(decision.get("env"), dict):
+        maya_names.export_env(env, decision["env"])
+    dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
+    if dirs:
+        var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
+        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    return env
+
+
+def _decision_model_path(cfg: dict, decision: dict) -> Path | None:
+    args = decision.get("args") or []
+    raw = args[args.index("--model") + 1] if "--model" in args[:-1] else decision.get("gguf")
+    if not raw:
+        return None
+    path = Path(raw)
+    if not path.is_absolute():
+        base = Path(decision.get("cwd") if decision.get("cwd") is not None else (cfg.get("cwd") or "."))
+        path = base / path
+    return path
+
+
+def _verify_decision_model_sha256(cfg: dict, decision: dict) -> None:
+    expected = decision.get("model_sha256")
+    if expected is None:
+        return
+    path = _decision_model_path(cfg, decision)
+    if path is None:
+        raise ValueError("decision.model_sha256 requires a --model path or decision.gguf")
+    digest = hashlib.sha256()
+    started = time.monotonic()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        raise ValueError(f"decision.model_sha256: cannot read model file {path}: {exc}") from None
+    elapsed = time.monotonic() - started
+    print(f"[tintero] System One: hashed {path} in {elapsed:.2f} s", flush=True)
+    got = digest.hexdigest()
+    if got != expected:
+        raise ValueError(f"decision.model_sha256 mismatch for {path}: expected {expected}, got {got}")
+
+
+def start_decision_stack(cfg: dict, decision: dict, *, engine_factory=None, native_backend_factory=None):
+    """Start the separate ``--decision`` engine and build the System One registry/backends.
+
+    Returns ``(engine, registry, backends, max_request_bytes)`` or ``None`` when the
+    native backend client (SO-M02b) is not installed: the server still starts and
+    ``/v1/systemone`` answers 503 ``model_not_loaded``.
+    """
+    from serve.systemone.limits import normalize_limits
+    from serve.systemone.registry import ModelRegistry
+    from serve.systemone.server_transport import (
+        DEFAULT_MAX_RESPONSE_TIMEOUTS, DEFAULT_RESTART_BACKOFF_S, DEFAULT_RESTART_FAILURES,
+        DEFAULT_START_TIMEOUT_S, DecisionEngineManager, ServerScoreTransport,
+        load_native_backend_class,
+    )
+
+    limits = normalize_limits(decision.get("limits"))
+    backend_cls = native_backend_factory if native_backend_factory is not None else load_native_backend_class()
+    if backend_cls is None:
+        print("[tintero] System One: serve/systemone/native_backend.py is not available; "
+              "/v1/systemone will answer 503 model_not_loaded", flush=True)
+        return None
+    exe = decision.get("exe") if decision.get("exe") is not None else cfg.get("exe")
+    if not isinstance(exe, str) or not exe:
+        raise ValueError('decision needs "exe" or a top-level "exe"')
+    args = decision_engine_args(cfg, decision)
+    env = decision_engine_env(cfg, decision)
+    cwd = decision.get("cwd") if decision.get("cwd") is not None else cfg.get("cwd")
+    log = decision.get("log") if decision.get("log") is not None else cfg.get("log")
+    registry = ModelRegistry()
+    # Build the adapter before any engine is spawned (a bad model_dir fails here).
+    registry.register_adapter(decision["model"], decision["adapter"], decision.get("model_dir"), limits)
+    registry.get(decision["model"])
+    _verify_decision_model_sha256(cfg, decision)
+    engine_cls = engine_factory or StrataEngine
+    engine = engine_cls(exe, args, cwd=cwd, log=log, env=env,
+                        start_timeout_s=decision["start_timeout_s"])
+    # Only the separate decision engine routes/consumes SCORE response lines.
+    engine.route_score_lines = True
+    model_sha256 = decision.get("model_sha256")
+
+    def backend_factory(transport):
+        return backend_cls(transport, model_sha256=model_sha256)
+
+    try:
+        manager = DecisionEngineManager(
+            engine,
+            ServerScoreTransport(
+                engine,
+                timeout_s=decision.get("timeout_s"),
+                max_response_timeouts=decision.get("max_response_timeouts", DEFAULT_MAX_RESPONSE_TIMEOUTS),
+            ),
+            backend_factory,
+            max_restart_failures=decision.get("restart_failures", DEFAULT_RESTART_FAILURES),
+            restart_backoff_s=decision.get("restart_backoff_s", DEFAULT_RESTART_BACKOFF_S),
+            start_timeout_s=decision.get("start_timeout_s", DEFAULT_START_TIMEOUT_S),
+        )
+    except Exception:
+        try:
+            engine.close()
+        except Exception:
+            pass
+        raise
+    return engine, registry, {decision["model"]: manager}, limits.max_request_bytes
+
+
 QWEN4_BUNDLED_ABLATE_REL = Path("tools") / "qwen4_ablate" / "directions" / "r2_perlayer_mean2k_pc3.f32"
 IK2_BUNDLED_ABLATE_RELS = (
     Path("tools") / "ik2_ablate" / "directions" / "v21-pc4.f32",
@@ -2986,6 +3453,13 @@ class Service:
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.config_path = None                          # the run config (a context change is saved into it)
         self.runtime_config: dict | None = None          # allowlisted safe config summary for GET /metrics
+        # System One (SO-M03): only populated when the config has a "decision" block and
+        # its NativeBackend is available; otherwise /v1/systemone answers 503 model_not_loaded.
+        self.systemone_registry = None                   # serve.systemone.registry.ModelRegistry | None
+        self.systemone_backends: dict = {}               # model id -> DecisionBackend/DecisionEngineManager
+        self.systemone_max_request_bytes: int | None = None
+        self.systemone_max_requests = 16                 # in-flight + queued admission limit
+        self.systemone_admission = threading.BoundedSemaphore(16)
         self._config_lock = threading.Lock()             # serialize context and thinking budget writes
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
         self.weights = None                              # the model file: name, quantization, size (model_weights)
@@ -5912,6 +6386,19 @@ def make_handler(svc: Service):
             self.end_headers()
             self.wfile.write(body)
 
+        def _systemone(self):
+            from serve.systemone.http import (DEFAULT_MAX_REQUESTS, DEFAULT_MAX_REQUEST_BYTES,
+                                              handle_systemone_http)
+            max_body = getattr(svc, "systemone_max_request_bytes", None) or DEFAULT_MAX_REQUEST_BYTES
+            handle_systemone_http(
+                self,
+                getattr(svc, "systemone_registry", None),
+                getattr(svc, "systemone_backends", None) or {},
+                limit=min(body_limit(), max_body),
+                admission=getattr(svc, "systemone_admission", None),
+                max_requests=getattr(svc, "systemone_max_requests", DEFAULT_MAX_REQUESTS),
+            )
+
         def _llamacpp_model(self, op: str):
             """llama.cpp's /models/load and /models/unload: Open WebUI's Models page (load / switch)."""
             if not getattr(svc, "model_management", False):
@@ -6335,6 +6822,9 @@ def make_handler(svc: Service):
                     if svc.live_lora:
                         models.extend({**model, "id": name, "parent": svc.model}
                                       for name in svc.live_lora.names())
+                    if getattr(svc, "systemone_registry", None) is not None and svc.systemone_backends:
+                        from serve.systemone.http import systemone_model_entries
+                        models.extend(systemone_model_entries(svc.systemone_registry, svc.systemone_backends))
                     self._json(200, {"object": "list", "data": models})
             elif path == "/props":
                 if self._authorized():
@@ -6463,6 +6953,9 @@ def make_handler(svc: Service):
                         self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                         return
                     self._json(200, out)
+                    return
+                if path == "/v1/systemone":
+                    self._systemone()
                     return
                 raw_ = self._body()
                 turn_mark("body")
@@ -7411,6 +7904,14 @@ def main(argv=None) -> int:
             ap.error("TINTERO_WORKER_DOMAIN requires the native server and one api_key in the server config")
     if a.api_key is None:
         a.api_key = os.environ.get("MAYA_API_KEY", "")
+    decision = None
+    if cfg.get("decision") is not None:
+        try:
+            decision = decision_config(cfg)
+        except ValueError as exc:
+            ap.error(str(exc))
+    decision_engine = None
+    decision_manager = None
     if a.port is None:
         a.port = cfg.get("port", DEFAULT_PORT)
     start_unloaded = bool(a.start_unloaded) or cfg.get("start_unloaded") is True
@@ -7674,6 +8175,31 @@ def main(argv=None) -> int:
         gguf = Path(cfg.get("cwd") or ".") / args[args.index("--model") + 1]
         svc.weights = model_weights(gguf)
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(gguf)), daemon=True).start()
+    if decision is not None:
+        try:
+            stack = start_decision_stack(cfg, decision)
+        except Exception as exc:  # noqa: BLE001 - a bad decision setup stops the server before it listens
+            if hasattr(engine, "close"):
+                try:
+                    engine.close()
+                except Exception:
+                    pass
+            if vision:
+                try:
+                    vision.close()
+                except Exception:
+                    pass
+            ap.error(f"decision engine: {exc}")
+        if stack is not None:
+            decision_engine, systemone_registry, systemone_backends, max_request_bytes = stack
+            decision_manager = systemone_backends.get(decision["model"])
+            svc.systemone_registry = systemone_registry
+            svc.systemone_backends = systemone_backends
+            svc.systemone_max_request_bytes = max_request_bytes
+            svc.systemone_max_requests = decision["max_requests"]
+            svc.systemone_admission = threading.BoundedSemaphore(decision["max_requests"])
+            print(f"[tintero] System One decision model {decision['model']} ready "
+                  f"(adapter {decision['adapter']}, max_request_bytes {max_request_bytes})", flush=True)
     if hub is not None:
         import atexit
         svc.mcp = hub
@@ -7724,6 +8250,10 @@ def main(argv=None) -> int:
         wrap_up(svc, engine)
         if hasattr(engine, "close"):
             engine.close()
+        if decision_manager is not None:
+            decision_manager.close()
+        elif decision_engine is not None:
+            decision_engine.close()
         if svc.live_lora:
             svc.live_lora.close()
         if vision:

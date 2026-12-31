@@ -164,6 +164,11 @@ Returns one entry: `id` is the config's `model_name` (`inkling-2-mini` in every 
 size. The `model` field of a request is not matched against it; any value is accepted and the
 response echoes the loaded model's id.
 
+If the config has a `"decision"` block, `/v1/models` appends one additive entry per
+configured System One decision model, carrying its adapter `capabilities()`, adapter
+`describe()` and backend `describe()` (including `simulated`). See
+[systemone/API.md](systemone/API.md). Without that block the list is unchanged.
+
 ## Chat Completions
 
 ```sh

@@ -196,6 +196,64 @@ class NativeBackendUnitTest(unittest.TestCase):
                 backend.score(_request())
             self.assertEqual(cm.exception.code, "engine_error")
 
+    def test_last_timings_is_a_per_thread_snapshot(self):
+        class TimedTransport(FakeTransport):
+            def __init__(self):
+                super().__init__()
+                self._lock = threading.Lock()
+
+            def next_rid(self):
+                with self._lock:
+                    return super().next_rid()
+
+            def score_lines(self, rid, line):
+                lines = list(super().score_lines(rid, line))
+                lines[-1] = (
+                    f"SDONE {rid} rows=2 prefix_tokens=3 row_tokens=5 "
+                    f"prefill_ms={float(rid)} rows_ms={2.0 * float(rid)}"
+                )
+                yield from lines
+
+        backend = NativeBackend(TimedTransport())
+        first_scored = threading.Event()
+        second_scored = threading.Event()
+        seen = {}
+        errors = []
+
+        def first():
+            try:
+                backend.score(_request())
+                first_scored.set()
+                second_scored.wait(timeout=5.0)
+                seen["first"] = backend.last_timings
+            except BaseException as exc:  # noqa: BLE001 - forwarded to the assertion
+                errors.append(exc)
+
+        def second():
+            try:
+                first_scored.wait(timeout=5.0)
+                backend.score(_request())
+                second_scored.set()
+            except BaseException as exc:  # noqa: BLE001 - forwarded to the assertion
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=first, name="score-first"),
+            threading.Thread(target=second, name="score-second"),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5.0)
+        self.assertFalse(any(thread.is_alive() for thread in threads),
+                         "watchdog: overlapping scores did not finish")
+        self.assertEqual(errors, [])
+        # The first request must keep its own timings even after the second scored.
+        self.assertEqual(seen["first"]["prefill_ms"], 1.0)
+        self.assertEqual(seen["first"]["rows_ms"], 2.0)
+        self.assertEqual(seen["first"]["prefix_tokens"], 3)
+        self.assertEqual(seen["first"]["row_tokens"], 5)
+
     def test_backend_does_not_serialize_calls(self):
         # The transport owns serialization; both concurrent calls must reach it.
         barrier = threading.Barrier(2, timeout=3.0)
