@@ -45,5 +45,12 @@
     "TINTERO_QWEN4_PREFIX_WINDOWS": "3",
     "TINTERO_QWEN4_PREFIX_BRANCH": "1",
     "TINTERO_QWEN4_PREFIX_SPREAD": "1"
+  },
+  "vision": {
+    "exe": "build-vision/bin/tintero-vision",
+    "mmproj": "models/mmproj-F16.gguf",
+    "gpu": false,
+    "threads": 4,
+    "resident": true
   }
 }
