@@ -1949,7 +1949,7 @@ __device__ __forceinline__ void dot_q5k_q8_1_rows(const uint8_t* __restrict__ ro
     const int bit_lo = 2 * pair;
     const int bit_hi = bit_lo + 1;
 
-#if defined(__gfx1201__)
+#if defined(__gfx1201__) || defined(__gfx1100__)
     // Overlap loads from two consecutive blocks without reordering the FMAs.
     #pragma clang loop unroll_count(Width ? 2 : 1)
 #endif
@@ -1966,7 +1966,7 @@ __device__ __forceinline__ void dot_q5k_q8_1_rows(const uint8_t* __restrict__ ro
         const uint32_t shift = (pair & 1) * 16;
         const unsigned a = header.y >> shift, c = header.z >> shift, e = header.w >> shift;
         unsigned ss, mm;
-#if defined(__gfx1201__)
+#if defined(__gfx1201__) || defined(__gfx1100__)
         if constexpr (Width == 4096 || (Width == 2048 && NT >= 4)) {
             // Select the header layout without splitting Wave32 into two execution masks.
             const unsigned mask = -unsigned(pair >= 2);
@@ -2037,7 +2037,7 @@ __device__ __forceinline__ void dot_q6k_q8_1_rows(const uint8_t* __restrict__ ro
     const int first = 4 * half + sub;
     const int second = first + 2;
 
-#if defined(__gfx1201__)
+#if defined(__gfx1201__) || defined(__gfx1100__)
     // Overlap loads from two consecutive blocks without reordering the FMAs.
     #pragma clang loop unroll_count(Width ? 2 : 1)
 #endif
@@ -2070,7 +2070,7 @@ __device__ __forceinline__ void dot_q6k_q8_1_rows(const uint8_t* __restrict__ ro
             const int x1 = *reinterpret_cast<const int*>(xq_t + off1);
             const int x2 = *reinterpret_cast<const int*>(xq_t + off2);
             float dx1, dx2;
-#if defined(__gfx1201__)
+#if defined(__gfx1201__) || defined(__gfx1100__)
             if constexpr (Width == 4096 && NT <= 3) {
                 // Both subgroups use the same four Q8_1 scale/sum pairs.
                 uint4 vals;
@@ -7756,7 +7756,7 @@ __global__ void moe_grouped_gate_up_iq_q8_kernel(const uint8_t* __restrict__ gat
     const int end = exp_offsets[exp + 1];
     if (start == end) return;
     int row = blockIdx.x * blockDim.y + threadIdx.y;
-#if defined(__gfx1201__)
+#if defined(__gfx1201__) || defined(__gfx1100__)
     // One Wave32 owns a row, so its weight address is uniform.
     if constexpr (Verify2048) row = __builtin_amdgcn_readfirstlane(row);
 #endif
@@ -8721,7 +8721,7 @@ __global__ void moe_grouped_down_slot_kernel(const uint8_t* __restrict__ down_ex
     const int end = exp_offsets[exp + 1];
     if (start == end) return;
     int row = (blockIdx.x * blockDim.y + threadIdx.y) * RowsPerWave;
-#if defined(__gfx1201__)
+#if defined(__gfx1201__) || defined(__gfx1100__)
     if constexpr (Verify2048) row = __builtin_amdgcn_readfirstlane(row);
 #endif
     if (row >= width) return;
@@ -12634,7 +12634,7 @@ __global__ void gemv_q5k_q8_1_multi_rows_kernel(const uint8_t* __restrict__ w, s
                                                 const int8_t* __restrict__ xq, const __half2* __restrict__ xds,
                                                 float* __restrict__ y, int K, int N) {
     int row = blockIdx.x * blockDim.y + threadIdx.y;
-#if defined(__gfx1201__)
+#if defined(__gfx1201__) || defined(__gfx1100__)
     if constexpr ((Width == 2048 && (NT == 3 || NT >= 5)) || (Width == 4096 && NT >= 5))
         row = __builtin_amdgcn_readfirstlane(row);
 #endif
@@ -12652,7 +12652,7 @@ __global__ void gemv_q6k_q8_1_multi_rows_kernel(const uint8_t* __restrict__ w, s
                                                 const int8_t* __restrict__ xq, const __half2* __restrict__ xds,
                                                 float* __restrict__ y, int K, int N) {
     int row = blockIdx.x * blockDim.y + threadIdx.y;
-#if defined(__gfx1201__)
+#if defined(__gfx1201__) || defined(__gfx1100__)
     if constexpr (Width == 2048 && NT >= 6) row = __builtin_amdgcn_readfirstlane(row);
 #endif
     if (row >= N) return;
@@ -12733,7 +12733,6 @@ void launch_gemv_q6k_q8_1_multi(const TensorView& tv, const uint8_t* w_ptr,
 
 // M rows through the arithmetic of launch_gemv: the same kernel shape (split-K warps or a warp per row) and the
 // same per-row reduction order, so row m equals launch_gemv on that row alone, with each weight read once.
-#ifndef STRATA_USE_HIP
 // Match the lane assignment and accumulation order of dot_quant_rows.
 // Each lane shares eight FP32 activations across adjacent output rows.
 template <Quant Q, int NT, int NR>
@@ -12810,8 +12809,15 @@ __global__ void verify_k_rows_kernel(const uint8_t* __restrict__ weights, size_t
                 const auto* hi = reinterpret_cast<const uint16_t*>(blk + 128 + 32 * half + at);
                 const uint32_t bits = lo[0] | (uint32_t(lo[1]) << 16);
                 const uint32_t tops = (hi[0] | (uint32_t(hi[1]) << 16)) >> (sub * 2);
-                const uint32_t a = __vsub4((bits & 0x0f0f0f0fu) | ((tops & 0x03030303u) << 4), 0x20202020u);
-                const uint32_t c = __vsub4(((bits >> 4) & 0x0f0f0f0fu) | (tops & 0x30303030u), 0x20202020u);
+                const uint32_t ua = (bits & 0x0f0f0f0fu) | ((tops & 0x03030303u) << 4);
+                const uint32_t uc = ((bits >> 4) & 0x0f0f0f0fu) | (tops & 0x30303030u);
+#ifdef STRATA_USE_HIP
+                const uint32_t a = ((ua | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                const uint32_t c = ((uc | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+#else
+                const uint32_t a = __vsub4(ua, 0x20202020u);
+                const uint32_t c = __vsub4(uc, 0x20202020u);
+#endif
                 const auto* scales = reinterpret_cast<const int8_t*>(blk + 192) + 2 * first + (at >> 4);
                 const float d = load_half_u8(blk + 208);
                 #pragma unroll
@@ -12885,7 +12891,6 @@ bool launch_verify_k_rows(const TensorView& tv, const float* x, float* y, int M,
     });
     return true;
 }
-#endif
 
 void launch_gemv_rows(const TensorView& tv, const uint8_t* w_ptr, const float* d_x, float* d_y, int M, cudaStream_t s, DecodeGrid grid) {
     const int N = tv.rows;
@@ -13957,7 +13962,7 @@ struct GpuModel::Impl {
         grid.cuda_q5 = q5_fixed && !reading_prompt;
         return grid;
 #else
-        return {rdna4_decode && (!reading_prompt || verifying), rdna4_k_gemv && verifying,
+        return {gfx1201 && rdna4_decode && (!reading_prompt || verifying), rdna4_k_gemv && verifying,
                 rdna4_decode_projections && rdna4_k_gemv && !reading_prompt, rdna4_batch_rows && rdna4_k_gemv, packed_q5};
 #endif
     }
@@ -14209,9 +14214,10 @@ struct GpuModel::Impl {
             rdna2 = std::strncmp(prop.gcnArchName, "gfx103", 6) == 0;
             gfx1100 = std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0;
             gfx1201 = std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0;
+            const bool rdna34 = gfx1201 || gfx1100;
             rdna4_fp16 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_FP16");
-            rdna4_recurrent = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_RECURRENT");
-            rdna4_decode = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_DECODE");
+            rdna4_recurrent = rdna34 && env_flag_default_on("TINTERO_QWEN4_RDNA4_RECURRENT");
+            rdna4_decode = rdna34 && env_flag_default_on("TINTERO_QWEN4_RDNA4_DECODE");
             rdna4_recurrent_decode = rdna4_decode && rdna4_recurrent &&
                                      env_flag_default_on("TINTERO_QWEN4_RDNA4_RECURRENT_DECODE");
             rdna4_verify_conv = rdna4_recurrent_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_VERIFY_CONV");
@@ -14219,20 +14225,20 @@ struct GpuModel::Impl {
             rdna4_decode_projections = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_DECODE_PROJECTIONS");
             rdna4_swiglu_q8 = rdna4_decode_projections && env_flag_default_on("TINTERO_QWEN4_RDNA4_SWIGLU_Q8");
             rdna4_shared_gate_up = rdna4_swiglu_q8 && env_flag_default_on("TINTERO_QWEN4_RDNA4_SHARED_GATE_UP");
-            rdna4_splitkv_decode = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_SPLITKV_DECODE");
-            rdna4_splitkv = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_SPLITKV");
-            rdna4_top20 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_TOP20");
-            rdna4_qsa_single = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_QSA_SINGLE");
+            rdna4_splitkv_decode = rdna34 && env_flag_default_on("TINTERO_QWEN4_RDNA4_SPLITKV_DECODE");
+            rdna4_splitkv = rdna34 && env_flag_default_on("TINTERO_QWEN4_RDNA4_SPLITKV");
+            rdna4_top20 = rdna34 && env_flag_default_on("TINTERO_QWEN4_RDNA4_TOP20");
+            rdna4_qsa_single = rdna34 && env_flag_default_on("TINTERO_QWEN4_RDNA4_QSA_SINGLE");
             rdna4_router_aux = rdna4_decode_projections && env_flag_default_on("TINTERO_QWEN4_RDNA4_ROUTER_AUX");
             rdna4_decode_reductions = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_DECODE_REDUCTIONS");
             rdna4_k_gemv = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_K_GEMV");
             rdna4_grouped_moe = rdna4_decode && env_flag_default_on("TINTERO_QWEN4_RDNA4_GROUPED_MOE");
-            rdna4_moe_route = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_ROUTE");
-            rdna4_mixer = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MIXER");
+            rdna4_moe_route = rdna34 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_ROUTE");
+            rdna4_mixer = rdna34 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MIXER");
             split_mixer = rdna4_mixer && env_flag("TINTERO_QWEN4_RDNA4_SPLIT_MIXER");
             rdna4_hc_sum = rdna4_mixer && env_flag_default_on("TINTERO_QWEN4_RDNA4_HC_SUM");
 #ifndef QWEN4_NO_RDNA4_WMMA
-            rdna4_moe_down = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_DOWN");
+            rdna4_moe_down = rdna34 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_DOWN");
             rdna4_moe_gate_q8 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_MOE_GATE_Q8");
 #endif
         }
@@ -17236,9 +17242,7 @@ struct GpuModel::Impl {
 #endif
         if (exact_rows && M >= 2 && tv.on_gpu) {
             if (M <= kGemvMaxTokens) {
-#ifndef STRATA_USE_HIP
-                if (verifying && is_sm89_plus() && launch_verify_k_rows(tv, d_x, d_y, M, stream)) return;
-#endif
+                if (verifying && (is_sm89_plus() || gfx1100) && launch_verify_k_rows(tv, d_x, d_y, M, stream)) return;
                 launch_gemv_rows(tv, tv.data, d_x, d_y, M, stream, decode_grid());
                 return;
             }
@@ -17504,7 +17508,8 @@ struct GpuModel::Impl {
         const bool decode_mixer = rdna4_decode_reductions && rdna4_mixer && (!reading_prompt || verifying) &&
                                   width == 2048 && streams == 4 && rank == 256;
         const bool verify_q8 = decode_mixer && verifying && M >= 2 &&
-                               ((!verify_from_batch && M <= 4) || (rdna4_batch_rows && M <= kGemvMaxTokens)) &&
+                               ((!verify_from_batch && M <= (gfx1100 ? kGemvMaxTokens : 4)) ||
+                                (rdna4_batch_rows && M <= kGemvMaxTokens)) &&
                                down_is_q8 && mx.up.type == QUANT_Q8_0 && mx.up.width == 256;
         const bool fuse_norm_q8 = dense_opt_qfuse(is_sm89_plus() || verify_q8) && down_is_q8 &&
                                   width == 2048 && mx.down.width == streams * width;
@@ -18074,16 +18079,13 @@ struct GpuModel::Impl {
     void verify_conv_rows(GpuLayer& L, int M, float* qkv_base, size_t qkv_stride,
                           const float* b_base, const float* a_base, size_t b_stride, const int* position) {
         const int ssm_ch = (2 * ssm_key_heads + ssm_val_heads) * ssm_dim;
-        auto launch = [&](auto rows) {
+        with_exact_token_count_2_8(M, [&](auto rows) {
             recurrent_verify_conv4_kernel<decltype(rows)::value><<<ssm_ch / 128, 32, 0, stream>>>(
                 qkv_base, qkv_stride, L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, position,
                 2 * ssm_key_heads * ssm_dim, eps, L.d_conv_state_snaps.as<float>(),
                 L.d_ssm_verify_qkv.as<float>(), b_base, a_base, b_stride, ssm_val_heads,
                 L.d_ssm_verify_ba.as<float>());
-        };
-        if (M == 2) launch(std::integral_constant<int, 2>{});
-        else if (M == 3) launch(std::integral_constant<int, 3>{});
-        else launch(std::integral_constant<int, 4>{});
+        });
     }
 #endif
 
@@ -18156,7 +18158,8 @@ struct GpuModel::Impl {
             const bool wave_prep = (rdna4_recurrent || gfx1151_wmma) && reading_prompt && !verifying && ssm_dim == 128 && M >= 32;
             const bool fused_norm = wave_prep && L.qkv_merged && M > kMaxVerifyTokens && ssm_taps == 4;
             const bool do_snap = snap_verifying(M);
-            const bool short_verify = verifying && (!verify_from_batch || rdna4_batch_rows) && M <= 4 && ssm_dim == 128;
+            const bool short_verify = verifying && (!verify_from_batch || rdna4_batch_rows) &&
+                                      M <= (gfx1100 ? kMaxVerifyTokens : 4) && ssm_dim == 128;
             const bool verify_conv = rdna4_verify_conv && short_verify && do_snap && ssm_taps == 4;
 #ifdef STRATA_USE_HIP
             if (verify_conv) {
@@ -20254,7 +20257,8 @@ struct GpuModel::Impl {
             const bool batch2048 = rdna4_batch_rows && batch_verify && rdna4_grouped_moe &&
                                    width == 2048 && ff_dim == 512 && k_used == 8;
             const bool verify2048 = rdna4_grouped_moe && verifying && !batch_verify && !batch_decode &&
-                                    M >= 2 && M <= 4 && width == 2048 && ff_dim == 512 && k_used == 8;
+                                    M >= 2 && M <= (gfx1100 ? kMaxVerifyTokens : 4) &&
+                                    width == 2048 && ff_dim == 512 && k_used == 8;
 #endif
             const bool use_q4k_dp4a = !batch_decode && !batch_verify && tensor_cores && (cc_major >= 8) && allow_moe_q8 &&
                                       gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K &&
@@ -20496,7 +20500,12 @@ struct GpuModel::Impl {
                                     return launch(std::integral_constant<int, 4>{}, std::true_type{});
                                 return launch(std::integral_constant<int, 4>{}, std::false_type{});
                             }
-                            if (verify2048) return launch(std::integral_constant<int, 2>{}, std::false_type{});
+                            if (verify2048) {
+                                constexpr size_t rb = 2 * iq_dp4a_block_bytes(Q::value);
+                                if (gfx1100 && L.down_exps.row_bytes == rb && L.down_exps.expert_bytes == 2048 * rb)
+                                    return launch(std::integral_constant<int, 2>{}, std::true_type{});
+                                return launch(std::integral_constant<int, 2>{}, std::false_type{});
+                            }
                         }
 #endif
                         launch(std::integral_constant<int, 1>{}, std::false_type{});

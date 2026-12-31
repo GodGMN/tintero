@@ -57,7 +57,7 @@ static __device__ __forceinline__ void verify_conv4(
         int qk_channels, float eps, float* __restrict__ snapshots,
         float* __restrict__ saved_qkv, const float* beta, const float* alpha,
         size_t ba_stride, int heads, float* __restrict__ saved_ba) {
-    static_assert(Rows >= 2 && Rows <= 4);
+    static_assert(Rows >= 2 && Rows <= 8);
     const int base = blockIdx.x * 128;
     const int lane = threadIdx.x;
     const int slot = *pos & 3;
