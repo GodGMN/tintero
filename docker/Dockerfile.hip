@@ -16,7 +16,10 @@ COPY third_party/ third_party/
 RUN cmake -S . -B /build -G Ninja -DTINTERO_BUILD_TESTS=OFF \
       -DTINTERO_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES="${GPU_ARCHS}" -DGPU_TARGETS="${GPU_ARCHS}" \
       -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm && \
-    cmake --build /build --target tintero --parallel 2
+    cmake --build /build --target tintero nemo-mtp-hip tintero-lfm3-hip --parallel 2 && \
+    mkdir -p /links/build /links/build-hip && \
+    ln -s ../build-ik2/tintero /links/build/tintero && \
+    ln -s ../build-ik2/tintero /links/build-hip/tintero
 
 # The image encoder: llama.cpp's mtmd on the CPU (also the fallback when no GPU encoder is wanted) and on HIP with the
 # encoder weights staged from host RAM (2d4f84836, supporting both Qwen4 and Inkling-2-Mini). ROCm 7.2.1 fixes the
@@ -47,7 +50,10 @@ WORKDIR /vision
 FROM vision-${TINTERO_VISION} AS vision
 
 FROM scratch AS bundle
-COPY --from=build /build/tintero /build-ik2/tintero
+COPY --from=build /build/tintero /build/nemo-mtp-hip /build-ik2/
+COPY --from=build /build/tintero-lfm3-hip /build/tintero-lfm3-hip
+COPY --from=build /links/ /
+COPY docs/nemochonk/ /docs/nemochonk/
 COPY VERSION LICENSE* tintero.py tintero.sh maya.py maya.sh setup.sh /
 COPY third_party/ggml/LICENSE /LICENSE.ggml
 COPY third_party/ciru/LICENSE /LICENSE.ciru
@@ -59,6 +65,7 @@ COPY tests/ /tests/
 COPY data/ /data/
 COPY docs/inkling2-mini/ /docs/inkling2-mini/
 COPY docs/qwen4/ /docs/qwen4/
+COPY docs/systemone/ /docs/systemone/
 COPY docs/PRESETS.md docs/DOCTOR.md /docs/
 COPY docker/requirements.txt docker/entrypoint.sh /
 COPY docker/prepare-config.py docker/healthcheck.py /docker/
@@ -69,7 +76,7 @@ WORKDIR /opt/tintero
 COPY --from=bundle / ./
 COPY --from=vision /vision/ ./vision/
 # The Qwen4 presets name build/tintero and build-vision/bin/tintero-vision; the Inkling ones build-ik2/tintero.
-RUN mkdir -p build build-vision/bin && ln -s ../build-ik2/tintero build/tintero && \
+RUN mkdir -p build-vision/bin && \
     if [ -e vision/tintero-vision-cpu ]; then ln -s ../../vision/tintero-vision-cpu build-vision/bin/tintero-vision; fi
 ENV PATH="/opt/venv/bin:$PATH" \
     TINTERO_BACKEND=hip \

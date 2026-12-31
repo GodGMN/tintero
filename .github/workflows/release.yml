@@ -152,6 +152,18 @@ jobs:
           test -f "$RUNNER_TEMP/bundle/tools/qwen4_ablate/directions/r2_perlayer_mean2k_pc3.json"
           test -f "$RUNNER_TEMP/bundle/tools/ik2_ablate/directions/v21-pc4.f32"
           test -f "$RUNNER_TEMP/bundle/tools/ik2_ablate/directions/v21-pc4.json"
+          bundle="$RUNNER_TEMP/bundle"
+          test -s "$bundle/docs/systemone/USER_GUIDE.md"
+          if [[ $BACKEND == hip ]]; then
+            test -x "$bundle/build/tintero"
+            test -x "$bundle/build-hip/tintero"
+            test -x "$bundle/build-ik2/nemo-mtp-hip"
+            test -x "$bundle/build/tintero-lfm3-hip"
+            test -s "$bundle/docs/qwen4/native-iq3-xxs-code-gfx1100.json"
+            for preset in dmix gsq; do
+              test -s "$bundle/docs/nemochonk/$preset-hip-1m.json"
+            done
+          fi
           mkdir dist
           tar -C "$RUNNER_TEMP/bundle" -czf "dist/$STEM.tar.gz" .
       - name: Build runtime image

@@ -1971,7 +1971,11 @@ int main(int argc, char** argv) {
                 die("native Qwen4 safetensors does not support IK2 serving options or layer dumps");
             if (n_gpu != 1)
                 die("native Qwen4 safetensors currently requires --gpus 1");
-            return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args, n_gpu);
+            return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args, n_gpu, decision
+#ifdef TINTERO_HAVE_MONGRELKV
+                              , &mk_policy
+#endif
+            );
         }
     }
 #endif

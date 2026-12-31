@@ -7,4 +7,5 @@ pillow
 psutil
 jsonschema>=4.18,<5
 gguf
+tokenizers
 tqdm
