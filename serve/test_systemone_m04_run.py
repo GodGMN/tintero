@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -81,7 +82,15 @@ FAKE_ENGINE = textwrap.dedent("""\
     if mode == "silent":
         time.sleep(30)
         sys.exit(0)
+    if mode == "serve-silent":
+        time.sleep(30)
+        sys.exit(0)
     print("READY 256 stop", flush=True)
+    if mode == "serve-quit":
+        for raw in sys.stdin:
+            if raw.strip() == "QUIT":
+                break
+        sys.exit(0)
     if mode.startswith("dump-"):
         dump = Path(os.environ["TINTERO_QWEN4_DUMP_LOGITS"])
         sys.stdin.readline()
@@ -157,6 +166,51 @@ class ServeGenTokensTimeoutTest(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self._run("silent", 0.3)
         self.assertLess(time.monotonic() - started, 3.0)
+
+
+class HipServeSessionTest(unittest.TestCase):
+    """The HIP baseline session drains stderr and bounds READY/reads (no GPU)."""
+
+    def _engine(self, tmp: Path) -> Path:
+        exe = tmp / "fake-engine"
+        exe.write_text(FAKE_ENGINE.replace("{python}", sys.executable), encoding="utf-8")
+        exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+        return exe
+
+    def test_hip_session_drains_200kb_stderr_before_ready_without_hanging(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            exe = self._engine(root)
+            script = (
+                "import os, sys\n"
+                f"sys.path.insert(0, {str(ROOT)!r})\n"
+                f"sys.path.insert(0, {str(ROOT / 'tools' / 'systemone')!r})\n"
+                "import m04_run\n"
+                f"s = m04_run.Runner._serve_session(None, {str(exe)!r}, {str(root / 'model.gguf')!r}, "
+                f"decision=False, ctx=128, dump={str(root / 'dump')!r}, env=dict(os.environ), "
+                "extra_args=['--fake-mode', 'serve-quit'], eos_sentinel=1)\n"
+                "try:\n"
+                "    assert s.ready.startswith('READY'), s.ready\n"
+                "    print('READY_OK', flush=True)\n"
+                "finally:\n"
+                "    s.close()\n"
+            )
+            res = subprocess.run([sys.executable, "-c", script], cwd=str(ROOT),
+                                 capture_output=True, text=True, timeout=5)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("READY_OK", res.stdout)
+
+    def test_hip_session_bounds_ready_wait(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            exe = self._engine(root)
+            started = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                m04_run.Runner._serve_session(
+                    None, exe, root / "model.gguf", decision=False, ctx=128,
+                    dump=root / "dump", env=dict(os.environ),
+                    extra_args=["--fake-mode", "serve-silent"], eos_sentinel=1, timeout=0.3)
+            self.assertLess(time.monotonic() - started, 3.0)
 
 
 if __name__ == "__main__":

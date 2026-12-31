@@ -545,8 +545,11 @@ def acquire_lock(path: Path):
 
 
 @contextlib.contextmanager
-def _gen_session(binary, model, ctx, env, extra_args, eos_sentinel, timeout):
-    """Share one deadline across READY and all GEN replies while draining stderr."""
+def _gen_session(binary, model, ctx, env, extra_args, eos_sentinel, timeout, *,
+                 capture_info: dict | None = None):
+    """Share one deadline across READY and all GEN replies while draining stderr.
+
+    ``capture_info`` (optional) receives the last INFO line in ``info["line"]``."""
     import collections
     import queue
     import threading
@@ -594,6 +597,10 @@ def _gen_session(binary, model, ctx, env, extra_args, eos_sentinel, timeout):
             raw = next_line("READY")
             if raw is None:
                 break
+            if raw.startswith("INFO "):
+                if capture_info is not None:
+                    capture_info["line"] = raw.rstrip("\r\n")
+                continue
             if raw.startswith("READY"):
                 ready = raw.rstrip("\r\n")
                 break
@@ -1051,60 +1058,56 @@ class Runner:
         return tokens, sha256_file(dump)
 
     def _serve_session(self, engine: Path, model: Path, *, decision: bool, ctx: int,
-                       dump: Path, env: dict, extra_args: list[str], eos_sentinel: int):
+                       dump: Path, env: dict, extra_args: list[str], eos_sentinel: int,
+                       timeout: float = 1800.0):
+        """Draining, deadline-aware v2 session (INFO/READY/SCORE/GEN) over ``_gen_session``."""
         class Session:
             def __init__(s):
-                cmd = [str(engine), "--model", str(model), "--max-context", str(ctx), "--serve",
-                       "--eos", str(eos_sentinel), *extra_args]
-                if decision:
-                    cmd.append("--decision")
                 s.env = dict(env)
                 s.env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump)
                 s.dump = dump
-                s.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                          stderr=subprocess.PIPE, text=True, bufsize=1, env=s.env)
-                s.info = None
-                s.ready = None
-                assert s.proc.stdout is not None
-                for line in s.proc.stdout:
-                    text = line.rstrip("\r\n")
-                    if text.startswith("INFO "):
-                        s.info = text
-                    elif text.startswith("READY"):
-                        s.ready = text
-                        break
-                else:
-                    err = s.proc.stderr.read()[-2000:] if s.proc.stderr else ""
-                    raise RuntimeError(f"serve exited before READY: {err}")
+                session_args = list(extra_args)
+                if decision:
+                    session_args.append("--decision")
+                info_box: dict = {}
+                s._cm = _gen_session(engine, model, ctx, s.env, session_args, eos_sentinel,
+                                     timeout, capture_info=info_box)
+                try:
+                    s._stdin, s._next_line, s.ready = s._cm.__enter__()
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        s._cm.__exit__(*sys.exc_info())
+                    raise
+                s.info = info_box.get("line")
+                s._closed = False
 
             def score(s, line: str) -> str:
-                assert s.proc.stdin is not None and s.proc.stdout is not None
-                s.proc.stdin.write(line + "\n")
-                s.proc.stdin.flush()
-                last = None
-                for raw in s.proc.stdout:
+                s._stdin.write(line + "\n")
+                s._stdin.flush()
+                while True:
+                    raw = s._next_line("SCORE response")
+                    if raw is None:
+                        raise RuntimeError("engine EOF during SCORE")
                     text = raw.rstrip("\r\n")
                     if text.startswith(("SDONE ", "SERR ")):
-                        last = text
-                        break
+                        return text
                     if text.startswith("SL "):
                         continue
-                if last is None:
-                    raise RuntimeError("engine EOF during SCORE")
-                return last
 
             def gen(s, prompt: list[int], limit: int, options: str = "") -> tuple[list[int], str | None]:
-                assert s.proc.stdin is not None and s.proc.stdout is not None
                 s.dump.unlink(missing_ok=True)
                 words = ["GEN", str(limit)]
                 if options:
                     words.extend(options.split())
                 words.append(",".join(map(str, prompt)))
-                s.proc.stdin.write(" ".join(words) + "\n")
-                s.proc.stdin.flush()
+                s._stdin.write(" ".join(words) + "\n")
+                s._stdin.flush()
                 tokens = []
                 err = None
-                for raw in s.proc.stdout:
+                while True:
+                    raw = s._next_line("GEN output")
+                    if raw is None:
+                        raise RuntimeError("engine EOF during GEN")
                     text = raw.rstrip("\r\n")
                     if text.startswith("T "):
                         tokens.append(int(text.split()[1]))
@@ -1115,20 +1118,13 @@ class Runner:
                             raise RuntimeError(err)
                         h = sha256_file(s.dump) if s.dump.exists() else None
                         return tokens, h
-                raise RuntimeError("engine EOF during GEN")
 
             def close(s):
-                try:
-                    if s.proc.stdin:
-                        s.proc.stdin.write("QUIT\n")
-                        s.proc.stdin.flush()
-                except Exception:
-                    pass
-                try:
-                    s.proc.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    s.proc.kill()
-                    s.proc.wait(timeout=5)
+                if s._closed:
+                    return
+                s._closed = True
+                with contextlib.suppress(Exception):
+                    s._cm.__exit__(None, None, None)
 
         return Session()
 

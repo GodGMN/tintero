@@ -31,6 +31,7 @@ import http.client
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import threading
@@ -296,12 +297,72 @@ def rocm_smi_memory(pid: int) -> dict[str, int]:
     return {}
 
 
-def _hwmon_dirs(backend: str, override: str | None = None) -> list[Path]:
+_BDF_RE = re.compile(r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$")
+
+
+def _pci_from_path(path) -> str | None:
+    for part in reversed(Path(os.path.realpath(str(path))).parts):
+        if _BDF_RE.match(part):
+            return part.lower()
+    return None
+
+
+def _hwmon_pci(hw: Path) -> str | None:
+    dev = hw / "device"
+    if dev.exists() or dev.is_symlink():
+        pci = _pci_from_path(dev)
+        if pci:
+            return pci
+    return _pci_from_path(hw)
+
+
+def _proc_drm_pcis(pids, driver: str, *, proc_root: Path, sysfs_root: Path) -> set[str]:
+    """PCI addresses of DRM render nodes opened by the given processes (via fdinfo)."""
+    out: set[str] = set()
+    for pid in pids or ():
+        if pid is None:
+            continue
+        pdir = Path(proc_root) / str(pid)
+        try:
+            fdinfos = sorted((pdir / "fdinfo").iterdir())
+        except OSError:
+            continue
+        for fdinfo in fdinfos:
+            try:
+                lines = fdinfo.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            info: dict[str, str] = {}
+            for line in lines:
+                if ":" in line:
+                    key, value = line.split(":", 1)
+                    info[key.strip()] = value.strip()
+            if info.get("drm-driver") != driver:
+                continue
+            pdev = info.get("drm-pdev") or info.get("pci-pdev")
+            if pdev and _BDF_RE.match(pdev):
+                out.add(pdev.lower())
+                continue
+            try:
+                target = os.readlink(pdir / "fd" / fdinfo.name)
+            except OSError:
+                target = ""
+            pci = _pci_from_path(target) if target else None
+            if pci is None and "renderD" in target:
+                node = target.rsplit("/", 1)[-1]
+                pci = _pci_from_path(Path(sysfs_root) / "class" / "drm" / node / "device")
+            if pci:
+                out.add(pci)
+    return out
+
+
+def _hwmon_dirs(backend: str, override: str | None = None, sysfs=None) -> list[Path]:
     if override:
         return [Path(override)]
     wanted = {"sycl": "xe", "hip": "amdgpu"}.get(backend)
+    root = Path(sysfs) if sysfs is not None else Path("/sys")
     out = []
-    for hw in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
+    for hw in sorted((root / "class" / "hwmon").glob("hwmon*")):
         try:
             name = (hw / "name").read_text().strip()
         except OSError:
@@ -312,6 +373,43 @@ def _hwmon_dirs(backend: str, override: str | None = None) -> list[Path]:
             continue
         out.append(hw)
     return out
+
+
+def _select_hwmon_dirs(backend: str, override: str | None, *, sysfs: Path, proc: Path,
+                       compute_pci: str | None = None, compute_pids=None) -> list[Path]:
+    if override:
+        return [Path(override)]
+    candidates = _hwmon_dirs(backend, None, sysfs)
+    if not candidates:
+        return []
+    wanted = {"sycl": "xe", "hip": "amdgpu"}.get(backend)
+    pcis: set[str] = set()
+    if compute_pci:
+        pci = str(compute_pci).strip().lower()
+        if not _BDF_RE.match(pci):
+            raise RuntimeError(f"invalid compute GPU PCI identity {compute_pci!r}")
+        pcis.add(pci)
+    if compute_pids and wanted is not None:
+        pcis |= _proc_drm_pcis(compute_pids, wanted, proc_root=proc, sysfs_root=sysfs)
+    if pcis:
+        matched = [hw for hw in candidates if _hwmon_pci(hw) in pcis]
+        if len(matched) == 1:
+            return matched
+        if not matched:
+            raise RuntimeError(
+                f"no {wanted or backend} hwmon sensor matches compute GPU PCI/DRM identity "
+                f"{sorted(pcis)} (candidates: {', '.join(str(h) for h in candidates)}); "
+                "pass --energy-hwmon to select one explicitly")
+        raise RuntimeError(
+            f"multiple {wanted or backend} hwmon sensors match compute GPU PCI/DRM identity "
+            f"{sorted(pcis)} ({', '.join(str(h) for h in matched)}); "
+            "pass --energy-hwmon to select one explicitly")
+    if len(candidates) == 1:
+        return candidates
+    raise RuntimeError(
+        f"multiple {wanted or backend} hwmon sensors are candidates "
+        f"({', '.join(str(h) for h in candidates)}) and the compute GPU identity is unknown; "
+        "pass --energy-hwmon to select one explicitly")
 
 
 class PowerSampler:
@@ -400,7 +498,8 @@ class PowerSampler:
 class EnergyMeter:
     """Energy source selection: hwmon energy counter, else >=10 Hz power sampling."""
 
-    def __init__(self, backend: str, hwmon_override: str | None = None, hz: float = 20.0):
+    def __init__(self, backend: str, hwmon_override: str | None = None, hz: float = 20.0, *,
+                 sysfs=None, proc=None, compute_pci: str | None = None, compute_pids=None):
         self.backend = backend
         self.hz = hz
         self.energy_sources: dict[str, Path] = {}
@@ -409,7 +508,11 @@ class EnergyMeter:
         self.power_cap_w: float | None = None
         self.power1_average = False
         self.method = "none"
-        dirs = _hwmon_dirs(backend, hwmon_override)
+        dirs = _select_hwmon_dirs(
+            backend, hwmon_override,
+            sysfs=Path(sysfs) if sysfs is not None else Path("/sys"),
+            proc=Path(proc) if proc is not None else Path("/proc"),
+            compute_pci=compute_pci, compute_pids=compute_pids)
         for hw in dirs:
             energy: dict[str, Path] = {}
             for path in sorted(hw.glob("energy*_input")):
@@ -737,7 +840,7 @@ def build_concurrency_bodies(args, adapter: DeciderAdapter) -> tuple[list[bytes]
 
 
 def run_scenarios(args, adapter: DeciderAdapter, requests_by_key: dict, scenario_meta: dict,
-                  meter: EnergyMeter) -> dict:
+                  meter: EnergyMeter | None = None) -> dict:
     env_extra = dict(pair.split("=", 1) for pair in args.env)
     env = clean_env(env_extra)
     argv = [
@@ -748,11 +851,14 @@ def run_scenarios(args, adapter: DeciderAdapter, requests_by_key: dict, scenario
     final_status: dict = {}
     final_vram: dict = {}
     engine_log = ""
-    energy_label = _energy_label(meter)
     with StdioTransport(argv, env=env, backend=args.backend, device=args.device,
                          timeout=args.timeout) as transport:
         backend = NativeBackend(transport)
         pid = transport._proc.pid
+        if meter is None:
+            meter = EnergyMeter(args.backend, hwmon_override=args.energy_hwmon, hz=args.energy_hz,
+                                compute_pids=[pid])
+        energy_label = _energy_label(meter)
         # Loaded-idle baseline BEFORE any request (engine loaded, GPU otherwise idle).
         idle_before = meter.measure_idle(args.idle_seconds)
         for key, state_name, nq in scenario_specs(args):
@@ -1189,9 +1295,11 @@ def main() -> int:
         args.repeats_other = args.repeats_8q
 
     adapter = DeciderAdapter(str(args.model_dir))
-    meter = EnergyMeter(args.backend, hwmon_override=args.energy_hwmon, hz=args.energy_hz)
     if args.http_url:
         bodies, state_meta = build_concurrency_bodies(args, adapter)
+        compute_pids = _pid_descendants(args.server_pid) if args.server_pid else None
+        meter = EnergyMeter(args.backend, hwmon_override=args.energy_hwmon, hz=args.energy_hz,
+                            compute_pids=compute_pids)
         summary = run_concurrency(args, meter, bodies, state_meta)
         summary.update({
             "engine": str(args.engine) if args.engine else None,
@@ -1212,7 +1320,7 @@ def main() -> int:
     if args.engine is None or args.model is None:
         parser.error("--engine and --model are required unless --http-url is used")
     requests_by_key, scenario_meta = build_scenario_requests(args, adapter)
-    summary = run_scenarios(args, adapter, requests_by_key, scenario_meta, meter)
+    summary = run_scenarios(args, adapter, requests_by_key, scenario_meta)
     summary.update({
         "engine": str(args.engine),
         "model": str(args.model),
