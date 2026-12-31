@@ -9,13 +9,16 @@ the row logits with the native logits, recomputes per-question ``dists`` from
 those logits with the adapter's temperatures/isolation rules, and stores the
 served ``answers``.  The model/config provenance is checked against the
 oracle before recording so Q4_K_M can never be compared with a Q8_0 record.
+With ``--resume``, existing records must match the current run's provenance
+(engine commit, model/config hashes and template identity); on any mismatch
+the tool refuses to resume and leaves the existing file untouched.
 
 Usage::
 
     python tools/systemone/native_records.py \\
         --engine build-sycl/tintero-qwen4-sycl \\
-        --model /mnt/pny/Modelos/decider-2b-v12/decider-2b-v12-Q8_0.gguf \\
-        --model-dir /mnt/pny/Modelos/decider-2b-v12 \\
+        --model <model-dir>/decider-2b-v12-Q8_0.gguf \\
+        --model-dir <model-dir> \\
         --cases /path/cases-v1.jsonl \\
         --oracle /path/gguf-q8_0-full.jsonl \\
         --out /tmp/native-sycl-q8_0-full.jsonl \\
@@ -161,21 +164,70 @@ def http_post(url: str, body: dict, timeout: float):
     return status, payload
 
 
-def http_resolve_device(url: str, timeout: float) -> str:
+def http_model_entry(url: str, timeout: float, model_id: str = "decider-2b") -> dict:
     base = url.rstrip("/")
     models_url = base[:-len("/v1/systemone")] + "/v1/models" if base.endswith("/v1/systemone") else base + "/v1/models"
     try:
         with urllib.request.urlopen(models_url, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
-        for entry in payload.get("data", []) if isinstance(payload, dict) else []:
-            if isinstance(entry, dict):
-                desc = entry.get("backend") or {}
-                dev = desc.get("device") if isinstance(desc, dict) else None
-                if isinstance(dev, str) and dev:
-                    return dev
+    except Exception as exc:
+        raise RuntimeError(f"GET {models_url} failed: {type(exc).__name__}: {exc}") from None
+    entries = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        raise RuntimeError(f"{models_url} returned no data list")
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("id") == model_id:
+            return entry
+    raise RuntimeError(f"{models_url} has no entry for model {model_id!r}")
+
+
+def http_verify_model_sha(url: str, timeout: float, model_id: str,
+                          expected_sha256: str) -> dict:
+    """Return the /v1/models entry after checking backend.model_sha256 matches the local model."""
+    entry = http_model_entry(url, timeout, model_id)
+    backend = entry.get("backend")
+    backend = backend if isinstance(backend, dict) else {}
+    got = backend.get("model_sha256")
+    if not isinstance(got, str) or got.lower() != str(expected_sha256).lower():
+        raise RuntimeError(
+            f"server model_sha256 for {model_id!r} is {got!r}, expected local model_sha256 "
+            f"{expected_sha256}; refusing to stamp provenance")
+    return entry
+
+
+def http_resolve_device(url: str, timeout: float) -> str:
+    try:
+        desc = http_model_entry(url, timeout).get("backend") or {}
+        dev = desc.get("device") if isinstance(desc, dict) else None
+        if isinstance(dev, str) and dev:
+            return dev
     except Exception:
         pass
     return "unknown"
+
+
+def validate_resume_provenance(records: list[dict], expected: dict) -> None:
+    """Refuse --resume when any existing record came from a different run."""
+    expected_tpl = expected.get("template_source")
+    expected_tpl = expected_tpl if isinstance(expected_tpl, dict) else {}
+    for rec in records:
+        prov = rec.get("provenance")
+        prov = prov if isinstance(prov, dict) else {}
+        mismatches = []
+        for key in ("engine_commit", "model_sha256", "config_sha256"):
+            if prov.get(key) != expected.get(key):
+                mismatches.append(f"{key}: record={prov.get(key)!r} current={expected.get(key)!r}")
+        old_tpl = prov.get("template_source")
+        old_tpl = old_tpl if isinstance(old_tpl, dict) else {}
+        for key in ("file", "sha256"):
+            if old_tpl.get(key) != expected_tpl.get(key):
+                mismatches.append(
+                    f"template_source.{key}: record={old_tpl.get(key)!r} "
+                    f"current={expected_tpl.get(key)!r}")
+        if mismatches:
+            raise RuntimeError(
+                f"refusing to resume: case {rec.get('case_index')} provenance does not match "
+                f"the current run (" + "; ".join(mismatches) + ")")
 
 
 class CaptureBackend(DecisionBackend):
@@ -201,6 +253,29 @@ def clean_env(extra: dict[str, str]) -> dict[str, str]:
     return env
 
 
+def resolve_record_temperatures(cfg: dict, rows: list[dict], TT):
+    """Per-slot temperatures via the row-aware TT.for_items/slot_temperatures path."""
+    (T, m), (T_schema, m_schema) = TT.from_config(cfg or {})
+    if (bool(cfg.get("schema_first")) or cfg.get("layout") == "schema_first"
+            or cfg.get("system_one_layout") == "schema_first"):
+        T, m = T_schema, m_schema
+    items = []
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise RuntimeError(f"row {idx} is not an object")
+        slots = row.get("slots")
+        nopts = row.get("nopts")
+        if not isinstance(slots, list) or not isinstance(nopts, list):
+            raise RuntimeError(f"row {idx} missing slots/nopts lists")
+        types = row.get("types")
+        items.append({
+            "slots": slots,
+            "nopts": nopts,
+            "types": types if isinstance(types, list) else None,
+        })
+    return TT.slot_temperatures(TT.for_items(T, m, items), items)
+
+
 def reference_distributions(record: dict):
     """Recompute dists p (and isolated level_fit) exactly as tools/systemone/diff.py does.
 
@@ -214,13 +289,17 @@ def reference_distributions(record: dict):
     from decider.systemone import combine_isolated as ref_combine
 
     cfg = record.get("config") or {}
-    (T, by_type), _ = TT.from_config(cfg)
     flat_logits = []
     for row in record["rows"]:
         for logits in row["logits"]:
             flat_logits.append(np.asarray(logits, dtype=np.float32))
-    qtypes = record.get("question_types") or {}
-    dists_meta = record.get("dists") or {}
+    slot_temps = resolve_record_temperatures(cfg, record["rows"], TT)
+
+    def temp_at(slot: int) -> float:
+        if isinstance(slot_temps, (list, tuple)):
+            return float(slot_temps[slot])
+        return float(slot_temps)
+
     out = {}
 
     def p_torch(lg, temp):
@@ -230,22 +309,17 @@ def reference_distributions(record: dict):
     for entry in record["index"]:
         qid, kind, s, n = entry
         qkey = str(qid)
-        typ = qtypes.get(qkey) or (dists_meta.get(qkey) or {}).get("type") or "choice"
-        if typ == "bool":
-            typ = "noul"
-        temps = TT.for_types(T, by_type, [typ])
-        temp = float(temps[0] if isinstance(temps, (list, tuple)) else temps)
         if kind == "iso":
             fits = []
             for j in range(n):
-                p = p_torch(flat_logits[s + j], temp)
+                p = p_torch(flat_logits[s + j], temp_at(s + j))
                 if len(p) < 2:
                     raise RuntimeError(f"isolated row {s + j} has fewer than 2 logits")
                 fits.append(float(p[1]))
             p, _mass = ref_combine(fits)
             out[qkey] = ([float(x) for x in p], fits)
         else:
-            out[qkey] = ([float(x) for x in p_torch(flat_logits[s], temp)], None)
+            out[qkey] = ([float(x) for x in p_torch(flat_logits[s], temp_at(s))], None)
     return out
 
 
@@ -336,11 +410,14 @@ def main() -> int:
                 f"oracle case {rec['case_index']} config_sha256 {prov.get('config_sha256')} "
                 f"!= adapter {adapter.config_sha256}")
 
+    existing_records: list[dict] = []
     existing: set[int] = set()
     if args.resume and args.out.exists():
         for line in args.out.read_text().splitlines():
             if line.strip():
-                existing.add(json.loads(line)["case_index"])
+                rec = json.loads(line)
+                existing_records.append(rec)
+                existing.add(rec["case_index"])
     mode = "a" if args.resume else "w"
     env_extra = dict(pair.split("=", 1) for pair in args.env)
     env = clean_env(env_extra)
@@ -432,7 +509,15 @@ def main() -> int:
     done = 0
     progress = {"done": 0}
     if args.http is not None:
-        device = args.device or http_resolve_device(args.http, args.timeout)
+        http_entry = None
+        if args.device:
+            device = args.device
+        else:
+            http_entry = http_verify_model_sha(args.http, args.timeout, "decider-2b", model_sha)
+            backend_desc = http_entry.get("backend")
+            backend_desc = backend_desc if isinstance(backend_desc, dict) else {}
+            dev = backend_desc.get("device")
+            device = dev if isinstance(dev, str) and dev else "unknown"
         provenance = build_native_provenance(
             engine=args.engine_label or engine_label(args.backend, Path("http")),
             engine_commit=args.engine_commit or git_commit(),
@@ -444,6 +529,10 @@ def main() -> int:
             template_source=args.oracle,
             template_source_sha256=template_sha,
         )
+        if existing_records:
+            validate_resume_provenance(existing_records, provenance)
+        if http_entry is None:
+            http_verify_model_sha(args.http, args.timeout, "decider-2b", model_sha)
         capture = PlanCaptureBackend(args.max_context)
         backends = {"decider-2b": capture}
         with open(args.out, mode, encoding="utf-8") as output:
@@ -516,6 +605,8 @@ def main() -> int:
                 template_source=args.oracle,
                 template_source_sha256=template_sha,
             )
+            if existing_records:
+                validate_resume_provenance(existing_records, provenance)
             capture = CaptureBackend(native)
             backends = {"decider-2b": capture}
             for rec in oracle_records:
