@@ -43,7 +43,7 @@ void launch_hc_down_nvfp4_mma(const uint8_t* w_slab,
 void launch_hc_rmsnorm_nvfp4(float* residual, const float* gamma,
                              const float* block_out, const float* scatter,
                              __half2* norm_h2, uint8_t* x_fp4, uint8_t* x_sf, float* x_outer,
-                             int M, float eps, cudaStream_t s);
+                             int M, float eps, cudaStream_t s, bool fast_barriers = false);
 
 // M=2..8 non-atomic split-K=8 NVFP4 HC down + fused reduction, SiLU activation, and single-pass NVFP4 quant of low[M, 256].
 // If done_cnt != nullptr (1 zero-initialized device int), fuses split-K reduction + SiLU + NVFP4 quant into ONE kernel!

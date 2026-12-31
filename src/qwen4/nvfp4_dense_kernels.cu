@@ -1063,6 +1063,134 @@ __global__ void hc_rmsnorm_nvfp4_kernel(float* __restrict__ residual,
     }
 }
 
+// Low-barrier variant of hc_rmsnorm_nvfp4_kernel: cuts CTA barriers from 4 to 2 via redundant
+// warp-local RMS/outer reductions and preloads gamma early before the first barrier (bit-exact).
+__global__ void hc_rmsnorm_nvfp4_fast_kernel(float* __restrict__ residual,
+                                             const float* __restrict__ gamma,
+                                             const float* __restrict__ block_out,
+                                             const float* __restrict__ scatter,
+                                             __half2* __restrict__ norm_h2,
+                                             uint8_t* __restrict__ x_fp4,
+                                             uint8_t* __restrict__ x_sf,
+                                             float* __restrict__ x_outer,
+                                             int M, float eps) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int st = tid >> 7;         // 0..3
+    const int t_st = tid & 127;      // 0..127
+    const int warp = tid >> 5;       // 0..15
+    const int w_st = (tid >> 5) & 3; // 0..3
+    const int lane = tid & 31;
+
+    float4* res4 = reinterpret_cast<float4*>(residual + (size_t(m) * 4 + st) * 2048);
+    const float4* g4 = reinterpret_cast<const float4*>(gamma + size_t(st) * 2048);
+    const float4* bo4 = block_out ? reinterpret_cast<const float4*>(block_out + size_t(m) * 2048) : nullptr;
+    const float sc_w = bo4 ? __ldg(scatter + size_t(m) * 4 + st) : 0.0f;
+
+    float4 v[4];
+    float4 gm[4];
+    float sq = 0.0f;
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int i4 = u * 128 + t_st;
+        gm[u] = __ldg(g4 + i4);
+        float4 x = res4[i4];
+        if (bo4) {
+            const float4 o = __ldg(bo4 + i4);
+            x.x = fmaf(sc_w, o.x, x.x);
+            x.y = fmaf(sc_w, o.y, x.y);
+            x.z = fmaf(sc_w, o.z, x.z);
+            x.w = fmaf(sc_w, o.w, x.w);
+            res4[i4] = x;
+        }
+        v[u] = x;
+        sq = fmaf(x.x, x.x, sq);
+        sq = fmaf(x.y, x.y, sq);
+        sq = fmaf(x.z, x.z, sq);
+        sq = fmaf(x.w, x.w, sq);
+    }
+    sq = warp_reduce_sum(sq);
+    __shared__ float s_sq[4][4];
+    if (lane == 0) s_sq[st][w_st] = sq;
+    __syncthreads(); // Barrier 1 (of 2)
+
+    const float tot = s_sq[st][0] + s_sq[st][1] + s_sq[st][2] + s_sq[st][3];
+    const float inv_rms = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+    uint2* yh = reinterpret_cast<uint2*>(norm_h2 + (size_t(m) * 4 + st) * 1024);
+    float amax = 0.0f;
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int i4 = u * 128 + t_st;
+        float4 r;
+        r.x = v[u].x * inv_rms * gm[u].x;
+        r.y = v[u].y * inv_rms * gm[u].y;
+        r.z = v[u].z * inv_rms * gm[u].z;
+        r.w = v[u].w * inv_rms * gm[u].w;
+        v[u] = r;
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w))));
+        const __half2 h0 = __floats2half2_rn(r.x, r.y);
+        const __half2 h1 = __floats2half2_rn(r.z, r.w);
+        uint2 u2;
+        memcpy(&u2.x, &h0, 4);
+        memcpy(&u2.y, &h1, 4);
+        yh[i4] = u2;
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    __shared__ float s_wmax[16];
+    if (lane == 0) s_wmax[warp] = amax;
+    __syncthreads(); // Barrier 2 (of 2)
+
+    float mx = s_wmax[lane & 15];
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    const float outer = (mx > 0.0f) ? (mx / (6.0f * 448.0f)) : 0.0f;
+    if (tid == 0) x_outer[m] = outer;
+
+    const float inv_6_outer = (outer > 0.0f) ? (1.0f / (6.0f * outer)) : 0.0f;
+    uint16_t* fp4_u16 = reinterpret_cast<uint16_t*>(x_fp4 + size_t(m) * 4096) + st * 512;
+    uint8_t* sf_row = x_sf + size_t(m) * 512 + st * 128;
+
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int i4 = u * 128 + t_st;
+        const float4 r = v[u];
+        float bm = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+        bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 2));
+        bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 1));
+        uint8_t sf_byte = 0;
+        if (outer > 0.0f && bm > 0.0f) {
+            const float sc = bm * inv_6_outer;
+#ifdef QWEN4_HAS_SM120A_FP4
+            uint16_t enc = 0;
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;" : "=h"(enc) : "f"(sc));
+            sf_byte = static_cast<uint8_t>(enc & 0x7Fu);
+#else
+            sf_byte = nvfp4::f32_to_f8_e4m3_rn(sc);
+#endif
+        }
+        if ((tid & 3) == 0) sf_row[i4 >> 2] = sf_byte;
+        const float sf_f32 = decode_f8_e4m3_one(sf_byte);
+        const float inv = (sf_f32 > 0.0f && outer > 0.0f) ? (1.0f / (sf_f32 * outer)) : 0.0f;
+        uint16_t packed2 = 0;
+#ifdef QWEN4_HAS_SM120A_FP4
+        uint16_t p0 = 0, p1 = 0;
+        asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; mov.b16 %0, {q, 0}; }"
+            : "=h"(p0) : "f"(r.x * inv), "f"(r.y * inv));
+        asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; mov.b16 %0, {q, 0}; }"
+            : "=h"(p1) : "f"(r.z * inv), "f"(r.w * inv));
+        packed2 = static_cast<uint16_t>((p0 & 0xFFu) | ((p1 & 0xFFu) << 8));
+#else
+        const uint8_t b0 = static_cast<uint8_t>(nvfp4::encode_e2m1_rn(r.x * inv) | (nvfp4::encode_e2m1_rn(r.y * inv) << 4));
+        const uint8_t b1 = static_cast<uint8_t>(nvfp4::encode_e2m1_rn(r.z * inv) | (nvfp4::encode_e2m1_rn(r.w * inv) << 4));
+        packed2 = static_cast<uint16_t>(b0 | (uint16_t(b1) << 8));
+#endif
+        fp4_u16[i4] = packed2;
+    }
+}
+
 // Fused HC down split-K reduction + SiLU activation + single-pass NVFP4 quant of low[M, 256] (eliminates 128x redundant quant!).
 // Grid: M, Block: 256 (rank == 256, streams == 4).
 __global__ void hc_down_nvfp4_reduce_act_quant_kernel(const float* __restrict__ tmp_part,
@@ -2944,9 +3072,14 @@ void launch_hc_down_nvfp4_mma(const uint8_t* w_slab,
 void launch_hc_rmsnorm_nvfp4(float* residual, const float* gamma,
                              const float* block_out, const float* scatter,
                              __half2* norm_h2, uint8_t* x_fp4, uint8_t* x_sf, float* x_outer,
-                             int M, float eps, cudaStream_t s) {
-    hc_rmsnorm_nvfp4_kernel<<<M, 512, 0, s>>>(
-        residual, gamma, block_out, scatter, norm_h2, x_fp4, x_sf, x_outer, M, eps);
+                             int M, float eps, cudaStream_t s, bool fast_barriers) {
+    if (fast_barriers) {
+        hc_rmsnorm_nvfp4_fast_kernel<<<M, 512, 0, s>>>(
+            residual, gamma, block_out, scatter, norm_h2, x_fp4, x_sf, x_outer, M, eps);
+    } else {
+        hc_rmsnorm_nvfp4_kernel<<<M, 512, 0, s>>>(
+            residual, gamma, block_out, scatter, norm_h2, x_fp4, x_sf, x_outer, M, eps);
+    }
 }
 
 void launch_hc_down_nvfp4_mma_quant(const uint8_t* w_slab,

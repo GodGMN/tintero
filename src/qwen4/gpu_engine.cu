@@ -19168,7 +19168,8 @@ struct GpuModel::Impl {
                     d_residual.as<float>(), mx.d_gamma,
                     combine_pending ? d_block_out.as<float>() : nullptr, d_scatter.as<float>(),
                     d_norm_h2.as<__half2>(), d_nvfp4_x_fp4.as<uint8_t>(),
-                    d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(), M, eps, stream);
+                    d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(), M, eps, stream,
+                    env_flag("TINTERO_QWEN4_HC_RMSNORM_FAST"));
                 combine_pending = false;
                 nvfp4_dense::launch_hc_down_nvfp4_mma_quant(
                     mx.down.data, d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
@@ -19193,7 +19194,8 @@ struct GpuModel::Impl {
                     d_residual.as<float>(), mx.d_gamma,
                     combine_pending ? d_block_out.as<float>() : nullptr, d_scatter.as<float>(),
                     d_norm_h2.as<__half2>(), d_nvfp4_x_fp4.as<uint8_t>(),
-                    d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(), M, eps, stream);
+                    d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(), M, eps, stream,
+                    env_flag("TINTERO_QWEN4_HC_RMSNORM_FAST"));
                 combine_pending = false;
                 nvfp4_dense::launch_nvfp4_mma_prefill(
                     mx.down.data, d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
@@ -29952,6 +29954,7 @@ struct GpuModel::Impl {
             launch_linear(cublas, df_sel_hidden, d_df_h.as<float>(), d_df_gate.as<float>(), n_draft,
                           d_dequant_ws, d_dense_stage, stream, tile_ws(n_draft), cc_major, &d_small_q8, &d_small_ds, sm89);
 
+            const bool sel_pred_pf = env_flag("TINTERO_QWEN4_SELECTOR_PRED_PREFETCH");
             auto launch_walk = [&](auto tag) {
                 constexpr Quant Q = decltype(tag)::value;
                 if constexpr (Q == QUANT_Q8_0 || Q == QUANT_F16 || Q == QUANT_BF16 || Q == QUANT_F32) {
@@ -29963,7 +29966,7 @@ struct GpuModel::Impl {
                         df_logit_scale, df_softcap, df_softcap_post,
                         sample ? temperature : 0.0, sample ? d_df_uniforms.as<double>() : nullptr,
                         df_confidence, d_df_steps.as<dflash2_k::SelectorStepOut>(),
-                        anchor_ptr, temp_ptr);
+                        anchor_ptr, temp_ptr, sel_pred_pf);
                 } else {
                     throw std::runtime_error("Qwen4 GPU: unsupported DFlash2 selector quant type");
                 }

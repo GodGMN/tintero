@@ -1002,7 +1002,8 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
                                      double temperature, const double* __restrict__ uniforms,
                                      bool confidence, SelectorStepOut* __restrict__ out,
                                      const int* __restrict__ anchor_token_ptr = nullptr,
-                                     const double* __restrict__ temperature_ptr = nullptr) {
+                                     const double* __restrict__ temperature_ptr = nullptr,
+                                     bool prefetch_pred = false) {
     const int tid = threadIdx.x;
     const int k = tid >> 5;   // 0..15
     const int lane = tid & 31;
@@ -1013,10 +1014,18 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
     __shared__ double s_probs[16];
     __shared__ float s_pg[512];
 
-    if (tid == 0) s_prev = anchor_token_ptr ? *anchor_token_ptr : anchor_token;
+    const int init_prev = anchor_token_ptr ? *anchor_token_ptr : anchor_token;
+    if (tid == 0) s_prev = init_prev;
 #if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    // All candidate token ids for r=0..n_draft-1 are already known: prefetch succ_w rows into L2 in parallel
-    // so the sequential lattice walk hits L2 instead of paying 7 serial DRAM miss chains.
+    // All candidate token ids for r=0..n_draft-1 are already known: prefetch succ_w rows (and optionally
+    // pred_w rows for anchor + every predecessor candidate in r=0..n_draft-2) into L2 in parallel.
+    if (prefetch_pred && k == 0 && init_prev >= 0) {
+        const uint8_t* a_row = pred_w + size_t(init_prev) * pred_rb;
+        for (size_t off = size_t(lane) * 128; off < pred_rb; off += 32 * 128) {
+            const uint8_t* p = a_row + off;
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+        }
+    }
     if (k < top_k) {
         for (int rr = 0; rr < n_draft; ++rr) {
             const int cid = top20_rows[rr * top20_stride + k].id;
@@ -1026,9 +1035,18 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
                     const uint8_t* p = s_row + off;
                     asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
                 }
+                if (prefetch_pred && rr + 1 < n_draft) {
+                    const uint8_t* pr_row = pred_w + size_t(cid) * pred_rb;
+                    for (size_t off = size_t(lane) * 128; off < pred_rb; off += 32 * 128) {
+                        const uint8_t* p = pr_row + off;
+                        asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+                    }
+                }
             }
         }
     }
+#else
+    (void)prefetch_pred;
 #endif
     __syncthreads();
 
