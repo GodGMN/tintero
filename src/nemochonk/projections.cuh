@@ -419,7 +419,7 @@ __global__ void project(const uint8_t* w, int cols, int rows, size_t stride, con
     const int row = blockIdx.x * 4 + threadIdx.y;
     if (row >= rows) return;
     const int lane = threadIdx.x;
-#if defined(__gfx1201__)
+#if defined(__gfx1201__) || defined(__gfx1151__)
     if constexpr (Type == 14 && Tile == 1) {
         // Only a single, unrouted vector uses this specialization.
         const float value = q6_gemv(w + row * stride, cols, x, scales);
@@ -746,6 +746,7 @@ struct Projections {
     cudaStream_t stream = nullptr;
 #ifdef STRATA_USE_HIP
     bool gfx1201 = false;
+    bool fast_decode = false;
     bool verifying = false;
     size_t q_capacity = 0;  // q elements, with one scale per 32 elements
     uint8_t* weight_scratch = nullptr;
@@ -776,7 +777,7 @@ struct Projections {
     }
 
     bool decode_rows(int n) const {
-        return gfx1201 && (n == 1 || (verifying && n == 2));
+        return fast_decode && (n == 1 || (verifying && n == 2));
     }
 
     bool can_group(const Layer& b, int tokens, bool sparse) const {
@@ -857,7 +858,7 @@ struct Projections {
         auto launch = [&]<int Type, int Tile>() {
 #ifdef STRATA_USE_HIP
             if constexpr (Type == 16 || Type == 17 || Type == 18) {
-                if (gfx1201 && routes && (tokens == selected || (verifying && tokens == 2*selected))) {
+                if (fast_decode && routes && (tokens == selected || (verifying && tokens == 2*selected))) {
                     if (w.cols == latent && w.rows == hidden && fanout == selected) {
                         project_iq_decode<Type, latent><<<dim3(hidden/8,tokens),dim3(16,8),0,stream>>>(
                             routes, q, scales, y);

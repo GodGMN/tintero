@@ -314,6 +314,7 @@ struct Engine::Impl {
         check(cudaGetDeviceProperties(&props, device));
         const std::string arch(props.gcnArchName);
         w.mv.gfx1201 = arch.substr(0, arch.find(':')) == "gfx1201";
+        w.mv.fast_decode = w.mv.gfx1201 || arch.substr(0, arch.find(':')) == "gfx1151";
         if (steps && !w.mv.gfx1201) throw std::invalid_argument("B50 MTP requires a gfx1201 target");
 #endif
         batch = std::min(batch, ctx);
@@ -355,7 +356,7 @@ struct Engine::Impl {
         resident = capacity == experts;
 #ifdef STRATA_USE_HIP
         const char* setting = std::getenv("NEMO_HIP_GRAPHS");
-        graphs.enabled = resident && w.mv.gfx1201 && (!setting || std::strcmp(setting, "0") != 0);
+        graphs.enabled = resident && w.mv.fast_decode && (!setting || std::strcmp(setting, "0") != 0);
         if (graphs.enabled) embeddings.resize(embeddings.size() + (steps+1)*sizeof(int));
 #endif
         if (!resident) copy.init(batch*selected);
@@ -501,7 +502,7 @@ struct Engine::Impl {
 #endif
                     score_index_rows(q, weights, s.kv, w.scores, pos+first, visible, count, w.mv.stream, start);
 #ifdef STRATA_USE_HIP
-                if (w.mv.gfx1201) select_keys(w.scores, indices, pos+first, visible, count, w.mv.stream, start);
+                if (w.mv.fast_decode) select_keys(w.scores, indices, pos+first, visible, count, w.mv.stream, start);
                 else
 #endif
                     index_keys<<<count,256, 0, w.mv.stream>>>(w.scores, indices, pos+first, visible);
@@ -514,7 +515,7 @@ struct Engine::Impl {
             sparse_prefill(w.q, s.kv, w.indices, n, w.scores, w.out, w.mv.stream);
             return;
         }
-        if (w.mv.gfx1201 && (n == 1 || verify) && visible >= 32) {
+        if (w.mv.fast_decode && (n == 1 || verify) && visible >= 32) {
             // Neither the expert expansion nor the final logits are live here.
             static_assert(hidden * selected >= 16 * index_limit);
             static_assert(vocab * sizeof(float) >= index_limit * 256 * sizeof(half));
@@ -594,7 +595,7 @@ struct Engine::Impl {
               const uint8_t* const* routes = nullptr) {
         const int blocks = tokens*weight.cols/256;
 #ifdef STRATA_USE_HIP
-        if (w.mv.gfx1201) {
+        if (w.mv.fast_decode) {
             relu_quantize<<<blocks,256,0,w.mv.stream>>>(input, w.mv.q, w.mv.scales);
             w.mv.apply(weight, output, tokens, routes, 1);
             return;
@@ -919,7 +920,7 @@ std::vector<float> Engine::prefill_mtp(std::span<const int> tokens, std::span<fl
 int Engine::decode_greedy(int token, std::span<float> state) {
     const std::span<const int> input(&token, 1);
 #ifdef STRATA_USE_HIP
-    if (impl_->w.mv.gfx1201 && impl_->model.output.type == 14) {
+    if (impl_->w.mv.fast_decode && impl_->model.output.type == 14) {
         impl_->forward(input, false, state, Impl::Pass::greedy);
         GreedyKey winner;
         check(cudaMemcpy(&winner, impl_->w.logits, sizeof(winner), cudaMemcpyDeviceToHost));
