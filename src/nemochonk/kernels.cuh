@@ -764,13 +764,13 @@ __global__ void index_scores_decode(const float* __restrict__ q, const float* __
 // One histogram per 4096 positions. Reuse the idle vocabulary buffer
 // until split-KV starts, including when a graph replays a shorter prefix.
 struct IndexScratch {
-    static constexpr int threshold = 32768, limit = 256000;
+    static constexpr int threshold = 32768, limit = 1048576;
     int bins[(limit+4095)/4096][2048];
     unsigned prefix;
     int rank;
     int greater[(limit+1023)/1024], equal[(limit+1023)/1024];
 };
-static_assert(sizeof(IndexScratch) <= vocab*sizeof(float));
+static_assert(sizeof(IndexScratch) % sizeof(float) == 0);
 
 template<int Shift>
 __global__ void index_histogram(const float* scores, IndexScratch* scratch, int n, const int* position) {

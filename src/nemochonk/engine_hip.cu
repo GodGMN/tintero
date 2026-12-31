@@ -132,7 +132,8 @@ struct Workspace {
         scores = up = a.take<float>(score_capacity);
         down = rows(latent * selected);
         weights = rows(selected);
-        logits = a.take<float>((steps+1)*vocab);
+        const size_t row_space = std::max<size_t>(vocab, sizeof(IndexScratch)/sizeof(float));
+        logits = a.take<float>((steps+1)*row_space);
         ids = a.take<int>(batch*selected);
         indices = a.take<int>(batch*index_limit);
         pointers = a.take<const uint8_t*>(batch*selected*2);
@@ -217,7 +218,7 @@ struct DecodeGraphs {
     // Keep distinct graphs for each index selector, including the switch
     // to parallel selection above 32 Ki visible positions.
     static constexpr std::array limits{256, index_limit, 4096, 8192, 16384,
-                                       IndexScratch::threshold, IndexScratch::limit};
+                                       IndexScratch::threshold, 65536, 131072, 262144, 524288, 786432, IndexScratch::limit};
     // Single-token greedy replay includes the head. Full-logit calls
     // and verification windows of one to four rows keep their own graphs.
     cudaGraphExec_t exec[5][limits.size()]{};
