@@ -1,19 +1,22 @@
 # System One User Guide
 
 System One adds a structured-decision endpoint, `POST /v1/systemone`, to
-Tintero. It serves TypeSafe / `decider-ai`-compatible choices, scores and
-noul (yes/no) questions from a **separate resident decision engine** started
-with `--decision`; the generative model, its presets and its existing
-endpoints are untouched. Without a `decision` configuration block,
-`POST /v1/systemone` answers `503 model_not_loaded` and `/v1/models` is
-unchanged. See `API.md` for the complete HTTP reference and `CONTRACT.md` for
-the frozen API-to-engine contract.
+Tintero. It supports TypeSafe / `decider-ai`-compatible choices, scores and
+noul (yes/no) questions. Configure one model with a `decision` object or several with a
+`decisions` array. The two settings are mutually exclusive. Each model runs in
+its own resident engine with `--decision`. The generative model, its presets
+and its existing endpoints remain unchanged.
+
+If neither setting is present, `POST /v1/systemone` returns
+`503 model_not_loaded` and `/v1/models` lists no decision models.
+See [API.md](API.md) for the HTTP reference and [CONTRACT.md](CONTRACT.md)
+for the engine protocols.
 
 ## 1. What System One is
 
 System One takes a state (text, JSON object or JSON array) and a map of
-questions, plans scoring rows with an adapter, sends one `SCORE` request to the
-decision engine, and turns the raw float32 logits back into
+questions. The selected model’s adapter plans rows for `SCORE` (Decider) or
+question sets for `SETSCORE` (D1). It turns the engine’s float32 logits into
 `answers[id]` objects with probabilities/confidence/certainty and
 `x_tintero` metadata. `usage.output_tokens` is always `0` (no generation).
 Supported question types for the Decider adapter are `choice`, `score` and
@@ -318,10 +321,16 @@ configured decision entries when loaded, with `capabilities`, adapter
 ## 4. Supported models and quantizations
 
 - **Decider 2B** (`qwen35` dense) through adapter `decider` is the supported
-  model family in this stack (`API.md` §Configuration, `CONTRACT.md` §1).
+  causal model family in this stack (`API.md` §Configuration, `CONTRACT.md` §1).
   Its pinned revision and config are documented in `REFERENCES.md` §2
   (v12 config sha256 `bbe0f382...`; Q8_0 model sha256 `b89b9bed...`; Q4_K_M
   sha256 `e6d3a753...`).
+- **LFM3 set-attention models** through the `d1` adapter (`readout: "set"`,
+  SETSCORE v1) run on the native LFM3 engines (`tintero-lfm3-hip` and
+  `tintero-lfm3-sycl`); see [LFM3.md](LFM3.md) for building the engines,
+  configuring a model in a `"decisions"` entry, readout and limits. Several
+  models (for example a Decider model and an LFM3 model) can be served
+  together with the `"decisions"` array (`API.md` §Configuration).
 - **Decider 2B Q8_0 is the preferred reference configuration** (`M04.md`,
   `Q4KM.md`).
 - **Decider 2B Q4_K_M is supported and accepted** against the pinned
