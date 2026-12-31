@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 for path in (ROOT, ROOT / "tools" / "systemone"):
@@ -30,6 +31,15 @@ def _fake_hwmon(root: Path, name: str, driver: str, pci: str, *, cap_uw: int) ->
     _write(hw / "power1_label", "PPT\n")
     _write(hw / "power1_cap", f"{cap_uw}\n")
     return hw
+
+
+def _write_fdinfo(proc: Path, pid: int, fd: str, pci: str, *,
+                  vram_kib: int = 0, engine_ns: int | None = None) -> None:
+    lines = ["drm-driver:\tamdgpu", f"drm-pdev:\t{pci}",
+             f"drm-memory-vram:\t{vram_kib} KiB"]
+    if engine_ns is not None:
+        lines.append(f"drm-engine-gfx:\t{engine_ns} ns")
+    _write(proc / str(pid) / "fdinfo" / fd, "\n".join(lines) + "\n")
 
 
 class EnergySensorSelectionTest(unittest.TestCase):
@@ -91,6 +101,89 @@ class EnergySensorSelectionTest(unittest.TestCase):
             meter = measure_score.EnergyMeter("hip", sysfs=root, proc=root / "proc")
             self.assertEqual(meter.hwmon_dir, hw0)
             self.assertEqual(meter.power_cap_w, 250.0)
+
+    def test_two_hwmon_dirs_without_override_or_identity_raise(self):
+        """Behavioural fail-before: old code silently returned the first hwmon dir."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hw0 = _fake_hwmon(root, "hwmon0", "amdgpu", "0000:03:00.0", cap_uw=250_000_000)
+            hw1 = _fake_hwmon(root, "hwmon1", "amdgpu", "0000:04:00.0", cap_uw=300_000_000)
+            with mock.patch.object(measure_score, "_hwmon_dirs", return_value=[hw0, hw1]):
+                with self.assertRaises(RuntimeError) as caught:
+                    measure_score.EnergyMeter("hip")
+            message = str(caught.exception)
+            self.assertIn("--energy-hwmon", message)
+            self.assertIn("--compute-pci", message)
+
+    def test_activity_tiebreak_prefers_nonzero_vram_over_zero(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _hw0, hw1 = self._two_amdgpu(root)
+            proc = root / "proc"
+            _write_fdinfo(proc, 4242, "7", "0000:03:00.0", vram_kib=0)
+            _write_fdinfo(proc, 4242, "8", "0000:04:00.0", vram_kib=1024)
+            meter = measure_score.EnergyMeter(
+                "hip", sysfs=root, proc=proc, compute_pids=[4242])
+            self.assertEqual(meter.hwmon_dir, hw1)
+
+    def test_activity_tiebreak_both_nonzero_prefers_larger_vram(self):
+        # Mirrors the real host: ROCR_VISIBLE_DEVICES=1 still leaves a tiny stub fd on the R9700.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _hw0, hw1 = self._two_amdgpu(root)
+            proc = root / "proc"
+            _write_fdinfo(proc, 4242, "7", "0000:03:00.0", vram_kib=36)
+            _write_fdinfo(proc, 4242, "8", "0000:04:00.0", vram_kib=3656)
+            meter = measure_score.EnergyMeter(
+                "hip", sysfs=root, proc=proc, compute_pids=[4242])
+            self.assertEqual(meter.hwmon_dir, hw1)
+
+    def test_activity_tiebreak_prefers_nonzero_engine_time(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _hw0, hw1 = self._two_amdgpu(root)
+            proc = root / "proc"
+            _write_fdinfo(proc, 4242, "7", "0000:03:00.0", vram_kib=0, engine_ns=0)
+            _write_fdinfo(proc, 4242, "8", "0000:04:00.0", vram_kib=0, engine_ns=1234)
+            meter = measure_score.EnergyMeter(
+                "hip", sysfs=root, proc=proc, compute_pids=[4242])
+            self.assertEqual(meter.hwmon_dir, hw1)
+
+    def test_activity_all_zero_is_still_ambiguous_and_names_both_options(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._two_amdgpu(root)
+            proc = root / "proc"
+            _write_fdinfo(proc, 4242, "7", "0000:03:00.0", vram_kib=0, engine_ns=0)
+            _write_fdinfo(proc, 4242, "8", "0000:04:00.0", vram_kib=0, engine_ns=0)
+            with self.assertRaises(RuntimeError) as caught:
+                measure_score.EnergyMeter("hip", sysfs=root, proc=proc, compute_pids=[4242])
+            message = str(caught.exception)
+            self.assertIn("--energy-hwmon", message)
+            self.assertIn("--compute-pci", message)
+
+    def test_explicit_compute_pci_overrides_multiple_fdinfo_pdevs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hw0, _hw1 = self._two_amdgpu(root)
+            proc = root / "proc"
+            _write_fdinfo(proc, 4242, "7", "0000:03:00.0", vram_kib=36)
+            _write_fdinfo(proc, 4242, "8", "0000:04:00.0", vram_kib=3656)
+            meter = measure_score.EnergyMeter(
+                "hip", sysfs=root, proc=proc, compute_pci="0000:03:00.0", compute_pids=[4242])
+            self.assertEqual(meter.hwmon_dir, hw0)
+
+    def test_meter_from_args_passes_compute_pci(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hw0, _hw1 = self._two_amdgpu(root)
+            args = SimpleNamespace(backend="hip", energy_hwmon=None, energy_hz=20.0,
+                                   compute_pci="0000:03:00.0")
+            with mock.patch.object(measure_score, "EnergyMeter",
+                                   return_value="meter") as ctor:
+                self.assertEqual(measure_score._meter_from_args(args), "meter")
+            self.assertEqual(ctor.call_args.kwargs["compute_pci"], "0000:03:00.0")
 
 
 if __name__ == "__main__":

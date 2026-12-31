@@ -11,13 +11,17 @@ under the B50 lock after sourcing oneAPI::
 
     flock /tmp/tintero-b50.lock bash -c 'source /opt/intel/oneapi/setvars.sh >/dev/null; \\
       ONEAPI_DEVICE_SELECTOR=level_zero:gpu \\
-      /mnt/pny/Modelos/systemone-ref/venv-ref/bin/python tools/systemone/m04_run.py \\
-      --dry-run --device sycl --out /tmp/m04-dryrun'
+      python tools/systemone/m04_run.py --ref-dir <ref-dir> --decider-dir <model-dir> \\
+      --dry-run --device sycl --out <out-dir>'
 
 Real window::
 
-    /mnt/pny/Modelos/systemone-ref/venv-ref/bin/python tools/systemone/m04_run.py \\
-      --device hip --out /mnt/pny/Modelos/systemone-ref/m04-out
+    python tools/systemone/m04_run.py --ref-dir <ref-dir> --decider-dir <model-dir> \\
+      --prod-config <qwen4-config> --device hip --out <out-dir>
+
+``--ref-dir`` (or ``TINTERO_SYSTEMONE_REF_DIR``) and ``--decider-dir`` (or
+``TINTERO_DECIDER_DIR``) are required; ``--prod-config`` (or ``TINTERO_PROD_CONFIG``)
+is required for the real HIP production-parity steps.
 
 Steps (each checkpointed under OUT/steps and resumable by re-running the same command):
   a. differential records via the real HTTP endpoint (/v1/systemone), Q8_0 and Q4_K_M
@@ -52,59 +56,53 @@ for p in (ROOT, ROOT / "tools", TOOLS):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-REF_DIR = Path("/mnt/pny/Modelos/systemone-ref")
-ORACLE_DIR = REF_DIR / "oracle-out"
-SYCL_NATIVE_OUT = REF_DIR / "native-out"
-VENV_REF = REF_DIR / "venv-ref" / "bin" / "python"
-PY_REF = str(VENV_REF if VENV_REF.exists() else Path(sys.executable))
-DECIDER_DIR = Path("/mnt/pny/Modelos/decider-2b-v12")
 CASES_DIR = ROOT / "tests" / "fixtures" / "systemone"
-PROD_CONFIG = Path("/mnt/ai/tintero/servicios/qwen4/01594f53/qwen4-254k.json")
-# Accepted baseline re-recorded from main a7cc972d with the m04 replay method (3 repeats).
-# M04_HIP_BASELINE still overrides it for one-off comparisons.
-HIP_BASELINE = Path(os.environ.get(
-    "M04_HIP_BASELINE", str(REF_DIR / "baseline" / "hip-gen-main-a7cc972d-m04.jsonl")))
-
-QUANTS = {
-    "q8_0": {
-        "model": DECIDER_DIR / "decider-2b-v12-Q8_0.gguf",
-        "sha": "b89b9bed14dc889075de93136e9a9e3cd859c26b008bfb4bb0211ca0d7357c27",
-        "gates": {
-            "cases-v1": ORACLE_DIR / "gguf-q8_0-full.jsonl",
-            "options": ORACLE_DIR / "options-gguf-q8_0.jsonl",
-            "teacher300": ORACLE_DIR / "teacher-gguf-q8_0-subset300.jsonl",
-        },
-        "sycl": {
-            "cases-v1": SYCL_NATIVE_OUT / "sycl-q8_0-cases-v1-clean.jsonl",
-            "options": SYCL_NATIVE_OUT / "sycl-q8_0-options-clean.jsonl",
-            "teacher300": SYCL_NATIVE_OUT / "sycl-q8_0-teacher300-clean.jsonl",
-        },
-    },
-    "q4km": {
-        "model": DECIDER_DIR / "decider-2b-v12-Q4_K_M.gguf",
-        "sha": "e6d3a7534a3abc3a723f8263dc694b86f533214a5bf761474113c66d44018340",
-        "gates": {
-            "cases-v1": ORACLE_DIR / "gguf-q4km-deq-f32-full.jsonl",
-            "options": ORACLE_DIR / "options-gguf-q4km-deq-f32.jsonl",
-            "teacher300": ORACLE_DIR / "teacher-gguf-q4km-deq-f32-subset300.jsonl",
-        },
-        "sycl": {
-            "cases-v1": SYCL_NATIVE_OUT / "sycl-q4km-cases-v1.jsonl",
-            "options": SYCL_NATIVE_OUT / "sycl-q4km-options.jsonl",
-            "teacher300": SYCL_NATIVE_OUT / "sycl-q4km-teacher300.jsonl",
-        },
-    },
-}
 DATASETS = {
     "cases-v1": {"cases": CASES_DIR / "cases-v1.jsonl", "oracle_suffix": "full"},
     "options": {"cases": CASES_DIR / "cases-v1-options.jsonl", "oracle_suffix": "options"},
     "teacher300": {"cases": CASES_DIR / "cases-teacher-v1.jsonl", "oracle_suffix": "subset300"},
 }
-Q8_ORACLES = {
-    "cases-v1": ORACLE_DIR / "gguf-q8_0-full.jsonl",
-    "options": ORACLE_DIR / "options-gguf-q8_0.jsonl",
-    "teacher300": ORACLE_DIR / "teacher-gguf-q8_0-subset300.jsonl",
-}
+
+
+def build_quants(decider_dir: Path, oracle_dir: Path, sycl_native_out: Path) -> dict:
+    return {
+        "q8_0": {
+            "model": decider_dir / "decider-2b-v12-Q8_0.gguf",
+            "sha": "b89b9bed14dc889075de93136e9a9e3cd859c26b008bfb4bb0211ca0d7357c27",
+            "gates": {
+                "cases-v1": oracle_dir / "gguf-q8_0-full.jsonl",
+                "options": oracle_dir / "options-gguf-q8_0.jsonl",
+                "teacher300": oracle_dir / "teacher-gguf-q8_0-subset300.jsonl",
+            },
+            "sycl": {
+                "cases-v1": sycl_native_out / "sycl-q8_0-cases-v1-clean.jsonl",
+                "options": sycl_native_out / "sycl-q8_0-options-clean.jsonl",
+                "teacher300": sycl_native_out / "sycl-q8_0-teacher300-clean.jsonl",
+            },
+        },
+        "q4km": {
+            "model": decider_dir / "decider-2b-v12-Q4_K_M.gguf",
+            "sha": "e6d3a7534a3abc3a723f8263dc694b86f533214a5bf761474113c66d44018340",
+            "gates": {
+                "cases-v1": oracle_dir / "gguf-q4km-deq-f32-full.jsonl",
+                "options": oracle_dir / "options-gguf-q4km-deq-f32.jsonl",
+                "teacher300": oracle_dir / "teacher-gguf-q4km-deq-f32-subset300.jsonl",
+            },
+            "sycl": {
+                "cases-v1": sycl_native_out / "sycl-q4km-cases-v1.jsonl",
+                "options": sycl_native_out / "sycl-q4km-options.jsonl",
+                "teacher300": sycl_native_out / "sycl-q4km-teacher300.jsonl",
+            },
+        },
+    }
+
+
+def build_q8_oracles(oracle_dir: Path) -> dict:
+    return {
+        "cases-v1": oracle_dir / "gguf-q8_0-full.jsonl",
+        "options": oracle_dir / "options-gguf-q8_0.jsonl",
+        "teacher300": oracle_dir / "teacher-gguf-q8_0-subset300.jsonl",
+    }
 
 
 def sha256_file(path: Path) -> str:
@@ -155,9 +153,11 @@ def run_cmd(cmd, log_path: Path, *, env: dict | None = None, timeout: float | No
     return rc
 
 
-def run_py(script: Path, args: list, log_path: Path, *, env: dict | None = None,
-           timeout: float | None = None, allow_fail: bool = False) -> int:
-    return run_cmd([PY_REF, str(script), *args], log_path, env=env, timeout=timeout, allow_fail=allow_fail)
+def run_py(script: Path, args: list, log_path: Path, *, python: str | Path | None = None,
+           env: dict | None = None, timeout: float | None = None,
+           allow_fail: bool = False) -> int:
+    return run_cmd([str(python or sys.executable), str(script), *args], log_path, env=env,
+                   timeout=timeout, allow_fail=allow_fail)
 
 
 def free_port() -> int:
@@ -183,7 +183,8 @@ def clean_engine_env(extra: dict | None = None, *, keep_hip: bool = False) -> di
 
 class ServerHandle:
     def __init__(self, cfg_path: Path, port: int, proc_log: Path, model_id: str = "decider-2b",
-                 start_timeout: float = 600.0, extra_env: dict | None = None):
+                 start_timeout: float = 600.0, extra_env: dict | None = None,
+                 python: str | Path | None = None):
         self.cfg_path = cfg_path
         self.port = port
         self.proc_log = proc_log
@@ -192,6 +193,7 @@ class ServerHandle:
         self.proc = None
         self.wait_s = 0.0
         self.extra_env = dict(extra_env or {})
+        self.python = str(python or sys.executable)
 
     @property
     def url(self) -> str:
@@ -206,7 +208,7 @@ class ServerHandle:
         logf = open(self.proc_log, "ab")
         self._logf = logf
         self.proc = subprocess.Popen(
-            [PY_REF, "-m", "serve.server", "--engine", "mock", "--config", str(self.cfg_path),
+            [self.python, "-m", "serve.server", "--engine", "mock", "--config", str(self.cfg_path),
              "--host", "127.0.0.1", "--port", str(self.port)],
             cwd=str(ROOT), stdout=logf, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, env=env, start_new_session=True,
@@ -475,6 +477,27 @@ def detect_hip_device() -> str:
     return "AMD Radeon AI PRO R9700"
 
 
+def detect_hip_pci() -> str | None:
+    """PCI address (``0000:bb:dd.f``) of the HIP card chosen by ``detect_hip_device``."""
+    try:
+        ids = json.loads(subprocess.check_output(
+            ["rocm-smi", "--showid", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=20))
+        buses = json.loads(subprocess.check_output(
+            ["rocm-smi", "--showbus", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=20))
+        for key in sorted(ids):
+            if not str(key).startswith("card"):
+                continue
+            name = (ids[key] or {}).get("Device Name")
+            bus = (buses.get(key) or {}).get("PCI Bus")
+            if isinstance(name, str) and name and isinstance(bus, str) and bus:
+                pci = bus.strip().lower()
+                if len(pci) == 12 and pci[4] == ":" and pci[7] == ":" and pci[10] == ".":
+                    return pci
+    except Exception:
+        pass
+    return None
+
+
 def check_r9700_idle(log_path: Path) -> None:
     """Refuse unless occupancy is definitively known and empty.
 
@@ -649,37 +672,75 @@ class Runner:
             self.engine = self.sycl_engine
         self.main_binary = Path(args.main_binary or ROOT / "build-hip-main-a7cc972d" / "tintero")
         self.device_label = detect_hip_device() if self.device == "hip" else "Intel(R) Arc(TM) Pro B50 Graphics"
+        self.hip_pci = detect_hip_pci() if self.device == "hip" else None
         self.engine_label = "tintero-hip" if self.device == "hip" else "tintero-qwen4-sycl"
         self.record_prefix = "hip" if self.device == "hip" else f"dryrun-{self.device}"
+        self.ref_dir = Path(args.ref_dir)
+        self.oracle_dir = self.ref_dir / "oracle-out"
+        self.sycl_native_out = self.ref_dir / "native-out"
+        venv_python = self.ref_dir / "venv-ref" / "bin" / "python"
+        self.python = Path(args.python) if getattr(args, "python", None) else (
+            venv_python if venv_python.exists() else Path(sys.executable))
+        self.decider_dir = Path(args.decider_dir)
+        prod = getattr(args, "prod_config", None)
+        self.prod_config = Path(prod) if prod else None
+        baseline = getattr(args, "hip_baseline", None) or os.environ.get("M04_HIP_BASELINE")
+        self.hip_baseline = Path(baseline) if baseline else (
+            self.ref_dir / "baseline" / "hip-gen-main-a7cc972d-m04.jsonl")
+        self.quants = build_quants(self.decider_dir, self.oracle_dir, self.sycl_native_out)
+        self.q8_oracles = build_q8_oracles(self.oracle_dir)
         self.repo = stamp_repo_info()
         self.ctx = 32768
         self.env = os.environ.copy()
 
     def qinfo(self, quant: str) -> dict:
-        info = dict(QUANTS[quant])
+        info = dict(self.quants[quant])
         info["model"] = Path(info["model"])
         return info
 
     def template_for(self, quant: str, dataset: str) -> Path:
-        oracle = QUANTS[quant]["gates"][dataset]
+        oracle = self.quants[quant]["gates"][dataset]
         if quant == "q8_0":
             return oracle
         return prepare_q4_template(
             oracle, self.out / "templates" / f"q4km-{dataset}-template.jsonl",
-            QUANTS[quant]["model"], QUANTS[quant]["sha"], DECIDER_DIR)
+            self.quants[quant]["model"], self.quants[quant]["sha"], self.decider_dir)
+
+    def _stale_step_files(self, name: str, files: list) -> None:
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        for raw in files:
+            src = Path(raw)
+            if not src.exists():
+                continue
+            dest = src.with_name(f"{src.name}.stale-{stamp}")
+            counter = 1
+            while dest.exists():
+                dest = src.with_name(f"{src.name}.stale-{stamp}-{counter}")
+                counter += 1
+            src.rename(dest)
+            print(f"[stale] {name}: renamed {src} -> {dest}", flush=True)
+
+    def _compute_pci_args(self) -> list[str]:
+        if self.device == "hip" and self.hip_pci:
+            return ["--compute-pci", self.hip_pci]
+        return []
 
     def run_step(self, name: str, config: dict, fn):
         cfg_hash = hashlib.sha256(json.dumps(config, sort_keys=True, default=str).encode()).hexdigest()[:16]
         marker = self.steps / f"{name}.json"
         if self.args.resume and marker.exists():
+            data = None
             try:
                 data = json.loads(marker.read_text())
+            except Exception:
+                data = None
+            if isinstance(data, dict):
                 files = data.get("files") or []
                 if data.get("config_hash") == cfg_hash and all(Path(f).exists() for f in files):
                     print(f"[resume] {name}: checkpoint {marker}", flush=True)
                     return data.get("result") or {}
-            except Exception:
-                pass
+                if data.get("config_hash") != cfg_hash:
+                    self._stale_step_files(name, files)
         print(f"[step] {name} ...", flush=True)
         t0 = time.monotonic()
         result, files = fn()
@@ -708,11 +769,12 @@ class Runner:
         engine_log = log.with_suffix(".engine.log")
         port = free_port()
         write_server_config(cfg, engine=self.engine, model=q["model"], model_sha=q["sha"],
-                            model_dir=DECIDER_DIR, device=self.device, ctx=self.ctx,
+                            model_dir=self.decider_dir, device=self.device, ctx=self.ctx,
                             log_path=engine_log)
         files = []
         datasets = ["cases-v1", "options", "teacher300"]
-        with ServerHandle(cfg, port, log, extra_env={"TINTERO_SYSTEMONE_INCLUDE_LOGITS": "1"}) as srv:
+        with ServerHandle(cfg, port, log, extra_env={"TINTERO_SYSTEMONE_INCLUDE_LOGITS": "1"},
+                          python=self.python) as srv:
             for dataset in datasets:
                 cases = DATASETS[dataset]["cases"]
                 template = self.template_for(quant, dataset)
@@ -720,7 +782,7 @@ class Runner:
                 out_file.parent.mkdir(parents=True, exist_ok=True)
                 log_rec = self.out / "logs" / f"record-{self.record_prefix}-{quant}-{dataset}.log"
                 cmd_args = [
-                    "--http", srv.url, "--model", str(q["model"]), "--model-dir", str(DECIDER_DIR),
+                    "--http", srv.url, "--model", str(q["model"]), "--model-dir", str(self.decider_dir),
                     "--cases", str(cases), "--oracle", str(template), "--out", str(out_file),
                     "--backend", self.device, "--engine-label", self.engine_label,
                     "--engine-commit", self.repo["commit"], "--device", self.device_label,
@@ -731,7 +793,8 @@ class Runner:
                     cmd_args += ["--limit", str(self.dry_limit)]
                 if self.args.resume:
                     cmd_args.append("--resume")
-                run_py(TOOLS / "native_records.py", cmd_args, log_rec, timeout=7200)
+                run_py(TOOLS / "native_records.py", cmd_args, log_rec,
+                       python=self.python, timeout=7200)
                 files.append(out_file)
             files.append(cfg)
         result = {
@@ -754,12 +817,12 @@ class Runner:
             test = self.out / "http" / f"{self.record_prefix}-{quant}-{dataset}.jsonl"
             if not test.exists():
                 raise RuntimeError(f"missing native records: {test}")
-            ref = QUANTS[quant]["gates"][dataset]
+            ref = self.quants[quant]["gates"][dataset]
             ref_used = align_ref_for_test(ref, test, out_dir / "refs", f"{quant}-{dataset}")
             js = out_dir / f"{quant}-{dataset}.json"
             md = out_dir / f"{quant}-{dataset}.md"
             txt = out_dir / f"{quant}-{dataset}.txt"
-            cmd = [PY_REF, str(TOOLS / "diff.py"), "--ref", str(ref_used), "--test", str(test),
+            cmd = [str(self.python), str(TOOLS / "diff.py"), "--ref", str(ref_used), "--test", str(test),
                    "--json-out", str(js), "--md-out", str(md),
                    "--gate", "--profile", "calibrated-v2"]
             rc = run_cmd(cmd, txt, allow_fail=self.dry)
@@ -780,12 +843,12 @@ class Runner:
             quality_dir.mkdir(parents=True, exist_ok=True)
             for dataset in ("cases-v1", "options", "teacher300"):
                 test = self.out / "http" / f"{self.record_prefix}-q4km-{dataset}.jsonl"
-                ref = Q8_ORACLES[dataset]
+                ref = self.q8_oracles[dataset]
                 ref_used = align_ref_for_test(ref, test, quality_dir / "refs", f"q4km-vs-q8-{dataset}")
                 js = quality_dir / f"q4km-vs-q8_0-{dataset}.json"
                 md = quality_dir / f"q4km-vs-q8_0-{dataset}.md"
                 txt = quality_dir / f"q4km-vs-q8_0-{dataset}.txt"
-                cmd = [PY_REF, str(TOOLS / "diff.py"), "--ref", str(ref_used), "--test", str(test),
+                cmd = [str(self.python), str(TOOLS / "diff.py"), "--ref", str(ref_used), "--test", str(test),
                        "--json-out", str(js), "--md-out", str(md), "--allow-cross-model"]
                 rc = run_cmd(cmd, txt)
                 label = "# Quantization quality (report-only, not a gate)\n\n"
@@ -813,13 +876,14 @@ class Runner:
             engine_log = log.with_suffix(".engine.log")
             port = free_port()
             write_server_config(cfg, engine=self.engine, model=q["model"], model_sha=q["sha"],
-                                model_dir=DECIDER_DIR, device=self.device, ctx=self.ctx,
+                                model_dir=self.decider_dir, device=self.device, ctx=self.ctx,
                                 log_path=engine_log, env_extra=env_extra)
             out_file = out_dir / f"{self.record_prefix}-{quant}-{tag}.jsonl"
             log_rec = self.out / "logs" / f"record-{self.record_prefix}-{quant}-{tag}.log"
-            with ServerHandle(cfg, port, log, extra_env={"TINTERO_SYSTEMONE_INCLUDE_LOGITS": "1"}) as srv:
+            with ServerHandle(cfg, port, log, extra_env={"TINTERO_SYSTEMONE_INCLUDE_LOGITS": "1"},
+                              python=self.python) as srv:
                 args = [
-                    "--http", srv.url, "--model", str(q["model"]), "--model-dir", str(DECIDER_DIR),
+                    "--http", srv.url, "--model", str(q["model"]), "--model-dir", str(self.decider_dir),
                     "--cases", str(options_cases), "--oracle", str(template), "--out", str(out_file),
                     "--backend", self.device, "--engine-label", self.engine_label,
                     "--engine-commit", self.repo["commit"], "--device", self.device_label,
@@ -830,7 +894,8 @@ class Runner:
                     args += ["--limit", str(self.dry_limit)]
                 if self.args.resume:
                     args.append("--resume")
-                run_py(TOOLS / "native_records.py", args, log_rec, timeout=7200)
+                run_py(TOOLS / "native_records.py", args, log_rec,
+                       python=self.python, timeout=7200)
             return out_file, cfg
 
         base = self.out / "http" / f"{self.record_prefix}-{quant}-options.jsonl"
@@ -865,7 +930,7 @@ class Runner:
             "info_probe": info_probe,
             "paths": {"repeat": str(repeat_path), "snapshot_off": str(off_path)},
         }
-        files += [base, repeat_path, off_path, cfg_repeat, cfg_off]
+        files += [repeat_path, off_path, cfg_repeat, cfg_off]
         if not repeat_cmp["bitwise_identical"]:
             raise RuntimeError(f"determinism repeat is NOT bitwise identical for {quant}: {repeat_cmp}")
         return result, files
@@ -878,14 +943,14 @@ class Runner:
         result = {"quant": quant, "datasets": {}}
         for dataset in ("cases-v1", "options", "teacher300"):
             test = self.out / "http" / f"{self.record_prefix}-{quant}-{dataset}.jsonl"
-            ref = QUANTS[quant]["sycl"][dataset]
+            ref = self.quants[quant]["sycl"][dataset]
             if not ref.exists():
                 raise RuntimeError(f"missing SYCL record file {ref} (regenerate SYCL Q8_0/Q4_K_M records first)")
             ref_used = align_ref_for_test(ref, test, out_dir / "refs", f"{quant}-{dataset}-sycl")
             js = out_dir / f"{quant}-{dataset}.json"
             md = out_dir / f"{quant}-{dataset}.md"
             txt = out_dir / f"{quant}-{dataset}.txt"
-            cmd = [PY_REF, str(TOOLS / "diff.py"), "--ref", str(ref_used), "--test", str(test),
+            cmd = [str(self.python), str(TOOLS / "diff.py"), "--ref", str(ref_used), "--test", str(test),
                    "--json-out", str(js), "--md-out", str(md)]
             rc = run_cmd(cmd, txt)
             result["datasets"][dataset] = {"exit": rc, "json": str(js), "md": str(md), "txt": str(txt)}
@@ -896,13 +961,14 @@ class Runner:
     def measure_cmd(self, quant: str, variant: str, out_json: Path, log: Path):
         q = self.qinfo(quant)
         cmd_args = [
-            "--engine", str(self.engine), "--model", str(q["model"]), "--model-dir", str(DECIDER_DIR),
+            "--engine", str(self.engine), "--model", str(q["model"]), "--model-dir", str(self.decider_dir),
             "--backend", self.device, "--max-context", "4096", "--out", str(out_json),
         ]
         if self.device == "sycl":
             cmd_args += ["--engine-arg=--cache-mib", "--engine-arg=4096", "--engine-arg=--preload-projections"]
         if self.device == "hip":
             cmd_args += ["--env", "TINTERO_QWEN4_MTP=0"]
+            cmd_args += self._compute_pci_args()
         if variant == "snapshot-off":
             cmd_args += ["--env", "TINTERO_SCORE_NO_SNAPSHOT=1"]
         if self.dry:
@@ -916,7 +982,8 @@ class Runner:
                          "--repeats-1q", "20", "--repeats-8q", "10", "--repeats-other", "10",
                          "--warmup", "2", "--idle-seconds", "30"]
         env = clean_engine_env(None, keep_hip=(self.device == "hip"))
-        run_py(TOOLS / "measure_score.py", cmd_args, log, env=env, timeout=14400)
+        run_py(TOOLS / "measure_score.py", cmd_args, log, python=self.python,
+               env=env, timeout=14400)
         return out_json
 
     def step_bench_scenarios(self, quant: str, variant: str):
@@ -958,22 +1025,25 @@ class Runner:
         engine_log = log_srv.with_suffix(".engine.log")
         port = free_port()
         write_server_config(cfg, engine=self.engine, model=q["model"], model_sha=q["sha"],
-                            model_dir=DECIDER_DIR, device=self.device, ctx=self.ctx,
+                            model_dir=self.decider_dir, device=self.device, ctx=self.ctx,
                             log_path=engine_log)
-        with ServerHandle(cfg, port, log_srv) as srv:
+        with ServerHandle(cfg, port, log_srv, python=self.python) as srv:
             cmd_args = [
-                "--http-url", srv.url, "--model-dir", str(DECIDER_DIR), "--backend", self.device,
+                "--http-url", srv.url, "--model-dir", str(self.decider_dir), "--backend", self.device,
                 "--out", str(out_json), "--server-pid", str(srv.proc.pid),
                 "--concurrency-levels", "1,2,4,8",
                 "--concurrency-questions", "1",
                 "--concurrency-requests", "2" if self.dry else "10",
             ]
+            if self.device == "hip":
+                cmd_args += self._compute_pci_args()
             if self.dry:
                 cmd_args += ["--short-tokens", "8", "--idle-seconds", "1"]
             else:
                 cmd_args += ["--short-tokens", "64", "--idle-seconds", "30"]
             env = clean_engine_env(None, keep_hip=(self.device == "hip"))
-            run_py(TOOLS / "measure_score.py", cmd_args, log_meas, env=env, timeout=14400)
+            run_py(TOOLS / "measure_score.py", cmd_args, log_meas, python=self.python,
+                   env=env, timeout=14400)
             data = json.loads(out_json.read_text())
         result = {"quant": quant, "json": str(out_json),
                   "state_mode": data.get("state_mode"),
@@ -1003,12 +1073,14 @@ class Runner:
     def step_parity(self):
         log = self.logs / "qwen35-parity.log"
         if self.device == "hip":
-            run_py(ROOT / "tools" / "qwen35_gpu_parity.py", [str(self.engine)], log, timeout=3600)
+            run_py(ROOT / "tools" / "qwen35_gpu_parity.py", [str(self.engine)], log,
+                   python=self.python, timeout=3600)
             result = {"kind": "qwen35_gpu_parity", "engine": str(self.engine), "rc": 0}
         else:
             args = [str(self.engine), "--weight-types", "Q8_0", "--prompt-lengths", "6",
                     "--gen", "2", "--cache-mib", "512"]
-            run_py(ROOT / "tools" / "qwen35_sycl_parity.py", args, log, timeout=1800)
+            run_py(ROOT / "tools" / "qwen35_sycl_parity.py", args, log,
+                   python=self.python, timeout=1800)
             result = {"kind": "qwen35_sycl_parity(dry)", "engine": str(self.engine), "rc": 0}
         return result, [log]
 
@@ -1023,7 +1095,8 @@ class Runner:
         rec_args = [str(self.engine), str(q["model"]), "--out", str(out_base), "--backend", "sycl",
                     "--max-context", "2048", "--cache-mib", "4096", "--timeout", "60",
                     "--max-prompts", "1", "--gen-override", "2", "--no-sampled"]
-        run_py(TOOLS / "sycl_gen_baseline.py", ["record", *rec_args], log, timeout=600)
+        run_py(TOOLS / "sycl_gen_baseline.py", ["record", *rec_args], log,
+               python=self.python, timeout=600)
         checks = {}
         for label, flags in (("without_decision", []), ("with_decision", ["--decision"]),
                              ("with_decision_interleaved", ["--decision", "--interleave-score"]),
@@ -1032,7 +1105,8 @@ class Runner:
             chk_args = [str(self.engine), str(q["model"]), "--baseline", str(out_base), "--backend", "sycl",
                         "--max-context", "2048", "--cache-mib", "4096", "--timeout", "60",
                         "--max-prompts", "1", *flags]
-            run_py(TOOLS / "sycl_gen_baseline.py", ["check", *chk_args], chk_log, timeout=600)
+            run_py(TOOLS / "sycl_gen_baseline.py", ["check", *chk_args], chk_log,
+                   python=self.python, timeout=600)
             checks[label] = {"log": str(chk_log), "rc": 0}
         result = {"kind": "sycl_gen_baseline(dry)", "baseline": str(out_base), "checks": checks}
         return result, [out_base, log, *[Path(v["log"]) for v in checks.values()]]
@@ -1130,9 +1204,9 @@ class Runner:
 
     def run_hip_gen_baseline(self):
         q = self.qinfo("q8_0")
-        if not HIP_BASELINE.exists():
-            raise RuntimeError(f"HIP GEN baseline missing: {HIP_BASELINE}")
-        base_records = [json.loads(l) for l in HIP_BASELINE.read_text().splitlines() if l.strip()]
+        if not self.hip_baseline.exists():
+            raise RuntimeError(f"HIP GEN baseline missing: {self.hip_baseline}")
+        base_records = [json.loads(l) for l in self.hip_baseline.read_text().splitlines() if l.strip()]
         first = {}
         order = []
         for rec in base_records:
@@ -1248,7 +1322,7 @@ class Runner:
                     lf.write(f"[{mode_name}] sampled: {sampled_tokens}\n")
                 finally:
                     session.close()
-        result = {"kind": "hip_gen_baseline_replay", "baseline": str(HIP_BASELINE),
+        result = {"kind": "hip_gen_baseline_replay", "baseline": str(self.hip_baseline),
                   "all_pass": bool(ok), "details": details, "log": str(log)}
         out_json = self.out / "gen" / "hip-gen-baseline-replay.json"
         out_json.parent.mkdir(parents=True, exist_ok=True)
@@ -1322,10 +1396,12 @@ class Runner:
         out_dir.mkdir(parents=True, exist_ok=True)
         log = self.logs / "production-parity.log"
         if self.device == "hip":
+            if self.prod_config is None:
+                raise RuntimeError("--prod-config (or TINTERO_PROD_CONFIG) is required for production parity")
             if not self.main_binary.exists():
                 raise RuntimeError(f"main @a7cc972d binary missing: {self.main_binary}; build it in prep")
-            orig = json.loads(PROD_CONFIG.read_text())
-            reduced = json.loads(PROD_CONFIG.read_text())
+            orig = json.loads(self.prod_config.read_text())
+            reduced = json.loads(self.prod_config.read_text())
             args = list(reduced.get("args") or [])
             if "--max-context" in args[:-1]:
                 args[args.index("--max-context") + 1] = "32768"
@@ -1424,8 +1500,8 @@ class Runner:
             "all_pass": bool(ok),
             "model": str(model),
             "model_sha256": sha256_file(model) if self.device == "hip" else None,
-            "config_source": str(PROD_CONFIG) if self.device == "hip" else None,
-            "config_source_sha256": sha256_file(PROD_CONFIG) if self.device == "hip" and PROD_CONFIG.exists() else None,
+            "config_source": str(self.prod_config) if self.device == "hip" else None,
+            "config_source_sha256": sha256_file(self.prod_config) if self.device == "hip" and self.prod_config.exists() else None,
             "reduced_config": str(reduced_cfg),
             "context": ctx,
             "gen": gen,
@@ -1491,10 +1567,12 @@ class Runner:
         out_dir = self.out / "gen"
         out_dir.mkdir(parents=True, exist_ok=True)
         if self.device == "hip":
+            if self.prod_config is None:
+                raise RuntimeError("--prod-config (or TINTERO_PROD_CONFIG) is required for production parity")
             if not self.main_binary.exists():
                 raise RuntimeError(f"main @a7cc972d binary missing: {self.main_binary}")
-            orig = json.loads(PROD_CONFIG.read_text())
-            reduced = json.loads(PROD_CONFIG.read_text())
+            orig = json.loads(self.prod_config.read_text())
+            reduced = json.loads(self.prod_config.read_text())
             args = list(reduced.get("args") or [])
             if "--max-context" in args[:-1]:
                 args[args.index("--max-context") + 1] = "32768"
@@ -1585,8 +1663,8 @@ class Runner:
             "all_pass": bool(ok),
             "model": str(model),
             "model_sha256": sha256_file(model) if self.device == "hip" else None,
-            "config_source": str(PROD_CONFIG) if self.device == "hip" else None,
-            "config_source_sha256": sha256_file(PROD_CONFIG) if self.device == "hip" and PROD_CONFIG.exists() else None,
+            "config_source": str(self.prod_config) if self.device == "hip" else None,
+            "config_source_sha256": sha256_file(self.prod_config) if self.device == "hip" and self.prod_config.exists() else None,
             "reduced_config": str(reduced_cfg),
             "context": ctx,
             "gen": gen,
@@ -1638,38 +1716,39 @@ class Runner:
                 "main_binary_sha256": sha256_file(self.main_binary) if self.main_binary.exists() else None,
                 "sycl_engine": str(self.sycl_engine),
                 "sycl_engine_sha256": sha256_file(self.sycl_engine) if self.sycl_engine.exists() else None,
-                "decider_model_dir": str(DECIDER_DIR),
+                "decider_model_dir": str(self.decider_dir),
             },
             "models": {
                 q: {"path": str(v["model"]), "sha256": v["sha"],
                     "sha256_actual": sha256_file(v["model"]) if v["model"].exists() else None}
-                for q, v in QUANTS.items()
+                for q, v in self.quants.items()
             },
             "inputs": {
                 "decider_config": {
-                    "path": str(DECIDER_DIR / "decider_config.json"),
-                    "sha256": sha256_file(DECIDER_DIR / "decider_config.json")
-                    if (DECIDER_DIR / "decider_config.json").exists() else None,
+                    "path": str(self.decider_dir / "decider_config.json"),
+                    "sha256": sha256_file(self.decider_dir / "decider_config.json")
+                    if (self.decider_dir / "decider_config.json").exists() else None,
                 },
                 "oracles": {
                     q: {ds: {"path": str(path), "sha256": sha256_file(path) if path.exists() else None}
                         for ds, path in v["gates"].items()}
-                    for q, v in QUANTS.items()
+                    for q, v in self.quants.items()
                 },
                 "q8_oracles": {ds: {"path": str(path), "sha256": sha256_file(path) if path.exists() else None}
-                               for ds, path in Q8_ORACLES.items()},
+                               for ds, path in self.q8_oracles.items()},
                 "sycl_records": {
                     q: {ds: {"path": str(path), "sha256": sha256_file(path) if path.exists() else None}
                         for ds, path in v["sycl"].items()}
-                    for q, v in QUANTS.items()
+                    for q, v in self.quants.items()
                 },
                 "production_config": {
-                    "path": str(PROD_CONFIG),
-                    "sha256": sha256_file(PROD_CONFIG) if PROD_CONFIG.exists() else None,
+                    "path": str(self.prod_config) if self.prod_config else None,
+                    "sha256": sha256_file(self.prod_config)
+                    if self.prod_config and self.prod_config.exists() else None,
                 },
                 "hip_gen_baseline": {
-                    "path": str(HIP_BASELINE),
-                    "sha256": sha256_file(HIP_BASELINE) if HIP_BASELINE.exists() else None,
+                    "path": str(self.hip_baseline),
+                    "sha256": sha256_file(self.hip_baseline) if self.hip_baseline.exists() else None,
                 },
             },
             "steps": step_data,
@@ -1826,7 +1905,18 @@ def main() -> int:
     ap.add_argument("--hip-engine", default=None)
     ap.add_argument("--sycl-engine", default=None)
     ap.add_argument("--main-binary", default=None)
+    ap.add_argument("--ref-dir", type=Path, default=os.environ.get("TINTERO_SYSTEMONE_REF_DIR"))
+    ap.add_argument("--decider-dir", type=Path, default=os.environ.get("TINTERO_DECIDER_DIR"))
+    ap.add_argument("--prod-config", type=Path, default=os.environ.get("TINTERO_PROD_CONFIG"))
+    ap.add_argument("--hip-baseline", type=Path, default=os.environ.get("M04_HIP_BASELINE"))
+    ap.add_argument("--python", type=Path, default=os.environ.get("TINTERO_SYSTEMONE_PYTHON"))
     args = ap.parse_args()
+    if not args.ref_dir:
+        ap.error("--ref-dir (or TINTERO_SYSTEMONE_REF_DIR) is required")
+    if not args.decider_dir:
+        ap.error("--decider-dir (or TINTERO_DECIDER_DIR) is required")
+    if args.device == "hip" and not args.dry_run and not args.bench_only and not args.prod_config:
+        ap.error("--prod-config (or TINTERO_PROD_CONFIG) is required for HIP production parity")
     if args.device != "hip" and not args.dry_run:
         ap.error("--device sycl requires --dry-run; the real window is --device hip")
     try:

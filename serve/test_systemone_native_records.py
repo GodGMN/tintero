@@ -221,6 +221,18 @@ class SlotTemperatureTest(unittest.TestCase):
         temps = native_records.resolve_record_temperatures(cfg, rows, _FakeTemperature)
         self.assertEqual(temps, [2.465])
 
+    def test_rows_missing_slots_or_nopts_are_rejected(self):
+        cfg = {"temperature": 2.465, "layout": "plain"}
+        bad_rows = [
+            {"nopts": [3], "types": ["choice"]},
+            {"slots": [0], "types": ["choice"]},
+            {"slots": None, "nopts": [3]},
+            {"slots": [0], "nopts": None},
+        ]
+        for row in bad_rows:
+            with self.subTest(row=row), self.assertRaisesRegex(RuntimeError, "slots/nopts"):
+                native_records.resolve_record_temperatures(cfg, [row], _FakeTemperature)
+
     def test_reference_distributions_uses_row_aware_temperature(self):
         import types
         import numpy as np

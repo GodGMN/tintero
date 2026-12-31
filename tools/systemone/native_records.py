@@ -17,8 +17,8 @@ Usage::
 
     python tools/systemone/native_records.py \\
         --engine build-sycl/tintero-qwen4-sycl \\
-        --model /mnt/pny/Modelos/decider-2b-v12/decider-2b-v12-Q8_0.gguf \\
-        --model-dir /mnt/pny/Modelos/decider-2b-v12 \\
+        --model <model-dir>/decider-2b-v12-Q8_0.gguf \\
+        --model-dir <model-dir> \\
         --cases /path/cases-v1.jsonl \\
         --oracle /path/gguf-q8_0-full.jsonl \\
         --out /tmp/native-sycl-q8_0-full.jsonl \\
@@ -260,13 +260,17 @@ def resolve_record_temperatures(cfg: dict, rows: list[dict], TT):
             or cfg.get("system_one_layout") == "schema_first"):
         T, m = T_schema, m_schema
     items = []
-    for row in rows:
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise RuntimeError(f"row {idx} is not an object")
         slots = row.get("slots")
         nopts = row.get("nopts")
+        if not isinstance(slots, list) or not isinstance(nopts, list):
+            raise RuntimeError(f"row {idx} missing slots/nopts lists")
         types = row.get("types")
         items.append({
-            "slots": slots if isinstance(slots, list) else [],
-            "nopts": nopts if isinstance(nopts, list) else [],
+            "slots": slots,
+            "nopts": nopts,
             "types": types if isinstance(types, list) else None,
         })
     return TT.slot_temperatures(TT.for_items(T, m, items), items)

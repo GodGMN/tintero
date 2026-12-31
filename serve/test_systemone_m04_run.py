@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import stat
@@ -10,8 +12,10 @@ import sys
 import tempfile
 import textwrap
 import time
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 for path in (ROOT, ROOT / "tools" / "systemone"):
@@ -211,6 +215,177 @@ class HipServeSessionTest(unittest.TestCase):
                     dump=root / "dump", env=dict(os.environ),
                     extra_args=["--fake-mode", "serve-silent"], eos_sentinel=1, timeout=0.3)
             self.assertLess(time.monotonic() - started, 3.0)
+
+
+class StaleRenameTest(unittest.TestCase):
+    def _runner(self, out: Path):
+        runner = m04_run.Runner.__new__(m04_run.Runner)
+        runner.args = types.SimpleNamespace(resume=True)
+        runner.out = out
+        runner.steps = out / "steps"
+        runner.logs = out / "logs"
+        runner.steps.mkdir(parents=True, exist_ok=True)
+        runner.logs.mkdir(parents=True, exist_ok=True)
+        return runner
+
+    def test_invalidated_checkpoint_renames_existing_records_and_runs_fresh(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            runner = self._runner(out)
+            rec = out / "http" / "hip-q8_0-cases-v1.jsonl"
+            rec.parent.mkdir(parents=True)
+            rec.write_text("old-record\n", encoding="utf-8")
+            marker = runner.steps / "a_http_records_q8_0.json"
+            marker.write_text(json.dumps({
+                "name": "a_http_records_q8_0",
+                "config_hash": "oldhash",
+                "files": [str(rec.resolve())],
+                "result": {"old": True},
+            }), encoding="utf-8")
+
+            def fn():
+                stale = list(rec.parent.glob("hip-q8_0-cases-v1.jsonl.stale-*"))
+                self.assertEqual(len(stale), 1)
+                self.assertEqual(stale[0].read_text(encoding="utf-8"), "old-record\n")
+                self.assertFalse(rec.exists())
+                rec.write_text("fresh-record\n", encoding="utf-8")
+                return {"fresh": True}, [rec]
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                result = runner.run_step("a_http_records_q8_0", {"commit": "new"}, fn)
+            self.assertEqual(result, {"fresh": True})
+            self.assertEqual(rec.read_text(encoding="utf-8"), "fresh-record\n")
+            stale = list(rec.parent.glob("hip-q8_0-cases-v1.jsonl.stale-*"))
+            self.assertEqual(len(stale), 1)
+            self.assertEqual(stale[0].read_text(encoding="utf-8"), "old-record\n")
+            self.assertIn("[stale]", buf.getvalue())
+            self.assertIn(stale[0].name, buf.getvalue())
+            self.assertEqual(json.loads(marker.read_text())["result"], {"fresh": True})
+
+    def test_matching_checkpoint_still_resumes_without_rename(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            runner = self._runner(out)
+            rec = out / "http" / "rec.jsonl"
+            rec.parent.mkdir(parents=True)
+            rec.write_text("keep\n", encoding="utf-8")
+            cfg = {"commit": "same"}
+            import hashlib
+            cfg_hash = hashlib.sha256(json.dumps(cfg, sort_keys=True, default=str).encode()).hexdigest()[:16]
+            marker = runner.steps / "a.json"
+            marker.write_text(json.dumps({
+                "name": "a", "config_hash": cfg_hash,
+                "files": [str(rec.resolve())], "result": {"old": True},
+            }), encoding="utf-8")
+
+            def fn():
+                raise AssertionError("checkpoint should have resumed")
+
+            self.assertEqual(runner.run_step("a", cfg, fn), {"old": True})
+            self.assertEqual(rec.read_text(encoding="utf-8"), "keep\n")
+            self.assertFalse(list(rec.parent.glob("rec.jsonl.stale-*")))
+
+
+class MeasureWiringTest(unittest.TestCase):
+    def _runner(self, tmp: Path) -> m04_run.Runner:
+        ref = tmp / "ref"
+        decider = tmp / "decider"
+        command = tmp / "engine"
+        for path in (ref, decider):
+            path.mkdir(parents=True, exist_ok=True)
+        command.write_bytes(b"")
+        args = types.SimpleNamespace(
+            out=tmp / "out", device="hip", dry_run=False, bench_only=False, dry_run_limit=0,
+            hip_engine=str(command), sycl_engine=str(tmp / "sycl"), main_binary=str(tmp / "main"),
+            ref_dir=str(ref), decider_dir=str(decider), prod_config=str(tmp / "prod.json"),
+            hip_baseline=None, python=str(sys.executable))
+        with mock.patch.object(m04_run, "detect_hip_device", return_value="AMD Radeon AI PRO R9700"), \
+                mock.patch.object(m04_run, "detect_hip_pci", return_value="0000:03:00.0"):
+            return m04_run.Runner(args)
+
+    def test_measure_cmd_passes_compute_pci_and_keeps_env_selection(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            runner = self._runner(tmp)
+            seen = {}
+
+            def fake_run_py(script, cmd_args, log_path, **kwargs):
+                seen["cmd"] = list(cmd_args)
+                seen["env"] = dict(kwargs.get("env") or {})
+                return 0
+
+            with mock.patch.object(m04_run, "run_py", side_effect=fake_run_py):
+                runner.measure_cmd("q8_0", "snapshot-on", tmp / "out.json", tmp / "log")
+            cmd = seen["cmd"]
+            self.assertIn("--compute-pci", cmd)
+            self.assertEqual(cmd[cmd.index("--compute-pci") + 1], "0000:03:00.0")
+            self.assertTrue(seen["env"].get("ROCR_VISIBLE_DEVICES"))
+
+    def test_concurrency_cmd_passes_compute_pci(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            runner = self._runner(tmp)
+            seen = {}
+
+            class FakeServer:
+                url = "http://127.0.0.1:1234"
+                proc = types.SimpleNamespace(pid=999)
+
+                def __init__(self, *a, **k):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            def fake_run_py(script, cmd_args, log_path, **kwargs):
+                seen["cmd"] = list(cmd_args)
+                seen["env"] = dict(kwargs.get("env") or {})
+                out_idx = cmd_args.index("--out")
+                out_path = Path(cmd_args[out_idx + 1])
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(json.dumps({
+                    "state_mode": "teacher", "state_mode_label": "teacher",
+                    "state_meta": {}, "energy_label": "label", "power_cap_w": 250.0,
+                    "levels": {}, "idle_before": {}, "idle_power_w": None,
+                }), encoding="utf-8")
+                return 0
+
+            with mock.patch.object(m04_run, "ServerHandle", FakeServer), \
+                    mock.patch.object(m04_run, "run_py", side_effect=fake_run_py):
+                runner.step_bench_concurrency("q8_0")
+            cmd = seen["cmd"]
+            self.assertIn("--compute-pci", cmd)
+            self.assertEqual(cmd[cmd.index("--compute-pci") + 1], "0000:03:00.0")
+            self.assertTrue(seen["env"].get("ROCR_VISIBLE_DEVICES"))
+
+
+class CliRequirementsTest(unittest.TestCase):
+    def _run(self, argv):
+        err = io.StringIO()
+        with mock.patch.object(sys, "argv", ["m04_run.py", *argv]), \
+                contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught:
+                m04_run.main()
+        self.assertEqual(caught.exception.code, 2)
+        return err.getvalue()
+
+    def test_required_path_options_fail_with_clear_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = str(Path(td) / "out")
+            msg = self._run(["--out", out, "--device", "sycl", "--dry-run"])
+            self.assertIn("--ref-dir", msg)
+            self.assertIn("TINTERO_SYSTEMONE_REF_DIR", msg)
+            msg = self._run(["--out", out, "--device", "sycl", "--dry-run", "--ref-dir", td])
+            self.assertIn("--decider-dir", msg)
+            self.assertIn("TINTERO_DECIDER_DIR", msg)
+            msg = self._run(["--out", out, "--device", "hip", "--ref-dir", td,
+                             "--decider-dir", td])
+            self.assertIn("--prod-config", msg)
+            self.assertIn("TINTERO_PROD_CONFIG", msg)
 
 
 if __name__ == "__main__":

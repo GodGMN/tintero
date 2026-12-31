@@ -316,9 +316,23 @@ def _hwmon_pci(hw: Path) -> str | None:
     return _pci_from_path(hw)
 
 
-def _proc_drm_pcis(pids, driver: str, *, proc_root: Path, sysfs_root: Path) -> set[str]:
-    """PCI addresses of DRM render nodes opened by the given processes (via fdinfo)."""
-    out: set[str] = set()
+def _parse_duration_ns(value: str) -> int:
+    parts = value.split()
+    if not parts:
+        return 0
+    try:
+        number = int(parts[0])
+    except ValueError:
+        return 0
+    unit = parts[1].lower() if len(parts) > 1 else "ns"
+    scale = {"ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000}.get(unit, 1)
+    return number * scale
+
+
+def _proc_drm_pcis(pids, driver: str, *, proc_root: Path,
+                   sysfs_root: Path) -> dict[str, tuple[int, int]]:
+    """PCI -> (engine time ns, VRAM bytes) of DRM fds opened by the given processes."""
+    out: dict[str, list[int]] = {}
     for pid in pids or ():
         if pid is None:
             continue
@@ -341,19 +355,26 @@ def _proc_drm_pcis(pids, driver: str, *, proc_root: Path, sysfs_root: Path) -> s
                 continue
             pdev = info.get("drm-pdev") or info.get("pci-pdev")
             if pdev and _BDF_RE.match(pdev):
-                out.add(pdev.lower())
+                pci = pdev.lower()
+            else:
+                try:
+                    target = os.readlink(pdir / "fd" / fdinfo.name)
+                except OSError:
+                    target = ""
+                pci = _pci_from_path(target) if target else None
+                if pci is None and "renderD" in target:
+                    node = target.rsplit("/", 1)[-1]
+                    pci = _pci_from_path(Path(sysfs_root) / "class" / "drm" / node / "device")
+            if not pci:
                 continue
-            try:
-                target = os.readlink(pdir / "fd" / fdinfo.name)
-            except OSError:
-                target = ""
-            pci = _pci_from_path(target) if target else None
-            if pci is None and "renderD" in target:
-                node = target.rsplit("/", 1)[-1]
-                pci = _pci_from_path(Path(sysfs_root) / "class" / "drm" / node / "device")
-            if pci:
-                out.add(pci)
-    return out
+            engine_ns = sum(_parse_duration_ns(v) for k, v in info.items()
+                            if k.startswith("drm-engine-"))
+            vram = sum(_parse_kib(v) or 0 for k, v in info.items()
+                       if k.startswith("drm-memory-vram"))
+            activity = out.setdefault(pci, [0, 0])
+            activity[0] += engine_ns
+            activity[1] += vram
+    return {pci: (vals[0], vals[1]) for pci, vals in out.items()}
 
 
 def _hwmon_dirs(backend: str, override: str | None = None, sysfs=None) -> list[Path]:
@@ -383,14 +404,16 @@ def _select_hwmon_dirs(backend: str, override: str | None, *, sysfs: Path, proc:
     if not candidates:
         return []
     wanted = {"sycl": "xe", "hip": "amdgpu"}.get(backend)
+    activity: dict[str, tuple[int, int]] = {}
     pcis: set[str] = set()
     if compute_pci:
         pci = str(compute_pci).strip().lower()
         if not _BDF_RE.match(pci):
             raise RuntimeError(f"invalid compute GPU PCI identity {compute_pci!r}")
         pcis.add(pci)
-    if compute_pids and wanted is not None:
-        pcis |= _proc_drm_pcis(compute_pids, wanted, proc_root=proc, sysfs_root=sysfs)
+    elif compute_pids and wanted is not None:
+        activity = _proc_drm_pcis(compute_pids, wanted, proc_root=proc, sysfs_root=sysfs)
+        pcis = set(activity)
     if pcis:
         matched = [hw for hw in candidates if _hwmon_pci(hw) in pcis]
         if len(matched) == 1:
@@ -399,17 +422,24 @@ def _select_hwmon_dirs(backend: str, override: str | None, *, sysfs: Path, proc:
             raise RuntimeError(
                 f"no {wanted or backend} hwmon sensor matches compute GPU PCI/DRM identity "
                 f"{sorted(pcis)} (candidates: {', '.join(str(h) for h in candidates)}); "
-                "pass --energy-hwmon to select one explicitly")
+                "pass --energy-hwmon or --compute-pci to select one explicitly")
+        if activity:
+            matched_pcis = {_hwmon_pci(hw) for hw in matched}
+            ranked = {pci: activity.get(pci, (0, 0)) for pci in matched_pcis}
+            best = max(ranked.values())
+            winners = [pci for pci, score in ranked.items() if score == best]
+            if best != (0, 0) and len(winners) == 1:
+                return [hw for hw in matched if _hwmon_pci(hw) == winners[0]]
         raise RuntimeError(
             f"multiple {wanted or backend} hwmon sensors match compute GPU PCI/DRM identity "
-            f"{sorted(pcis)} ({', '.join(str(h) for h in matched)}); "
-            "pass --energy-hwmon to select one explicitly")
+            f"{sorted(pcis)} ({', '.join(str(h) for h in matched)}) with no unique active fd; "
+            "pass --energy-hwmon or --compute-pci to select one explicitly")
     if len(candidates) == 1:
         return candidates
     raise RuntimeError(
         f"multiple {wanted or backend} hwmon sensors are candidates "
         f"({', '.join(str(h) for h in candidates)}) and the compute GPU identity is unknown; "
-        "pass --energy-hwmon to select one explicitly")
+        "pass --energy-hwmon or --compute-pci to select one explicitly")
 
 
 class PowerSampler:
@@ -638,6 +668,12 @@ class EnergyMeter:
         return {"method": "none", "seconds": seconds, "power_w": {}}
 
 
+def _meter_from_args(args, compute_pids=None) -> EnergyMeter:
+    return EnergyMeter(args.backend, hwmon_override=args.energy_hwmon, hz=args.energy_hz,
+                       compute_pci=getattr(args, "compute_pci", None),
+                       compute_pids=compute_pids)
+
+
 def _primary_label(labels) -> str | None:
     labels = list(labels)
     if not labels:
@@ -856,8 +892,7 @@ def run_scenarios(args, adapter: DeciderAdapter, requests_by_key: dict, scenario
         backend = NativeBackend(transport)
         pid = transport._proc.pid
         if meter is None:
-            meter = EnergyMeter(args.backend, hwmon_override=args.energy_hwmon, hz=args.energy_hz,
-                                compute_pids=[pid])
+            meter = _meter_from_args(args, compute_pids=[pid])
         energy_label = _energy_label(meter)
         # Loaded-idle baseline BEFORE any request (engine loaded, GPU otherwise idle).
         idle_before = meter.measure_idle(args.idle_seconds)
@@ -1277,6 +1312,8 @@ def main() -> int:
     parser.add_argument("--idle-seconds", type=float, default=30.0)
     parser.add_argument("--energy-hz", type=float, default=20.0)
     parser.add_argument("--energy-hwmon", default=None)
+    parser.add_argument("--compute-pci", default=None,
+                        help="PCI address of the benchmarked GPU (e.g. 0000:03:00.0) for hwmon sensor selection")
     parser.add_argument("--timeout", type=float, default=3600.0)
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--http-url", default=None,
@@ -1298,8 +1335,7 @@ def main() -> int:
     if args.http_url:
         bodies, state_meta = build_concurrency_bodies(args, adapter)
         compute_pids = _pid_descendants(args.server_pid) if args.server_pid else None
-        meter = EnergyMeter(args.backend, hwmon_override=args.energy_hwmon, hz=args.energy_hz,
-                            compute_pids=compute_pids)
+        meter = _meter_from_args(args, compute_pids=compute_pids)
         summary = run_concurrency(args, meter, bodies, state_meta)
         summary.update({
             "engine": str(args.engine) if args.engine else None,

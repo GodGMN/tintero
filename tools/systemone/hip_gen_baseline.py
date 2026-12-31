@@ -8,14 +8,15 @@ Each prompt is repeated ``--repeats`` times (default 3), one JSON object per
 prompt/repeat.
 
 The accepted SO-M04 baseline is
-``/mnt/pny/Modelos/systemone-ref/baseline/hip-gen-main-a7cc972d-m04.jsonl``,
+``<ref-dir>/baseline/hip-gen-main-a7cc972d-m04.jsonl``,
 recorded from main ``a7cc972d`` in an exclusive window.
 
 Usage::
 
     python tools/systemone/hip_gen_baseline.py \\
         --engine build-hip-main-a7cc972d/tintero \\
-        --out /mnt/pny/Modelos/systemone-ref/baseline/hip-gen-main-a7cc972d-m04.jsonl
+        --model <model-dir>/decider-2b-v12-Q8_0.gguf \\
+        --out <ref-dir>/baseline/hip-gen-main-a7cc972d-m04.jsonl
 """
 from __future__ import annotations
 
@@ -30,8 +31,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ENGINE = ROOT / "build-hip-main-a7cc972d" / "tintero"
-DEFAULT_MODEL = Path("/mnt/pny/Modelos/decider-2b-v12/decider-2b-v12-Q8_0.gguf")
-DEFAULT_OUT = Path("/mnt/pny/Modelos/systemone-ref/baseline/hip-gen-main-a7cc972d-m04.jsonl")
 
 PROMPTS = [
     ("hello", [9419]),
@@ -81,8 +80,8 @@ def run_once(engine: Path, model: Path, prompt: list[int], gen: int, ctx: int,
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--engine", type=Path, default=DEFAULT_ENGINE)
-    ap.add_argument("--model", type=Path, default=DEFAULT_MODEL)
-    ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    ap.add_argument("--model", type=Path, required=True, help="decider model GGUF path")
+    ap.add_argument("--out", type=Path, required=True, help="baseline output JSONL path")
     ap.add_argument("--base-commit", default="a7cc972d")
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--gen", type=int, default=64)
