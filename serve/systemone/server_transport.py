@@ -360,7 +360,7 @@ class ServerScoreTransport:
 class DecisionEngineManager:
     """Backend facade owning the resident decision engine: restart on demand + backoff.
 
-    Implements the ``DecisionBackend`` surface (``score`` / ``describe``) used by
+    Implements the ``DecisionBackend`` surface (``score`` / ``score_set`` / ``describe``) used by
     ``handle_systemone`` and ``/v1/models``.  Restarts happen under one lock with a
     bounded startup deadline (``start_timeout_s``), re-check the fresh INFO line
     (``decision=1`` plus ``score_v=2`` or ``setscore_v=1``) and rebuild the backend.  Waiters take the lock
