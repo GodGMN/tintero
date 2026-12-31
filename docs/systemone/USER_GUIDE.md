@@ -78,7 +78,7 @@ engine's args if absent; it never adds it to the generative engine's args
 ### B50 / SYCL config example
 
 The recorded B50 concurrency configuration
-(`/mnt/pny/Modelos/systemone-ref/m06-sycl-bench-out/configs/sycl-q8_0-concurrency.json`)
+(`<m06-sycl-bench-out>/configs/sycl-q8_0-concurrency.json`)
 uses the SYCL engine, explicit Level Zero selection and longer timeouts:
 
 ```json
