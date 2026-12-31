@@ -1,10 +1,27 @@
 #include "mtp_worker.hpp"
 #include "kernels.cuh"
-#include <iostream>
+#include <algorithm>
+#include <charconv>
+#include <string_view>
 #include <cstdlib>
+
+// Standalone HIP draft process. Only the target accepts tokens and updates
+// the sampling state. All device allocations live until the process exits.
 namespace {
 using namespace nemo;
 constexpr int batch = 512;
+int setting(const char* name, int fallback, int minimum, int maximum) {
+    const char* value = std::getenv(name);
+    if (!value)
+        return fallback;
+    int n = 0;
+    const auto* end = value + std::string_view(value).size();
+    auto result = std::from_chars(value, end, n);
+    if (result.ec != std::errc{} || result.ptr != end || n < minimum || n > maximum)
+        throw std::invalid_argument(std::string("invalid ") + name);
+    return n;
+}
+
 void check_hip(cudaError_t s) {
     if (s != cudaSuccess)
         throw std::runtime_error(cudaGetErrorString(s));
@@ -47,21 +64,29 @@ __global__ void add(float* x, const float* y, const float* z) {
     int i = blockIdx.x * 256 + threadIdx.x;
     x[i] += y[i] + (z ? z[i] : 0.f);
 }
-__global__ void reduce_max(const float* logits, int n, int* best) {
-    __shared__ GreedyKey keys[256];
-    GreedyKey k = 0;
-    for (int i = threadIdx.x; i < n; i += 256)
-        k = max(k, greedy_key(logits[i], i));
-    keys[threadIdx.x] = k;
-    for (int stride = 128; stride; stride /= 2) {
-        __syncthreads();
-        if (threadIdx.x < stride)
-            keys[threadIdx.x] = max(keys[threadIdx.x], keys[threadIdx.x + stride]);
+// Score the frequent vocabulary prefix and the latest token IDs in one pass.
+// Duplicate IDs have identical scores, so no host-side deduplication is needed.
+__global__ void draft_vocab(const uint8_t* output, const int8_t* x, const half* scales, int rows, const int* recent,
+                            int count, GreedyKey* best) {
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    if (row >= rows + count)
+        return;
+    const int id = row < rows ? row : recent[row - rows];
+    const uint8_t* w = output + size_t(id) * (width / 32 * 34);
+    const int lane = threadIdx.x;
+    float sum = 0;
+#pragma unroll 4
+    for (int i = lane * 8; i < width; i += 256) {
+        const auto* part = w + (i / 32) * 34;
+        const auto* p = part + 2 + i % 32;
+        const int dot = dot4(load4(p + 4), x + i + 4, dot4(load4(p), x + i));
+        sum += __half2float(scales[i / 32]) * (iq::ld_half_aligned2(part) * dot);
     }
-    if (!threadIdx.x)
-        *best = ~unsigned(keys[0]);
+    const float score = sum_warp(sum);
+    if (!lane)
+        atomicMax(best, greedy_key(score, id));
 }
-using Matrix = Weight;
+__global__ void unpack_id(const GreedyKey* key, int* id) { *id = ~unsigned(*key); }
 struct Head : MtpWeights {
     void finish() { check_hip(cudaDeviceSynchronize()); }
 
@@ -81,24 +106,25 @@ struct Head : MtpWeights {
         return {dst, t, cols, rows, count, stride};
     }
     Projections mv;
+    const int rows = setting("NEMO_MTP_HIP_ROWS", 32768, 256, vocab);
+    const int recent = setting("NEMO_MTP_RECENT", 0, 0, 1048576);
+    int* history;
+    GreedyKey* winner;
     half* kv;
     float *kk, *vv, *ix;
     const uint8_t** ptrs;
     IndexScratch* hist;
-    Matrix emb, eh, key, value, query, proj, idx_k, idx_q, up, down, compress, expand, up_ex, down_ex, output;
+    Weight emb, eh, key, value, query, proj, idx_k, idx_q, up, down, compress, expand, up_ex, down_ex, output;
     float *en, *hn, *an, *kn, *kb, *qn, *qb, *iw, *fn, *rn, *router, *bias, *ln, *on;
     int *tokens, *routes, *indices, *proposals;
     float *states, *concat, *x, *a, *scores, *scratch, *temp, *weights;
 
     Head(const char* path, int ctx) : MtpWeights(path) {
         emb = load("token_embd", width, vocab);
-        int rows = 32768;
-        if (const char* limit = std::getenv("NEMO_MTP_HIP_ROWS")) {
-            rows = std::stoi(limit);
-            if (rows < 256 || rows > vocab)
-                throw std::invalid_argument("invalid MTP output rows");
-        }
-        output = load("output", width, vocab, 1, rows);
+
+        output = load("output", width, vocab, 1, recent ? vocab : rows);
+        history = alloc<int>(ctx);
+        winner = alloc<GreedyKey>(1);
         en = fp("nextn.enorm", width);
         hn = fp("nextn.hnorm", width);
         eh = load("nextn.eh_proj", 2 * width, width);
@@ -157,6 +183,9 @@ struct Head : MtpWeights {
         ingest(pos, n);
     }
     void ingest(int pos, int n) {
+        mv.verifying = n == 2;
+        if (recent)
+            check_hip(cudaMemcpyAsync(history + pos, tokens, n * sizeof(int), cudaMemcpyDeviceToDevice));
         join_tokens<<<n * width / 256, 256>>>(emb.data, tokens, states, concat);
         normrow<<<n, 256>>>(concat, concat, en, width, 2 * width);
         normrow<<<n, 256>>>(concat + width, concat + width, hn, width, 2 * width);
@@ -183,7 +212,10 @@ struct Head : MtpWeights {
             else
                 select_keys(scores, indices, length - 1, length, 1);
         }
-        attention<<<dim3(16, 1), 256>>>(scratch, kv, indices, length - 1, temp);
+        // Index selection has finished. The split-KV reduction can reuse
+        // its temporary storage on the same stream.
+        static_assert(sizeof(IndexScratch) >= 256 * index_limit * sizeof(half));
+        split_kv_decode(scratch, kv, indices, length, scores, reinterpret_cast<half*>(hist), temp);
         mv(proj, temp, in, 1);
         add<<<width / 256, 256>>>(in, residual, nullptr);
         normrow<<<1, 256>>>(residual, residual, rn, width, width);
@@ -203,8 +235,12 @@ struct Head : MtpWeights {
         add<<<width / 256, 256>>>(in, residual, scratch);
         normrow<<<1, 256>>>(in, in, on, width, width);
 
-        mv(output, in, scratch, 1);
-        reduce_max<<<1, 256>>>(scratch, output.rows, proposals + step);
+        const int count = std::min(recent, length);
+        quantize<<<width / 256, 256>>>(in, mv.q, mv.scales, width);
+        check_hip(cudaMemsetAsync(winner, 0, sizeof(GreedyKey)));
+        draft_vocab<<<(rows + count + 3) / 4, dim3(32, 4)>>>(output.data, mv.q, mv.scales, rows,
+                                                             history + length - count, count, winner);
+        unpack_id<<<1, 1>>>(winner, proposals + step);
     }
     void reply(int start, int count) {
         int ids[4];

@@ -1,7 +1,6 @@
-#include "mtp_worker.hpp"
 // Optional oneAPI worker. Only the draft head runs here. The HIP target owns
 // sampling, stop conditions, and all decisions about which tokens to emit.
-#include "model.hpp"
+#include "mtp_worker.hpp"
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/dot_product.hpp>
 #include <cstdlib>
@@ -50,7 +49,6 @@ struct Matrix {
 
 struct Head : Device, MtpWeights {
     void finish() { q.wait_and_throw(); }
-
 
     float* fp(std::string name, int n, int rows = 1) {
         auto dst = alloc<float>(n * rows);
