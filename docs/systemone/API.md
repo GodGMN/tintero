@@ -213,8 +213,9 @@ same as every other `/v1/*` route).
 
 * `model`: optional only when exactly one decision model is registered (the default
   is that model id); otherwise it must be a non-empty string naming a configured
-  model. A missing `model` with more than one model is `400 invalid_request`;
-  an explicit `null`, empty or non-string `model` is `400 invalid_request`; an
+  model. A missing or `null` `model` is treated the same way: it selects the
+  only configured model, and with more than one model it is `400 invalid_request`.
+  An empty or non-string `model` is `400 invalid_request`; an
   unknown model id is `503 model_not_loaded` (message names it).
 * `state`: required string, JSON object or JSON array. JSON state is rendered with
   `annotate_indices` for long arrays, matching decider-ai.

@@ -55,8 +55,8 @@ cmake --build build-sycl --target tintero-lfm3-sycl
 
 `tintero-lfm3-hip` is added under `TINTERO_ENABLE_HIP`; `tintero-lfm3-sycl` is
 added by `cmake/sycl.cmake` under `TINTERO_ENABLE_SYCL`. With
-`TINTERO_BUILD_TESTS=ON`, CTest registers `hip_lfm3` (when HIP tests are
-enabled) and `sycl_lfm3` (when `TINTERO_SYCL_TEST_CPU` is OFF). The existing `tintero` and `tintero-qwen4-sycl` targets are unchanged.
+`TINTERO_BUILD_TESTS=ON`, CTest registers `hip_lfm3` (HIP builds, when a Python 3
+interpreter is found) and `sycl_lfm3` (when `TINTERO_SYCL_TEST_CPU` is OFF). The existing `tintero` and `tintero-qwen4-sycl` targets are unchanged.
 
 ## Configuring an LFM3 model with the d1 adapter
 
