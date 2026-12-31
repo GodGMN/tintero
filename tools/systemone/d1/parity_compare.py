@@ -92,6 +92,18 @@ def main():
     answer_key_mismatches = []
     require_full_logits = bool(args.fail_on_argmax or args.max_abs is not None)
 
+    def index_records(records, key, side, **location):
+        indexed = {}
+        for record in records:
+            index = record[key]
+            if index in indexed:
+                structure_mismatches.append({
+                    **location, "kind": f"duplicate_{key}", "side": side, key: index,
+                })
+                continue
+            indexed[index] = record
+        return indexed
+
     if set(ref["cases"]) != set(cand["cases"]):
         structure_mismatches.append({
             "kind": "case_set",
@@ -103,8 +115,8 @@ def main():
         ccase = cand["cases"].get(cid)
         if ccase is None:
             continue
-        r_sets = {s["set_index"]: s for s in rcase["sets"]}
-        c_sets = {s["set_index"]: s for s in ccase["sets"]}
+        r_sets = index_records(rcase["sets"], "set_index", "reference", case=cid)
+        c_sets = index_records(ccase["sets"], "set_index", "candidate", case=cid)
         if set(r_sets) != set(c_sets):
             structure_mismatches.append({"case": cid, "kind": "set_index",
                                          "ref": sorted(r_sets), "candidate": sorted(c_sets)})
@@ -117,11 +129,11 @@ def main():
             for key in ("tokens", "state_len", "q_lens", "slots"):
                 if rs.get(key) != cs.get(key):
                     structure_mismatches.append({"case": cid, "set": si, "kind": key})
-            r_sr = {s["slot_index"]: s for s in rs.get("slot_records", [])}
-            c_sr = {s["slot_index"]: s for s in cs.get("slot_records", [])}
-            if len(r_sr) != len(c_sr):
-                structure_mismatches.append({"case": cid, "set": si, "kind": "slot_count",
-                                             "ref": len(r_sr), "candidate": len(c_sr)})
+            r_sr = index_records(rs.get("slot_records", []), "slot_index", "reference", case=cid, set=si)
+            c_sr = index_records(cs.get("slot_records", []), "slot_index", "candidate", case=cid, set=si)
+            if r_sr.keys() != c_sr.keys():
+                structure_mismatches.append({"case": cid, "set": si, "kind": "slot_index",
+                                             "ref": sorted(r_sr), "candidate": sorted(c_sr)})
             for sj, rslot in r_sr.items():
                 cslot = c_sr.get(sj)
                 if cslot is None:
@@ -187,9 +199,11 @@ def main():
             if r_exists and c_exists:
                 ra = np.load(rp)
                 ca = np.load(cp)
-                if ra.shape != ca.shape:
+                if (ra.shape != ca.shape or ra.ndim != 2 or not ra.size
+                        or ra.shape[0] != len(rs["slots"])):
                     structure_mismatches.append({"case": cid, "set": si,
                                                  "kind": "full_logits_shape",
+                                                 "expected_rows": len(rs["slots"]),
                                                  "ref": list(ra.shape),
                                                  "candidate": list(ca.shape)})
                 else:
@@ -354,6 +368,8 @@ def main():
             failures.append("no full-vocab logits compared for --max-abs")
         elif full_max > args.max_abs:
             failures.append(f"full-vocab max abs delta {full_max:.6g} > {args.max_abs:.6g}")
+    if args.fail_on_argmax and not full_count:
+        failures.append("no full-vocab logits compared for --fail-on-argmax")
     if args.fail_on_argmax and argmax_mismatch_count:
         failures.append(f"argmax mismatches: {argmax_mismatch_count}")
     if args.fail_on_answer and answer_mismatch_count:

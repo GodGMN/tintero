@@ -154,6 +154,40 @@ class ParityGatesTest(unittest.TestCase):
         ])
         return ref, cand
 
+    def test_index_integrity(self):
+        slot = slot_record([1.0, 2.0])
+        base = make_set(slot_records=[slot])
+        ref = make_doc("ref", [base])
+        cases = [
+            ("slot_index", [make_set(slot_records=[dict(slot, slot_index=1)])]),
+            ("duplicate_slot_index", [make_set(slot_records=[slot, slot])]),
+            ("duplicate_set_index", [make_set(answers={"q0": {"type": "choice", "choice": "B"}}), base]),
+        ]
+        for kind, sets in cases:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as td:
+                proc, report = self.run_docs(Path(td), ref, make_doc("cand", sets), "--fail-on-answer")
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(kind, [m["kind"] for m in report["structure_mismatches"]])
+
+    def test_invalid_full_logits_in_one_set_fails_even_when_other_set_matches(self):
+        for shape in [(0, 3), (1, 0), (2, 3), (3,)]:
+            with self.subTest(shape=shape), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ref, cand = self._two_sets(root)
+                for name in ("r1.npy", "c1.npy"):
+                    np.save(root / name, np.zeros(shape))
+                proc, report = self.run_docs(root, ref, cand, "--fail-on-argmax")
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(report["full_vocab_sets_compared"], 1)
+                self.assertEqual(report["structure_mismatches"][0]["kind"], "full_logits_shape")
+
+    def test_argmax_requires_at_least_one_comparison(self):
+        with tempfile.TemporaryDirectory() as td:
+            empty = make_doc("empty", [])
+            proc, _ = self.run_docs(Path(td), empty, empty, "--fail-on-argmax")
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("no full-vocab logits", proc.stderr)
+
     def test_missing_full_logits_subset_fails_argmax_gate(self):
         with tempfile.TemporaryDirectory(prefix="parity-gate-") as td:
             ref, cand = self._two_sets(Path(td), candidate_set1_full=False)
