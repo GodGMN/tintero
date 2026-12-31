@@ -313,9 +313,9 @@ struct Engine::Impl {
         check(cudaGetDevice(&device));
         check(cudaGetDeviceProperties(&props, device));
         const std::string arch(props.gcnArchName);
-        w.mv.gfx1201 = arch.substr(0, arch.find(':')) == "gfx1201";
-        w.mv.fast_decode = w.mv.gfx1201 || arch.substr(0, arch.find(':')) == "gfx1151";
-        if (limits.mtp_steps && !w.mv.gfx1201) throw std::invalid_argument("B50 MTP requires a gfx1201 target");
+        const auto target = arch.substr(0, arch.find(':'));
+        w.mv.fast_decode = target == "gfx1201" || target == "gfx1151";
+        if (limits.mtp_steps && target != "gfx1201") throw std::invalid_argument("B50 MTP requires a gfx1201 target");
 #endif
         batch = std::min(batch, ctx);
         if (limits.mtp_steps) prefill.init(batch);
@@ -496,7 +496,7 @@ struct Engine::Impl {
                     }
                     continue;
                 }
-                if (w.mv.gfx1201 && count >= index_query_tile) {
+                if (w.mv.fast_decode && count >= index_query_tile) {
                     score_index_tile(q, weights, s.kv, w.scores, pos+first, visible, count, w.mv.stream);
                 } else
 #endif
@@ -511,7 +511,7 @@ struct Engine::Impl {
 #ifdef STRATA_USE_HIP
         // All rows must have a complete sparse list. Mixed batches at the
         // dense boundary still use the per-row attention path below.
-        if (w.mv.gfx1201 && !verify && n >= 8 && pos >= index_limit) {
+        if (w.mv.fast_decode && !verify && n >= 8 && pos >= index_limit) {
             sparse_prefill(w.q, s.kv, w.indices, n, w.scores, w.out, w.mv.stream);
             return;
         }
@@ -533,7 +533,7 @@ struct Engine::Impl {
 
     void route(const Layer& b, const State& s, int n) {
 #ifdef STRATA_USE_HIP
-        if (w.mv.gfx1201 && n >= 8)
+        if (w.mv.fast_decode && n >= 8)
             route_prefill(w.routed, b.router.f32(), w.scores, w.score_capacity, n, w.mv.stream);
         else
 #endif
@@ -623,7 +623,7 @@ struct Engine::Impl {
     void moe(const Layer& b, State& s, int n, bool compressed) {
         if (!compressed) w.mv(b.compress, w.routed, w.x, n);
 #ifdef STRATA_USE_HIP
-        if (w.mv.gfx1201 && resident && n >= 32) {
+        if (w.mv.fast_decode && resident && n >= 32) {
             // IQ projections adapt to each expert's live routes inside
             // the 16-slot schedule. Q2_K layers retain fixed-size tiles.
             if (b.up_exps.type != 10 && b.down_exps.type != 10) grouped_moe<16>(b, n);

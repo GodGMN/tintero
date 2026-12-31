@@ -9,9 +9,35 @@
 #include "../qwen4/iq_lowbit.cuh"
 
 namespace nemo {
-#if defined(__gfx1201__)
+#if defined(__gfx1201__) || defined(__gfx1151__)
 using WmmaBytes = int __attribute__((ext_vector_type(2)));
 using WmmaDots = int __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ int wmma_token(int t, int half_wave) {
+#if defined(__gfx1151__)
+    return 2*t + half_wave;
+#else
+    return t + half_wave*8;
+#endif
+}
+
+__device__ __forceinline__ WmmaDots wmma_product(WmmaBytes a, WmmaBytes b) {
+#if defined(__gfx1151__)
+    // RDNA 3 duplicates each K16 fragment in both halves of a wave.
+    using Fragment = int __attribute__((ext_vector_type(4)));
+    const int lane = threadIdx.x % 16;
+    Fragment x, y;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int from = lane + (i/2)*16;
+        x[i] = __shfl(a[i%2], from, 32);
+        y[i] = __shfl(b[i%2], from, 32);
+    }
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, x, true, y, WmmaDots{}, false);
+#else
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, WmmaDots{}, false);
+#endif
+}
 #endif
 namespace iq = qwen4::iq_lowbit;
 static __device__ const uint32_t grid3[256] = {IK2_IQ3XXS_GRID};
@@ -295,7 +321,7 @@ __device__ __forceinline__ void project_expert_tile(const int* group, const uint
 template<int Type, int Cols>
 __global__ void project_iq_wmma(const int* groups, const uint8_t* const* routed,
                                 const int8_t* x, const half* scales, float* y) {
-#if defined(__gfx1201__)
+#if defined(__gfx1201__) || defined(__gfx1151__)
     if (blockIdx.y >= groups[0]) return;
     constexpr int rows = Cols == latent ? hidden : latent;
     constexpr int fanout = Cols == latent ? selected : 1;
@@ -330,11 +356,10 @@ __global__ void project_iq_wmma(const int* groups, const uint8_t* const* routed,
             #pragma unroll
             for (int r = 0; r < 2; ++r) {
                 const WmmaBytes masked = half_wave == r ? act : WmmaBytes{};
-                const WmmaDots dots = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                    true, masked, true, WmmaBytes{int(a), int(c)}, WmmaDots{}, false);
+                const WmmaDots dots = wmma_product(masked, WmmaBytes{int(a), int(c)});
                 #pragma unroll
                 for (int t = 0; t < 8; ++t)
-                    sum[g][r][t] += __shfl_sync(0xffffffff, scale, t+half_wave*8) * (d * dots[t]);
+                    sum[g][r][t] += __shfl_sync(0xffffffff, scale, wmma_token(t, half_wave)) * (d * dots[t]);
             }
         }
     }
@@ -355,7 +380,7 @@ __global__ void project_iq_wmma(const int* groups, const uint8_t* const* routed,
         #pragma unroll
         for (int r = 0; r < 2; ++r)
             z[r] = (part[0][r][t][lane]+part[2][r][t][lane]) + (part[1][r][t][lane]+part[3][r][t][lane]);
-        const int slot = slots[t+half_wave*8];
+        const int slot = slots[wmma_token(t, half_wave)];
         if (slot >= 0) y[slot*rows+row] = z[0]+z[1];
     }
 #endif
@@ -594,7 +619,7 @@ __global__ void pack_q6_weights(const uint8_t* w, int stride, uint4* packed, flo
     if (lane < 16) scales[tile*16 + lane] = factors;
 }
 
-#if defined(__gfx1201__)
+#if defined(__gfx1201__) || defined(__gfx1151__)
 // One unmasked K16 product would round differently when scaled. Isolate
 // the four original dot4s and keep a separate FP32 accumulator for each.
 // Mask the activation so all four instructions use the same weight fragment.
@@ -602,13 +627,12 @@ __device__ __forceinline__ void q6_wmma_step(WmmaBytes x, WmmaBytes w, float d, 
                                               float (&sum)[4][8]) {
     float factors[8];
     #pragma unroll
-    for (int t = 0; t < 8; ++t) factors[t] = d * __half2float(scales[t]);
+    for (int t = 0; t < 8; ++t) factors[t] = d * __half2float(scales[wmma_token(t, threadIdx.x/16)]);
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
         const WmmaBytes masked = threadIdx.x/16 == r/2
             ? WmmaBytes{r%2 ? 0 : x[0], r%2 ? x[1] : 0} : WmmaBytes{};
-        const WmmaDots dots = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-            true, masked, true, w, WmmaDots{}, false);
+        const WmmaDots dots = wmma_product(masked, w);
         #pragma unroll
         for (int t = 0; t < 8; ++t) sum[r][t] += factors[t] * dots[t];
     }
@@ -621,7 +645,7 @@ template<bool Packed>
 __global__ void project_q6_wmma(const uint8_t* __restrict__ w, int cols, int rows, int stride,
                                 const int8_t* __restrict__ x, const half* __restrict__ scales,
                                 float* __restrict__ y, int tokens, const float2* __restrict__ factors) {
-#if defined(__gfx1201__)
+#if defined(__gfx1201__) || defined(__gfx1151__)
     const int lane = threadIdx.x, wave = threadIdx.y, half_wave = lane/16;
     // Within each stripe, consecutive blocks reuse a packed weight tile.
     // Limit the activation working set as the grid advances through rows.
@@ -657,7 +681,7 @@ __global__ void project_q6_wmma(const uint8_t* __restrict__ w, int cols, int row
         WmmaBytes x0, x1;
         __builtin_memcpy(&x0, x+i, 8);
         __builtin_memcpy(&x1, x+i+64*16, 8);
-        const half* ds = scales + first*(cols/32) + ((b+k)/32)*16 + half_wave*8;
+        const half* ds = scales + first*(cols/32) + ((b+k)/32)*16;
         q6_wmma_step(x0, a, da, ds, sum);
         q6_wmma_step(x1, c, dc, ds+32, sum);
     }
@@ -684,7 +708,7 @@ __global__ void project_q6_wmma(const uint8_t* __restrict__ w, int cols, int row
         }
         dot[r] = z[0];
     }
-    const int token = first + half_wave*8 + wave;
+    const int token = first + wmma_token(wave, half_wave);
     if (token < tokens) y[token*rows + row] = (dot[0]+dot[2]) + (dot[1]+dot[3]);
 #endif
 }
@@ -745,7 +769,6 @@ struct Projections {
     half* scales;
     cudaStream_t stream = nullptr;
 #ifdef STRATA_USE_HIP
-    bool gfx1201 = false;
     bool fast_decode = false;
     bool verifying = false;
     size_t q_capacity = 0;  // q elements, with one scale per 32 elements
@@ -886,11 +909,11 @@ struct Projections {
             break;
         case 14:
 #ifdef STRATA_USE_HIP
-            if (gfx1201 && verifying && tokens == 2 && !routes && fanout == 1 && w.stride == size_t(w.rows)*(w.cols/256*210)) {
+            if (fast_decode && verifying && tokens == 2 && !routes && fanout == 1 && w.stride == size_t(w.rows)*(w.cols/256*210)) {
                 project_q6_verify<<<(w.rows+3)/4,dim3(32,4),0,stream>>>(w.data, w.cols, q, scales, y, w.rows);
                 break;
             }
-            if (gfx1201 && tokens >= 8 && w.rows % 16 == 0 && !routes && fanout == 1) {
+            if (fast_decode && tokens >= 8 && w.rows % 16 == 0 && !routes && fanout == 1) {
                 // Keep the original layout for mixed Q8/Q6 projections.
                 // The MoE workspace has room for a padded second view.
                 const int tiles = (tokens+15)/16;

@@ -133,8 +133,8 @@ void grouped_projection_test(int type, int block) {
     cudaDeviceProp props{};
     check(cudaGetDevice(&device));
     check(cudaGetDeviceProperties(&props, device));
-    if (type != 10 && std::string(props.gcnArchName).starts_with("gfx1201")) {
-        mv.gfx1201 = true;
+    if (type != 10 && (std::string(props.gcnArchName).starts_with("gfx1201") || std::string(props.gcnArchName).starts_with("gfx1151"))) {
+        mv.fast_decode = true;
         compare.template operator()<16>();
         for (int batch : {1, 2}) {
             mv.verifying = batch == 2;
@@ -429,7 +429,7 @@ void shared_input_test(int cols) {
     cudaDeviceProp props{};
     check(cudaGetDevice(&device));
     check(cudaGetDeviceProperties(&props, device));
-    const bool wmma = std::string(props.gcnArchName).starts_with("gfx1201");
+    const bool wmma = (std::string(props.gcnArchName).starts_with("gfx1201") || std::string(props.gcnArchName).starts_with("gfx1151"));
     const size_t weight_bytes = size_t(rows)*cols*5/4;
     Buffer<uint8_t> scratch(weight_bytes);
 #endif
@@ -449,13 +449,13 @@ void shared_input_test(int cols) {
 #endif
                   }) {
 #ifdef STRATA_USE_HIP
-        mv.gfx1201 = false;
+        mv.fast_decode = false;
         mv.verifying = false;
 #endif
         mv(q6, x.data, ref.data, n);
         mv(q8, x.data, ref.data + n*rows, n);
 #ifdef STRATA_USE_HIP
-        mv.gfx1201 = true;
+        mv.fast_decode = true;
         mv.verifying = n == 2;
 #endif
         auto input = mv.prepare(x.data, cols, n);
