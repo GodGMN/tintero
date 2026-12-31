@@ -25,7 +25,7 @@
 // IQ INT8 expert tiles use the signed integer products in mma_emulation.cuh.
 
 // Keep the device target list in sync with dense_wmma::supported_arch.
-#if defined(__gfx1100__) || defined(__gfx1151__)
+#if (defined(__gfx1100__) || defined(__gfx1101__)) || defined(__gfx1151__)
 #define QWEN4_HAS_RDNA3_WMMA 1
 #else
 #define QWEN4_HAS_RDNA3_WMMA 0

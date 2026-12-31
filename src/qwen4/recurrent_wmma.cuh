@@ -40,7 +40,7 @@
 #if defined(STRATA_USE_HIP) && (defined(__gfx1200__) || defined(__gfx1201__)) && !defined(QWEN4_NO_RDNA4_WMMA)
 #define QWEN4_GDN_WMMA_RDNA4 1
 #define QWEN4_GDN_WMMA_RDNA3 0
-#elif defined(STRATA_USE_HIP) && defined(__gfx1100__)
+#elif defined(STRATA_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__))
 #define QWEN4_GDN_WMMA_RDNA4 0
 #define QWEN4_GDN_WMMA_RDNA3 1
 #else
@@ -1093,7 +1093,7 @@ inline bool arch_supported(const char* gcn_arch_name) {
 #if !defined(QWEN4_NO_RDNA4_WMMA)
     if (match("gfx1201", 7)) return true;
 #endif
-    return match("gfx1100", 7);
+    return match("gfx1100", 7) || match("gfx1101", 7);
 }
 
 inline bool available(hipStream_t stream = nullptr) {

@@ -41,7 +41,7 @@ __device__ __forceinline__ int32_t pack_iq4nl_4(uint32_t q) {
     const uint32_t hi = __byte_perm(0x26190d01u, 0x71594535u, idx);
     const uint32_t mask = ((q >> 3) & 0x01010101u) * 255u;
     return static_cast<int32_t>((lo & ~mask) | (hi & mask));
-#elif defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#elif defined(__HIP_DEVICE_COMPILE__) && ((defined(__gfx1100__) || defined(__gfx1101__)) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
     // RDNA 3/4 v_perm_b32 takes 4 byte selectors directly (bytes 0..3 from src1, 4..7 from src0).
     const uint32_t sel = q & 0x07070707u;
     const uint32_t lo = __builtin_amdgcn_perm(0xf6eaddcfu, 0xbfad9881u, sel);
@@ -144,7 +144,7 @@ __device__ __forceinline__ float ld_half_aligned2(const uint8_t* p) {
 // Pack 4 non-zero unsigned grid bytes (in [1..127]) with 4 sign bits into 4 signed int8 bytes (for __dp4a).
 template <bool Permute = false>
 __device__ __forceinline__ int32_t sign_u8x4_i8(uint32_t g, uint32_t s4) {
-#if QWEN4_DEVICE_RDNA4_WMMA || defined(__gfx1100__)
+#if QWEN4_DEVICE_RDNA4_WMMA || (defined(__gfx1100__) || defined(__gfx1101__))
     if constexpr (Permute) {
         // With nonzero grid bytes, subtracting from four packed copies
         // of 256 gives the bytewise negatives. Bit 2 selects the sign.
@@ -207,7 +207,7 @@ __device__ __forceinline__ void store_half2_4(float db, const float w[4], uint32
 
 __device__ __forceinline__ void store_u8x4_signed_half2_4(uint32_t g, uint32_t s4, float db, uint32_t* dst) {
     float w[4];
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__))
     unpack_u8x4_signed_f32<true>(g, s4, w);
 #else
     unpack_u8x4_signed_f32(g, s4, w);

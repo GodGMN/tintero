@@ -8,7 +8,7 @@
 namespace qwen4 {
 
 #ifdef STRATA_USE_HIP
-#if defined(__gfx1201__) || defined(__gfx1100__)
+#if defined(__gfx1201__) || (defined(__gfx1100__) || defined(__gfx1101__))
 __device__ __forceinline__ uint32_t flash_pair(const __half* p) {
     return *reinterpret_cast<const uint32_t*>(p);
 }
@@ -73,7 +73,7 @@ __device__ __forceinline__ void flash_value_pairs(const __half* values, size_t s
 // One 128-thread block per query and KV head. A quad scores one key
 // against eight query heads, then each wave normalizes two heads.
 template <bool Dense, bool Mixed>
-#if defined(__gfx1201__) || defined(__gfx1100__)
+#if defined(__gfx1201__) || (defined(__gfx1100__) || defined(__gfx1101__))
 // Limit register pressure from the unrolled key scan to avoid spills.
 __attribute__((amdgpu_waves_per_eu(16)))
 #endif
@@ -82,7 +82,7 @@ __global__ void attn_flash_rdna4_kernel(const __half* __restrict__ qg_half, cons
                                        const int* __restrict__ selected, const int* __restrict__ visible,
                                        const int* __restrict__ use_selected, float* __restrict__ out,
                                        int heads, int kv_heads, int selected_stride, RecentKV recent) {
-#if defined(__gfx1201__) || defined(__gfx1100__)
+#if defined(__gfx1201__) || (defined(__gfx1100__) || defined(__gfx1101__))
     constexpr int dim = 256;
     const int m = blockIdx.x, kv_head = blockIdx.y;
     const int per_kv = heads / kv_heads;
