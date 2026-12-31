@@ -6,10 +6,10 @@ SETSCORE section of ``docs/systemone/CONTRACT.md``).  It is independent of the f
 
 Request, one line::
 
-    SETSCORE rid=<rid> v=1 prefix=<ids|-> set=<q_lens>/<slots>/<candidates>/<suffix|-> [set=...]
+    SETSCORE rid=<rid> v=1 prefix=<ids> set=<q_lens>/<slots>/<candidates>/<suffix> [set=...]
 
 * ``rid``: decimal digits (``[0-9]{1,18}``), unique per engine process.
-* ``ids`` and ``suffix``: comma-separated token ids; ``-`` for an empty list.
+* ``ids`` and ``suffix``: non-empty lists of comma-separated token ids.
 * ``q_lens``: comma-separated positive question token counts; their sum equals
   the suffix length and their count is the number of questions in the set.
 * ``slots``: comma-separated ABSOLUTE positions in ``prefix + suffix``, strictly
@@ -73,6 +73,8 @@ def _validate_request(request: SetScoreRequest) -> int:
     if not request.sets:
         raise WireError("invalid_request", "a SETSCORE request needs at least one set")
     prefix_len = len(request.prefix_ids)
+    if not prefix_len:
+        raise WireError("invalid_request", "prefix must not be empty")
     for index, row in enumerate(request.sets):
         if not row.q_lens:
             raise WireError("invalid_request", f"set {index}: q_lens must not be empty")
