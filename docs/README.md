@@ -18,6 +18,7 @@
 - [Experimental adaptive memory management](ADAPTIVE-MEMORY.md)
 - [Runtime ablation](inkling2-mini/runtime-ablation-gfx1100.md)
 - [Sparse long-context decode](inkling2-mini/sparse-decode.md)
+- [MongrelKV memory-page injection](MONGRELKV.md)
 
 ## Tests and measurements
 

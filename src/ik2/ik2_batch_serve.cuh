@@ -296,7 +296,7 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         r.stops = eos;
         r.rng.seed(seeds());
         in >> r.limit;
-        std::string word, ids, json_schema_hex, grammar_err;
+        std::string word, ids, json_schema_hex, grammar_err, unsupported_err;
         bool grammar_in_think = false;
         int grammar_think_start = -1, grammar_think_end = -1;
         bool ablate_ok = true, adapter_ok = true;
@@ -333,6 +333,10 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
                 if (std::strcmp(value, "0") == 0) r.ablate = false;
                 else if (std::strcmp(value, "1") == 0) r.ablate = true;
                 else ablate_ok = false;
+            } else if (key == "cache_salt") {
+                if (value[0] != '\0') unsupported_err = "cache_salt is not supported by Inkling 2";
+            } else if (key.starts_with("mongrel_kv_")) {
+                unsupported_err = "mongrel_kv:unsupported_architecture: Inkling 2 does not support MongrelKV";
             } else r.sampling.read_key(key, value);
         }
         if (grammar_err.empty() && !json_schema_hex.empty()) {
@@ -367,6 +371,10 @@ void serve_sequences(Model& M, int width, int ctx, int chunk, int image_token, s
         }
         if (!ablate_ok) {
             std::printf("ERR %d IK2_ABLATE: expected ablate=0 or ablate=1\n", r.rid);
+            return;
+        }
+        if (!unsupported_err.empty()) {
+            std::printf("ERR %d %s\n", r.rid, unsupported_err.c_str());
             return;
         }
         if (!grammar_err.empty()) {

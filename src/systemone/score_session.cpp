@@ -1,4 +1,5 @@
 #include "score_session.hpp"
+#include "score_profile.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -142,6 +144,47 @@ std::string sanitize_message(std::string_view message, const std::string& fallba
 
 double elapsed_ms(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+// Scope the profiling request id to the active SCORE call: restore whatever
+// thread-local id was active before on every exit (success or error).
+class RequestIdGuard {
+public:
+    explicit RequestIdGuard(uint64_t id) : previous_(profile::current_request_id()) {
+        profile::current_request_id() = id;
+    }
+    ~RequestIdGuard() { profile::current_request_id() = previous_; }
+    RequestIdGuard(const RequestIdGuard&) = delete;
+    RequestIdGuard& operator=(const RequestIdGuard&) = delete;
+
+private:
+    uint64_t previous_;
+};
+
+template <class Fn>
+void timed_phase(ScoreEngine& engine, bool prof, const char* name, int tokens, int logits, Fn&& fn) {
+    if (!prof) {
+        fn();
+        return;
+    }
+    profile::Range range(name);
+    const double t0 = profile::now_us();
+    try {
+        fn();
+    } catch (...) {
+        const double t1 = profile::now_us();
+        profile::log_line("phase req=%llu name=%s status=error host_us=%.1f tokens=%d logits=%d",
+                          static_cast<unsigned long long>(profile::current_request_id()), name, t1 - t0,
+                          tokens, logits);
+        throw;
+    }
+    const double t1 = profile::now_us();
+    engine.profile_sync();
+    const double t2 = profile::now_us();
+    profile::log_line("phase req=%llu name=%s status=ok host_us=%.1f sync_us=%.1f total_us=%.1f "
+                      "tokens=%d logits=%d start_us=%.1f end_us=%.1f",
+                      static_cast<unsigned long long>(profile::current_request_id()), name, t1 - t0,
+                      t2 - t1, t2 - t0, tokens, logits, t0, t2);
 }
 
 // Fill one result slot from the last-position full logits row.
@@ -283,6 +326,27 @@ ScoreResult run_score(const ScoreRequest& request, ScoreEngine& engine, int voca
     if (request.rows.empty()) fail("invalid_request", "a SCORE request needs at least one row");
     if (request.rid.empty()) fail("invalid_request", "missing rid");
 
+    profile::Range request_range("score_request");
+    const bool prof = profile::enabled();
+    const double request_start_us = prof ? profile::now_us() : 0.0;
+    std::optional<RequestIdGuard> request_id_guard;
+    if (prof) {
+        const uint64_t req_id = profile::next_request_id();
+        request_id_guard.emplace(req_id);
+        profile::log_line("req_begin req=%llu rid=%s rows=%zu prefix_tokens=%zu snapshot=%d start_us=%.1f",
+                          static_cast<unsigned long long>(req_id), request.rid.c_str(),
+                          request.rows.size(), request.prefix_ids.size(),
+                          engine.supports_snapshot() ? 1 : 0, request_start_us);
+    }
+    auto finish_request = [&](const char* path) {
+        if (!prof) return;
+        const double end_us = profile::now_us();
+        profile::log_line("req_end req=%llu path=%s total_us=%.1f start_us=%.1f end_us=%.1f",
+                          static_cast<unsigned long long>(profile::current_request_id()), path,
+                          end_us - request_start_us, request_start_us, end_us);
+    };
+
+    try {
     const int prefix_len = static_cast<int>(request.prefix_ids.size());
     ScoreResult result;
     result.rows = static_cast<int>(request.rows.size());
@@ -311,37 +375,45 @@ ScoreResult run_score(const ScoreRequest& request, ScoreEngine& engine, int voca
 
         const auto prefill_start = Clock::now();
         if (prefix_len > 0) {
-            engine.reset();
+            timed_phase(engine, prof, "reset", 0, 0, [&] { engine.reset(); });
             int off = 0;
             for (const auto& [slot, needs] : prefix_need) {
                 const int end = slot + 1;
                 if (end > off) {
-                    engine.prefill(request.prefix_ids.data() + off, end - off, true);
-                    const auto& full = engine.read_logits();
-                    for (const auto& [r, s] : needs) {
-                        const auto& row = request.rows[static_cast<size_t>(r)];
-                        fill_slot(full, vocab, row, s, result.logits[static_cast<size_t>(r)][static_cast<size_t>(s)],
-                                  r);
-                    }
+                    const int segment = end - off;
+                    timed_phase(engine, prof, "prefill_prefix_chunk", segment, 1, [&] {
+                        engine.prefill(request.prefix_ids.data() + off, segment, true);
+                        const auto& full = engine.read_logits();
+                        for (const auto& [r, s] : needs) {
+                            const auto& row = request.rows[static_cast<size_t>(r)];
+                            fill_slot(full, vocab, row, s,
+                                      result.logits[static_cast<size_t>(r)][static_cast<size_t>(s)], r);
+                        }
+                    });
                     off = end;
                 } else {
                     // A duplicate slot position would have been grouped in the same map entry.
                     throw std::logic_error("SCORE: overlapping prefix slot segments");
                 }
             }
-            if (off < prefix_len)
-                engine.prefill(request.prefix_ids.data() + off, prefix_len - off, false);
-            engine.save_state();
+            if (off < prefix_len) {
+                const int segment = prefix_len - off;
+                timed_phase(engine, prof, "prefill_prefix_chunk", segment, 0, [&] {
+                    engine.prefill(request.prefix_ids.data() + off, segment, false);
+                });
+            }
+            timed_phase(engine, prof, "save_state", 0, 0, [&] { engine.save_state(); });
         }
         result.prefill_ms = elapsed_ms(prefill_start);
 
         const auto rows_start = Clock::now();
         for (size_t r = 0; r < request.rows.size(); ++r) {
             const auto& row = request.rows[r];
-            if (prefix_len > 0)
-                engine.restore_state();
-            else
-                engine.reset();
+            if (prefix_len > 0) {
+                timed_phase(engine, prof, "restore_state", 0, 0, [&] { engine.restore_state(); });
+            } else {
+                timed_phase(engine, prof, "reset", 0, 0, [&] { engine.reset(); });
+            }
 
             // Slots at or after the prefix need the restored prefix + suffix
             // prefilled up to each requested position.
@@ -356,17 +428,21 @@ ScoreResult run_score(const ScoreRequest& request, ScoreEngine& engine, int voca
                 if (end < off || end > static_cast<int>(row.suffix_ids.size()))
                     throw std::logic_error("SCORE: invalid suffix segment");
                 if (end > off) {
-                    engine.prefill(row.suffix_ids.data() + off, end - off, true);
-                    const auto& full = engine.read_logits();
-                    for (int s : indices) {
-                        fill_slot(full, vocab, row, s,
-                                  result.logits[r][static_cast<size_t>(s)], static_cast<int>(r));
-                    }
+                    const int segment = end - off;
+                    timed_phase(engine, prof, "prefill_suffix_chunk", segment, 1, [&] {
+                        engine.prefill(row.suffix_ids.data() + off, segment, true);
+                        const auto& full = engine.read_logits();
+                        for (int s : indices) {
+                            fill_slot(full, vocab, row, s,
+                                      result.logits[r][static_cast<size_t>(s)], static_cast<int>(r));
+                        }
+                    });
                     off = end;
                 }
             }
         }
         result.rows_ms = elapsed_ms(rows_start);
+        finish_request("snapshot");
         return result;
     }
 
@@ -377,7 +453,7 @@ ScoreResult run_score(const ScoreRequest& request, ScoreEngine& engine, int voca
     std::vector<int> full_row;
     for (size_t r = 0; r < request.rows.size(); ++r) {
         const auto& row = request.rows[r];
-        engine.reset();
+        timed_phase(engine, prof, "reset", 0, 0, [&] { engine.reset(); });
         full_row.clear();
         full_row.reserve(request.prefix_ids.size() + row.suffix_ids.size());
         full_row.insert(full_row.end(), request.prefix_ids.begin(), request.prefix_ids.end());
@@ -391,18 +467,26 @@ ScoreResult run_score(const ScoreRequest& request, ScoreEngine& engine, int voca
             if (end < off || end > static_cast<int>(full_row.size()))
                 throw std::logic_error("SCORE: invalid row segment");
             if (end > off) {
-                engine.prefill(full_row.data() + off, end - off, true);
-                const auto& full = engine.read_logits();
-                for (int s : indices) {
-                    fill_slot(full, vocab, row, s, result.logits[r][static_cast<size_t>(s)],
-                              static_cast<int>(r));
-                }
+                const int segment = end - off;
+                timed_phase(engine, prof, "prefill_row_chunk", segment, 1, [&] {
+                    engine.prefill(full_row.data() + off, segment, true);
+                    const auto& full = engine.read_logits();
+                    for (int s : indices) {
+                        fill_slot(full, vocab, row, s, result.logits[r][static_cast<size_t>(s)],
+                                  static_cast<int>(r));
+                    }
+                });
                 off = end;
             }
         }
     }
     result.rows_ms = elapsed_ms(rows_start);
+    finish_request("recompute");
     return result;
+    } catch (...) {
+        finish_request("error");
+        throw;
+    }
 }
 
 std::string format_logit(float value) {

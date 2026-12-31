@@ -64,7 +64,9 @@ def f32_bytes(arr: np.ndarray) -> bytes:
     return np.asarray(arr, dtype=np.float32).tobytes()
 
 
-def build_model(tmp: Path):
+def build_model(tmp: Path, *, filename: str = "mini_lfm3.gguf",
+                add_output_weight: bool = False, add_conv_bias: bool = False,
+                sliding_window_override: int | None = None):
     rng = np.random.default_rng(20261230)
     vocab, dim, ff = 64, 256, 256
     heads, kv_heads, head_dim = 2, 1, 128
@@ -72,6 +74,8 @@ def build_model(tmp: Path):
     kinds = ["conv", "full", "conv", "swa"]
     layer_types = ["conv", "full_attention", "conv", "sliding_attention"]
     window, conv_k, eps = 8, 4, 1e-5
+    if sliding_window_override is not None:
+        window = sliding_window_override
     rope_full, rope_swa = 1_000_000.0, 10_000.0
     rope_freqs = [1.0] * 32 + [1e30] * 32
 
@@ -96,6 +100,8 @@ def build_model(tmp: Path):
         return (1.0 + rng.standard_normal(n) * 0.1).astype(np.float32)
 
     add_q8("token_embd.weight", mat(vocab, dim, 0.15))
+    if add_output_weight:
+        add_q8("output.weight", mat(vocab, dim, 0.15))
     add_f32("output_norm.weight", norm(dim), (dim,))
     add_f32("rope_freqs.weight", np.asarray(rope_freqs, dtype=np.float32), (head_dim // 2,))
 
@@ -111,6 +117,8 @@ def build_model(tmp: Path):
         if kind == "conv":
             add_f32(p + "shortconv.conv.weight",
                     (rng.standard_normal((dim, conv_k)) * 0.3).astype(np.float32), (conv_k, dim))
+            if add_conv_bias and i == 0:
+                add_f32(p + "shortconv.conv.bias", np.zeros((dim,), dtype=np.float32), (dim,))
             add_q8(p + "shortconv.in_proj.weight", mat(3 * dim, dim))
             add_q8(p + "shortconv.out_proj.weight", mat(dim, dim))
         else:
@@ -142,7 +150,7 @@ def build_model(tmp: Path):
         ("lfm3.rope.dimension_count", GGUF_TYPE_UINT32, head_dim),
         ("tokenizer.ggml.eos_token_id", GGUF_TYPE_UINT32, 0),
     ]
-    path = tmp / "mini_lfm3.gguf"
+    path = tmp / filename
     write_gguf(path, kvs, tensors)
     cfg = {
         "dim": dim, "ff": ff, "heads": heads, "kv_heads": kv_heads,
@@ -165,17 +173,34 @@ def set_line(rid: str, prefix: list[int], sets: list[dict]) -> str:
     return " ".join(parts)
 
 
-def start(model: Path, decision: bool):
-    args = [str(ENGINE), "--model", str(model), "--max-context", "256", "--serve", *FLAGS]
-    if decision:
-        args.append("--decision")
+def engine_env():
     env = dict(os.environ)
     if path := os.environ.get("ONEAPI_DEVICE_SELECTOR"):
         env["ONEAPI_DEVICE_SELECTOR"] = path
     else:
         env["ONEAPI_DEVICE_SELECTOR"] = "level_zero:gpu"
+    return env
+
+
+def start(model: Path, decision: bool):
+    args = [str(ENGINE), "--model", str(model), "--max-context", "256", "--serve", *FLAGS]
+    if decision:
+        args.append("--decision")
     return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, bufsize=1, env=env)
+                            stderr=subprocess.PIPE, text=True, bufsize=1, env=engine_env())
+
+
+def expect_refusal(model: Path, needle: str):
+    proc = subprocess.run(
+        [str(ENGINE), "--model", str(model), "--max-context", "256", "--serve"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, timeout=60, env=engine_env())
+    if proc.returncode == 0 or "READY" in proc.stdout or "INFO " in proc.stdout:
+        raise AssertionError(f"engine did not refuse {model}: rc={proc.returncode} "
+                             f"stdout={proc.stdout!r} stderr={proc.stderr!r}")
+    if needle not in proc.stderr:
+        raise AssertionError(f"refusal of {model} missing {needle!r}: {proc.stderr!r}")
+    return proc.stderr.strip()
 
 
 def read_ready(proc):
@@ -219,10 +244,22 @@ def parse_sl(lines, sets_spec):
     return out
 
 
-def main() -> int:
+def main(name: str = "sycl_lfm3") -> int:
     with tempfile.TemporaryDirectory(prefix="sycl-lfm3-smoke-") as td:
         tmp = Path(td)
         model, weights, cfg, vocab = build_model(tmp)
+
+        # Strict GGUF checks: untied output.weight, shortconv conv bias, and a
+        # sliding_window outside 0 < window <= context_length must all be refused.
+        for label, kwargs, needle in (
+            ("output.weight", {"add_output_weight": True}, "output.weight"),
+            ("conv bias", {"add_conv_bias": True}, "shortconv"),
+            ("bad window", {"sliding_window_override": 257}, "sliding_window"),
+        ):
+            filename = "negative_" + label.replace(" ", "_").replace(".", "_") + ".gguf"
+            neg, _, _, _ = build_model(tmp, filename=filename, **kwargs)
+            err = expect_refusal(neg, needle)
+            print(f"[PASS] refuses {label}: {err}")
         all_ids = list(range(vocab))
         prefix = [1, 5, 9, 2, 7, 3]
         set_a = {
@@ -307,7 +344,7 @@ def main() -> int:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
-    print("sycl_lfm3 smoke passed")
+    print(f"{name} smoke passed")
     return 0
 
 

@@ -24,6 +24,7 @@ public:
     const std::vector<float>& read_logits() const override { return last_; }
     void save_state() override;
     void restore_state() override;
+    void profile_sync() override;
 
 private:
     Model& model_;

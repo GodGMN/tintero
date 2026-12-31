@@ -136,7 +136,8 @@ __global__ void norm_rope_pair(float* k, const float* k_norm, const float* v, fl
 // Adjacent query heads within a KV group can share each key and value load.
 template <int Heads = 1, bool Tiled = false>
 __global__ void attend(const float* q, const half* cache, const float* gate, float* y, int pos, int capacity, int kv,
-                       bool local, bool draft, const Paths* paths = nullptr, const int* position = nullptr) {
+                       bool local, bool draft, const Paths* paths = nullptr, const int* position = nullptr,
+                       int swa_min_pos = 0) {
     if (position) pos = *position;
     constexpr int warps = 8;
     const int lane = threadIdx.x, warp = threadIdx.y;
@@ -144,7 +145,7 @@ __global__ void attend(const float* q, const half* cache, const float* gate, flo
     const int col = (blockIdx.x * Heads) / (queries / kv) * head + 4 * lane;
     const int row = pos + (paths ? paths->depth[blockIdx.y] : blockIdx.y);
     const int end = draft ? pos + gridDim.y : row + 1;
-    const int begin = local ? max(0, row + 1 - window) : 0;
+    const int begin = local ? max(swa_min_pos, row + 1 - window) : 0;
     struct State {
         float maximum = -INFINITY, total = 0, acc[4] = {};
     } sums[Heads];
