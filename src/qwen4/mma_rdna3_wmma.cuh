@@ -37,6 +37,7 @@ namespace qwen4::mma_emu {
 
 // Only validated targets compile the product. Other targets keep the emulated tiles.
 using WmmaHalf16 = _Float16 __attribute__((ext_vector_type(16)));
+using WmmaBf16 = short __attribute__((ext_vector_type(16)));
 using WmmaFloat8 = float __attribute__((ext_vector_type(8)));
 
 #if QWEN4_HAS_RDNA3_WMMA
@@ -52,9 +53,17 @@ __device__ __forceinline__ void wmma_product_16(const void* a_row, const void* b
     acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
 }
 
+__device__ __forceinline__ void wmma_product_16_bf16(const void* a_row, const void* b_col, WmmaFloat8& acc) {
+    WmmaBf16 a, b;
+    __builtin_memcpy(&a, a_row, sizeof(a));
+    __builtin_memcpy(&b, b_col, sizeof(b));
+    acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
+}
+
 #else
 
 __device__ __forceinline__ void wmma_product_16(const void*, const void*, WmmaFloat8&) {}
+__device__ __forceinline__ void wmma_product_16_bf16(const void*, const void*, WmmaFloat8&) {}
 
 #endif  // QWEN4_HAS_RDNA3_WMMA
 

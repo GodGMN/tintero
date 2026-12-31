@@ -13203,6 +13203,10 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
         if (tv.type == QUANT_BF16 && cc_major >= 8) {
             half_ws->alloc(x_count * sizeof(__nv_bfloat16));
             launch_float_to_bf16(d_x, half_ws->as<__nv_bfloat16>(), x_count, s);
+            if (!half_out && wmma_prefill && M > 2 * kTileTokens && tv.on_gpu &&
+                qwen4::dense_wmma::launch_gemm_bf16(w_ptr, half_ws->ptr, d_y, M, N, K, s)) {
+                return;
+            }
             gemm_16_f32_rows(cublas, N, M, K, w_ptr, K, half_ws->ptr, K, d_y, CUDA_R_16BF,
                              split_prompt, "cublasGemmEx bf16 linear");
             return;
@@ -13252,6 +13256,13 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
 // ---------------------------------------------------------------------------
 // Per-layer descriptor & GPU model implementation
 // ---------------------------------------------------------------------------
+
+// Even a rejected tail must only index valid embedding rows. The host
+// consumes the confidence-qualified prefix after the single readback.
+__global__ void mtp_next_input_kernel(const int* pick, int* pos, int* tokens, int rows, int vocab) {
+    *pos += rows;
+    *tokens = (*pick >= 0 && *pick < vocab) ? *pick : 0;
+}
 
 struct MtpChainState {
     int step;
@@ -13440,7 +13451,7 @@ struct GpuModel::Impl {
     cudaGraphExec_t slab_verify_graph[3][kMaxVerifyTokens + 1] = {};
     // A captured graph embeds the number of proxy rows to score.
     int draft_vocab_limit = 0;
-    cudaGraphExec_t mtp_graph_exec[2][kGemvMaxTokens + 1] = {};
+    cudaGraphExec_t mtp_graph_exec[2][kGemvMaxTokens + 1][12] = {};
     cudaGraphExec_t mtp_cond_graph_exec[2] = {};
     cudaGraphExec_t df_graph_exec[2][kMaxVerifyTokens + 1] = {};
     uint64_t mtp_cond_graph_gen[2] = {};
@@ -13959,6 +13970,12 @@ struct GpuModel::Impl {
     bool gfx1100 = false;
     bool gfx1201 = false;
     bool gfx1151_wmma = false;
+    bool resident_mtp_graph = false;
+    bool direct_mtp = false;
+    bool fixed_mtp = false;
+    bool hybrid_mtp = false;
+    long mtp_graph_launches = 0, mtp_graph_captures = 0;
+    long fixed_chains = 0, fixed_steps = 0;
     bool rdna4_fp16 = false;
     bool rdna4_mixer = false;
     bool split_mixer = false;
@@ -14188,6 +14205,11 @@ struct GpuModel::Impl {
 
     void report_profile() const {
         report_ple_stats();
+        if (resident_mtp_graph && has_mtp && env_flag("TINTERO_QWEN4_SPEC_STATS")) {
+            std::fprintf(stderr, "qwen4 resident MTP graph: %ld launches, %ld first launches, %ld replays (fixed_chains=%ld, fixed_steps=%ld)\n",
+                         mtp_graph_launches, mtp_graph_captures, mtp_graph_launches - mtp_graph_captures,
+                         fixed_chains, fixed_steps);
+        }
         if (cache.total_rows && cache.hits + cache.misses) {
             std::fprintf(stderr, "qwen4 expert cache: %ld hits, %ld misses (%.1f%% hit), %ld decode hits, %ld decode misses (%.1f%% decode hit, %ld bypass)\n",
                          cache.hits, cache.misses,
@@ -14322,6 +14344,14 @@ struct GpuModel::Impl {
             rdna2 = std::strncmp(prop.gcnArchName, "gfx103", 6) == 0;
             gfx1100 = std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0;
             gfx1201 = std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0;
+            if (gfx1100) {
+                const int g_set = env_tristate("TINTERO_QWEN4_MTP_GRAPH");
+                resident_mtp_graph = (g_set != 0);
+                const int d_set = env_tristate("TINTERO_QWEN4_MTP_DIRECT");
+                direct_mtp = (d_set != 0);
+                hybrid_mtp = resident_mtp_graph && env_flag("TINTERO_QWEN4_MTP_HYBRID");
+                fixed_mtp = resident_mtp_graph && !hybrid_mtp && env_flag("TINTERO_QWEN4_MTP_FIXED_CHAIN");
+            }
             const bool rdna34 = gfx1201 || gfx1100;
             rdna4_fp16 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_FP16");
             rdna4_recurrent = rdna34 && env_flag_default_on("TINTERO_QWEN4_RDNA4_RECURRENT");
@@ -15504,9 +15534,16 @@ struct GpuModel::Impl {
             !has_dflash && !live_lora_reserve;
         // The resident path never allocates the doorbell pick buffer. The
         // solo graph and the batched reader share it on the same stream.
-        if (adaptive_rdna4 && cudaMallocHost(&h_draft_pick_pinned, 4 * sizeof(DraftPick)) != cudaSuccess) {
-            h_draft_pick_pinned = nullptr;
-            (void)cudaGetLastError();
+        direct_mtp = direct_mtp && has_mtp && !cache.total_rows && gpu_count == 1 && mtp_token_embd.on_gpu && requested_slots <= 1;
+        resident_mtp_graph = resident_mtp_graph && has_mtp && !cache.total_rows && can_use_verify_graph &&
+                             requested_slots <= 1 && attention_mma_fits(layers[n_layers]) &&
+                             active_draft_proxy && active_draft_proxy->ready() && !per_tensor_moe();
+        if (!resident_mtp_graph) hybrid_mtp = fixed_mtp = false;
+        if ((adaptive_rdna4 || resident_mtp_graph) && !h_draft_pick_pinned) {
+            if (cudaMallocHost(&h_draft_pick_pinned, std::max(4, kMaxMtpSteps) * sizeof(DraftPick)) != cudaSuccess) {
+                h_draft_pick_pinned = nullptr;
+                (void)cudaGetLastError();
+            }
         }
         const auto batch_flag = adaptive_rdna4 ? env_flag_default_on : env_flag;
         batch_shared_head = batch_flag("TINTERO_QWEN4_RDNA4_SHARED_HEAD");
@@ -15556,7 +15593,7 @@ struct GpuModel::Impl {
             d_mtp_h.zero(stream);
             d_mtp_chain_h.alloc(size_t(ch) * sizeof(float));
             if (!compact_mtp) d_mtp_cat.alloc(rows * 2 * ch * sizeof(float));
-            d_draft_pick.alloc(sizeof(DraftPick));
+            d_draft_pick.alloc(sizeof(DraftPick) * kMaxMtpSteps);
             d_mtp_chain_state.alloc(sizeof(MtpChainState));
 #if !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
             if (use_mtp_cond_graph_opt && !mtp_token_embd.on_gpu && mtp_token_embd.host != nullptr &&
@@ -16494,8 +16531,10 @@ struct GpuModel::Impl {
             }
         }
         for (auto& variants : mtp_graph_exec) {
-            for (auto& exec : variants) {
-                if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
+            for (auto& shapes : variants) {
+                for (auto& exec : shapes) {
+                    if (exec) cudaGraphExecDestroy(std::exchange(exec, nullptr));
+                }
             }
         }
         for (auto& variants : df_graph_exec) {
@@ -17407,6 +17446,10 @@ struct GpuModel::Impl {
                     d_hidden_bf16.alloc(x_count * sizeof(__nv_bfloat16));
                     launch_float_to_bf16(d_x, d_hidden_bf16.as<__nv_bfloat16>(), x_count, stream);
                     hidden_bf16_rows = M;
+                }
+                if (!half_gemm_out && in_prefill_mode && !verifying && dense_wmma_enabled() &&
+                    qwen4::dense_wmma::launch_gemm_bf16(tv.data, d_hidden_bf16.ptr, d_y, M, N, K, stream)) {
+                    return;
                 }
                 gemm_16_f32_rows(cublas, N, M, K, tv.data, K, d_hidden_bf16.ptr, K, d_y, CUDA_R_16BF,
                                  split_prompt_gemm && reading_prompt, "cublasGemmEx cached bf16 linear");
@@ -24875,22 +24918,28 @@ struct GpuModel::Impl {
                 });
             }
         } else {
-            d_hidden_half.alloc(size_t(M) * width * sizeof(__half));
-            const size_t hidden_count = size_t(M) * width;
-            launch_float_to_half(d_hidden.as<float>(), d_hidden_half.as<__half>(), hidden_count, stream);
+            const __half* moe_in_half = nullptr;
+            if (hidden_f16_rows >= M) {
+                moe_in_half = d_hidden_f16.as<__half>();
+            } else {
+                d_hidden_half.alloc(size_t(M) * width * sizeof(__half));
+                const size_t hidden_count = size_t(M) * width;
+                launch_float_to_half(d_hidden.as<float>(), d_hidden_half.as<__half>(), hidden_count, stream);
+                moe_in_half = d_hidden_half.as<__half>();
+            }
             dispatch_quant(gate.type, [&](auto tag) {
                 using Q = decltype(tag);
                 if constexpr (mma_rows_supported<Q::value>()) {
 #if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA)
                     if (halo_gate) {
                         launch_halo_moe<Q::value, true>(halo_mode, pairs, n_experts, gate.data, up_data,
-                            gate.row_bytes, gate.expert_bytes, d_hidden_half.as<__half>(), d_exp_offsets.as<int>(),
+                            gate.row_bytes, gate.expert_bytes, moe_in_half, d_exp_offsets.as<int>(),
                             d_bucket_tok.as<int>(), slots_of, width, ff_dim, d_moe_mid_half.as<__half>(), nullptr, stream);
                         return;
                     }
 #endif
                     moe_tile_gate_up_kernel<Q::value><<<dim3((ff_dim + kTileRows - 1) / kTileRows, half_grid_y), f16_block, 0, stream>>>(
-                        gate.data, up_data, gate.row_bytes, gate.expert_bytes, d_hidden_half.as<__half>(),
+                        gate.data, up_data, gate.row_bytes, gate.expert_bytes, moe_in_half,
                         d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid_half.as<__half>(),
                         width, ff_dim, slots_of, 0, 0, act_ptr, n_act_ptr, half_experts);
                 }
@@ -27464,13 +27513,17 @@ struct GpuModel::Impl {
     // Only Draft needs a prediction. Chained drafts also retain the final residual.
     DraftPick run_mtp_pick(const int* tokens, int M, int start_pos, MtpPass pass,
                            bool save_chain_h = false, int limit = 0, bool chain_input = false,
-                           float* group_hidden = nullptr, float* group_chain = nullptr) {
+                           float* group_hidden = nullptr, float* group_chain = nullptr,
+                           int depth = 1, std::vector<int>* chain = nullptr, bool* tail_done = nullptr) {
         const bool want_draft = pass == MtpPass::Draft;
         const bool advance = pass == MtpPass::DirectSuffix;
         const int ch = streams * width;
         const bool mtp_is_resident = (layers[n_layers].slot_of() == nullptr);
-        const bool solo_graph = adaptive_rdna4 && can_use_graph && mtp_is_resident && !group_hidden &&
-                                !group_chain && !chain_input && !limit && !draft_vocab.fifo;
+        const bool rdna3_solo = resident_mtp_graph && can_use_verify_graph && mtp_is_resident &&
+                                !group_hidden && !group_chain && (!chain_input || direct_mtp);
+        const bool solo_graph = rdna3_solo ||
+                                (adaptive_rdna4 && can_use_graph && mtp_is_resident && !group_hidden &&
+                                 !group_chain && !chain_input && !limit && !draft_vocab.fifo);
         const bool can_mtp_graph = want_draft && (M >= 1 && M <= kGemvMaxTokens) &&
                                    use_mtp_graph_opt &&
                                    (solo_graph || can_use_cached_verify_graph || (can_use_slab_verify_graph && mtp_is_resident)) &&
@@ -27494,42 +27547,52 @@ struct GpuModel::Impl {
                 check_cuda(cudaMemcpyAsync(d_round_seq.ptr, &round_seq, sizeof(uint32_t), cudaMemcpyHostToDevice, stream), "upload MTP round_seq");
             }
             d_pos_dirty = true;
-            launch_graph(mtp_graph_exec[limit > 0][M], [&] {
-                launch_embed_broadcast(mtp_token_embd, d_tokens.as<int>(), d_residual.as<float>(), M);
-                mtp_input_kernel<<<dim3(streams, M), 256, 0, stream>>>(
-                    d_residual.as<float>(), d_mtp_h.as<float>(), d_mtp_enorm, d_mtp_hnorm, d_mtp_cat.as<float>(), width, streams, eps);
-                if (M * streams <= kGemvMaxTokens || M > kGemvMaxTokens) {
-                    launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>(), d_residual.as<float>(), M * streams,
-                                  d_dequant_ws, d_dense_stage, stream, tile_ws(M * streams), cc_major, &d_small_q8, &d_small_ds,
+            const long captures_before = graph_captures;
+            const bool tail = rdna3_solo && hybrid_mtp && (tail_done != nullptr);
+            const bool unroll = rdna3_solo && (fixed_mtp || tail) && depth > 1 && depth <= kMaxMtpSteps &&
+                                chain != nullptr && mtp_token_embd.on_gpu && image_prompt.images.empty() &&
+                                mtp_warm_gen[1] == GpuBuf::generation + 1;
+            const int steps = unroll ? depth : 1;
+            const bool trim = rdna3_solo && direct_mtp;
+            const int variant = unroll ? (3 + steps) : (trim ? (2 * int(chain_input) + int(!save_chain_h)) : 0);
+            auto emit_step = [&](int step_m, int j, bool read_chain, bool save) {
+                launch_embed_broadcast(mtp_token_embd, d_tokens.as<int>(), d_residual.as<float>(), step_m);
+                mtp_input_kernel<<<dim3(streams, step_m), 256, 0, stream>>>(
+                    d_residual.as<float>(), read_chain ? d_mtp_chain_h.as<float>() : d_mtp_h.as<float>(),
+                    d_mtp_enorm, d_mtp_hnorm, d_mtp_cat.as<float>(), width, streams, eps);
+                if (step_m * streams <= kGemvMaxTokens || step_m > kGemvMaxTokens) {
+                    launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>(), d_residual.as<float>(), step_m * streams,
+                                  d_dequant_ws, d_dense_stage, stream, tile_ws(step_m * streams), cc_major, &d_small_q8, &d_small_ds,
                                   false, false, false, {}, false, allow_adapter_q8());
                 } else {
-                    for (int m = 0; m < M; ++m) {
+                    for (int m = 0; m < step_m; ++m) {
                         launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>() + size_t(m) * 2 * ch,
                                       d_residual.as<float>() + size_t(m) * ch, streams,
-                                      d_dequant_ws, d_dense_stage, stream, tile_ws(M), cc_major, &d_small_q8, &d_small_ds,
+                                      d_dequant_ws, d_dense_stage, stream, tile_ws(step_m), cc_major, &d_small_q8, &d_small_ds,
                                       false, false, false, {}, false, allow_adapter_q8());
                     }
                 }
                 GpuLayer& L = layers[n_layers];
                 const bool was_verifying = verifying;
                 verifying = false;
-                run_mixer_read(L.attn_mixer, M);
-                run_attention(L, M, 0, true);
-                run_combine(L.id, M);
-                run_mixer_read(L.ffn_mixer, M);
+                run_mixer_read(L.attn_mixer, step_m);
+                run_attention(L, step_m, 0, true);
+                run_combine(L.id, step_m);
+                run_mixer_read(L.ffn_mixer, step_m);
                 doorbell_active_pass = !mtp_is_resident;
-                run_moe(L, M, true);
+                run_moe(L, step_m, true);
                 doorbell_active_pass = false;
-                run_combine(L.id, M);
-                flush_combine(M);
+                run_combine(L.id, step_m);
+                flush_combine(step_m);
                 verifying = was_verifying;
-                if (M > 1) {
-                    check_cuda(cudaMemcpyAsync(d_residual.ptr, d_residual.as<float>() + size_t(M - 1) * ch,
+                if (step_m > 1) {
+                    check_cuda(cudaMemcpyAsync(d_residual.ptr, d_residual.as<float>() + size_t(step_m - 1) * ch,
                                                size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream), "select last MTP residual");
                 }
-                // Always save chain residual (~32 KB D2D, <0.5 us) so one graph serves both single and chained steps.
-                check_cuda(cudaMemcpyAsync(d_mtp_chain_h.ptr, d_residual.ptr,
-                                           size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream), "save MTP graph chain residual");
+                if (save) {
+                    check_cuda(cudaMemcpyAsync(d_mtp_chain_h.ptr, d_residual.ptr,
+                                               size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream), "save MTP graph chain residual");
+                }
                 run_mixer_read(mtp_head, 1);
                 active_draft_proxy->shortlist_candidates(d_hidden.as<float>(), stream, limit);
                 dispatch_quant(mtp_output.type, [&](auto tag) {
@@ -27537,18 +27600,38 @@ struct GpuModel::Impl {
                         mtp_output.data, mtp_output.row_bytes, d_hidden.as<float>(), active_draft_proxy->d_cand_ids,
                         active_draft_proxy->d_aux, active_draft_proxy->k_cand, mtp_output.width, active_draft_proxy->d_cand_scores);
                 });
-                DraftPick* dp = d_draft_pick.as<DraftPick>();
+                DraftPick* dp = d_draft_pick.as<DraftPick>() + j;
                 active_draft_proxy->argmax_candidates(&dp->id, stream, &dp->prob);
-                check_cuda(cudaMemcpyAsync(h_draft_pick_pinned, d_draft_pick.ptr, sizeof(DraftPick), cudaMemcpyDeviceToHost, stream), "copy MTP graph draft pick");
+                if (j + 1 < steps) {
+                    mtp_next_input_kernel<<<1, 1, 0, stream>>>(&dp->id, d_pos.as<int>(), d_tokens.as<int>(), step_m, vocab);
+                }
+            };
+            launch_graph(mtp_graph_exec[limit > 0][M][variant], [&] {
+                emit_step(M, 0, chain_input, unroll || !trim || save_chain_h);
+                if (unroll) {
+                    auto& pool = layers[n_layers].d_pool_sum;
+                    const bool snapshot = !tail && layers[n_layers].pool_size > 0 && d_mtp_pool_sum_save.ptr;
+                    if (snapshot) check_cuda(cudaMemcpyAsync(d_mtp_pool_sum_save.ptr, pool.ptr, pool.bytes,
+                                                             cudaMemcpyDeviceToDevice, stream), "save fixed MTP pool");
+                    for (int j = 1; j < steps; ++j) emit_step(1, j, true, j + 1 < steps);
+                    if (snapshot) check_cuda(cudaMemcpyAsync(pool.ptr, d_mtp_pool_sum_save.ptr, pool.bytes,
+                                                             cudaMemcpyDeviceToDevice, stream), "restore fixed MTP pool");
+                }
+                check_cuda(cudaMemcpyAsync(h_draft_pick_pinned, d_draft_pick.ptr, size_t(steps) * sizeof(DraftPick),
+                                           cudaMemcpyDeviceToHost, stream), "copy MTP graph draft pick");
                 if (!mtp_is_resident) {
                     check_cuda(cudaMemcpyAsync(h_round_all_experts + size_t(n_layers) * kMaxMoePlanSlots,
                                                d_round_all_experts.as<int>() + size_t(n_layers) * kMaxMoePlanSlots,
                                                size_t(M * k_used) * sizeof(int), cudaMemcpyDeviceToHost, stream), "copy MTP routed experts");
                     doorbell_finish_kernel<<<1, 1, 0, stream>>>(d_doorbell, d_round_seq.as<uint32_t>());
                 }
-            }, true);
+            }, !rdna3_solo);
             if (mtp_is_resident) {
                 check_cuda(cudaStreamSynchronize(stream), "sync resident MTP graph");
+                if (rdna3_solo) {
+                    ++mtp_graph_launches;
+                    mtp_graph_captures += (graph_captures != captures_before) ? 1 : 0;
+                }
             } else {
                 try {
                     run_doorbell_loop_range(round_seq, M * k_used, n_layers, n_layers + 1);
@@ -27560,7 +27643,23 @@ struct GpuModel::Impl {
                 }
             }
             mtp_warm_gen[M] = GpuBuf::generation + 1;
-            return *h_draft_pick_pinned;
+            if (unroll) {
+                if (tail) *tail_done = true;
+                else ++fixed_chains;
+                fixed_steps += steps;
+                const auto& first = h_draft_pick_pinned[0];
+                if (tail && (first.id < 0 || first.id >= vocab || (mtp_min_p > 0.0f && first.prob < mtp_min_p))) return first;
+                chain->push_back(first.id);
+                for (int j = 1; j < steps; ++j) {
+                    const auto& prev = h_draft_pick_pinned[j - 1];
+                    const auto& next = h_draft_pick_pinned[j];
+                    if (prev.id < 0 || prev.id >= vocab || (mtp_min_p > 0.0f && prev.prob < mtp_min_p)) break;
+                    if (next.id < 0 || next.id >= vocab || (mtp_min_p > 0.0f && next.prob < mtp_min_p)) break;
+                    chain->push_back(next.id);
+                }
+                return first;
+            }
+            return h_draft_pick_pinned[0];
         }
 #ifdef STRATA_USE_HIP
         if (batch_draft && gfx1201 && want_draft && sequences.size() > 1 && sequences.size() <= 4 &&
@@ -27597,9 +27696,10 @@ struct GpuModel::Impl {
             d_residual.as<float>(), chain_input ? (group_chain ? group_chain : d_mtp_chain_h.as<float>()) : d_mtp_h.as<float>(),
             d_mtp_enorm, d_mtp_hnorm, d_mtp_cat.as<float>(), width, streams, eps);
         if (M * streams <= kGemvMaxTokens || M > kGemvMaxTokens) {
+            const bool eh_wmma = (M > kGemvMaxTokens) && in_prefill_mode && !verifying && tensor_cores && dense_wmma_enabled();
             launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>(), d_residual.as<float>(), M * streams,
                           d_dequant_ws, d_dense_stage, stream, tile_ws(M * streams), cc_major, &d_small_q8, &d_small_ds,
-                          false, false, false, {}, false, allow_adapter_q8());
+                          false, false, (rdna4_fp16 || gfx1100) && reading_prompt, {}, eh_wmma, allow_adapter_q8());
         } else {
             for (int m = 0; m < M; ++m) {
                 launch_linear(cublas, mtp_eh_proj, d_mtp_cat.as<float>() + size_t(m) * 2 * ch,
@@ -27706,7 +27806,15 @@ struct GpuModel::Impl {
             tick(kDraft);
             return drafts;
         }
-        const DraftPick first = run_mtp_pick(tokens.data(), M, pos - (M - 1), MtpPass::Draft, will_chain, limit);
+        const int max_steps = std::min(count, max_ctx - pos);
+        const bool fixed_chain = fixed_mtp && max_steps > 1 && !hint;
+        const DraftPick first = run_mtp_pick(tokens.data(), M, pos - (M - 1), MtpPass::Draft, will_chain, limit,
+                                             false, nullptr, nullptr, fixed_chain ? max_steps : 1,
+                                             fixed_chain ? &drafts : nullptr);
+        if (!drafts.empty()) {
+            tick(kDraft);
+            return drafts;
+        }
         drafts.push_back(first.id);
 
         if (will_chain && first.id >= 0 && first.id < vocab && (mtp_min_p <= 0.0f || first.prob >= mtp_min_p)) {
@@ -27855,14 +27963,27 @@ struct GpuModel::Impl {
 #endif
             if (!ran_cond_graph) {
                 int prev = first.id;
-                for (int j = 1; j < count && pos + j < max_ctx; ++j) {
+                const int rem = std::min(count, max_ctx - pos) - 1;
+                bool tail_done = false;
+                if (hybrid_mtp && rem > 1 && !hint) {
+                    const bool direct = direct_mtp;
+                    if (!direct) {
+                        check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, d_mtp_chain_h.ptr,
+                                                   size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream),
+                                   "load MTP chain residual");
+                    }
+                    run_mtp_pick(&prev, 1, pos + 1, MtpPass::Draft, false, limit, direct,
+                                 nullptr, nullptr, rem, &drafts, &tail_done);
+                }
+                for (int j = 1; !tail_done && j < count && pos + j < max_ctx; ++j) {
                     if (hint) {
                         hints.tail.push_back(prev);
                         ple_draft_hints += hints.issue(ple_prefetch, ple_pages, ple_table.row_bytes, ple_device, ple_rows);
                     }
-                    // Graphs always read d_mtp_h, including steps after the first.
-                    const bool direct = batch_draft && gfx1201 && sequences.size() > 1 && sequences.size() <= 4 &&
-                                        !(adaptive_rdna4 && can_use_graph && use_mtp_graph_opt && h_draft_pick_pinned);
+                    // Graphs always read d_mtp_h unless direct_mtp reads d_mtp_chain_h directly.
+                    const bool direct = direct_mtp ||
+                                        (batch_draft && gfx1201 && sequences.size() > 1 && sequences.size() <= 4 &&
+                                         !(adaptive_rdna4 && can_use_graph && use_mtp_graph_opt && h_draft_pick_pinned));
                     if (!direct) {
                         check_cuda(cudaMemcpyAsync(d_mtp_h.ptr, d_mtp_chain_h.ptr,
                                                    size_t(ch) * sizeof(float), cudaMemcpyDeviceToDevice, stream),

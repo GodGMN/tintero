@@ -58,7 +58,7 @@ __device__ __forceinline__ void stage_16(const void* row, int k, __half* dst) {
     }
 }
 
-template <int Warps, int Group = 1>
+template <int Warps, int Group = 1, bool Bf16 = false>
 __global__ void __launch_bounds__(Warps * 32) dense_gemm_kernel(const __half* __restrict__ w,
                                                                const __half* __restrict__ x,
                                                                float* __restrict__ y,
@@ -100,7 +100,9 @@ __global__ void __launch_bounds__(Warps * 32) dense_gemm_kernel(const __half* __
             const __half* w_col = &s_w[tile_row][column];
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
-                qwen4::mma_emu::wmma_product_16(w_col, &s_x[tok_part + g * 16 + (lane & 15)][column], c[g]);
+                const __half* x_col = &s_x[tok_part + g * 16 + (lane & 15)][column];
+                if constexpr (Bf16) qwen4::mma_emu::wmma_product_16_bf16(w_col, x_col, c[g]);
+                else qwen4::mma_emu::wmma_product_16(w_col, x_col, c[g]);
             }
         }
         __syncthreads();
@@ -121,7 +123,7 @@ __global__ void __launch_bounds__(Warps * 32) dense_gemm_kernel(const __half* __
 
 // Eight wave32s cover two token bands by four output bands (128x256). Each wave reuses
 // four fragments of each operand across sixteen 16x16 products per K slice.
-template <int Step, bool Tail = false>
+template <int Step, bool Tail = false, bool Bf16 = false>
 __global__ void __launch_bounds__(256) wide_gemm_kernel(const __half* __restrict__ w,
                                                         const __half* __restrict__ x,
                                                         float* __restrict__ y,
@@ -156,7 +158,8 @@ __global__ void __launch_bounds__(256) wide_gemm_kernel(const __half* __restrict
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     const auto* a = &weights[row_band + r * 16 + lane % 16][slice];
-                    qwen4::mma_emu::wmma_product_16(a, b, acc[t][r]);
+                    if constexpr (Bf16) qwen4::mma_emu::wmma_product_16_bf16(a, b, acc[t][r]);
+                    else qwen4::mma_emu::wmma_product_16(a, b, acc[t][r]);
                 }
             }
         }
@@ -229,8 +232,9 @@ inline int product_rows(int rows, bool is_rdna3) {
 
 // y = w^T x with the exact strides of the dense projection, or false when this device, shape or alignment
 // does not fit the tile and the caller must keep its hipBLAS product.
-inline bool launch_gemm(const void* w, const void* x, float* y, int M, int N, int K, cudaStream_t s,
-                        int stride = 0, int wide_step = 0, bool tail = false) {
+template <bool Bf16 = false>
+inline bool launch_gemm_impl(const void* w, const void* x, float* y, int M, int N, int K, cudaStream_t s,
+                             int stride = 0, int wide_step = 0, bool tail = false) {
     if (!stride) stride = K;
     if (stride < K || stride % kColumns) return false;
     bool is_gfx1151 = false, is_gfx1100 = false;
@@ -247,8 +251,8 @@ inline bool launch_gemm(const void* w, const void* x, float* y, int M, int N, in
         static const int default_step = [] {
             const char* v = std::getenv("TINTERO_QWEN4_HALO_WIDE");
             if (v && std::strcmp(v, "0") == 0) return 0;
-            if (v && std::strcmp(v, "64") == 0) return 64;
-            return 32;
+            if (v && std::strcmp(v, "32") == 0) return 32;
+            return 64;
         }();
         wide_step = default_step;
         tail = true;
@@ -259,28 +263,31 @@ inline bool launch_gemm(const void* w, const void* x, float* y, int M, int N, in
     const __half* x_halves = static_cast<const __half*>(x);
     for (int offset = 0; offset < rows;) {
         M = rows - offset < step ? rows - offset : step;
-        if (use_rdna3_wide && tail && wide_step == 32 && M >= 256 && M % 128 &&
-            N >= 1024 && N % 256 == 0) {
-            wide_gemm_kernel<32, true><<<dim3((M + 127) / 128, N / 256), 256, 0, s>>>(
-                w_halves, x_halves, y, N, K, stride, M);
+        if (use_rdna3_wide && tail && (wide_step == 32 || wide_step == 64) && M >= 256 && M % 128 &&
+            N >= 1024 && N % 256 == 0 && K % wide_step == 0) {
+            const dim3 grid((M + 127) / 128, N / 256);
+            if (wide_step == 64)
+                wide_gemm_kernel<64, true, Bf16><<<grid, 256, 0, s>>>(w_halves, x_halves, y, N, K, stride, M);
+            else
+                wide_gemm_kernel<32, true, Bf16><<<grid, 256, 0, s>>>(w_halves, x_halves, y, N, K, stride, M);
         } else if (use_rdna3_wide && wide_shape(M, N, K, wide_step)) {
             const dim3 grid(M / 128, N / 256);
             if (wide_step == 64)
-                wide_gemm_kernel<64><<<grid, 256, 0, s>>>(w_halves, x_halves, y, N, K, stride);
+                wide_gemm_kernel<64, false, Bf16><<<grid, 256, 0, s>>>(w_halves, x_halves, y, N, K, stride);
             else
-                wide_gemm_kernel<32><<<grid, 256, 0, s>>>(w_halves, x_halves, y, N, K, stride);
+                wide_gemm_kernel<32, false, Bf16><<<grid, 256, 0, s>>>(w_halves, x_halves, y, N, K, stride);
         } else if (use_rdna3_wide && M % 2048 == 0 && N % kRows == 0 && N >= 4096) {
-            dense_gemm_kernel<8, 16><<<dim3(N / kRows, M / 128), 256, 0, s>>>(w_halves, x_halves, y, M, N, K, stride);
+            dense_gemm_kernel<8, 16, Bf16><<<dim3(N / kRows, M / 128), 256, 0, s>>>(w_halves, x_halves, y, M, N, K, stride);
         } else if (use_rdna3_wide && M % 256 == 0 && N % kRows == 0 && N >= 1024) {
-            dense_gemm_kernel<8, 2><<<dim3(N / kRows, M / 128), 256, 0, s>>>(w_halves, x_halves, y, M, N, K, stride);
+            dense_gemm_kernel<8, 2, Bf16><<<dim3(N / kRows, M / 128), 256, 0, s>>>(w_halves, x_halves, y, M, N, K, stride);
         } else if (use_rdna3_wide && M >= 256 && N <= 320) {
-            dense_gemm_kernel<4><<<dim3((N + kRows - 1) / kRows, (M + 63) / 64), 128, 0, s>>>(
+            dense_gemm_kernel<4, 1, Bf16><<<dim3((N + kRows - 1) / kRows, (M + 63) / 64), 128, 0, s>>>(
                 w_halves, x_halves, y, M, N, K, stride);
         } else if (M > 64) {
-            dense_gemm_kernel<8><<<dim3((N + kRows - 1) / kRows, (M + 127) / 128), 256, 0, s>>>(
+            dense_gemm_kernel<8, 1, Bf16><<<dim3((N + kRows - 1) / kRows, (M + 127) / 128), 256, 0, s>>>(
                 w_halves, x_halves, y, M, N, K, stride);
         } else {
-            dense_gemm_kernel<4><<<dim3((N + kRows - 1) / kRows, (M + 63) / 64), 128, 0, s>>>(
+            dense_gemm_kernel<4, 1, Bf16><<<dim3((N + kRows - 1) / kRows, (M + 63) / 64), 128, 0, s>>>(
                 w_halves, x_halves, y, M, N, K, stride);
         }
         offset += M;
@@ -290,10 +297,21 @@ inline bool launch_gemm(const void* w, const void* x, float* y, int M, int N, in
     return true;
 }
 
+inline bool launch_gemm(const void* w, const void* x, float* y, int M, int N, int K, cudaStream_t s,
+                        int stride = 0, int wide_step = 0, bool tail = false) {
+    return launch_gemm_impl<false>(w, x, y, M, N, K, s, stride, wide_step, tail);
+}
+
+inline bool launch_gemm_bf16(const void* w, const void* x, float* y, int M, int N, int K, cudaStream_t s,
+                             int stride = 0, int wide_step = 0, bool tail = false) {
+    return launch_gemm_impl<true>(w, x, y, M, N, K, s, stride, wide_step, tail);
+}
+
 #else  // CUDA and every other backend keep their own product: no tile, no dead kernels.
 
 inline bool available(cudaStream_t = nullptr) { return false; }
 inline bool launch_gemm(const void*, const void*, float*, int, int, int, cudaStream_t, int = 0, int = 0, bool = false) { return false; }
+inline bool launch_gemm_bf16(const void*, const void*, float*, int, int, int, cudaStream_t, int = 0, int = 0, bool = false) { return false; }
 
 #endif  // STRATA_USE_HIP
 
