@@ -311,7 +311,7 @@ __device__ void choose_decode(DecodeRoutes routes) {
 
 // The shared FFN is independent of the router. Its down projection can
 // run alongside selection, before the next dispatch reads expert pointers.
-template<int N = 1>
+template<int N = 1, int Type = 14>
 __global__ void project_router_down(const uint8_t* w, const int8_t* x, const half* scales,
                                     float* output, DecodeRoutes routes) {
     if (blockIdx.x < N) {
@@ -324,7 +324,7 @@ __global__ void project_router_down(const uint8_t* w, const int8_t* x, const hal
         return;
     }
     const int row = (blockIdx.x-N)*4 + threadIdx.y;
-    q6_store<N>(w, hidden, x, scales, output, width, row);
+    dense_store<N,Type>(w, hidden, x, scales, output, width, row);
 }
 #endif
 

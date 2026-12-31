@@ -713,7 +713,7 @@ struct Engine::Impl {
             // On-demand layers still start transfers before attention.
             bool deferred = false;
 #ifdef STRATA_USE_HIP
-            deferred = resident && w.mv.can_pair(b, n) && b.down.type == 14;
+            deferred = resident && w.mv.can_pair(b, n);
 #endif
             if (b.routed() && !deferred) route(b, s, n);
 #ifdef STRATA_USE_HIP
@@ -782,11 +782,14 @@ struct Engine::Impl {
                 relu_quantize<<<n*hidden/256,256,0,w.mv.stream>>>(w.ff, w.mv.q, w.mv.scales);
                 DecodeRoutes routes{w.scores, b.bias.f32(), model.route_scale, w.ids, w.weights,
                                     w.pointers, s.slots, b.up_exps.stride, b.down_exps.stride};
-                auto down_router = [&]<int N>() {
-                    project_router_down<N><<<N+width/4,dim3(32,4),0,w.mv.stream>>>(
+                auto down_router = [&]<int N, int Type>() {
+                    project_router_down<N,Type><<<N+width/4,dim3(32,4),0,w.mv.stream>>>(
                         b.down.data, w.mv.q, w.mv.scales, w.out, routes);
                 };
-                dispatch_rows(n, down_router);
+                dispatch_rows(n, [&]<int N>() {
+                    if (b.down.type == 8) down_router.template operator()<N,8>();
+                    else down_router.template operator()<N,14>();
+                });
             } else
 #endif
                 down(b.down, w.ff, w.out, n);

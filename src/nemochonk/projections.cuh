@@ -121,11 +121,38 @@ __device__ __forceinline__ float q6_gemv(const uint8_t* p, int cols, const int8_
     return sum[0];
 }
 
-template<int N>
-__device__ __forceinline__ void q6_store(const uint8_t* w, int cols, const int8_t* x, const half* scales,
+// Preserve the two dot4 operations and the same lane reduction as project<8>.
+template<int N, int Type>
+__device__ __forceinline__ void dense_rows(const uint8_t* w, int row, int cols, const int8_t* x, const half* scales,
+                                            float (&sum)[N]) {
+    if constexpr (Type == 14) {
+        q6_rows(w + row*(cols/256*210), cols, x, scales, sum);
+    } else {
+        static_assert(Type == 8);
+        const int lane = threadIdx.x;
+        const uint8_t* p = w + row*(cols/32*34) + (lane>>2)*34;
+        #pragma unroll 4
+        for (int i = lane*8; i < cols; i += 256, p += 272) {
+            const uint8_t* bytes = p + 2 + (lane&3)*8;
+            const auto a = load4(bytes), c = load4(bytes+4);
+            const float d = iq::ld_half_aligned2(p);
+            #pragma unroll
+            for (int t = 0; t < N; ++t) {
+                const int j = t*cols + i;
+                const int dot = dot4(c, x+j+4, dot4(a, x+j));
+                sum[t] += __half2float(scales[j/32]) * (d * dot);
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < N; ++t) sum[t] = sum_warp(sum[t]);
+    }
+}
+
+template<int N, int Type>
+__device__ __forceinline__ void dense_store(const uint8_t* w, int cols, const int8_t* x, const half* scales,
                                           float* y, int rows, int row) {
     float sum[N] = {};
-    q6_rows(w + row*(cols/256*210), cols, x, scales, sum);
+    dense_rows<N,Type>(w, row, cols, x, scales, sum);
     #pragma unroll
     for (int t = 0; t < N; ++t)
         if (!threadIdx.x) y[t*rows + row] = sum[t];
@@ -142,11 +169,11 @@ inline void dispatch_rows(int n, Run run) {
     }
 }
 
-template<int N>
-__global__ void project_q6_verify(const uint8_t* w, int cols, const int8_t* x, const half* scales,
+template<int N, int Type>
+__global__ void project_dense_decode(const uint8_t* w, int cols, const int8_t* x, const half* scales,
                                   float* y, int rows) {
     const int row = blockIdx.x * 4 + threadIdx.y;
-    if (row < rows) q6_store<N>(w, cols, x, scales, y, rows, row);
+    if (row < rows) dense_store<N,Type>(w, cols, x, scales, y, rows, row);
 }
 
 struct DecodeTarget {
@@ -155,10 +182,10 @@ struct DecodeTarget {
     int rows;
 };
 
-// The small Q8_0 matrices share the Q6_K input. Run them first so that
+// The small Q8_0 matrices share the projection input. Run them first so that
 // their latency overlaps the much larger Q/K/V and gate projections.
-template<int N>
-__global__ void project_q6_q8_group(const int8_t* x, const half* scales,
+template<int N, int Type>
+__global__ void project_group(const int8_t* x, const half* scales,
                                  DecodeTarget q, DecodeTarget k, DecodeTarget v, DecodeTarget gate,
                                  DecodeTarget aux, DecodeTarget second, DecodeTarget index) {
     int row = blockIdx.x * 4 + threadIdx.y;
@@ -174,26 +201,7 @@ __global__ void project_q6_q8_group(const int8_t* x, const half* scales,
         const bool first = row < aux.rows;
         const auto target = first ? aux : second;
         if (!first) row -= aux.rows;
-        const int lane = threadIdx.x;
-        const uint8_t* p = target.weights + row*(width/32*34) + (lane>>2)*34;
-        float sum[N] = {};
-        #pragma unroll 4
-        for (int i = lane*8; i < width; i += 256, p += 272) {
-            const uint8_t* bytes = p + 2 + (lane&3)*8;
-            const auto a = load4(bytes), c = load4(bytes+4);
-            const float d = iq::ld_half_aligned2(p);
-            #pragma unroll
-            for (int t = 0; t < N; ++t) {
-                const int j = t*width + i;
-                const int dot = dot4(c, x+j+4, dot4(a, x+j));
-                sum[t] += __half2float(scales[j/32]) * (d * dot);
-            }
-        }
-        #pragma unroll
-        for (int t = 0; t < N; ++t) {
-            const float value = sum_warp(sum[t]);
-            if (!lane) target.output[t*target.rows + row] = value;
-        }
+        dense_store<N,8>(target.weights, width, x, scales, target.output, target.rows, row);
         return;
     }
     row -= aux.rows + second.rows;
@@ -210,7 +218,7 @@ __global__ void project_q6_q8_group(const int8_t* x, const half* scales,
         row -= q.rows + k.rows + v.rows;
         target = gate;
     }
-    q6_store<N>(target.weights, width, x, scales, target.output, target.rows, row);
+    dense_store<N,Type>(target.weights, width, x, scales, target.output, target.rows, row);
 }
 
 // Shared FFN and latent compression use different inputs of equal width.
@@ -220,8 +228,8 @@ __global__ void quantize_pair(const float* shared, const float* routed, int8_t* 
     quantize_value(i < N*width ? shared[i] : routed[i-N*width], q, scales, i);
 }
 
-template<bool Router, int N>
-__global__ void project_q6_pair(const int8_t* x, const half* scales, DecodeTarget up, DecodeTarget compress,
+template<bool Router, int N, int Type>
+__global__ void project_pair(const int8_t* x, const half* scales, DecodeTarget up, DecodeTarget compress,
                                 const float* routed_input, const float* router, float* logits) {
     int row = blockIdx.x * 4 + threadIdx.y;
     if constexpr (Router) {
@@ -248,7 +256,7 @@ __global__ void project_q6_pair(const int8_t* x, const half* scales, DecodeTarge
     const auto target = routed ? compress : up;
     if (routed) row -= up.rows;
     const int offset = routed ? N*width : 0;
-    q6_store<N>(target.weights, width, x+offset, scales+offset/32, target.output, target.rows, row);
+    dense_store<N,Type>(target.weights, width, x+offset, scales+offset/32, target.output, target.rows, row);
 }
 #endif
 
@@ -816,8 +824,8 @@ struct Projections {
     }
 
     bool can_group(const Layer& b, int tokens, bool sparse) const {
-        if (!decode_rows(tokens) || b.q.type != 14 || b.k.type != 14 || b.v.type != 14) return false;
-        if (b.recurrent()) return b.gate.type == 14 && b.alpha.type == 8 && b.beta.type == 8;
+        if (!decode_rows(tokens) || b.q.type != b.k.type || b.v.type != b.q.type) return false;
+        if (b.recurrent()) return b.gate.type == b.q.type && b.alpha.type == 8 && b.beta.type == 8;
         return b.index_k.type == 8 && (!sparse ||
             (b.index_proj.type == 8 && b.index_q.type == 8 && q_capacity >= 2*width*size_t(tokens)));
     }
@@ -831,34 +839,41 @@ struct Projections {
         const Weight& z = b.recurrent() ? b.beta : b.index_proj;
         const int rows = b.q.rows + b.k.rows + b.v.rows + b.gate.rows + a.rows +
                          (second ? z.rows : 0) + (index ? b.index_q.rows : 0);
-        project_q6_q8_group<N><<<rows/4, dim3(32,4), 0, stream>>>(q, scales, DecodeTarget{b.q.data, query, b.q.rows},
+        auto launch = [&]<int Type>() {
+            project_group<N,Type><<<rows/4, dim3(32,4), 0, stream>>>(q, scales, DecodeTarget{b.q.data, query, b.q.rows},
             DecodeTarget{b.k.data, key, b.k.rows}, DecodeTarget{b.v.data, value, b.v.rows},
             DecodeTarget{b.gate.data, gate, b.gate.rows}, DecodeTarget{a.data, aux, a.rows},
             DecodeTarget{z.data, second, second ? z.rows : 0},
             DecodeTarget{b.index_q.data, index, index ? b.index_q.rows : 0});
+        };
+        if (b.q.type == 8) launch.template operator()<8>();
+        else launch.template operator()<14>();
     }
 
     bool can_pair(const Layer& b, int tokens) const {
-        return decode_rows(tokens) && b.routed() && b.up.type == 14 && b.compress.type == 14 &&
+        return decode_rows(tokens) && b.routed() && b.up.type == b.compress.type &&
                q_capacity >= 2*width*size_t(tokens);
     }
 
     bool paired_decode(const Layer& b, int tokens, float* x, const float* routed, float* ff,
                        float* logits = nullptr) const {
         if (!can_pair(b, tokens)) return false;
-        auto run = [&]<int N>() {
+        auto run = [&]<int N, int Type>() {
             quantize_pair<N><<<2*N*width/256,256,0,stream>>>(x, routed, q, scales);
             // Both inputs are now in the quantization workspace. Reuse x for
             // the latent vector, which stays live through the shared down pass.
             const int rows = b.up.rows + b.compress.rows;
             const DecodeTarget up{b.up.data, ff, b.up.rows}, compress{b.compress.data, x, b.compress.rows};
             if (logits)
-                project_q6_pair<true,N><<<(rows+experts)/4,dim3(32,4),0,stream>>>(
+                project_pair<true,N,Type><<<(rows+experts)/4,dim3(32,4),0,stream>>>(
                     q, scales, up, compress, routed, b.router.f32(), logits);
             else
-                project_q6_pair<false,N><<<rows/4,dim3(32,4),0,stream>>>(q, scales, up, compress, nullptr, nullptr, nullptr);
+                project_pair<false,N,Type><<<rows/4,dim3(32,4),0,stream>>>(q, scales, up, compress, nullptr, nullptr, nullptr);
         };
-        dispatch_rows(tokens, run);
+        dispatch_rows(tokens, [&]<int N>() {
+            if (b.up.type == 8) run.template operator()<N,8>();
+            else run.template operator()<N,14>();
+        });
         return true;
     }
 #endif
@@ -911,6 +926,14 @@ struct Projections {
         };
         switch (w.type) {
         case 8:
+#ifdef STRATA_USE_HIP
+            if (decode_rows(tokens) && !routes && fanout == 1 && w.stride == size_t(w.rows)*(w.cols/32*34)) {
+                dispatch_rows(tokens, [&]<int N>() {
+                    project_dense_decode<N,8><<<(w.rows+3)/4,dim3(32,4),0,stream>>>(w.data, w.cols, q, scales, y, w.rows);
+                });
+                break;
+            }
+#endif
             if (tokens == 1) launch.template operator()<8, 1>();
 #ifdef STRATA_USE_HIP
             else if (verifying && tokens == 2) launch.template operator()<8, 2>();
@@ -922,7 +945,7 @@ struct Projections {
 #ifdef STRATA_USE_HIP
             if (fast_decode && verifying && tokens <= 4 && !routes && fanout == 1 && w.stride == size_t(w.rows)*(w.cols/256*210)) {
                 dispatch_rows(tokens, [&]<int N>() {
-                    project_q6_verify<N><<<(w.rows+3)/4,dim3(32,4),0,stream>>>(w.data, w.cols, q, scales, y, w.rows);
+                    project_dense_decode<N,14><<<(w.rows+3)/4,dim3(32,4),0,stream>>>(w.data, w.cols, q, scales, y, w.rows);
                 });
                 break;
             }
