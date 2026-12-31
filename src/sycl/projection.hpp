@@ -208,6 +208,12 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                     std::span<const uint8_t> weights, const DeviceBuffer<float>& input,
                     std::span<float> output, size_t rows, const Routes& routes = {});
 
+// Same projection over an arbitrary device input slice. Used by the LFM3 engine
+// so it can batch token chunks without copying them into a new allocation.
+sycl::event project_raw(sycl::queue& queue, uint32_t type, size_t width,
+                        std::span<const uint8_t> weights, const float* input, size_t input_count,
+                        std::span<float> output, size_t rows, const Routes& routes = {});
+
 inline sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                            std::span<const uint8_t> weights, const DeviceBuffer<float>& input,
                            DeviceBuffer<float>& output, size_t rows, const Routes& routes = {}) {
