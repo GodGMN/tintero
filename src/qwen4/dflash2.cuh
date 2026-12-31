@@ -1014,6 +1014,22 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
     __shared__ float s_pg[512];
 
     if (tid == 0) s_prev = anchor_token_ptr ? *anchor_token_ptr : anchor_token;
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    // All candidate token ids for r=0..n_draft-1 are already known: prefetch succ_w rows into L2 in parallel
+    // so the sequential lattice walk hits L2 instead of paying 7 serial DRAM miss chains.
+    if (k < top_k) {
+        for (int rr = 0; rr < n_draft; ++rr) {
+            const int cid = top20_rows[rr * top20_stride + k].id;
+            if (cid >= 0) {
+                const uint8_t* s_row = succ_w + size_t(cid) * succ_rb;
+                for (size_t off = size_t(lane) * 128; off < succ_rb; off += 32 * 128) {
+                    const uint8_t* p = s_row + off;
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+                }
+            }
+        }
+    }
+#endif
     __syncthreads();
 
     const bool use_smem_pg = (rank <= 512);
@@ -1087,28 +1103,15 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
             const double cur_temp = temperature_ptr ? *temperature_ptr : temperature;
 
             if (cur_temp > 0.0 && uniforms != nullptr) {
-                double p = (lane < top_k) ? exp((double(s_scores[lane]) - double(smax_f)) / cur_temp) : 0.0;
-                double sum = p;
+                const float inv_t = 1.0f / static_cast<float>(cur_temp);
+                const float pf = (lane < top_k) ? expf((s_scores[lane] - smax_f) * inv_t) : 0.0f;
+                float sumf = pf;
                 #pragma unroll
                 for (int off = 8; off > 0; off >>= 1) {
-                    uint64_t bits;
-                    memcpy(&bits, &sum, sizeof(bits));
-                    const uint32_t lo = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(bits), off);
-                    const uint32_t hi = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(bits >> 32), off);
-                    const uint64_t obits = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
-                    double other;
-                    memcpy(&other, &obits, sizeof(other));
-                    sum += other;
+                    sumf += __shfl_xor_sync(0xffffffffu, sumf, off);
                 }
-                {
-                    uint64_t bits;
-                    memcpy(&bits, &sum, sizeof(bits));
-                    const uint32_t lo = __shfl_sync(0xffffffffu, static_cast<uint32_t>(bits), 0);
-                    const uint32_t hi = __shfl_sync(0xffffffffu, static_cast<uint32_t>(bits >> 32), 0);
-                    const uint64_t obits = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
-                    memcpy(&sum, &obits, sizeof(sum));
-                }
-                p = (lane < top_k && sum > 0.0) ? (p / sum) : 0.0;
+                sumf = __shfl_sync(0xffffffffu, sumf, 0);
+                const double p = (lane < top_k && sumf > 0.0f) ? double(pf / sumf) : 0.0;
                 if (lane < 16) s_probs[lane] = p;
                 __syncwarp();
 

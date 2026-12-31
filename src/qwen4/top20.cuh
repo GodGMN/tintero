@@ -42,9 +42,8 @@ __global__ void gather_top20(const float* logits, int vocab, const uint64_t* key
     out[i] = {id, id >= 0 ? logits[size_t(blockIdx.x) * vocab + id] : 0.f};
 }
 
-#ifdef STRATA_USE_HIP
-// A Wave32 holds a descending list, one key per lane. The two halves
-// of a bitonic split can be compared without exchanging data through LDS.
+// A warp/wave32 holds a descending list, one key per lane. The two halves
+// of a bitonic split can be compared without exchanging data through shared memory.
 __device__ __forceinline__ uint64_t top20_merge_wave(uint64_t key, int lane) {
     #pragma unroll
     for (int gap = 16; gap; gap >>= 1) {
@@ -115,13 +114,12 @@ __global__ void gather_top20_wave(const float* logits, int vocab, const uint64_t
     if (threadIdx.x < shortlist) {
         if constexpr (Final) {
             const int id = key && key != UINT64_MAX ? int(~unsigned(key)) : -1;
-            out[blockIdx.y * shortlist + lane] = {id, id >= 0 ? logits[size_t(blockIdx.y) * vocab + id] : 0.f};
+            out[size_t(blockIdx.y) * shortlist + lane] = {id, id >= 0 ? logits[size_t(blockIdx.y) * vocab + id] : 0.f};
         } else {
             next[(size_t(blockIdx.y) * gridDim.x + blockIdx.x) * shortlist + lane] = key;
         }
     }
 }
-#endif
 
 inline size_t top20_scratch_bytes(int rows, int vocab) {
     return size_t(rows) * ((vocab + top_tile - 1) / top_tile) * shortlist * sizeof(uint64_t);
@@ -130,7 +128,6 @@ inline size_t top20_scratch_bytes(int rows, int vocab) {
 inline void select_top20(const float* logits, int rows, int vocab, uint64_t* keys, uint64_t* next,
                          RankedLogit* out, cudaStream_t stream, bool wave32 = false) {
     int tiles = (vocab + top_tile - 1) / top_tile;
-#ifdef STRATA_USE_HIP
     if (wave32 && tiles <= 256) {
         top20_tiles_wave<8><<<dim3(tiles, rows), 256, 0, stream>>>(logits, vocab, keys);
         if (tiles > 16) {
@@ -142,7 +139,6 @@ inline void select_top20(const float* logits, int rows, int vocab, uint64_t* key
         gather_top20_wave<true><<<dim3(1, rows), 512, 0, stream>>>(logits, vocab, keys, tiles, nullptr, out);
         return;
     }
-#endif
     reduce_top20<true><<<dim3(tiles, rows), 128, 0, stream>>>(logits, nullptr, vocab, keys);
     while (tiles > 1) {
         const int count = tiles * shortlist;

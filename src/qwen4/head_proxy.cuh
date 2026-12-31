@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace qwen4 {
 
@@ -793,15 +794,15 @@ __global__ void unpack_top20_candidates_kernel(const uint64_t* __restrict__ keys
     out[i] = {id, score};
 }
 
-// Batched multi-query (1 <= B <= MaxB) 1-bit / 2-bit dp4a proxy GEMV.
-// Reads the compact proxy codes + scales ONCE per vocab row for all B draft rows!
-template <int BITS, int MaxB>
+// Batched multi-query (1 <= B <= 8) 1-bit / 2-bit dp4a proxy GEMV.
+// Compile-time B keeps acc[B] in registers (zero local-memory spills) and reads codes+scales ONCE for all B rows.
+template <int BITS, int B>
 __global__ void proxy_gemv_dp4a_batch_kernel(const void* __restrict__ codes_v,
                                              const __half* __restrict__ scales,
                                              const float* __restrict__ x,
                                              float* __restrict__ scores,
                                              uint32_t* __restrict__ aux,
-                                             int K, int vocab, int B) {
+                                             int K, int vocab) {
 #if defined(STRATA_USE_HIP) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     extern __shared__ uint32_t smem_u32[];
     const int n_groups = K >> 5;
@@ -839,10 +840,10 @@ __global__ void proxy_gemv_dp4a_batch_kernel(const void* __restrict__ codes_v,
     }
     __syncthreads();
 
-    float local_max[MaxB], local_min[MaxB];
-    int local_nf[MaxB];
+    float local_max[B], local_min[B];
+    int local_nf[B];
     #pragma unroll
-    for (int t = 0; t < MaxB; ++t) {
+    for (int t = 0; t < B; ++t) {
         local_max[t] = -INFINITY;
         local_min[t] = INFINITY;
         local_nf[t] = 0;
@@ -850,14 +851,15 @@ __global__ void proxy_gemv_dp4a_batch_kernel(const void* __restrict__ codes_v,
 
     const int row_step = gridDim.x * 8;
     for (int row = blockIdx.x * 8 + warp; row < vocab; row += row_step) {
-        float acc[MaxB];
+        float acc[B];
         #pragma unroll
-        for (int t = 0; t < MaxB; ++t) acc[t] = 0.0f;
+        for (int t = 0; t < B; ++t) acc[t] = 0.0f;
         const size_t base = size_t(row) * n_groups;
         for (int g = lane; g < n_groups; g += 32) {
             const float scale = __half2float(scales[base + g]);
             if constexpr (BITS == 1) {
                 const uint32_t m0 = static_cast<const uint32_t*>(codes_v)[base + g];
+                #pragma unroll
                 for (int t = 0; t < B; ++t) {
                     const int gt = t * n_groups + g;
                     int32_t s0 = 0;
@@ -870,6 +872,7 @@ __global__ void proxy_gemv_dp4a_batch_kernel(const void* __restrict__ codes_v,
             } else {
                 const uint2 m = static_cast<const uint2*>(codes_v)[base + g];
                 const uint32_t m0 = m.x, m1 = m.y;
+                #pragma unroll
                 for (int t = 0; t < B; ++t) {
                     const int gt = t * n_groups + g;
                     int32_t s0 = 0, s1 = 0;
@@ -883,6 +886,7 @@ __global__ void proxy_gemv_dp4a_batch_kernel(const void* __restrict__ codes_v,
                 }
             }
         }
+        #pragma unroll
         for (int t = 0; t < B; ++t) {
             const float score = wp_sum(acc[t]);
             if (lane == 0) {
@@ -897,9 +901,10 @@ __global__ void proxy_gemv_dp4a_batch_kernel(const void* __restrict__ codes_v,
         }
     }
 
-    __shared__ float sm_max[MaxB][8], sm_min[MaxB][8];
-    __shared__ int sm_nf[MaxB][8];
+    __shared__ float sm_max[B][8], sm_min[B][8];
+    __shared__ int sm_nf[B][8];
     if (lane == 0) {
+        #pragma unroll
         for (int t = 0; t < B; ++t) {
             sm_max[t][warp] = local_max[t];
             sm_min[t][warp] = local_min[t];
@@ -922,7 +927,7 @@ __global__ void proxy_gemv_dp4a_batch_kernel(const void* __restrict__ codes_v,
         if (bnf) atomicOr(&row_aux[kAuxNonFinite], 1u);
     }
 #else
-    (void)codes_v; (void)scales; (void)x; (void)scores; (void)aux; (void)K; (void)vocab; (void)B;
+    (void)codes_v; (void)scales; (void)x; (void)scores; (void)aux; (void)K; (void)vocab;
 #endif
 }
 
@@ -1340,12 +1345,25 @@ struct HeadProxy {
         const int n_groups = width >> 5;
         const size_t smem_bytes = size_t(B) * size_t(n_groups) * (8 * sizeof(int32_t) + sizeof(float) + sizeof(int32_t));
         const int grid = std::min((vocab + 7) / 8, sm_count * 12);
-        if (bits == 1) {
-            head_proxy_detail::proxy_gemv_dp4a_batch_kernel<1, 8><<<grid, 256, smem_bytes, stream>>>(
-                d_codes, d_scales, d_x, d_scores_batch, d_aux_batch, width, vocab, B);
-        } else {
-            head_proxy_detail::proxy_gemv_dp4a_batch_kernel<2, 8><<<grid, 256, smem_bytes, stream>>>(
-                d_codes, d_scales, d_x, d_scores_batch, d_aux_batch, width, vocab, B);
+        auto launch_b = [&](auto b_tag) {
+            constexpr int kB = decltype(b_tag)::value;
+            if (bits == 1) {
+                head_proxy_detail::proxy_gemv_dp4a_batch_kernel<1, kB><<<grid, 256, smem_bytes, stream>>>(
+                    d_codes, d_scales, d_x, d_scores_batch, d_aux_batch, width, vocab);
+            } else {
+                head_proxy_detail::proxy_gemv_dp4a_batch_kernel<2, kB><<<grid, 256, smem_bytes, stream>>>(
+                    d_codes, d_scales, d_x, d_scores_batch, d_aux_batch, width, vocab);
+            }
+        };
+        switch (B) {
+            case 1: launch_b(std::integral_constant<int, 1>{}); break;
+            case 2: launch_b(std::integral_constant<int, 2>{}); break;
+            case 3: launch_b(std::integral_constant<int, 3>{}); break;
+            case 4: launch_b(std::integral_constant<int, 4>{}); break;
+            case 5: launch_b(std::integral_constant<int, 5>{}); break;
+            case 6: launch_b(std::integral_constant<int, 6>{}); break;
+            case 7: launch_b(std::integral_constant<int, 7>{}); break;
+            default: launch_b(std::integral_constant<int, 8>{}); break;
         }
         const int hgrid = std::min((vocab + 255) / 256, sm_count * 4);
         head_proxy_detail::proxy_hist_batch_kernel<<<dim3(hgrid, B), 256, 0, stream>>>(

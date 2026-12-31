@@ -5998,6 +5998,206 @@ __global__ void recurrent_verify_conv4_l2_stash_kernel(float* __restrict__ qkv_b
     }
 }
 
+// Fused verify (M = 2..kMaxVerifyTokens, dim == 128, taps == 4) conv4 + SiLU + Q/K L2 norm +
+// rollback stash + DeltaNet recurrence in ONE launch!
+// Eliminates recurrent_verify_conv4_l2_stash_kernel (30 launches/step) AND global qkv round-trip.
+// Uses lock-free acq_rel read-completion counter per key_head so q/k conv_state is updated only
+// after all CTAs sharing that key_head have loaded the prior conv_state into registers (zero race).
+// Grid: (value_heads, 4), Block: 256 (8 warps = 4 rows/warp = 32 rows/CTA).
+__global__ void recurrent_verify_conv4_deltanet_kernel(const float* __restrict__ qkv_base, size_t qkv_stride,
+                                                       const float* __restrict__ beta_base, size_t ba_stride,
+                                                       const float* __restrict__ alpha_base, size_t alpha_stride,
+                                                       float* __restrict__ conv_state,
+                                                       const float* __restrict__ conv_w,
+                                                       const int* __restrict__ d_pos,
+                                                       const float* __restrict__ dt,
+                                                       const float* __restrict__ ssm_a,
+                                                       float* __restrict__ state_mem,
+                                                       float* __restrict__ raw_out,
+                                                       int channels, int key_heads, int value_heads, int M, float eps,
+                                                       int* __restrict__ conv_read_cnt,
+                                                       float* __restrict__ conv_snaps,
+                                                       float* __restrict__ dst_qkv,
+                                                       float* __restrict__ dst_ba,
+                                                       float* __restrict__ saved_s0) {
+    const int head = blockIdx.x;
+    const int blk_y = blockIdx.y; // 0..3
+    const int tid = threadIdx.x;  // 0..255
+    const int warp = tid >> 5;    // 0..7
+    const int lane = tid & 31;    // 0..31
+
+    const int key_width = key_heads * 128;
+    const int val_width = value_heads * 128;
+    const int kh = head % key_heads;
+    const int group_ctas = (value_heads / key_heads) * 4;
+    const bool is_k = (tid >= 128);
+    const int d = tid & 127;
+    const int c_qk = is_k ? (key_width + kh * 128 + d) : (kh * 128 + d);
+    const int c_v = 2 * key_width + head * 128 + blk_y * 32 + tid;
+
+    alignas(16) __shared__ float s_q[kMaxVerifyTokens][128];
+    alignas(16) __shared__ float s_k[kMaxVerifyTokens][128];
+    __shared__ float s_v[kMaxVerifyTokens][32];
+    __shared__ float s_decay[kMaxVerifyTokens];
+    __shared__ float s_update[kMaxVerifyTokens];
+    __shared__ float s_w[2][8];
+
+    // Load initial conv_state into registers (plain coherent loads, never __ldg).
+    float buf_qk[4];
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        buf_qk[t] = conv_state[size_t(t) * channels + c_qk];
+    }
+    const float4 w4_qk = __ldg(reinterpret_cast<const float4*>(conv_w) + c_qk);
+    const float w_qk[4] = {w4_qk.x, w4_qk.y, w4_qk.z, w4_qk.w};
+
+    float buf_v[4];
+    float w_v[4];
+    if (tid < 32) {
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            buf_v[t] = conv_state[size_t(t) * channels + c_v];
+        }
+        const float4 w4_v = __ldg(reinterpret_cast<const float4*>(conv_w) + c_v);
+        w_v[0] = w4_v.x; w_v[1] = w4_v.y; w_v[2] = w4_v.z; w_v[3] = w4_v.w;
+    }
+
+    const float a_h = ssm_a[head];
+    const float dt_h = dt[head];
+    if (tid < M) {
+        const float al = __ldg(alpha_base + size_t(tid) * alpha_stride + head);
+        const float bt = __ldg(beta_base + size_t(tid) * ba_stride + head);
+        s_decay[tid] = expf(a_h * d_softplus(al + dt_h));
+        s_update[tid] = d_sigmoid(bt);
+    }
+
+    int cur = (*d_pos) & 3;
+    const bool write_qk_snap = (head < key_heads && blk_y == 0);
+
+    for (int m = 0; m < M; ++m) {
+        const float* qkv_m = qkv_base + size_t(m) * qkv_stride;
+        const int next = (cur + 1) & 3;
+
+        buf_qk[cur] = qkv_m[c_qk];
+        float sum_qk = 0.0f;
+        int slot = next;
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            sum_qk = fmaf(buf_qk[slot], w_qk[t], sum_qk);
+            slot = (slot + 1) & 3;
+        }
+        float out_qk = sum_qk * d_sigmoid(sum_qk);
+        if (conv_snaps && write_qk_snap && m + 1 < M) {
+            float* snap = conv_snaps + size_t(m) * 4 * channels;
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) snap[size_t(t) * channels + c_qk] = buf_qk[t];
+        }
+
+        const int sb = m & 1;
+        const float sq = warp_reduce_sum(out_qk * out_qk);
+        if (lane == 0) s_w[sb][warp] = sq;
+        __syncthreads();
+        const int wb = is_k ? 4 : 0;
+        const float scale = rsqrtf(s_w[sb][wb] + s_w[sb][wb + 1] + s_w[sb][wb + 2] + s_w[sb][wb + 3] + eps);
+        out_qk *= scale;
+        if (is_k) s_k[m][d] = out_qk;
+        else s_q[m][d] = out_qk;
+        if (dst_qkv && write_qk_snap && m + 1 < M) {
+            dst_qkv[size_t(m) * channels + c_qk] = out_qk;
+        }
+
+        if (tid < 32) {
+            buf_v[cur] = qkv_m[c_v];
+            float sum_v = 0.0f;
+            int slot_v = next;
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                sum_v = fmaf(buf_v[slot_v], w_v[t], sum_v);
+                slot_v = (slot_v + 1) & 3;
+            }
+            const float out_v = sum_v * d_sigmoid(sum_v);
+            s_v[m][tid] = out_v;
+            if (conv_snaps && m + 1 < M) {
+                float* snap = conv_snaps + size_t(m) * 4 * channels;
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) snap[size_t(t) * channels + c_v] = buf_v[t];
+            }
+            if (dst_qkv && m + 1 < M) {
+                dst_qkv[size_t(m) * channels + c_v] = out_v;
+            }
+        }
+        if (dst_ba && head == 0 && blk_y == 0 && tid < value_heads && m + 1 < M) {
+            dst_ba[size_t(m) * (2 * value_heads) + tid] = beta_base[size_t(m) * ba_stride + tid];
+            dst_ba[size_t(m) * (2 * value_heads) + value_heads + tid] = alpha_base[size_t(m) * alpha_stride + tid];
+        }
+        cur = next;
+    }
+
+    __syncthreads();
+    __shared__ int s_is_last;
+    if (tid == 0) {
+        int old = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("atom.acq_rel.gpu.add.s32 %0, [%1], 1;" : "=r"(old) : "l"(conv_read_cnt + kh) : "memory");
+#else
+        __threadfence();
+        old = atomicAdd(conv_read_cnt + kh, 1);
+#endif
+        const int last = (old == group_ctas - 1) ? 1 : 0;
+        if (last) conv_read_cnt[kh] = 0;
+        s_is_last = last;
+    }
+    __syncthreads();
+
+    if (s_is_last) {
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            conv_state[size_t(t) * channels + c_qk] = buf_qk[t];
+        }
+    }
+    if (tid < 32) {
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            conv_state[size_t(t) * channels + c_v] = buf_v[t];
+        }
+    }
+
+    // 8 warps x 4 rows/warp = 32 rows/CTA of DeltaNet recurrence, reading s_q/s_k/s_v from SMEM.
+    const float q_scale = rsqrtf(128.0f);
+    const size_t head_state_off = size_t(head) * 128 * 128;
+    const int j_base = blk_y * 32 + warp * 4;
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int j_loc = warp * 4 + r;
+        const int j = j_base + r;
+        float4* row_ptr = reinterpret_cast<float4*>(state_mem + head_state_off + size_t(j) * 128);
+        float4 rv = row_ptr[lane];
+        if (saved_s0) {
+            reinterpret_cast<float4*>(saved_s0 + head_state_off + size_t(j) * 128)[lane] = rv;
+        }
+        for (int m = 0; m < M; ++m) {
+            const float4 qv = reinterpret_cast<const float4*>(s_q[m])[lane];
+            const float4 kv = reinterpret_cast<const float4*>(s_k[m])[lane];
+            const float vj = s_v[m][j_loc];
+            const float decay = s_decay[m];
+            const float update = s_update[m];
+
+            rv.x *= decay; rv.y *= decay; rv.z *= decay; rv.w *= decay;
+            float pred = rv.x * kv.x + rv.y * kv.y + rv.z * kv.z + rv.w * kv.w;
+            pred = __shfl_sync(0xffffffffu, warp_reduce_sum(pred), 0);
+            const float delta = (vj - pred) * update;
+            rv.x = fmaf(delta, kv.x, rv.x);
+            rv.y = fmaf(delta, kv.y, rv.y);
+            rv.z = fmaf(delta, kv.z, rv.z);
+            rv.w = fmaf(delta, kv.w, rv.w);
+            float val = rv.x * qv.x + rv.y * qv.y + rv.z * qv.z + rv.w * qv.w;
+            val = warp_reduce_sum(val);
+            if (lane == 0) raw_out[size_t(m) * val_width + head * 128 + j] = val * q_scale;
+        }
+        row_ptr[lane] = rv;
+    }
+}
+
 // Fused GDN per-head RMSNorm + gate + NVFP4 activation quantization for ssm_out (dim=128, val_heads=32, K=4096).
 // Eliminates writing FP32 d_ssm_in AND eliminates 30 quantize_rows_nvfp4 launches per pass!
 // Grid: M, Block: 512 (32 heads x 16 threads/head, 2 float4s/thread -> 4 lanes = 16-elem NVFP4 block!).
@@ -15008,6 +15208,7 @@ struct GpuModel::Impl {
     GpuBuf d_moe_mid_k64_outer;
     GpuBuf d_moe_work_tiles, d_moe_n_tiles;
     GpuBuf d_hc_down_part, d_norm_h2, d_low_fp4, d_low_sf, d_low_outer;
+    GpuBuf d_hc_done_cnt, d_gdn_conv_cnt;
     int hidden_nvfp4_rows = 0;
     GpuBuf d_small_q8, d_small_ds;
     GpuBuf d_hit_rows, d_moe_down_parts, d_pk_moe_sync, d_row_of, d_row_updates;
@@ -15424,6 +15625,7 @@ struct GpuModel::Impl {
         cuda_iq_down_dp4a = (cc_major >= 8) && env_flag_default_on("TINTERO_QWEN4_IQ_DOWN_Q8");
         cuda_sm120a_fp4_mma = (cc_major >= 12) && env_flag_default_on("TINTERO_QWEN4_NVFP4_MMA") &&
                               nvfp4_k::sm120a_fp4_mma_compiled(stream);
+        rdna4_top20 = (cc_major >= 12) && env_flag_default_on("TINTERO_QWEN4_FAST_TOP20");
         if (const char* v = std::getenv("TINTERO_QWEN4_NVFP4_MMA_MIN_M"); v && *v) {
             cuda_nvfp4_mma_min_m = std::max(2, std::atoi(v));
         }
@@ -16255,11 +16457,14 @@ struct GpuModel::Impl {
                              double(head_bitplane.total_bytes()) / double(size_t(1) << 20));
             }
         }
-        // Build compact 2-bit/1-bit batched LM-head proxy for DFlash2 draft head (opt-in via TINTERO_QWEN4_DFLASH_HEAD_PROXY=1|2).
+        // Build compact 2-bit/1-bit batched LM-head proxy for DFlash2 draft head (lossless speculative drafting).
+        // Default 2-bit (k_cand=256, ~152 MiB) on Blackwell sm_120a with Q8_0 output_w; override with TINTERO_QWEN4_DFLASH_HEAD_PROXY=0|1|2.
         if (has_dflash && output_w.on_gpu && (width % 32 == 0) && width <= 4096) {
             int df_proxy_bits = 0;
             if (const char* v = std::getenv("TINTERO_QWEN4_DFLASH_HEAD_PROXY"); v && v[0] != '\0') {
                 df_proxy_bits = std::atoi(v);
+            } else if (cuda_sm120a_fp4_mma && all_gpu && experts_gpu && output_w.type == QUANT_Q8_0) {
+                df_proxy_bits = 2;
             }
             if (df_proxy_bits == 1 || df_proxy_bits == 2) {
                 const int df_proxy_k_raw = []() {
@@ -16958,6 +17163,11 @@ struct GpuModel::Impl {
             d_low_fp4.alloc(q8_rows * (size_t(rank) >> 1));
             d_low_sf.alloc(q8_rows * (size_t(rank) >> 4));
             d_low_outer.alloc(q8_rows * sizeof(float));
+            d_hc_done_cnt.alloc(sizeof(int));
+            check_cuda(cudaMemsetAsync(d_hc_done_cnt.ptr, 0, sizeof(int), stream), "zero d_hc_done_cnt");
+            const size_t gdn_cnt_bytes = size_t(std::max(1, ssm_key_heads)) * sizeof(int);
+            d_gdn_conv_cnt.alloc(gdn_cnt_bytes);
+            check_cuda(cudaMemsetAsync(d_gdn_conv_cnt.ptr, 0, gdn_cnt_bytes, stream), "zero d_gdn_conv_cnt");
         }
 #endif
 
@@ -17322,6 +17532,8 @@ struct GpuModel::Impl {
         fn(d_low_fp4);
         fn(d_low_sf);
         fn(d_low_outer);
+        fn(d_hc_done_cnt);
+        fn(d_gdn_conv_cnt);
         fn(d_small_q8);
         fn(d_small_ds);
         fn(d_linear_half);
@@ -18961,7 +19173,9 @@ struct GpuModel::Impl {
                     mx.down.data, d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
                     d_nvfp4_x_outer.as<float>(), d_hc_down_part.as<float>(),
                     d_low_fp4.as<uint8_t>(), d_low_sf.as<uint8_t>(), d_low_outer.as<float>(),
-                    d_scatter.as<float>(), M, mx.down.width, rank, streams, down_rows, stream);
+                    d_scatter.as<float>(), M, mx.down.width, rank, streams, down_rows, stream,
+                    (d_hc_done_cnt.ptr && env_flag_default_on("TINTERO_QWEN4_HC_DOWN_FUSED"))
+                        ? d_hc_done_cnt.as<int>() : nullptr);
                 nvfp4_dense::launch_hc_up_reduce_nvfp4_mma_small_fp4(
                     mx.up.data, d_low_fp4.as<uint8_t>(), d_low_sf.as<uint8_t>(), d_low_outer.as<float>(),
                     d_norm_h2.as<__half>(), d_hidden.as<float>(), M, width, stream);
@@ -20021,10 +20235,33 @@ struct GpuModel::Impl {
                                                ssm_taps == 4 && ssm_dim == 128 && (ssm_ch % 128 == 0);
             const bool sm120_verify_conv_l2 = (cc_major >= 12) && M <= kMaxVerifyTokens &&
                                               ssm_taps == 4 && ssm_dim == 128 && (ssm_ch % 128 == 0);
+            const bool sm120_verify_gdn_fused = sm120_verify_conv_l2 &&
+                                                (ssm_key_heads > 0) && (ssm_val_heads % ssm_key_heads == 0) &&
+                                                d_gdn_conv_cnt.ptr != nullptr &&
+                                                env_flag_default_on("TINTERO_QWEN4_VERIFY_GDN_FUSED");
 #else
             const bool sm120_prefill_conv_l2 = false;
             const bool sm120_verify_conv_l2 = false;
+            const bool sm120_verify_gdn_fused = false;
 #endif
+#ifndef STRATA_USE_HIP
+            if (sm120_verify_gdn_fused) {
+                if (gdn_side_ba) {
+                    check_cuda(cudaStreamWaitEvent(stream, qsa_join_ev, 0), "wait gdn ba join");
+                }
+                recurrent_verify_conv4_deltanet_kernel<<<dim3(ssm_val_heads, 4), 256, 0, stream>>>(
+                    qkv_base, qkv_stride, b_base, b_stride, a_base, a_stride,
+                    L.d_conv_state.as<float>(), L.d_ssm_conv, d_pos.as<int>(),
+                    L.d_ssm_dt, L.d_ssm_a, L.d_ssm_state.as<float>(), d_ssm_in.as<float>(),
+                    ssm_ch, ssm_key_heads, ssm_val_heads, M, eps,
+                    d_gdn_conv_cnt.as<int>(),
+                    do_snap ? L.d_conv_state_snaps.as<float>() : nullptr,
+                    do_snap ? L.d_ssm_verify_qkv.as<float>() : nullptr,
+                    do_snap ? L.d_ssm_verify_ba.as<float>() : nullptr,
+                    do_snap ? L.d_ssm_state_first.as<float>() : nullptr);
+            } else
+#endif
+            {
 #ifdef STRATA_USE_HIP
             if (verify_conv) {
                 verify_conv_rows(L, M, qkv_base, qkv_stride, b_base, a_base, b_stride, d_pos.as<int>());
@@ -20145,6 +20382,7 @@ struct GpuModel::Impl {
                     ssm_dim, ssm_key_heads, ssm_val_heads, M,
                     do_snap ? L.d_ssm_state_first.as<float>() : nullptr);
             }
+            } // end !sm120_verify_gdn_fused
 #ifndef STRATA_USE_HIP
             if (!L.rotate_out && !exact_rows && !active_lora_generation && cuda_sm120a_fp4_mma &&
                 L.ssm_out.on_gpu && L.ssm_out.type == QUANT_NVFP4 &&

@@ -3,6 +3,8 @@
 
 #include "../src/qwen4/nvfp4_dense_kernels.hpp"
 #include "../src/qwen4/nvfp4_moe_kernels.cuh"
+#include "../src/qwen4/top20.cuh"
+#include "../src/qwen4/head_proxy.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -736,6 +738,219 @@ int main() {
     test_dense_case(2048, 12288, 2048, true);
     test_dense_case(2048, 260, 8192, true);
     test_hc_and_shexp();
+
+    // 6. Block 5: Single-launch fused hc_down_nvfp4_mma_split_act_quant vs 2-kernel (bit-exact + timing)
+    {
+        constexpr int K = 8192, rank = 256, streams = 4, down_rows = 260;
+        std::vector<float> w_f(size_t(down_rows) * K);
+        for (size_t i = 0; i < w_f.size(); ++i) w_f[i] = det_val(i + 901) * 0.25f;
+        const size_t eb = qwen4::nvfp4::expert_bytes(down_rows, K);
+        std::vector<uint8_t> w_slab(eb, 0);
+        qwen4::nvfp4::quantize_f32_to_nvfp4_expert(w_f.data(), down_rows, K, w_slab.data());
+        uint8_t* d_w = nullptr;
+        int* d_done = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_w, w_slab.size()));
+        CHECK_CUDA(cudaMalloc(&d_done, sizeof(int)));
+        CHECK_CUDA(cudaMemcpy(d_w, w_slab.data(), w_slab.size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemset(d_done, 0, sizeof(int)));
+
+        for (int M : {2, 3, 5, 8}) {
+            std::vector<float> x_f(size_t(M) * K);
+            for (size_t i = 0; i < x_f.size(); ++i) x_f[i] = det_val(i + 902 + M * 13) * 0.8f;
+            float *d_x = nullptr, *d_xo = nullptr, *d_tmp = nullptr;
+            float *d_lo_ref = nullptr, *d_lo_fus = nullptr, *d_sc_ref = nullptr, *d_sc_fus = nullptr;
+            uint8_t *d_xf = nullptr, *d_xs = nullptr;
+            uint8_t *d_lf_ref = nullptr, *d_ls_ref = nullptr, *d_lf_fus = nullptr, *d_ls_fus = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_x, x_f.size() * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_xf, size_t(M) * (K >> 1)));
+            CHECK_CUDA(cudaMalloc(&d_xs, size_t(M) * (K >> 4)));
+            CHECK_CUDA(cudaMalloc(&d_xo, size_t(M) * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_tmp, size_t(8) * M * down_rows * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_lf_ref, size_t(M) * (rank >> 1)));
+            CHECK_CUDA(cudaMalloc(&d_ls_ref, size_t(M) * (rank >> 4)));
+            CHECK_CUDA(cudaMalloc(&d_lo_ref, size_t(M) * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_sc_ref, size_t(M) * streams * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_lf_fus, size_t(M) * (rank >> 1)));
+            CHECK_CUDA(cudaMalloc(&d_ls_fus, size_t(M) * (rank >> 4)));
+            CHECK_CUDA(cudaMalloc(&d_lo_fus, size_t(M) * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_sc_fus, size_t(M) * streams * sizeof(float)));
+            CHECK_CUDA(cudaMemcpy(d_x, x_f.data(), x_f.size() * sizeof(float), cudaMemcpyHostToDevice));
+            qwen4::nvfp4_k::launch_quantize_rows_nvfp4(d_x, d_xf, d_xs, d_xo, M, K, nullptr);
+
+            qwen4::nvfp4_dense::launch_hc_down_nvfp4_mma_quant(
+                d_w, d_xf, d_xs, d_xo, d_tmp, d_lf_ref, d_ls_ref, d_lo_ref, d_sc_ref,
+                M, K, rank, streams, down_rows, nullptr, nullptr);
+            // Run fused 3 times back-to-back to verify done_cnt self-reset!
+            for (int rep = 0; rep < 3; ++rep) {
+                qwen4::nvfp4_dense::launch_hc_down_nvfp4_mma_quant(
+                    d_w, d_xf, d_xs, d_xo, d_tmp, d_lf_fus, d_ls_fus, d_lo_fus, d_sc_fus,
+                    M, K, rank, streams, down_rows, nullptr, d_done);
+            }
+            CHECK_CUDA(cudaDeviceSynchronize());
+            std::vector<uint8_t> lf_ref(size_t(M) * (rank >> 1)), lf_fus(size_t(M) * (rank >> 1));
+            std::vector<uint8_t> ls_ref(size_t(M) * (rank >> 4)), ls_fus(size_t(M) * (rank >> 4));
+            std::vector<float> lo_ref(M), lo_fus(M), sc_ref(M * streams), sc_fus(M * streams);
+            int done_after = -1;
+            CHECK_CUDA(cudaMemcpy(lf_ref.data(), d_lf_ref, lf_ref.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(lf_fus.data(), d_lf_fus, lf_fus.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(ls_ref.data(), d_ls_ref, ls_ref.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(ls_fus.data(), d_ls_fus, ls_fus.size(), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(lo_ref.data(), d_lo_ref, lo_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(lo_fus.data(), d_lo_fus, lo_fus.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(sc_ref.data(), d_sc_ref, sc_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(sc_fus.data(), d_sc_fus, sc_fus.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(&done_after, d_done, sizeof(int), cudaMemcpyDeviceToHost));
+            if (done_after != 0 || lf_ref != lf_fus || ls_ref != ls_fus ||
+                rel_l2(lo_fus, lo_ref) > 1e-6 || rel_l2(sc_fus, sc_ref) > 1e-6) {
+                std::fprintf(stderr, "FAIL fused hc_down_nvfp4_mma_quant M=%d done=%d\n", M, done_after);
+                std::exit(1);
+            }
+            if (M == 8) {
+                cudaEvent_t e0, e1;
+                CHECK_CUDA(cudaEventCreate(&e0)); CHECK_CUDA(cudaEventCreate(&e1));
+                constexpr int IT = 300;
+                CHECK_CUDA(cudaEventRecord(e0));
+                for (int it = 0; it < IT; ++it) {
+                    qwen4::nvfp4_dense::launch_hc_down_nvfp4_mma_quant(
+                        d_w, d_xf, d_xs, d_xo, d_tmp, d_lf_ref, d_ls_ref, d_lo_ref, d_sc_ref,
+                        M, K, rank, streams, down_rows, nullptr, nullptr);
+                }
+                CHECK_CUDA(cudaEventRecord(e1)); CHECK_CUDA(cudaEventSynchronize(e1));
+                float ms2 = 0.0f; CHECK_CUDA(cudaEventElapsedTime(&ms2, e0, e1));
+                CHECK_CUDA(cudaEventRecord(e0));
+                for (int it = 0; it < IT; ++it) {
+                    qwen4::nvfp4_dense::launch_hc_down_nvfp4_mma_quant(
+                        d_w, d_xf, d_xs, d_xo, d_tmp, d_lf_fus, d_ls_fus, d_lo_fus, d_sc_fus,
+                        M, K, rank, streams, down_rows, nullptr, d_done);
+                }
+                CHECK_CUDA(cudaEventRecord(e1)); CHECK_CUDA(cudaEventSynchronize(e1));
+                float ms1 = 0.0f; CHECK_CUDA(cudaEventElapsedTime(&ms1, e0, e1));
+                std::printf("hc_down_nvfp4_mma_quant M=8 bit-exact: 2-kern=%.2f us  fused-1-kern=%.2f us\n",
+                            ms2 * 1000.0f / IT, ms1 * 1000.0f / IT);
+                CHECK_CUDA(cudaEventDestroy(e0)); CHECK_CUDA(cudaEventDestroy(e1));
+            }
+            CHECK_CUDA(cudaFree(d_x)); CHECK_CUDA(cudaFree(d_xf)); CHECK_CUDA(cudaFree(d_xs)); CHECK_CUDA(cudaFree(d_xo));
+            CHECK_CUDA(cudaFree(d_tmp)); CHECK_CUDA(cudaFree(d_lf_ref)); CHECK_CUDA(cudaFree(d_ls_ref));
+            CHECK_CUDA(cudaFree(d_lo_ref)); CHECK_CUDA(cudaFree(d_sc_ref));
+            CHECK_CUDA(cudaFree(d_lf_fus)); CHECK_CUDA(cudaFree(d_ls_fus));
+            CHECK_CUDA(cudaFree(d_lo_fus)); CHECK_CUDA(cudaFree(d_sc_fus));
+        }
+        CHECK_CUDA(cudaFree(d_w)); CHECK_CUDA(cudaFree(d_done));
+    }
+
+    // 7. Block 5: Fast warp-bitonic select_top20 vs cub::BlockRadixSort on full 248,320 vocab
+    {
+        constexpr int V = 248320;
+        for (int M : {1, 3, 4, 7, 8}) {
+            std::vector<float> logits(size_t(M) * V);
+            for (size_t i = 0; i < logits.size(); ++i) logits[i] = det_val(i + 1101 + M * 17) * 15.0f;
+            float* d_logits = nullptr;
+            uint64_t *d_k0 = nullptr, *d_k1 = nullptr;
+            qwen4::RankedLogit *d_out_cub = nullptr, *d_out_wave = nullptr;
+            const size_t kb = qwen4::top20_scratch_bytes(M, V);
+            CHECK_CUDA(cudaMalloc(&d_logits, logits.size() * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_k0, kb));
+            CHECK_CUDA(cudaMalloc(&d_k1, kb));
+            CHECK_CUDA(cudaMalloc(&d_out_cub, size_t(M) * qwen4::shortlist * sizeof(qwen4::RankedLogit)));
+            CHECK_CUDA(cudaMalloc(&d_out_wave, size_t(M) * qwen4::shortlist * sizeof(qwen4::RankedLogit)));
+            CHECK_CUDA(cudaMemcpy(d_logits, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            qwen4::select_top20(d_logits, M, V, d_k0, d_k1, d_out_cub, nullptr, false);
+            qwen4::select_top20(d_logits, M, V, d_k0, d_k1, d_out_wave, nullptr, true);
+            CHECK_CUDA(cudaDeviceSynchronize());
+            std::vector<qwen4::RankedLogit> h_cub(M * qwen4::shortlist), h_wave(M * qwen4::shortlist);
+            CHECK_CUDA(cudaMemcpy(h_cub.data(), d_out_cub, h_cub.size() * sizeof(qwen4::RankedLogit), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_wave.data(), d_out_wave, h_wave.size() * sizeof(qwen4::RankedLogit), cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < h_cub.size(); ++i) {
+                if (h_cub[i].id != h_wave[i].id || h_cub[i].score != h_wave[i].score) {
+                    std::fprintf(stderr, "FAIL select_top20 wave32 M=%d idx=%zu cub=(%d,%.6f) wave=(%d,%.6f)\n",
+                                 M, i, h_cub[i].id, h_cub[i].score, h_wave[i].id, h_wave[i].score);
+                    std::exit(1);
+                }
+            }
+            if (M == 4 || M == 7) {
+                cudaEvent_t e0, e1;
+                CHECK_CUDA(cudaEventCreate(&e0)); CHECK_CUDA(cudaEventCreate(&e1));
+                constexpr int IT = 100;
+                CHECK_CUDA(cudaEventRecord(e0));
+                for (int it = 0; it < IT; ++it) qwen4::select_top20(d_logits, M, V, d_k0, d_k1, d_out_cub, nullptr, false);
+                CHECK_CUDA(cudaEventRecord(e1)); CHECK_CUDA(cudaEventSynchronize(e1));
+                float ms_c = 0.0f; CHECK_CUDA(cudaEventElapsedTime(&ms_c, e0, e1));
+                CHECK_CUDA(cudaEventRecord(e0));
+                for (int it = 0; it < IT; ++it) qwen4::select_top20(d_logits, M, V, d_k0, d_k1, d_out_wave, nullptr, true);
+                CHECK_CUDA(cudaEventRecord(e1)); CHECK_CUDA(cudaEventSynchronize(e1));
+                float ms_w = 0.0f; CHECK_CUDA(cudaEventElapsedTime(&ms_w, e0, e1));
+                std::printf("select_top20 (M=%d, V=%d) bit-exact: cub=%.2f us  wave32=%.2f us\n",
+                            M, V, ms_c * 1000.0f / IT, ms_w * 1000.0f / IT);
+                CHECK_CUDA(cudaEventDestroy(e0)); CHECK_CUDA(cudaEventDestroy(e1));
+            }
+            CHECK_CUDA(cudaFree(d_logits)); CHECK_CUDA(cudaFree(d_k0)); CHECK_CUDA(cudaFree(d_k1));
+            CHECK_CUDA(cudaFree(d_out_cub)); CHECK_CUDA(cudaFree(d_out_wave));
+        }
+    }
+
+    // 8. Block 5: Template-specialized 2-bit HeadProxy batched shortlist (B=3, 7) on 248,320 x 2048
+    {
+        constexpr int V = 248320, K = 2048, k_cand = 256;
+        std::vector<float> slice_buf(size_t(4096) * K);
+        for (size_t i = 0; i < slice_buf.size(); ++i) slice_buf[i] = det_val(i + 1301) * 0.25f;
+        std::vector<float> hx(size_t(8) * K);
+        for (size_t i = 0; i < hx.size(); ++i) hx[i] = det_val(i + 1309) * 1.0f;
+        qwen4::HeadProxy proxy;
+        proxy.init(2, K, V, k_cand, nullptr, [&](int row0, int rn, float* d_tmp, cudaStream_t s) {
+            if (row0 == 0) {
+                std::vector<float> first = slice_buf;
+                // Plant strong matching row (10 + t) for each query t=0..7 to verify shortlist recall.
+                for (int t = 0; t < 8; ++t) {
+                    for (int k = 0; k < K; ++k) first[size_t(10 + t) * K + k] = hx[size_t(t) * K + k] * 2.0f;
+                }
+                CHECK_CUDA(cudaMemcpyAsync(d_tmp, first.data(), size_t(rn) * K * sizeof(float), cudaMemcpyHostToDevice, s));
+            } else {
+                CHECK_CUDA(cudaMemcpyAsync(d_tmp, slice_buf.data(), size_t(rn) * K * sizeof(float), cudaMemcpyHostToDevice, s));
+            }
+        });
+        if (!proxy.ready()) { std::fprintf(stderr, "FAIL HeadProxy init\n"); std::exit(1); }
+        float *d_x = nullptr, *d_scores = nullptr;
+        uint32_t *d_aux = nullptr, *d_hist = nullptr;
+        int* d_cids = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_x, size_t(8) * K * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_scores, size_t(8) * V * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_aux, size_t(8) * qwen4::head_proxy_detail::kAuxInts * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&d_hist, size_t(8) * qwen4::head_proxy_detail::kHistBins * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&d_cids, size_t(8) * k_cand * sizeof(int)));
+        CHECK_CUDA(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice));
+        for (int B : {3, 7}) {
+            proxy.shortlist_batch_candidates(d_x, B, d_scores, d_aux, d_hist, d_cids, nullptr);
+            CHECK_CUDA(cudaDeviceSynchronize());
+            std::vector<int> hcids(size_t(B) * k_cand);
+            std::vector<uint32_t> haux(size_t(B) * qwen4::head_proxy_detail::kAuxInts);
+            CHECK_CUDA(cudaMemcpy(hcids.data(), d_cids, hcids.size() * sizeof(int), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(haux.data(), d_aux, haux.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            for (int t = 0; t < B; ++t) {
+                const int cnt = std::min<int>(haux[t * qwen4::head_proxy_detail::kAuxInts + qwen4::head_proxy_detail::kAuxOutCount], k_cand);
+                bool found = false;
+                for (int i = 0; i < cnt; ++i) if (hcids[size_t(t) * k_cand + i] == 10 + t) found = true;
+                if (!found) {
+                    std::fprintf(stderr, "FAIL HeadProxy batch shortlist recall B=%d t=%d cnt=%d\n", B, t, cnt);
+                    std::exit(1);
+                }
+            }
+            cudaEvent_t e0, e1;
+            CHECK_CUDA(cudaEventCreate(&e0)); CHECK_CUDA(cudaEventCreate(&e1));
+            constexpr int IT = 50;
+            CHECK_CUDA(cudaEventRecord(e0));
+            for (int it = 0; it < IT; ++it) {
+                proxy.shortlist_batch_candidates(d_x, B, d_scores, d_aux, d_hist, d_cids, nullptr);
+            }
+            CHECK_CUDA(cudaEventRecord(e1)); CHECK_CUDA(cudaEventSynchronize(e1));
+            float ms = 0.0f; CHECK_CUDA(cudaEventElapsedTime(&ms, e0, e1));
+            std::printf("HeadProxy 2-bit batch shortlist (B=%d, V=%d, K=%d, k=%d): %.2f us\n",
+                        B, V, K, k_cand, ms * 1000.0f / IT);
+            CHECK_CUDA(cudaEventDestroy(e0)); CHECK_CUDA(cudaEventDestroy(e1));
+        }
+        CHECK_CUDA(cudaFree(d_x)); CHECK_CUDA(cudaFree(d_scores));
+        CHECK_CUDA(cudaFree(d_aux)); CHECK_CUDA(cudaFree(d_hist)); CHECK_CUDA(cudaFree(d_cids));
+    }
 
     std::printf("qwen4_nvfp4_dense_gpu_test: OK\n");
     return 0;
