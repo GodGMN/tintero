@@ -29808,5 +29808,42 @@ int GpuModel::position() const { return impl_->pos; }
 int GpuModel::prefill_chunk_size() const { return impl_->prefill_chunk; }
 bool GpuModel::split_prompt_gemm() const { return impl_->split_prompt_gemm; }
 int GpuModel::prefill_window_size() const { return impl_->effective_prefill_window(); }
+GpuModel::MongrelKvLayout GpuModel::mongrel_kv_layout() const {
+    const auto& m = *impl_;
+    MongrelKvLayout out;
+    out.n_layers = m.n_layers;
+    out.width = m.width;
+    out.streams = m.streams;
+    out.vocab = m.vocab;
+    out.ssm_dim = m.ssm_dim;
+    out.ssm_key_heads = m.ssm_key_heads;
+    out.ssm_val_heads = m.ssm_val_heads;
+    out.ssm_taps = m.ssm_taps;
+    out.attn_kv_heads = m.attn_kv_heads;
+    out.attn_head_dim = m.attn_head_dim;
+    out.has_any_ple = m.has_any_ple;
+    out.ple_kernel = m.ple_kernel;
+    out.ple_dilation = m.ple_dilation;
+    out.ple_eos = m.ple_eos;
+    out.has_mtp = m.has_mtp;
+    out.has_dflash = m.has_dflash;
+    out.recent_kv = m.recent_kv;
+    out.kv_mode = static_cast<int>(m.kv_mode);
+    for (int i = 0; i < m.n_layers && i < static_cast<int>(m.layers.size()); ++i) {
+        const auto& L = m.layers[i];
+        if (L.has_ple) {
+            out.ple_index = i;
+            ++out.ple_layer_count;
+        }
+        if (L.is_recurrent) {
+            ++out.n_gdn;
+        } else {
+            ++out.n_qsa;
+            if (L.pool_size > 0 && out.pool_size == 0) out.pool_size = L.pool_size;
+            if (L.index_dim > 0 && out.idx_dim == 0) out.idx_dim = L.index_dim;
+        }
+    }
+    return out;
+}
 
 } // namespace qwen4
