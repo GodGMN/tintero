@@ -177,7 +177,7 @@ struct Session {
         std::vector<float> states;
         int accepted = 0, proposed = 0;
         const bool greedy = req.sampling.temp == 0 && !req.sampling.penalizes() && req.bias.empty();
-        std::array<int,4> window{}, winners{}, next{};
+        std::array<int,hip_verify_rows> window{}, winners{}, next{};
         MtpOverlap overlap(mtp ? mtp->overlap : OverlapMode::off);
         MtpSelection selection(mtp ? mtp->policy : DraftPolicy::always);
         bool ahead = false, aligned = false, reuse_window = false;
@@ -219,14 +219,16 @@ struct Session {
                         window[0] = output.back();
                         // An exact suffix match can replace a neural proposal.
                         // Still update the head KV with the new target states.
-                        const int copied = hybrid ? spec.suffix().propose_direct(window.data()+1,
-                            std::min(spec.config().max_draft, req.limit-i-1), spec.config().min_match) : 0;
+                        auto chain = std::span(window).subspan(1, std::min(hip_verify_rows-1, req.limit-i-1));
+                        const int copied = hybrid ? spec.hybrid_copy(chain) : 0;
                         if (copied) drafts = copied;
                         mtp->update(gpu.position()+1-count, std::span(output).last(count), previous,
                                     copied ? 0 : ahead ? -drafts : drafts);
                         previous.clear();
-                        if (!reuse_window && !copied)
+                        if (!reuse_window && !copied) {
                             drafts = mtp->read_drafts(std::span(window).subspan(1,drafts));
+                            if (hybrid) drafts += spec.extend_mtp(chain.first(drafts), chain.subspan(drafts));
+                        }
                     }
                     proposed += drafts;
                     states.resize((1+drafts)*width);
@@ -410,7 +412,7 @@ int run(const std::string& path, const std::string& tokens, int generate, int co
         const bool serial_hip = worker.local_gpu && worker.overlap == OverlapMode::off;
         cfg.enabled = cfg.enabled && (!limits.mtp_steps || serial_hip) && std::min(context, limits.batch) > 1;
         if (cfg.enabled) {
-            cfg.max_draft = std::min({cfg.max_draft, 3, context-1, limits.batch-1});
+            cfg.max_draft = std::min({cfg.max_draft, context-1, limits.batch-1});
             limits.suffix_steps = cfg.max_draft;
         }
         Engine gpu(path, context, limits);

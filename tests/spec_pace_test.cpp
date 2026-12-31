@@ -572,6 +572,24 @@ void set_env(const char* name, const char* value) {
 #endif
 }
 
+void test_nemochonk_hybrid() {
+    nemo::SpecConfig cfg;
+    cfg.enabled = true;
+    cfg.max_draft = 7;
+    cfg.min_match = 6;
+    nemo::SpecController ctrl(cfg);
+    const std::vector<int> prompt{1,2,3,4,5,6,7,8,9,10,11,12,1,2,3};
+    ctrl.start_request(prompt);
+    const std::array<int,3> chain{4,5,6};
+    std::array<int,6> tail{};
+    check(ctrl.extend_mtp(chain, tail) == 4 && tail[0] == 7 && tail[3] == 10 && !tail[4],
+          "hybrid proposal exceeded the configured window");
+    check(ctrl.extend_mtp(chain, std::span(tail).first(1)) == 1, "hybrid proposal exceeded output budget");
+    check(ctrl.suffix().tokens() == prompt, "unverified tokens leaked into the suffix index");
+    ctrl.commit_token(99);
+    check(ctrl.extend_mtp(chain, tail) == 0, "extended a rejected continuation");
+}
+
 void test_nemochonk_speculation_is_opt_in() {
     set_env("TINTERO_NEMOCHONK_SPEC", "");
     check(!nemo::SpecConfig{}.enabled && !nemo::SpecConfig::from_env().enabled,
@@ -629,6 +647,7 @@ int main() {
     test_suffix_draft_edits_and_exact_rollback();
     test_inkling_spec_ctl_integration();
     test_nemochonk_parity_and_pause();
+    test_nemochonk_hybrid();
     test_nemochonk_speculation_is_opt_in();
     test_telemetry_serialization();
     std::printf("spec_pace_test: all checks passed\n");

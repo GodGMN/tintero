@@ -478,35 +478,14 @@ template<int Type, int Tile, int Cols>
 __device__ __forceinline__ void project_expert_tile(const int* group, const uint8_t* const* routed,
                                                     const int8_t* x, const half* scales, float* y);
 
-// Four Wave32 groups cover sixteen rows and sixteen routes of one expert.
-// Split K16 into two masked products so the original eight-element integer
-// dots are scaled separately. All supported IQ formats share each weight
-// scale across at least 16 consecutive values.
-template<int Type, int Cols>
-__global__ void project_iq_wmma(const int* groups, const uint8_t* const* routed,
-                                const int8_t* x, const half* scales, float* y) {
 #if defined(__gfx1201__) || defined(__gfx1151__)
-    if (blockIdx.y >= groups[0]) return;
-    constexpr int rows = Cols == latent ? hidden : latent;
-    constexpr int fanout = Cols == latent ? selected : 1;
-    constexpr int stride = Cols/256*expert_block<Type>;
+template<int Type, bool Routed>
+__device__ __forceinline__ void iq_tile(const uint8_t* p, int cols, int rows, int row, int input,
+                                        const int* slots, int tokens, const int8_t* x, const half* scales, float* y) {
     const int lane = threadIdx.x, wave = threadIdx.y, half_wave = lane/16;
-    const int row = blockIdx.x*16 + lane%16;
-    const int* slots = groups + 1 + 16*blockIdx.y;
-    // Each expert's last group has a contiguous -1 suffix. Choose the
-    // smallest direct tile for short tails, uniformly across the block
-    // before any WMMA barriers. Both paths write the original route slots.
-    if (slots[4] < 0) {
-        if (slots[1] < 0) project_expert_tile<Type, 1, Cols>(slots, routed, x, scales, y);
-        else if (slots[2] < 0) project_expert_tile<Type, 2, Cols>(slots, routed, x, scales, y);
-        else project_expert_tile<Type, 4, Cols>(slots, routed, x, scales, y);
-        return;
-    }
-    const uint8_t* p = routed[slots[0]] + row*stride;
-    const int input = max(0, slots[lane%16])/fanout*Cols;
     float sum[4][2][8] = {};
     #pragma unroll 1
-    for (int b = 0; b < Cols; b += 256, p += expert_block<Type>) {
+    for (int b = 0; b < cols; b += 256, p += expert_block<Type>) {
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
             const int k = wave*2 + half_wave + g*8;
@@ -544,9 +523,51 @@ __global__ void project_iq_wmma(const int* groups, const uint8_t* const* routed,
         #pragma unroll
         for (int r = 0; r < 2; ++r)
             z[r] = (part[0][r][t][lane]+part[2][r][t][lane]) + (part[1][r][t][lane]+part[3][r][t][lane]);
-        const int slot = slots[wmma_token(t, half_wave)];
-        if (slot >= 0) y[slot*rows+row] = z[0]+z[1];
+        const int token = wmma_token(t, half_wave);
+        const int slot = Routed ? slots[token] : int(blockIdx.y)*16 + token;
+        if (Routed ? slot >= 0 : slot < tokens) y[slot*rows+row] = z[0]+z[1];
     }
+}
+#endif
+
+template<int Type>
+__global__ void project_dense_iq_tile(const uint8_t* weights, int cols, int rows, int tokens,
+                                       const int8_t* x, const half* scales, float* y) {
+#if defined(__gfx1201__) || defined(__gfx1151__)
+    const int row = blockIdx.x*16 + threadIdx.x%16;
+    const auto* p = weights + row*(cols/256*expert_block<Type>);
+    const int input = min(tokens-1, int(blockIdx.y)*16 + int(threadIdx.x)%16)*cols;
+    iq_tile<Type,false>(p, cols, rows, row, input, nullptr, tokens, x, scales, y);
+#endif
+}
+
+// Four Wave32 groups cover sixteen rows and sixteen routes of one expert.
+// Split K16 into two masked products so the original eight-element integer
+// dots are scaled separately. All supported IQ formats share each weight
+// scale across at least 16 consecutive values.
+template<int Type, int Cols>
+__global__ void project_iq_wmma(const int* groups, const uint8_t* const* routed,
+                                const int8_t* x, const half* scales, float* y) {
+#if defined(__gfx1201__) || defined(__gfx1151__)
+    if (blockIdx.y >= groups[0]) return;
+    constexpr int rows = Cols == latent ? hidden : latent;
+    constexpr int fanout = Cols == latent ? selected : 1;
+    constexpr int stride = Cols/256*expert_block<Type>;
+    const int lane = threadIdx.x;
+    const int row = blockIdx.x*16 + lane%16;
+    const int* slots = groups + 1 + 16*blockIdx.y;
+    // Each expert's last group has a contiguous -1 suffix. Choose the
+    // smallest direct tile for short tails, uniformly across the block
+    // before any WMMA barriers. Both paths write the original route slots.
+    if (slots[4] < 0) {
+        if (slots[1] < 0) project_expert_tile<Type, 1, Cols>(slots, routed, x, scales, y);
+        else if (slots[2] < 0) project_expert_tile<Type, 2, Cols>(slots, routed, x, scales, y);
+        else project_expert_tile<Type, 4, Cols>(slots, routed, x, scales, y);
+        return;
+    }
+    const uint8_t* p = routed[slots[0]] + row*stride;
+    const int input = max(0, slots[lane%16])/fanout*Cols;
+    iq_tile<Type,true>(p, Cols, rows, row, input, slots, 0, x, scales, y);
 #endif
 }
 
@@ -923,20 +944,28 @@ __global__ void project_q6_tile(const uint8_t* __restrict__ w, int cols, int row
 }
 #endif
 
+template<int Tile>
 __global__ void project_bf16(const uint16_t* w, int cols, int rows, const float* x, float* y, int tokens) {
     const int row = blockIdx.x * 4 + threadIdx.y;
-    const int t = blockIdx.y;
-    if (row >= rows || t >= tokens) return;
+    if (row >= rows) return;
+    const int first = blockIdx.y * Tile;
     const uint16_t* wr = w + static_cast<size_t>(row) * cols;
-    const float* xt = x + static_cast<size_t>(t) * cols;
-    float sum = 0.0f;
-    #pragma unroll 16
+    float sum[Tile] = {};
+    constexpr int unroll = Tile == 1 ? 16 : 4;
+    #pragma unroll unroll
     for (int k = threadIdx.x; k < cols; k += 32) {
         const float wf = __uint_as_float(static_cast<uint32_t>(wr[k]) << 16);
-        sum = fmaf(wf, xt[k], sum);
+        #pragma unroll
+        for (int i = 0; i < Tile; ++i) {
+            const int t = Tile == 1 ? first : min(first+i, tokens-1);
+            sum[i] = fmaf(wf, x[t*cols+k], sum[i]);
+        }
     }
-    sum = sum_warp(sum);
-    if (!threadIdx.x) y[static_cast<size_t>(t) * rows + row] = sum;
+    #pragma unroll
+    for (int i = 0; i < Tile; ++i) {
+        const float value = sum_warp(sum[i]);
+        if (!threadIdx.x && first+i < tokens) y[(first+i)*rows+row] = value;
+    }
 }
 
 struct Projections {
@@ -1047,7 +1076,14 @@ struct Projections {
     void operator()(Weight w, const float* x, float* y, int tokens,
                     const uint8_t* const* routes = nullptr, int fanout = 1) const {
         if (w.type == 30 && !routes) {
-            project_bf16<<<dim3((w.rows + 3) / 4, tokens), dim3(32, 4), 0, stream>>>(
+#ifdef STRATA_USE_HIP
+            if (fast_decode && tokens >= 8) {
+                project_bf16<8><<<dim3((w.rows+3)/4,(tokens+7)/8),dim3(32,4),0,stream>>>(
+                    reinterpret_cast<const uint16_t*>(w.data), w.cols, w.rows, x, y, tokens);
+                return;
+            }
+#endif
+            project_bf16<1><<<dim3((w.rows + 3) / 4, tokens), dim3(32, 4), 0, stream>>>(
                 reinterpret_cast<const uint16_t*>(w.data), w.cols, w.rows, x, y, tokens);
             return;
         }
@@ -1097,6 +1133,16 @@ struct Projections {
         };
         auto iq_projection = [&]<int Type>() {
 #ifdef STRATA_USE_HIP
+            if (fast_decode && !routes && tokens >= 16 && w.rows%16 == 0) {
+                project_dense_iq_tile<Type><<<dim3(w.rows/16,(tokens+15)/16),dim3(32,4),0,stream>>>(
+                    w.data, w.cols, w.rows, tokens, q, scales, y);
+                return;
+            }
+            if (!routes && verifying && tokens == 8 && fast_decode) {
+                project_iq_dense<Type,8><<<(w.rows+3)/4,dim3(32,4),0,stream>>>(
+                    w.data, w.cols, q, scales, y, w.rows);
+                return;
+            }
             if (!routes && decode_rows(tokens)) {
                 dispatch_rows(tokens, [&]<int N>() {
                     project_iq_dense<Type,N><<<(w.rows+3)/4,dim3(32,4),0,stream>>>(
@@ -1116,6 +1162,10 @@ struct Projections {
         switch (w.type) {
         case 8:
 #ifdef STRATA_USE_HIP
+            if (fast_decode && verifying && tokens == 8 && !routes && fanout == 1) {
+                project_dense_decode<8,8><<<(w.rows+3)/4,dim3(32,4),0,stream>>>(w.data, w.cols, q, scales, y, w.rows);
+                break;
+            }
             if (decode_rows(tokens) && !routes && fanout == 1 && w.stride == size_t(w.rows)*(w.cols/32*34)) {
                 dispatch_rows(tokens, [&]<int N>() {
                     project_dense_decode<N,8><<<(w.rows+3)/4,dim3(32,4),0,stream>>>(w.data, w.cols, q, scales, y, w.rows);

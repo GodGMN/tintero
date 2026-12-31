@@ -1,6 +1,9 @@
 #pragma once
 
 #include "../spec_pace.hpp"
+#ifdef STRATA_USE_HIP
+#include "engine.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -13,14 +16,22 @@ namespace nemo {
 
 using SuffixDraft = tintero::SuffixDraft;
 
+#ifdef STRATA_USE_HIP
+constexpr int kVerifyMaxTokens = hip_verify_rows;
+#else
 constexpr int kVerifyMaxTokens = 8;
+#endif
 constexpr int kMaxSuffixDraft = kVerifyMaxTokens - 1;
 
 struct SpecConfig {
     // Opt-in: a verify window computes some experts on other hardware than a serial step, which can change tokens.
     bool enabled = false;
     int min_match = 6;
+#ifdef STRATA_USE_HIP
+    int max_draft = 3;
+#else
     int max_draft = kMaxSuffixDraft;
+#endif
     bool edit_tracking = true;
     tintero::SpecPaceConfig pace{};
 
@@ -76,6 +87,30 @@ class SpecController {
 
     void commit_token(int token) {
         suffix_.append(token);
+    }
+
+    // A weak match should not pay for a full wide verification. Prefer
+    // windows with specialized kernels, including the anchor in each width.
+    int hybrid_copy(std::span<int> dest, int predicted = 0) const {
+        const int room = std::min(int(dest.size()), cfg_.max_draft - predicted);
+        if (!cfg_.enabled || room <= 0) return 0;
+        int match = 0;
+        const int copied = suffix_.propose_direct(dest.data(), room, cfg_.min_match, &match);
+        if (cfg_.max_draft <= 3) return copied;
+        const int cap = match < 6 || (predicted && predicted < 3) ? 3 :
+                        match < 12 || predicted ? 7 : 15;
+        return std::min(copied, std::max(0, cap-predicted));
+    }
+
+    // Search as if the neural draft had already been accepted. Roll back
+    // both the token index and edit tracking before the target verifies it.
+    int extend_mtp(std::span<const int> predicted, std::span<int> tail) {
+        if (!cfg_.enabled || predicted.empty() || tail.empty() || cfg_.max_draft <= 3) return 0;
+        const auto saved = suffix_.checkpoint();
+        suffix_.append(predicted.data(), predicted.size());
+        const int copied = hybrid_copy(tail, int(predicted.size()));
+        suffix_.restore(saved);
+        return copied;
     }
 
     int propose_next(int max_draft_room, int* out_drafts, int* match_len = nullptr) const {

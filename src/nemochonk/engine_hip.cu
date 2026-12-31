@@ -249,8 +249,8 @@ struct DecodeGraphs {
     static constexpr std::array limits{256, index_limit, 4096, 8192, 16384,
                                        IndexScratch::threshold, 65536, 131072, 262144, 524288, 786432, IndexScratch::limit};
     // Single-token greedy replay includes the head. Full-logit calls
-    // and verification windows of one to four rows keep their own graphs.
-    cudaGraphExec_t exec[5][limits.size()]{};
+    // and verification windows of up to hip_verify_rows keep their own graphs.
+    cudaGraphExec_t exec[hip_verify_rows+1][limits.size()]{};
     cudaStream_t stream = nullptr;
     bool enabled = false;
 
@@ -267,7 +267,7 @@ struct DecodeGraphs {
         if (visible > index_limit && visible-rows < index_limit) return false;
         int slot = 0;
         while (visible > limits[slot]) ++slot;
-        auto& executable = exec[greedy ? 4 : rows-1][slot];
+        auto& executable = exec[greedy ? hip_verify_rows : rows-1][slot];
         if (!executable) {
             cudaGraph_t graph = nullptr;
             auto status = stream ? cudaSuccess : cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
@@ -335,7 +335,7 @@ struct Engine::Impl {
         : file(path), model(file), context(ctx), batch(limits.batch), steps(std::max(limits.mtp_steps, limits.suffix_steps)) {
         if (ctx <= 0 || ctx > model.max_context || batch < 1 || batch > 512)
             throw std::invalid_argument("invalid NemoChonk context or batch");
-        if (steps < 0 || steps > 3 || steps >= std::min(ctx, batch))
+        if (steps < 0 || steps >= hip_verify_rows || steps >= std::min(ctx, batch))
             throw std::invalid_argument("invalid NemoChonk MTP depth for context or batch");
 #ifdef STRATA_USE_HIP
         int device = 0;
@@ -471,7 +471,7 @@ struct Engine::Impl {
         // Match single-token decode and retain each possible rollback point.
         constexpr int stride = recurrent_bytes / sizeof(float);
 #ifdef STRATA_USE_HIP
-        if (w.mv.decode_rows(n)) {
+        if (w.mv.fast_decode && (n == 1 || verify)) {
             // Keep each convolution identical to single-token decode.
             // Save the anchor before the draft can overwrite its history.
             for (int i = 0; i < n; ++i) {
@@ -533,7 +533,7 @@ struct Engine::Impl {
                 const float* weights = w.alpha + first*4;
                 const int* start = position ? position+first : nullptr;
 #ifdef STRATA_USE_HIP
-                if (w.mv.decode_rows(n) && count == n && visible > 16384) {
+                if (w.mv.fast_decode && (n == 1 || verify) && count == n && visible > 16384) {
                     index_scores_decode<<<dim3(512,n),256,0,w.mv.stream>>>(q, weights, s.kv, w.scores, visible, start);
                     if (visible > IndexScratch::threshold && visible <= IndexScratch::limit) {
                         select_decode(w.scores, indices, reinterpret_cast<IndexScratch*>(w.logits),
@@ -543,7 +543,7 @@ struct Engine::Impl {
                     }
                     continue;
                 }
-                if (w.mv.fast_decode && count >= index_query_tile) {
+                if (w.mv.fast_decode && !verify && count >= index_query_tile) {
                     score_index_tile(q, weights, s.kv, w.scores, pos+first, visible, count, w.mv.stream);
                 } else
 #endif
@@ -584,7 +584,7 @@ struct Engine::Impl {
             dispatch_rows(n, [&]<int N>() {
                 route_decode<N><<<experts/4,dim3(32,4),0,w.mv.stream>>>(w.routed, b.router.f32(), w.scores);
             });
-        } else if (w.mv.fast_decode && n >= 8)
+        } else if (w.mv.fast_decode && !w.mv.verifying && n >= 8)
             route_prefill(w.routed, b.router.f32(), w.scores, w.score_capacity, n, w.mv.stream);
         else
 #endif
@@ -674,7 +674,7 @@ struct Engine::Impl {
     void moe(const Layer& b, State& s, int n, bool compressed) {
         if (!compressed) w.mv(b.compress, w.routed, w.x, n);
 #ifdef STRATA_USE_HIP
-        if (w.mv.fast_decode && resident && w.mv.verifying && n <= 4) {
+        if (w.mv.fast_decode && resident && w.mv.verifying) {
             grouped_moe<2>(b, n);
         } else if (w.mv.fast_decode && resident && n >= 32) {
             // IQ projections adapt to each expert's live routes inside

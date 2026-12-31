@@ -23,14 +23,14 @@ int main(int argc, char** argv) {
         if (!std::cin.eof() || ids.size() != size_t(context)) return 2;
     }
     std::span<const int> input(ids);
-    Engine gpu(argv[1], context, {.batch = 512, .mtp_steps = 3});
+    Engine gpu(argv[1], context, {.batch = 512, .mtp_steps = 3, .suffix_steps = 15});
     if (synthetic) fill_synthetic_kv(gpu);
     std::vector<float> states(4*width);
     std::vector<int> ends{4100, 8196, 16388, 32772, 65540, context};
     if (synthetic)
         ends = {36, 260, 2052, 4100, 8196, 16388, 32772, 65540, 131076, 262148, 524292, 786436, context};
     for (int end : ends) {
-        const int start = end-8;
+        const int start = end-16;
         if (synthetic) gpu.write_state(std::vector<uint8_t>(gpu.state_bytes()), start);
         while (gpu.position() < start) {
             int n = std::min(16384, start-gpu.position());
@@ -38,13 +38,13 @@ int main(int argc, char** argv) {
             std::cout << "prefix " << gpu.position() << std::endl;
         }
         gpu.save_prefix();
-        auto window = input.subspan(start, 8);
-        std::vector<float> ref, pair_states(8*width);
-        for (int i = 0; i < 8; i += 2) {
+        auto window = input.subspan(start, 16);
+        std::vector<float> ref, pair_states(16*width);
+        for (int i = 0; i < 16; i += 2) {
             auto rows = gpu.verify(window.subspan(i, 2), std::span(pair_states).subspan(i*width, 2*width));
             ref.insert(ref.end(), rows.begin(), rows.end());
         }
-        if (ref.size() != 8*vocab ||
+        if (ref.size() != 16*vocab ||
             !std::all_of(ref.begin(), ref.end(), [](float f) { return std::isfinite(f); })) return 1;
         auto check = [&](int i, int n, const std::vector<float>& rows) {
             if (gpu.position() != start+i+n || rows.size() != size_t(n*vocab) ||
@@ -54,13 +54,21 @@ int main(int argc, char** argv) {
             }
         };
         gpu.restore_prefix();
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 16; ++i) {
             check(i, 1, gpu.forward(window.subspan(i, 1), true, std::span(states).first(width)));
             if (std::memcmp(states.data(), pair_states.data()+i*width, width*sizeof(float))) {
                 std::cerr << "draft input mismatch at " << start+i << "\n";
                 return 1;
             }
         }
+        gpu.restore_prefix();
+        check(0, 16, gpu.verify(window, {}));
+        gpu.reject_draft(12);
+        check(13, 3, gpu.verify(window.last(3), {}));
+        gpu.restore_prefix();
+        check(0, 8, gpu.verify(window.first(8), {}));
+        gpu.reject_draft(4);
+        check(5, 3, gpu.verify(window.subspan(5,3), {}));
         // A rejected second row must leave the anchor's GDP and convolution
         // history intact when the next pair overwrites the rejected KV entry.
         gpu.restore_prefix();
@@ -70,7 +78,7 @@ int main(int argc, char** argv) {
         gpu.reject_draft(0);
         check(1, 2, gpu.verify(window.subspan(1, 2), pair));
         gpu.restore_prefix();
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 16; ++i) {
             auto row = ref.begin()+i*vocab;
             const int id = gpu.decode_greedy(window[i]);
             if (gpu.position() != start+i+1 || id != std::max_element(row, row+vocab)-row) {
@@ -79,7 +87,7 @@ int main(int argc, char** argv) {
             }
         }
         gpu.restore_prefix();
-        for (int i = 0; i < 8; i += 4) check(i, 4, gpu.verify(window.subspan(i, 4), states));
+        for (int i = 0; i < 16; i += 4) check(i, 4, gpu.verify(window.subspan(i, 4), states));
 
         for (int accepted = 0; accepted < 2; ++accepted) {
             gpu.restore_prefix();
@@ -97,7 +105,7 @@ int main(int argc, char** argv) {
         check(2, 4, gpu.verify(window.subspan(2, 4), states));
 
         gpu.restore_prefix();
-        for (int i = 0; i < 8; i += 4) {
+        for (int i = 0; i < 16; i += 4) {
             std::array<int, 4> winners;
             gpu.verify_greedy(window.subspan(i, 4), states, winners);
             for (int j = 0; j < 4; ++j) {

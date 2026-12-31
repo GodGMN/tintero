@@ -159,6 +159,22 @@ void grouped_projection_test(int type, int block) {
     if (type != 10 && (std::string(props.gcnArchName).starts_with("gfx1201") || std::string(props.gcnArchName).starts_with("gfx1151"))) {
         mv.fast_decode = true;
         compare.template operator()<16>();
+        if constexpr (Cols == nemo::hidden) {
+            // Compare ungrouped verification and a partial final WMMA tile
+            // against the same dense matrix applied one vector at a time.
+            for (int n : {8, 16, 19}) {
+                Buffer<float> dense(n*rows);
+                mv.verifying = n <= 16;
+                mv.apply(w, dense.data, n, nullptr, 1);
+                for (int t = 0; t < n; ++t) {
+                    nemo::Projections serial{q.data+t*Cols, scales.data+t*Cols/32};
+                    serial.apply(w, out.data+t*rows, 1, nullptr, 1);
+                }
+                check(cudaDeviceSynchronize());
+                if (std::memcmp(dense.data, out.data, n*rows*sizeof(float)))
+                    throw std::runtime_error("dense IQ verification differs from serial");
+            }
+        }
         for (int batch : {1, 2}) {
             mv.verifying = batch == 2;
             check(cudaMemset(out.data, 0xff, count*rows*sizeof(float)));
