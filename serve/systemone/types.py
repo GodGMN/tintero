@@ -18,6 +18,24 @@ class Limits:
 
 
 @dataclass(frozen=True)
+class SetLimits:
+    """SETSCORE v1 per-request work limits (advertised by an engine as ``setscore_max_*``).
+
+    ``max_questions_per_set`` and ``max_slots_per_set`` bound one packed set;
+    ``max_candidates_per_slot`` bounds one candidate list; ``max_sets_per_request``
+    bounds the number of ``set=`` entries; ``max_tokens_per_set`` bounds
+    ``len(prefix) + len(suffix)`` for any one set.
+    """
+
+    max_questions_per_set: int = 16
+    max_slots_per_set: int = 256
+    max_candidates_per_slot: int = 1024
+    max_sets_per_request: int = 512
+    # 128000 is a provisional engine limit, not a model property.
+    max_tokens_per_set: int = 128000
+
+
+@dataclass(frozen=True)
 class Question:
     """One parsed System One question.
 
@@ -141,6 +159,91 @@ class ScoreRequest:
 
     def full_ids(self, row_or_index: ScoreRow | int) -> list[int]:
         row = self.rows[row_or_index] if isinstance(row_or_index, int) else row_or_index
+        if self.prefix_ids:
+            return list(self.prefix_ids) + row.suffix_ids
+        return list(row.suffix_ids)
+
+
+@dataclass(init=False)
+class SetRow:
+    """One packed question set of a SETSCORE request.
+
+    ``suffix_ids`` holds the tokens after the shared ``SetScoreRequest.prefix_ids``.
+    ``q_lens`` partitions the suffix into consecutive question scopes in request
+    order (all positive, summing to ``len(suffix_ids)``). ``slots`` are absolute
+    positions in ``prefix_ids + suffix_ids``, strictly increasing.
+    ``candidate_ids[j]`` is the ordered candidate token-id list for slot ``j``.
+    """
+
+    suffix_ids: list[int]
+    q_lens: list[int]
+    slots: list[int]
+    candidate_ids: list[list[int]]
+    prefix_ids: list[int] = field(default_factory=list, repr=False, compare=False)
+
+    def __init__(
+        self,
+        suffix_ids: list[int] | None = None,
+        q_lens: list[int] | None = None,
+        slots: list[int] | None = None,
+        candidate_ids: list[list[int]] | None = None,
+        prefix_ids: list[int] | None = None,
+        *,
+        ids: list[int] | None = None,
+    ):
+        if ids is not None:
+            if suffix_ids is not None:
+                raise TypeError("pass either ids or suffix_ids, not both")
+            suffix_ids = ids
+        self.suffix_ids = list(suffix_ids) if suffix_ids is not None else []
+        self.q_lens = list(q_lens) if q_lens is not None else []
+        self.slots = list(slots) if slots is not None else []
+        self.candidate_ids = list(candidate_ids) if candidate_ids is not None else []
+        self.prefix_ids = prefix_ids if prefix_ids is not None else []
+
+    @property
+    def ids(self) -> list[int]:
+        """Raw full set ids (prefix + suffix), derived on demand for tests."""
+        if self.prefix_ids:
+            return list(self.prefix_ids) + self.suffix_ids
+        return list(self.suffix_ids)
+
+
+@dataclass(init=False)
+class SetScoreRequest:
+    """The SETSCORE v1 backend contract: shared prefix, packed sets and metadata.
+
+    Each set is a list of ``SetRow``s; every set is one independent forward pass
+    over ``prefix_ids + set.suffix_ids`` and the shared prefix is not snapshotted.
+    """
+
+    prefix_ids: list[int]
+    sets: list[SetRow]
+    state_tokens: int | None
+    state_tokens_used: int | None
+    state_truncated: bool
+
+    def __init__(
+        self,
+        sets: list[SetRow] | None = None,
+        prefix_ids: list[int] | None = None,
+        *,
+        state_tokens: int | None = None,
+        state_tokens_used: int | None = None,
+        state_truncated: bool = False,
+    ):
+        self.prefix_ids = prefix_ids if prefix_ids is not None else []
+        self.sets = list(sets) if sets is not None else []
+        self.state_tokens = state_tokens
+        self.state_tokens_used = state_tokens_used
+        self.state_truncated = bool(state_truncated)
+
+    @property
+    def prefix_len(self) -> int:
+        return len(self.prefix_ids)
+
+    def full_ids(self, set_row_or_index: SetRow | int) -> list[int]:
+        row = self.sets[set_row_or_index] if isinstance(set_row_or_index, int) else set_row_or_index
         if self.prefix_ids:
             return list(self.prefix_ids) + row.suffix_ids
         return list(row.suffix_ids)
