@@ -544,6 +544,81 @@ def acquire_lock(path: Path):
     return fh
 
 
+@contextlib.contextmanager
+def _gen_session(binary, model, ctx, env, extra_args, eos_sentinel, timeout):
+    """Share one deadline across READY and all GEN replies while draining stderr."""
+    import collections
+    import queue
+    import threading
+
+    deadline = time.monotonic() + float(timeout)
+    session_env = dict(env)
+    cmd = [str(binary), "--model", str(model), "--max-context", str(ctx), "--serve"]
+    if eos_sentinel is not None:
+        cmd += ["--eos", str(eos_sentinel)]
+    cmd += extra_args
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, bufsize=1, env=session_env)
+    lines: queue.Queue = queue.Queue()
+    err_tail: collections.deque = collections.deque(maxlen=200)
+
+    def pump_stdout():
+        try:
+            for raw in proc.stdout:
+                lines.put(raw)
+        finally:
+            lines.put(None)
+
+    def pump_stderr():
+        for raw in proc.stderr:
+            err_tail.append(raw)
+
+    readers = [threading.Thread(target=pump_stdout, daemon=True),
+               threading.Thread(target=pump_stderr, daemon=True)]
+    for t in readers:
+        t.start()
+
+    def next_line(what: str) -> str | None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"{binary} serve timed out after {timeout:g} s waiting for {what}")
+        try:
+            return lines.get(timeout=remaining)
+        except queue.Empty:
+            raise TimeoutError(f"{binary} serve timed out after {timeout:g} s waiting for {what}") from None
+
+    try:
+        assert proc.stdin is not None
+        ready = None
+        while True:
+            raw = next_line("READY")
+            if raw is None:
+                break
+            if raw.startswith("READY"):
+                ready = raw.rstrip("\r\n")
+                break
+        if ready is None:
+            readers[1].join(timeout=1.0)
+            raise RuntimeError(f"{binary} serve exited before READY: {''.join(err_tail)[-2000:]}")
+        yield proc.stdin, next_line, ready
+        try:
+            proc.stdin.write("QUIT\n")
+            proc.stdin.flush()
+        except Exception:
+            pass
+        proc.wait(timeout=max(0.1, min(30.0, deadline - time.monotonic())))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
+        for t in readers:
+            t.join(timeout=1.0)
+        proc.stdin.close()
+        proc.stdout.close()
+        proc.stderr.close()
+
+
 class Runner:
     def __init__(self, args):
         self.args = args
@@ -1205,82 +1280,46 @@ class Runner:
                            dump: Path, timeout: float = 1800.0) -> list[dict]:
         session_env = dict(env)
         session_env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump)
-        cmd = [str(binary), "--model", str(model), "--max-context", str(ctx), "--serve"]
-        if eos_sentinel is not None:
-            cmd += ["--eos", str(eos_sentinel)]
-        cmd += extra_args
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, bufsize=1, env=session_env)
-        info = None
-        ready = None
-        try:
-            assert proc.stdin is not None and proc.stdout is not None
-            for line in proc.stdout:
-                text = line.rstrip("\r\n")
-                if text.startswith("INFO "):
-                    info = text
-                elif text.startswith("READY"):
-                    ready = text
-                    break
-            if ready is None:
-                raise RuntimeError(f"{binary} serve exited before READY: {proc.stderr.read()[-2000:] if proc.stderr else ''}")
+        if gen < 2:
+            raise ValueError("two-step parity requires at least two generated tokens")
+        with _gen_session(binary, model, ctx, session_env, extra_args, eos_sentinel, timeout) as session:
+            stdin, next_line, ready = session
+            if "multi=" in ready:
+                raise RuntimeError("logit parity requires single-session GEN")
+
+            def generate(ids, count):
+                dump.unlink(missing_ok=True)
+                stdin.write(f"GEN {count} " + ",".join(map(str, ids)) + "\n")
+                stdin.flush()
+                tokens = []
+                while True:
+                    raw = next_line("GEN output")
+                    if raw is None:
+                        raise RuntimeError("engine EOF during GEN")
+                    parts = raw.split()
+                    if not parts:
+                        continue
+                    if parts[0] == "T":
+                        tokens.append(int(parts[1]))
+                    elif parts[0] == "ERR":
+                        raise RuntimeError(raw.strip())
+                    elif parts[0] == "DONE":
+                        break
+                if len(tokens) != count:
+                    raise RuntimeError(f"expected {count} tokens, got {len(tokens)}")
+                if not dump.is_file() or not dump.stat().st_size:
+                    raise RuntimeError(f"missing or empty logits dump: {dump}")
+                return tokens, sha256_file(dump)
+
             out = []
             for prompt in prompts:
-                dump.unlink(missing_ok=True)
-                proc.stdin.write(f"GEN {gen} " + ",".join(map(str, prompt)) + "\n")
-                proc.stdin.flush()
-                tokens = []
-                err = None
-                for raw in proc.stdout:
-                    text = raw.rstrip("\r\n")
-                    if text.startswith("T "):
-                        tokens.append(int(text.split()[1]))
-                    elif text.startswith("ERR "):
-                        err = text
-                    elif text.startswith("DONE "):
-                        if err:
-                            raise RuntimeError(err)
-                        break
-                else:
-                    raise RuntimeError("engine EOF during GEN")
-                if len(tokens) != gen:
-                    raise RuntimeError(f"expected {gen} tokens, got {len(tokens)} (DONE {text})")
-                if not dump.exists():
-                    raise RuntimeError(f"missing dump {dump}")
-                h1 = sha256_file(dump)
-                dump.unlink(missing_ok=True)
-                proc.stdin.write(f"GEN 1 " + ",".join(map(str, prompt + [tokens[0]])) + "\n")
-                proc.stdin.flush()
-                tokens2 = []
-                err = None
-                for raw in proc.stdout:
-                    text = raw.rstrip("\r\n")
-                    if text.startswith("T "):
-                        tokens2.append(int(text.split()[1]))
-                    elif text.startswith("ERR "):
-                        err = text
-                    elif text.startswith("DONE "):
-                        if err:
-                            raise RuntimeError(err)
-                        break
-                else:
-                    raise RuntimeError("engine EOF during GEN step2")
-                if tokens2 and tokens2[0] != tokens[1]:
+                tokens, h1 = generate(prompt, gen)
+                tokens2, h2 = generate(prompt + [tokens[0]], 1)
+                if tokens2[0] != tokens[1]:
                     raise RuntimeError(f"step2 token mismatch: {tokens2[0]} != {tokens[1]}")
-                h2 = sha256_file(dump) if dump.exists() else None
                 out.append({"prompt_ids": prompt, "tokens": tokens, "step1_logits_sha256": h1,
                             "step2_logits_sha256": h2})
-            try:
-                proc.stdin.write("QUIT\n")
-                proc.stdin.flush()
-            except Exception:
-                pass
-            proc.wait(timeout=30)
             return out
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
 
     def step_production_parity(self):
         out_dir = self.out / "gen"
@@ -1413,59 +1452,8 @@ class Runner:
         ``timeout`` is one monotonic deadline for the whole session (READY and every GEN line).
         stdout and stderr are read on threads so a silent engine cannot block past it and a chatty
         stderr cannot fill its pipe; on timeout or error the child is killed and reaped."""
-        import collections
-        import queue
-        import threading
-
-        deadline = time.monotonic() + float(timeout)
-        session_env = dict(env)
-        cmd = [str(binary), "--model", str(model), "--max-context", str(ctx), "--serve"]
-        if eos_sentinel is not None:
-            cmd += ["--eos", str(eos_sentinel)]
-        cmd += extra_args
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, bufsize=1, env=session_env)
-        lines: queue.Queue = queue.Queue()
-        err_tail: collections.deque = collections.deque(maxlen=200)
-
-        def pump_stdout():
-            try:
-                for raw in proc.stdout:
-                    lines.put(raw)
-            finally:
-                lines.put(None)
-
-        def pump_stderr():
-            for raw in proc.stderr:
-                err_tail.append(raw)
-
-        readers = [threading.Thread(target=pump_stdout, daemon=True),
-                   threading.Thread(target=pump_stderr, daemon=True)]
-        for t in readers:
-            t.start()
-
-        def next_line(what: str) -> str | None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(f"{binary} serve timed out after {timeout:g} s waiting for {what}")
-            try:
-                return lines.get(timeout=remaining)
-            except queue.Empty:
-                raise TimeoutError(f"{binary} serve timed out after {timeout:g} s waiting for {what}") from None
-
-        try:
-            assert proc.stdin is not None
-            ready = None
-            while True:
-                raw = next_line("READY")
-                if raw is None:
-                    break
-                if raw.startswith("READY"):
-                    ready = raw.rstrip("\r\n")
-                    break
-            if ready is None:
-                readers[1].join(timeout=1.0)
-                raise RuntimeError(f"{binary} serve exited before READY: {''.join(err_tail)[-2000:]}")
+        with _gen_session(binary, model, ctx, env, extra_args, eos_sentinel, timeout) as session:
+            stdin, next_line, ready = session
             use_rid = "multi=" in ready
             out = []
             for index, prompt in enumerate(prompts):
@@ -1473,8 +1461,8 @@ class Runner:
                 head = f"GEN {gen} temperature=0"
                 if use_rid:
                     head += f" rid={rid}"
-                proc.stdin.write(head + " " + ",".join(map(str, prompt)) + "\n")
-                proc.stdin.flush()
+                stdin.write(head + " " + ",".join(map(str, prompt)) + "\n")
+                stdin.flush()
                 tokens = []
                 done = False
                 while True:
@@ -1501,20 +1489,7 @@ class Runner:
                 if not done or len(tokens) != gen:
                     raise RuntimeError(f"expected {gen} tokens for prompt {index}, got {len(tokens)}")
                 out.append(tokens)
-            try:
-                proc.stdin.write("QUIT\n")
-                proc.stdin.flush()
-            except Exception:
-                pass
-            proc.wait(timeout=max(0.1, min(30.0, deadline - time.monotonic())))
             return out
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-            with contextlib.suppress(Exception):
-                proc.wait(timeout=5)
-            for t in readers:
-                t.join(timeout=1.0)
 
     def step_production_parity_original_env(self):
         out_dir = self.out / "gen"
