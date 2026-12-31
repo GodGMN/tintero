@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import array
 import collections
+import collections.abc
 import contextlib
 import copy
 import dataclasses
@@ -2843,7 +2844,7 @@ def _verify_decision_model_sha256(cfg: dict, decision: dict) -> None:
     label = decision.get("_label") or "decision"
     path = _decision_model_path(cfg, decision)
     if path is None:
-        raise ValueError(f"{label}.model_sha256 requires a --model path or decision.gguf")
+        raise ValueError(f"{label}.model_sha256 requires a --model path or {label}.gguf")
     digest = hashlib.sha256()
     started = time.monotonic()
     try:
@@ -2928,13 +2929,12 @@ def _start_decisions(cfg: dict, decisions: list[dict], *, engine_factory=None, n
                     restart_backoff_s=decision.get("restart_backoff_s", DEFAULT_RESTART_BACKOFF_S),
                     start_timeout_s=decision.get("start_timeout_s", DEFAULT_START_TIMEOUT_S),
                 )
-                from collections.abc import Mapping
                 caps = registry.get(decision["model"]).capabilities()
-                if not isinstance(caps, Mapping):
+                if not isinstance(caps, collections.abc.Mapping):
                     raise ValueError(f"{label}: adapter capabilities() must return a mapping")
                 adapter_readout = caps.get("readout", "rows")
                 engine_desc = manager.describe()
-                if not isinstance(engine_desc, Mapping):
+                if not isinstance(engine_desc, collections.abc.Mapping):
                     raise ValueError(f"{label}: engine describe() must return a mapping")
                 engine_readout = engine_desc.get("readout", "rows")
                 if adapter_readout != engine_readout:
@@ -2982,18 +2982,22 @@ def start_decision_stacks(cfg: dict, decisions: list[dict], *, engine_factory=No
 
 
 def close_decision_stack(engines, managers) -> None:
-    """Shutdown helper: stop every decision manager and engine (best effort)."""
-    for manager in managers or ():
-        if manager is not None:
-            try:
-                manager.close()
-            except Exception:
-                pass
-    for engine in engines or ():
-        if engine is None:
+    """Shutdown helper: stop every decision model (best effort).
+
+    ``engines`` and ``managers`` are parallel lists. A model with a manager is
+    stopped through ``manager.close()``, which ends its engine; the engine is
+    closed directly only when it has no manager (same as the single-model path).
+    """
+    engines = list(engines or ())
+    managers = list(managers or ())
+    for index in range(max(len(engines), len(managers))):
+        manager = managers[index] if index < len(managers) else None
+        engine = engines[index] if index < len(engines) else None
+        target = manager if manager is not None else engine
+        if target is None:
             continue
         try:
-            close = getattr(engine, "close", None)
+            close = getattr(target, "close", None)
             if callable(close):
                 close()
         except Exception:
@@ -3033,6 +3037,8 @@ def wire_decision_stack(svc, cfg: dict, decisions: list[dict], stack) -> tuple[l
             d["model"]: d.get("_label") or f"decisions[{index}]" for index, d in enumerate(decisions)
         }
         svc.systemone_max_request_bytes = max(systemone_model_limits.values())
+        # Not used for admission in multi-model mode: http.py admits each request
+        # through its model's own semaphore. Set only so the shared fields exist.
         svc.systemone_max_requests = 16
         svc.systemone_admission = threading.BoundedSemaphore(16)
     return decision_engines, decision_managers

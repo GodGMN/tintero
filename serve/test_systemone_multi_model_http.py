@@ -203,6 +203,19 @@ def _reap(engine):
         pass
 
 
+
+def _reaped_within(pid: int, timeout_s: float) -> bool:
+    """True once ``pid`` no longer exists (it was stopped and reaped by this process)."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+
 class StartupAdapter:
     """Cheap adapter class for start_decision_stacks tests (no tokenizers needed)."""
 
@@ -957,6 +970,11 @@ class DecisionsConfigTest(unittest.TestCase):
             self.assertIn("readout", str(cm.exception))
             self.assertIn("'rows'", str(cm.exception))
             self.assertIn("'set'", str(cm.exception))
+            # Both engines were started; the failed startup must have stopped and reaped them.
+            for spawn in (spawn_score, spawn_set):
+                pids = [int(x) for x in spawn.read_text(encoding="utf-8").split()]
+                self.assertEqual(len(pids), 1, spawn.name)
+                self.assertTrue(_reaped_within(pids[0], 5.0), f"{spawn.name} pid {pids[0]} still running")
 
     def test_shared_model_resolution_matches_api_and_http(self):
         one = ModelRegistry().register("decider-2b", lambda: make_tiny_adapter())
