@@ -206,14 +206,19 @@ __global__ void __launch_bounds__(256) wide_gemm_kernel(const __half* __restrict
         __syncthreads();
         #pragma unroll 2
         for (int slice = 0; slice < Step; slice += 16) {
+            using Frag = std::conditional_t<Bf16, qwen4::mma_emu::WmmaBf16, qwen4::mma_emu::WmmaHalf16>;
+            Frag a_frag[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r)
+                __builtin_memcpy(&a_frag[r], &weights[row_band + r * 16 + lane % 16][slice], sizeof(Frag));
             #pragma unroll
             for (int t = 0; t < 4; ++t) {
-                const auto* b = &tokens[token_band + t * 16 + lane % 16][slice];
+                Frag b_frag;
+                __builtin_memcpy(&b_frag, &tokens[token_band + t * 16 + lane % 16][slice], sizeof(Frag));
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    const auto* a = &weights[row_band + r * 16 + lane % 16][slice];
-                    if constexpr (Bf16) qwen4::mma_emu::wmma_product_16_bf16(a, b, acc[t][r]);
-                    else qwen4::mma_emu::wmma_product_16(a, b, acc[t][r]);
+                    if constexpr (Bf16) acc[t][r] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_frag[r], b_frag, acc[t][r]);
+                    else acc[t][r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag[r], b_frag, acc[t][r]);
                 }
             }
         }

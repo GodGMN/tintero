@@ -244,6 +244,147 @@ static __global__ void mixer_up_q8_verify_kernel(
     }
 }
 
+// Bit-exact FP32 Q8_0 fused shared-expert gate+up+SwiGLU for M in [2..8], K == 2048, N == 512.
+// Each block processes 1 output row with 4 waves splitting K=2048 (2 groups/wave), loading float4 x
+// once per token across both gate and up weights with zero xs[NT] pointer array and DPP reduction.
+template<int NT>
+static __global__ void shexp_q8_gate_up_verify_kernel(
+        const uint8_t* __restrict__ wg, size_t g_rb,
+        const uint8_t* __restrict__ wu, size_t u_rb,
+        const float* __restrict__ x, float* __restrict__ out) {
+    const int row = blockIdx.x;
+    if (row >= 512) return;
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const uint8_t* gr = wg + size_t(row) * g_rb;
+    const uint8_t* ur = wu + size_t(row) * u_rb;
+
+    float sg[NT], su[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) { sg[t] = 0.0f; su[t] = 0.0f; }
+
+    #pragma unroll 1
+    for (int j = 0; j < 2; ++j) {
+        const int group = warp + j * 4;
+        const size_t blk_off = size_t(group * 8 + (lane >> 2)) * 34;
+        const int q_off = 2 + (lane & 3) * 8;
+        __half gs_h, us_h;
+        int8_t gq[8], uq[8];
+        __builtin_memcpy(&gs_h, gr + blk_off, sizeof(gs_h));
+        __builtin_memcpy(gq, gr + blk_off + q_off, sizeof(gq));
+        __builtin_memcpy(&us_h, ur + blk_off, sizeof(us_h));
+        __builtin_memcpy(uq, ur + blk_off + q_off, sizeof(uq));
+        const float dg = __half2float(gs_h);
+        const float du = __half2float(us_h);
+        const int x_base = group * 256 + lane * 8;
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float4* v = reinterpret_cast<const float4*>(x + size_t(t) * 2048 + x_base);
+            const float4 v0 = v[0], v1 = v[1];
+            float ag = fmaf(float(gq[0]), v0.x, 0.0f);
+            ag = fmaf(float(gq[1]), v0.y, ag);
+            ag = fmaf(float(gq[2]), v0.z, ag);
+            ag = fmaf(float(gq[3]), v0.w, ag);
+            ag = fmaf(float(gq[4]), v1.x, ag);
+            ag = fmaf(float(gq[5]), v1.y, ag);
+            ag = fmaf(float(gq[6]), v1.z, ag);
+            ag = fmaf(float(gq[7]), v1.w, ag);
+            sg[t] = fmaf(dg, ag, sg[t]);
+
+            float au = fmaf(float(uq[0]), v0.x, 0.0f);
+            au = fmaf(float(uq[1]), v0.y, au);
+            au = fmaf(float(uq[2]), v0.z, au);
+            au = fmaf(float(uq[3]), v0.w, au);
+            au = fmaf(float(uq[4]), v1.x, au);
+            au = fmaf(float(uq[5]), v1.y, au);
+            au = fmaf(float(uq[6]), v1.z, au);
+            au = fmaf(float(uq[7]), v1.w, au);
+            su[t] = fmaf(du, au, su[t]);
+        }
+    }
+
+    __shared__ float smg[4][NT], smu[4][NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float vg = mixer_wave_sum<16>(sg[t]);
+        const float vu = mixer_wave_sum<16>(su[t]);
+        if (lane == 0) { smg[warp][t] = vg; smu[warp][t] = vu; }
+    }
+    __syncthreads();
+    if (warp == 0 && lane < NT) {
+        float g = 0.0f, u = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) { g += smg[i][lane]; u += smu[i][lane]; }
+        out[size_t(lane) * 512 + row] = (g * (1.0f / (1.0f + expf(-g)))) * u;
+    }
+}
+
+// Bit-exact FP32 Q8_0 shared-expert down projection for M in [2..8], K == 512, N == 2048.
+// Each wave processes 2 output rows with zero barriers, sharing float4 x loads across both rows.
+template<int NT>
+static __global__ void shexp_q8_down_verify_kernel(
+        const uint8_t* __restrict__ w, size_t row_bytes,
+        const float* __restrict__ x, float* __restrict__ y) {
+    const int row0 = (blockIdx.x * blockDim.y + threadIdx.y) * 2;
+    if (row0 >= 2048) return;
+    const int lane = threadIdx.x;
+    const uint8_t* r0 = w + size_t(row0) * row_bytes;
+    const uint8_t* r1 = r0 + row_bytes;
+
+    float s0[NT], s1[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) { s0[t] = 0.0f; s1[t] = 0.0f; }
+
+    #pragma unroll 1
+    for (int group = 0; group < 2; ++group) {
+        const size_t blk_off = size_t(group * 8 + (lane >> 2)) * 34;
+        const int q_off = 2 + (lane & 3) * 8;
+        __half d0_h, d1_h;
+        int8_t q0[8], q1[8];
+        __builtin_memcpy(&d0_h, r0 + blk_off, sizeof(d0_h));
+        __builtin_memcpy(q0, r0 + blk_off + q_off, sizeof(q0));
+        __builtin_memcpy(&d1_h, r1 + blk_off, sizeof(d1_h));
+        __builtin_memcpy(q1, r1 + blk_off + q_off, sizeof(q1));
+        const float d0 = __half2float(d0_h);
+        const float d1 = __half2float(d1_h);
+        const int x_base = group * 256 + lane * 8;
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float4* v = reinterpret_cast<const float4*>(x + size_t(t) * 512 + x_base);
+            const float4 v0 = v[0], v1 = v[1];
+            float a0 = fmaf(float(q0[0]), v0.x, 0.0f);
+            a0 = fmaf(float(q0[1]), v0.y, a0);
+            a0 = fmaf(float(q0[2]), v0.z, a0);
+            a0 = fmaf(float(q0[3]), v0.w, a0);
+            a0 = fmaf(float(q0[4]), v1.x, a0);
+            a0 = fmaf(float(q0[5]), v1.y, a0);
+            a0 = fmaf(float(q0[6]), v1.z, a0);
+            a0 = fmaf(float(q0[7]), v1.w, a0);
+            s0[t] = fmaf(d0, a0, s0[t]);
+
+            float a1 = fmaf(float(q1[0]), v0.x, 0.0f);
+            a1 = fmaf(float(q1[1]), v0.y, a1);
+            a1 = fmaf(float(q1[2]), v0.z, a1);
+            a1 = fmaf(float(q1[3]), v0.w, a1);
+            a1 = fmaf(float(q1[4]), v1.x, a1);
+            a1 = fmaf(float(q1[5]), v1.y, a1);
+            a1 = fmaf(float(q1[6]), v1.z, a1);
+            a1 = fmaf(float(q1[7]), v1.w, a1);
+            s1[t] = fmaf(d1, a1, s1[t]);
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float v0 = mixer_wave_sum<16>(s0[t]);
+        const float v1 = mixer_wave_sum<16>(s1[t]);
+        if (lane == 0) {
+            y[size_t(t) * 2048 + row0] = v0;
+            y[size_t(t) * 2048 + row0 + 1] = v1;
+        }
+    }
+}
+
 // A block shares gamma across tokens and each block output across
 // streams. Adjacent blocks cover the remaining streams of the same tile.
 template<int Streams, int Tokens = 1, bool Reverse = false>
