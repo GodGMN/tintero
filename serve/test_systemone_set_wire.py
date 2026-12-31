@@ -55,12 +55,17 @@ class EncodeSetTest(unittest.TestCase):
             "SETSCORE rid=1 v=1 prefix=10 set=2,2/1,2,4/1;2;3/20,21,22,23",
         )
 
-    def test_empty_prefix_and_suffix_syntax(self):
+    def test_rejects_empty_prefix_like_native_engine(self):
         req = SetScoreRequest(
             prefix_ids=[],
             sets=[SetRow(suffix_ids=[5], q_lens=[1], slots=[0], candidate_ids=[[7]])],
         )
-        self.assertEqual(encode_set_score("1", req), "SETSCORE rid=1 v=1 prefix=- set=1/0/7/5")
+        with self.assertRaisesRegex(WireError, "invalid_request: prefix must not be empty"):
+            encode_set_score("1", req)
+        with self.assertRaisesRegex(WireError, "invalid_request: prefix must not be empty"):
+            decode_set_score("1", req, [])
+
+    def test_rejects_empty_suffix(self):
         req = SetScoreRequest(
             prefix_ids=[5],
             sets=[SetRow(suffix_ids=[], q_lens=[], slots=[0], candidate_ids=[[7]])],
