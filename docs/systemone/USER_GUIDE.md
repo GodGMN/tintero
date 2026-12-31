@@ -318,10 +318,16 @@ configured decision entries when loaded, with `capabilities`, adapter
 ## 4. Supported models and quantizations
 
 - **Decider 2B** (`qwen35` dense) through adapter `decider` is the supported
-  model family in this stack (`API.md` §Configuration, `CONTRACT.md` §1).
+  causal model family in this stack (`API.md` §Configuration, `CONTRACT.md` §1).
   Its pinned revision and config are documented in `REFERENCES.md` §2
   (v12 config sha256 `bbe0f382...`; Q8_0 model sha256 `b89b9bed...`; Q4_K_M
   sha256 `e6d3a753...`).
+- **LFM3 set-attention models** through the `d1` adapter (`readout: "set"`,
+  SETSCORE v1) run on the native LFM3 engines (`tintero-lfm3-hip` and
+  `tintero-lfm3-sycl`); see [LFM3.md](LFM3.md) for building the engines,
+  configuring a model in a `"decisions"` entry, readout and limits. Several
+  models (for example a Decider model and an LFM3 model) can be served
+  together with the `"decisions"` array (`API.md` §Configuration).
 - **Decider 2B Q8_0 is the preferred reference configuration** (`M04.md`,
   `Q4KM.md`).
 - **Decider 2B Q4_K_M is supported and accepted** against the pinned

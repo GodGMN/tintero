@@ -61,7 +61,7 @@ The transport owns the score timeout, the draining of abandoned responses and th
   score_max_candidates=<n>`; nothing else in INFO changes.
 - `GEN`/`GENI` keep working in decision mode and must produce bit-identical tokens and logits to an engine without
   `--decision`, including when `SCORE` requests are interleaved between them (checked against
-  `/mnt/pny/Modelos/systemone-ref/baseline/hip-gen-main-a7cc972d-m04.jsonl`, re-recorded from main `a7cc972d`
+  the local `hip-gen-main-a7cc972d-m04.jsonl` GEN baseline, re-recorded from main `a7cc972d`
   with the m04 replay method: 3 repeats, CLI `--max-context 128`, `TINTERO_QWEN4_MTP=0`).
   The older `hip-gen-36a19d58.jsonl` differs only on the `hello` step-1 logits hash (`c6360040...` vs
   `d6dfd522...`; tokens, step 2 and the other four prompts match).  **Root-cause hypothesis (not proven):** the
@@ -130,3 +130,126 @@ Defined in `serve/systemone/wire.py` (executable spec) and repeated here:
   adapter `capabilities()` and backend `describe()`.
 - Without a native backend the endpoint answers `503 model_not_loaded`. `FakeBackend` only appears in tests.
 - Existing endpoints and presets are unchanged when no decision model is configured.
+
+
+## 7. `SETSCORE` wire format v1 (phase 2, additive)
+
+This section is additive to v2: the `SCORE` grammar and Decider path in §4 are
+unchanged. A set-attention engine that is not causal in the `SCORE` sense uses
+`SETSCORE v1`. The executable spec is `serve/systemone/wire_set.py`; the
+backend-agnostic engine session and validation are `src/systemone/setscore_session.{hpp,cpp}`.
+An adapter whose capability is `readout: "set"` is served through `backend.score_set()`
+and `SETSCORE`; an adapter with the default `readout: "rows"` uses v2 `SCORE`.
+
+### 7.1 Grammar
+
+```
+→ SETSCORE rid=<rid> v=1 prefix=<ids> set=<q_lens>/<slots>/<candidates>/<suffix> [set=...]
+← SL <rid> <set> <k> <logit>,<logit>,...         one per (set, slot); sets ascending, then k ascending
+← SDONE <rid> sets=<n> prefix_tokens=<n> set_tokens=<n> prefill_ms=<f> sets_ms=<f>
+← SERR <rid> <code> <message>                    instead of SDONE
+```
+
+- `rid`: decimal digits, `[0-9]{1,18}`, unique among all requests on the engine
+  process (`SCORE`, `SETSCORE` and `GEN` included).
+- `prefix`, `suffix`: comma-separated non-negative token ids. `-` is accepted
+  by the id-list parser as an empty list, but `prefix` must be non-empty and
+  `q_lens` requires a non-empty suffix (positive lengths must sum to
+  `len(suffix)`). The engine additionally rejects any token id `>= vocab`.
+- `q_lens`: comma-separated positive integers; their count is the number of
+  questions in the set and their sum is `len(suffix)`. They partition the
+  suffix into question spans in order.
+- `slots`: comma-separated absolute positions in `prefix + suffix`, strictly
+  increasing. Every slot must be at or after `len(prefix)` and below
+  `len(prefix) + len(suffix)` (no slot in the prefix). `candidates` is one
+  non-empty comma-separated id list per slot, lists joined by `;`.
+- Every question span must contain at least one slot and its last slot must be
+  the span's last token (`len(prefix) + sum(q_lens[:q+1]) - 1`). A missing
+  slot, a slot outside its span, or a last slot before the end of its span is
+  `invalid_request`.
+- Keys are order-independent; `rid`, `v` and `prefix` may appear once, `set`
+  may repeat, and an unknown key, an empty value, a missing required key or a
+  repeated `rid`/`v`/`prefix` is `invalid_request`. `v` must be `1`.
+- `SL`: `<set>` is the 0-based set index and `<k>` is the 0-based slot index
+  within that set (not the slot's absolute position). Logits are raw FP32
+  values at the full output head, written as C99 hex floats (`%a` of the value
+  promoted to double), in candidate order; non-finite logits are an engine
+  error. Sets ascend, then `k` ascends; every requested `(set, slot)` is
+  emitted exactly once.
+- `SDONE`: `sets` = number of sets; `prefix_tokens` = `len(prefix)`;
+  `set_tokens` = sum of the sets' suffix lengths; both times are milliseconds.
+  The current session initialises `prefill_ms=0.0` and measures `sets_ms` over
+  the set loop. The decoder requires all five fields, checks `sets` equals the
+  request's set count, and rejects non-finite timing values.
+- `SERR` codes (`ERROR_CODES` in `wire.py`): `invalid_request` (parse or
+  structural validation failure, bad version, limits), `too_long` (prefix or
+  a set's `prefix + suffix` exceeds engine context or the session token limit),
+  `decision_disabled` (engine not started with `--decision`) and
+  `engine_error` (any other engine failure). `SERR` may follow zero or more
+  `SL` lines of the same rid; the client discards any partial logits. Nothing
+  follows `SERR` and the engine is ready for the next command.
+
+### 7.2 Decoder and session validation
+
+`decode_set_score()` validates the same structural rules as `encode_set_score()`
+and accepts only the exact `(set, k)` order, each line's candidate count, finite
+float logits and one terminal `SDONE`. Any other line, a duplicate/missing
+`SL`, a wrong count, a malformed or non-finite value, or end-of-response without
+`SDONE` raises `WireError` (`engine_error`). An `SERR` for the same rid is
+mapped to its code if it is in `ERROR_CODES`, otherwise to `engine_error`.
+Lines of other rids are filtered out by the transport before decoding.
+
+On the engine side, `setscore_error_rid()` picks the rid for an error line: the
+only valid `rid=` value in the line if it occurs exactly once, otherwise `0`.
+`parse_set_score_line()` validates the request before running any set and
+`run_set_score()` returns `logits[set][slot_index][candidate_index]` with one
+`SL` per slot; `handle_set_score_line()` emits all `SL` lines then `SDONE`, or
+exactly one `SERR` on failure.
+
+### 7.3 Session limits and engine interface
+
+`SetLimits` defaults (`src/systemone/setscore_session.hpp`):
+
+- `max_questions = 16` questions per set;
+- `max_slots = 256` slots per set;
+- `max_candidates = 1024` candidate ids per slot;
+- `max_sets = 512` `set=` entries per request;
+- `max_tokens = 128000` for `len(prefix) + len(suffix)` of one set.
+
+The engine rejects `max_sets`, `max_questions`, `max_slots` and per-slot
+`max_candidates` violations as `invalid_request` (the HTTP layer maps requests
+over the advertised limits to `413 request_too_large` before calling the
+engine). A prefix longer than `context`, or a set whose `prefix + suffix`
+exceeds `context` or `limits.max_tokens`, is `too_long` (HTTP `413 state_too_long`).
+The LFM3 engines clamp `limits.max_tokens` to `min(128000, ctx)` at startup.
+
+`SetScoreEngine::score_set(rid, set_index, tokens, state_len, q_lens, slots,
+candidate_ids, vocab, logits_out)` is called once per set with exactly
+`tokens = prefix + suffix`, `state_len = len(prefix)` and must return raw FP32
+candidate logits from the full tied output head for every slot, with no state
+reused between calls. The session validates the returned slot count, candidate
+count and finiteness; a failure becomes `SERR engine_error`.
+
+### 7.4 INFO fields and discovery
+
+An engine started with `--decision` that implements `SETSCORE` advertises in INFO:
+
+```
+decision=1 setscore_v=1 attention=set setscore_max_questions=<n>
+setscore_max_slots=<n> setscore_max_candidates=<n> setscore_max_sets=<n>
+setscore_max_tokens=<n>
+```
+
+Both LFM3 engines (`src/hip/lfm3_main.cpp`, `src/sycl/lfm3_main.cpp`) emit
+`engine=lfm3-hip` or `engine=lfm3-sycl`, `engine_kind=lfm3`, `arch=lfm3`,
+`gpus=1`, `ctx=<context>` and those fields; `setscore_max_tokens` is
+`min(128000, ctx)`. A Decider engine advertises `score_v=2` only and is
+unchanged; an engine may advertise either or both protocol versions.
+`decision_protocol_supported()` accepts `decision=1` with `score_v=2` or
+`setscore_v=1`. `NativeBackend` parses the `setscore_max_*` fields (missing
+fields take the `SetLimits` defaults; present non-positive/non-digit values
+fail closed as `engine_error`), reports `readout: "set"` and `set_limits` in
+`describe()`, and raises `503 model_not_loaded` when `score_set()` is called on
+an engine without `setscore_v=1` or `score()` on a SETSCORE-only engine.
+`GET /v1/models` exposes those capabilities/adapter/backend descriptions per
+model.
