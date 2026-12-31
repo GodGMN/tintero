@@ -1570,7 +1570,7 @@ struct HeadProxy {
         if (B <= 0 || B > 8 || !ready() || d_row_ids != nullptr || !use_dp4a) return;
         head_proxy_detail::proxy_reset_aux_kernel<<<B, 256, 0, stream>>>(d_aux_batch, d_hist_batch);
         const int n_groups = width >> 5;
-        const bool want_mma = (bits == 1) && (B >= 2) && use_int8_mma &&
+        const bool want_mma = (bits == 1) && (B >= 3) && use_int8_mma &&
                               ((mma_override >= 0) ? (mma_override != 0) : head_proxy_detail::proxy_1bit_mma_enabled());
         if (want_mma) {
             const size_t smem_bytes = size_t(n_groups) * (64 * sizeof(uint32_t) + 8 * sizeof(float) + 8 * sizeof(float));

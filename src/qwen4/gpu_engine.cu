@@ -15228,7 +15228,8 @@ struct GpuModel::Impl {
     bool cuda_m1_dense_q8 = false;
     bool cuda_pdl = false;
     bool cuda_nvfp4_pdl = false;
-    bool cuda_hc_cluster = false;
+    bool cuda_hc_rmsnorm_cluster = false;
+    bool cuda_hc_down_cluster = false;
     bool cuda_gdn_pingpong = false;
     bool cuda_dflash_fuse = false;
     bool cuda_iq_down_dp4a = false;
@@ -15605,7 +15606,8 @@ struct GpuModel::Impl {
         cuda_sm120a_fp4_mma = (cc_major >= 12) && env_flag_default_on("TINTERO_QWEN4_NVFP4_MMA") &&
                               nvfp4_k::sm120a_fp4_mma_compiled(stream);
         cuda_nvfp4_pdl = cuda_pdl && cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_NVFP4_PDL");
-        cuda_hc_cluster = cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_HC_CLUSTER");
+        cuda_hc_rmsnorm_cluster = cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_HC_RMSNORM_CLUSTER");
+        cuda_hc_down_cluster = cuda_sm120a_fp4_mma && env_flag("TINTERO_QWEN4_HC_DOWN_CLUSTER");
         cuda_gdn_pingpong = (cc_major >= 12) && env_flag_default_on("TINTERO_QWEN4_GDN_PINGPONG");
         cuda_dflash_fuse = cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_DFLASH_FUSE");
         rdna4_top20 = (cc_major >= 12) && env_flag_default_on("TINTERO_QWEN4_FAST_TOP20");
@@ -19157,16 +19159,24 @@ struct GpuModel::Impl {
                         width, stream);
                 }
             } else if (M <= kGemvMaxTokens) {
-                if (cuda_hc_cluster) {
-                    // Hardware Thread Block Clusters (4x1x1 RMSNorm + 1x8x1 K-split Down via DSMEM) +
-                    // weight-preloaded HC Up -> eliminates tmp_part global traffic & 81 reduce_quant launches/step!
+                if (cuda_hc_rmsnorm_cluster) {
+                    // Hardware Thread Block Cluster (4x1x1, 32 CTAs for M=8) RMSNorm + compact FP16 norm_h2 + NVFP4 quant.
                     check_cuda(nvfp4_dense::launch_hc_rmsnorm_nvfp4_cluster(
                         d_residual.as<float>(), mx.d_gamma,
                         combine_pending ? d_block_out.as<float>() : nullptr, d_scatter.as<float>(),
                         d_norm_h2.as<__half2>(), d_nvfp4_x_fp4.as<uint8_t>(),
                         d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(), M, eps, stream,
                         cuda_nvfp4_pdl), "launch hc_rmsnorm_nvfp4_cluster");
-                    combine_pending = false;
+                } else {
+                    nvfp4_dense::launch_hc_rmsnorm_nvfp4(
+                        d_residual.as<float>(), mx.d_gamma,
+                        combine_pending ? d_block_out.as<float>() : nullptr, d_scatter.as<float>(),
+                        d_norm_h2.as<__half2>(), d_nvfp4_x_fp4.as<uint8_t>(),
+                        d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(), M, eps, stream,
+                        env_flag_default_on("TINTERO_QWEN4_HC_RMSNORM_FAST"), cuda_nvfp4_pdl);
+                }
+                combine_pending = false;
+                if (cuda_hc_down_cluster) {
                     check_cuda(nvfp4_dense::launch_hc_down_nvfp4_cluster(
                         mx.down.data, d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
                         d_nvfp4_x_outer.as<float>(), d_low.as<float>(), d_scatter.as<float>(),
@@ -19176,14 +19186,6 @@ struct GpuModel::Impl {
                         mx.up.data, d_low.as<float>(), d_norm_h2.as<__half>(), d_hidden.as<float>(),
                         M, width, stream, cuda_nvfp4_pdl);
                 } else {
-                    // Single-pass fused RMSNorm + compact FP16 norm_h2 + NVFP4 quant (zero FP32 d_norm & zero quant launch!).
-                    nvfp4_dense::launch_hc_rmsnorm_nvfp4(
-                        d_residual.as<float>(), mx.d_gamma,
-                        combine_pending ? d_block_out.as<float>() : nullptr, d_scatter.as<float>(),
-                        d_norm_h2.as<__half2>(), d_nvfp4_x_fp4.as<uint8_t>(),
-                        d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(), M, eps, stream,
-                        env_flag_default_on("TINTERO_QWEN4_HC_RMSNORM_FAST"), cuda_nvfp4_pdl);
-                    combine_pending = false;
                     nvfp4_dense::launch_hc_down_nvfp4_mma_quant(
                         mx.down.data, d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
                         d_nvfp4_x_outer.as<float>(), d_hc_down_part.as<float>(),
