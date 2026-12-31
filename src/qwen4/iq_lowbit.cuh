@@ -41,6 +41,13 @@ __device__ __forceinline__ int32_t pack_iq4nl_4(uint32_t q) {
     const uint32_t hi = __byte_perm(0x26190d01u, 0x71594535u, idx);
     const uint32_t mask = ((q >> 3) & 0x01010101u) * 255u;
     return static_cast<int32_t>((lo & ~mask) | (hi & mask));
+#elif defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+    // RDNA 3/4 v_perm_b32 takes 4 byte selectors directly (bytes 0..3 from src1, 4..7 from src0).
+    const uint32_t sel = q & 0x07070707u;
+    const uint32_t lo = __builtin_amdgcn_perm(0xf6eaddcfu, 0xbfad9881u, sel);
+    const uint32_t hi = __builtin_amdgcn_perm(0x71594535u, 0x26190d01u, sel);
+    const uint32_t mask = ((q >> 3) & 0x01010101u) * 255u;
+    return static_cast<int32_t>((lo & ~mask) | (hi & mask));
 #else
     uint32_t r = static_cast<uint32_t>(static_cast<uint8_t>(kIQ4NLValues[q & 15u]));
     r |= static_cast<uint32_t>(static_cast<uint8_t>(kIQ4NLValues[(q >> 8) & 15u])) << 8;

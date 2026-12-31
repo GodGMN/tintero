@@ -124,7 +124,7 @@ __global__ void __launch_bounds__(Warps * 32) dense_gemm_kernel(const __half* __
 // Eight wave32s cover 128 tokens x 64 output rows with K-step 64.
 // Targets narrow/tall projections like hc_down (N=260, K=8192) and shexp_gate/up (N=512, K=2048).
 template <bool Bf16 = false>
-__global__ void __launch_bounds__(256) narrow_k64_gemm_kernel(const __half* __restrict__ w,
+__global__ void __launch_bounds__(256, 2) narrow_k64_gemm_kernel(const __half* __restrict__ w,
                                                               const __half* __restrict__ x,
                                                               float* __restrict__ y,
                                                               int M, int N, int K, int stride = 0) {
