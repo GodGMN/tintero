@@ -24,6 +24,7 @@ tintero_option(TINTERO_ENABLE_METAL "Build for Apple Silicon with Metal" OFF
 option(TINTERO_ENABLE_SYCL "Build experimental Intel GPU projection kernels" OFF)
 tintero_option(TINTERO_BUILD_TESTS "Build numerical reference tests" ON
   MAYA_BUILD_TESTS STRATA_BUILD_TESTS BUILD_TESTING)
+option(TINTERO_BUILD_MONGRELKV "Build tintero_mongrelkv (Mindfall MongrelKV v1/v2 adapter)" ON)
 # Use native wave32 WMMA for Qwen4 FP16 prompt tiles on gfx1100 and gfx1151.
 # Other targets and -DTINTERO_QWEN4_RDNA3_WMMA=OFF keep the portable paths.
 tintero_option(TINTERO_QWEN4_RDNA3_WMMA "Qwen4 prompt tiles on the RDNA 3 matrix core" ON
@@ -34,14 +35,6 @@ set(STRATA_BUILD_TESTS "${TINTERO_BUILD_TESTS}")
 set(STRATA_ENABLE_HIP "${TINTERO_ENABLE_HIP}")
 set(STRATA_ENABLE_CUDA "${TINTERO_ENABLE_CUDA}")
 
-if((TINTERO_ENABLE_SYCL AND (TINTERO_ENABLE_HIP OR TINTERO_ENABLE_CUDA OR TINTERO_ENABLE_METAL)) OR
-   (TINTERO_ENABLE_HIP AND TINTERO_ENABLE_CUDA) OR
-   (TINTERO_ENABLE_METAL AND (TINTERO_ENABLE_HIP OR TINTERO_ENABLE_CUDA)))
-  message(FATAL_ERROR "Select one GPU backend per build directory")
-elseif(NOT TINTERO_ENABLE_SYCL AND NOT TINTERO_ENABLE_HIP AND NOT TINTERO_ENABLE_CUDA AND NOT TINTERO_ENABLE_METAL)
-  return()
-endif()
-
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -51,6 +44,52 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
   add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>")
 endif()
 find_package(Threads REQUIRED)
+
+# Mindfall MongrelKV adapter: consumes canonical single-header `<mongrelkv.h>` directly (zero duplicated wire codec).
+# Pure C++20, zero GPU dependency; builds both in CPU-only test trees and alongside GPU engines.
+find_path(TINTERO_MONGRELKV_INCLUDE_DIR
+  NAMES mongrelkv.h
+  HINTS "${MONGRELKV_INCLUDE_DIR}" "$ENV{MONGRELKV_INCLUDE_DIR}"
+  PATHS "${CMAKE_CURRENT_SOURCE_DIR}/../mongrelkv/c"
+  NO_CMAKE_FIND_ROOT_PATH)
+
+if(TINTERO_MONGRELKV_INCLUDE_DIR AND (TINTERO_BUILD_MONGRELKV OR TINTERO_BUILD_TESTS))
+  add_library(tintero_mongrelkv STATIC src/mongrelkv.cpp)
+  target_include_directories(tintero_mongrelkv
+    PUBLIC  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    PRIVATE "${TINTERO_MONGRELKV_INCLUDE_DIR}")
+  target_compile_features(tintero_mongrelkv PUBLIC cxx_std_20)
+  if(NOT MSVC)
+    target_compile_options(tintero_mongrelkv PRIVATE -Wall -Wextra -Werror)
+  endif()
+  if(UNIX)
+    target_link_libraries(tintero_mongrelkv PRIVATE m)
+  endif()
+  target_link_libraries(tintero_mongrelkv PUBLIC Threads::Threads)
+
+  if(TINTERO_BUILD_TESTS)
+    enable_testing()
+    add_executable(mongrelkv_test tests/mongrelkv_test.cpp)
+    target_include_directories(mongrelkv_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${TINTERO_MONGRELKV_INCLUDE_DIR}")
+    target_link_libraries(mongrelkv_test PRIVATE tintero_mongrelkv Threads::Threads)
+    if(NOT MSVC)
+      target_compile_options(mongrelkv_test PRIVATE -Wall -Wextra -Werror)
+    endif()
+    if(UNIX)
+      target_link_libraries(mongrelkv_test PRIVATE m)
+    endif()
+    add_test(NAME mongrelkv_test COMMAND mongrelkv_test)
+    set_tests_properties(mongrelkv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  endif()
+endif()
+
+if((TINTERO_ENABLE_SYCL AND (TINTERO_ENABLE_HIP OR TINTERO_ENABLE_CUDA OR TINTERO_ENABLE_METAL)) OR
+   (TINTERO_ENABLE_HIP AND TINTERO_ENABLE_CUDA) OR
+   (TINTERO_ENABLE_METAL AND (TINTERO_ENABLE_HIP OR TINTERO_ENABLE_CUDA)))
+  message(FATAL_ERROR "Select one GPU backend per build directory")
+elseif(NOT TINTERO_ENABLE_SYCL AND NOT TINTERO_ENABLE_HIP AND NOT TINTERO_ENABLE_CUDA AND NOT TINTERO_ENABLE_METAL)
+  return()
+endif()
 
 if(TINTERO_ENABLE_SYCL)
   include(cmake/sycl.cmake)
@@ -153,6 +192,7 @@ else()
   endif()
   set(CMAKE_CUDA_ARCHITECTURES "${archs}")
   add_executable(tintero-glimmer EXCLUDE_FROM_ALL src/glimmer/main.cu)
+  target_compile_options(tintero-glimmer PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
   if(TINTERO_BUILD_TESTS)
     add_executable(glimmer_kernels_test tests/glimmer_kernels_test.cu)
     add_test(NAME glimmer_kernels_test COMMAND glimmer_kernels_test)
@@ -196,9 +236,30 @@ if(TINTERO_ENABLE_HIP)
   # engine, not the vendor).
   target_sources(tintero PRIVATE ${qwen4_sources})
   target_compile_definitions(tintero PRIVATE TINTERO_QWEN4_CUDA=1)
+  # Optional ROCTx ranges for TINTERO_SCORE_PROFILE=1 (default OFF: no libroctx64 dependency).
+  option(TINTERO_ENABLE_ROCTX "Link ROCm ROCTx ranges for TINTERO_SCORE_PROFILE=1" OFF)
+  if(TINTERO_ENABLE_ROCTX)
+    find_path(TINTERO_ROCTX_INCLUDE_DIR NAMES roctracer/roctx.h
+              HINTS /opt/rocm/include ${ROCM_PATH}/include $ENV{ROCM_PATH}/include)
+    find_library(TINTERO_ROCTX_LIBRARY NAMES roctx64
+                 HINTS /opt/rocm/lib ${ROCM_PATH}/lib $ENV{ROCM_PATH}/lib)
+    if(TINTERO_ROCTX_INCLUDE_DIR AND TINTERO_ROCTX_LIBRARY)
+      target_compile_definitions(tintero PRIVATE TINTERO_HAVE_ROCTX=1)
+      target_include_directories(tintero PRIVATE ${TINTERO_ROCTX_INCLUDE_DIR})
+      target_link_libraries(tintero PRIVATE ${TINTERO_ROCTX_LIBRARY})
+    endif()
+  endif()
   # Glimmer takes the shim and HIP runtime from ik2_kernels.
   add_executable(tintero-glimmer EXCLUDE_FROM_ALL src/glimmer/main.cu)
+  target_compile_options(tintero-glimmer PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
   target_link_libraries(tintero-glimmer PRIVATE ik2_kernels)
+  # Native LFM3 HIP engine (separate executable; existing targets unchanged).
+  set_source_files_properties(src/hip/lfm3.cu PROPERTIES LANGUAGE HIP)
+  add_executable(tintero-lfm3-hip
+    src/hip/lfm3_main.cpp src/hip/lfm3.cu
+    src/systemone/setscore_session.cpp src/systemone/score_session.cpp)
+  target_include_directories(tintero-lfm3-hip PRIVATE src)
+  target_link_libraries(tintero-lfm3-hip PRIVATE hip::host Threads::Threads)
   if(TINTERO_BUILD_TESTS)
     add_executable(glimmer_kernels_test tests/glimmer_kernels_test.cu)
     target_link_libraries(glimmer_kernels_test PRIVATE ik2_kernels)
@@ -220,6 +281,12 @@ endif()
 
 target_sources(tintero-glimmer PRIVATE src/glimmer/kv_store.cpp)
 target_link_libraries(tintero-glimmer PRIVATE Threads::Threads)
+if(TARGET tintero_mongrelkv)
+  target_link_libraries(tintero PRIVATE tintero_mongrelkv)
+  target_compile_definitions(tintero PRIVATE TINTERO_HAVE_MONGRELKV=1)
+  target_link_libraries(tintero-glimmer PRIVATE tintero_mongrelkv)
+  target_compile_definitions(tintero-glimmer PRIVATE TINTERO_HAVE_MONGRELKV=1)
+endif()
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|MSVC")
   find_package(OpenMP QUIET COMPONENTS CXX)
@@ -312,6 +379,10 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME utf8_path_test COMMAND utf8_path_test)
   add_executable(systemone_score_session_test tests/systemone_score_session_test.cpp src/systemone/score_session.cpp)
   add_test(NAME systemone_score_session_test COMMAND systemone_score_session_test)
+  add_test(NAME systemone_score_session_profile_test
+           COMMAND ${CMAKE_COMMAND}
+                   -DTEST_BINARY=$<TARGET_FILE:systemone_score_session_test>
+                   -P ${PROJECT_SOURCE_DIR}/tests/systemone_score_session_profile_test.cmake)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(glimmer_prefix_test tests/glimmer_prefix_test.cpp)
     add_test(NAME glimmer_prefix_test COMMAND glimmer_prefix_test)
@@ -388,6 +459,14 @@ if(STRATA_BUILD_TESTS)
   add_executable(hip_wmma_probe_test tests/hip_wmma_probe_test.cpp)
   target_include_directories(hip_wmma_probe_test PRIVATE src)
   add_test(NAME hip_wmma_probe_test COMMAND hip_wmma_probe_test)
+  if(TINTERO_ENABLE_HIP)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+      add_test(NAME hip_lfm3 COMMAND ${Python3_EXECUTABLE}
+               ${PROJECT_SOURCE_DIR}/tests/hip_lfm3_smoke.py $<TARGET_FILE:tintero-lfm3-hip>)
+      set_tests_properties(hip_lfm3 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    endif()
+  endif()
   add_executable(head_bitplane_test tests/head_bitplane_test.cpp)
   target_include_directories(head_bitplane_test PRIVATE src)
   add_test(NAME head_bitplane_test COMMAND head_bitplane_test)

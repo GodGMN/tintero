@@ -20,9 +20,24 @@ from collections.abc import Mapping
 from typing import Any
 
 from .errors import InvalidRequest, RequestTooLarge, StateTooLong
-from .types import Limits
+from .types import Limits, SetLimits
 
 _LIMIT_KEYS = ("max_request_bytes", "max_state_bytes", "max_questions", "max_rows")
+_SET_LIMIT_KEYS = (
+    "max_questions_per_set",
+    "max_slots_per_set",
+    "max_candidates_per_slot",
+    "max_sets_per_request",
+    "max_tokens_per_set",
+)
+# INFO names advertised by a SETSCORE v1 engine -> SetLimits field names.
+SET_LIMIT_INFO_KEYS = {
+    "max_questions_per_set": "setscore_max_questions",
+    "max_slots_per_set": "setscore_max_slots",
+    "max_candidates_per_slot": "setscore_max_candidates",
+    "max_sets_per_request": "setscore_max_sets",
+    "max_tokens_per_set": "setscore_max_tokens",
+}
 
 
 def normalize_limits(value: Limits | Mapping[str, Any] | None) -> Limits:
@@ -93,3 +108,44 @@ def check_row_count(count: int, limits: Limits) -> None:
         raise RequestTooLarge(
             f"too many scoring rows: {count}, max_rows is {limits.max_rows}"
         )
+
+
+def normalize_set_limits(value: SetLimits | Mapping[str, Any] | None) -> SetLimits:
+    if value is None:
+        return SetLimits()
+    if isinstance(value, SetLimits):
+        return value
+    if not isinstance(value, Mapping):
+        raise ValueError("set_limits must be a SetLimits instance or a mapping")
+    unknown = sorted(set(value) - set(_SET_LIMIT_KEYS))
+    if unknown:
+        raise ValueError(f"set_limits has unknown key(s): {', '.join(map(str, unknown))}")
+    kwargs: dict[str, int] = {}
+    for key in _SET_LIMIT_KEYS:
+        if key in value:
+            v = value[key]
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ValueError(f"set_limits.{key} must be a positive integer, got {v!r}")
+            kwargs[key] = v
+    return SetLimits(**kwargs)
+
+
+def set_limits_to_dict(limits: SetLimits) -> dict[str, int]:
+    return {key: getattr(limits, key) for key in _SET_LIMIT_KEYS}
+
+
+def set_limits_from_info(info: Mapping[str, Any]) -> SetLimits:
+    """Parse the ``setscore_max_*`` INFO fields; missing keys take contract defaults.
+
+    Raises :class:`ValueError` for a present but invalid (non-digit/zero/negative)
+    value so the native backend fails closed instead of silently using a default.
+    """
+    kwargs: dict[str, int] = {}
+    for field, info_key in SET_LIMIT_INFO_KEYS.items():
+        if info_key not in info:
+            continue
+        raw = info[info_key]
+        if not isinstance(raw, str) or not raw.isascii() or not raw.isdigit() or int(raw) < 1:
+            raise ValueError(f"engine INFO {info_key}= must be a positive integer, got {raw!r}")
+        kwargs[field] = int(raw)
+    return normalize_set_limits(kwargs)

@@ -1859,17 +1859,17 @@ void mix_experts(sycl::queue& queue, const float* routed, std::span<const float>
     }
 }
 
-sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
-                    std::span<const uint8_t> weights, const DeviceBuffer<float>& input,
-                    std::span<float> output, size_t rows, const Routes& routes) {
+sycl::event project_raw(sycl::queue& queue, uint32_t type, size_t width,
+                        std::span<const uint8_t> weights, const float* input, size_t input_count,
+                        std::span<float> output, size_t rows, const Routes& routes) {
     int block, bytes;
     if (!strata::block_geometry(type, block, bytes) || !rows || rows > INT32_MAX ||
         !width || width > INT32_MAX || width % block ||
         !routes.count || routes.count > routes.ids.size() ||
         !routes.tokens || routes.count % routes.tokens || routes.count / routes.tokens > Routes::max_active ||
         (routes.tokens > 1 && !routes.subgroup32) ||
-        input.size() < width * (routes.separate_inputs ? routes.count : routes.tokens) ||
-        output.size() < rows * routes.count || input.data() == output.data())
+        input_count < width * (routes.separate_inputs ? routes.count : routes.tokens) ||
+        output.size() < rows * routes.count || input == output.data())
         throw std::invalid_argument("Invalid SYCL matrix format or dimensions");
     const size_t stride = width / block * bytes;
     if (weights.size() % stride || (weights.size() / stride) % rows)
@@ -1879,7 +1879,7 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
         if (routes.ids[i] < 0 || size_t(routes.ids[i]) >= matrices)
             throw std::invalid_argument("Invalid SYCL expert index");
     const auto* data = weights.data();
-    const float* inputs = input.data();
+    const float* inputs = input;
     float* y = output.data();
     sycl::event done;
     if (routes.shared_q8) {
@@ -2365,6 +2365,12 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
         });
     });
     return done;
+}
+
+sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
+                    std::span<const uint8_t> weights, const DeviceBuffer<float>& input,
+                    std::span<float> output, size_t rows, const Routes& routes) {
+    return project_raw(queue, type, width, weights, input.data(), input.size(), output, rows, routes);
 }
 
 } // namespace tintero::intel

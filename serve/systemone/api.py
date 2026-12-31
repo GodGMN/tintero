@@ -31,13 +31,14 @@ from .errors import (
     InvalidRequest,
     ModelConfigError,
     ModelNotLoaded,
+    RequestTooLarge,
     StateTooLong,
     SystemOneError,
     UnsupportedCapability,
 )
 from .registry import ModelRegistry
 from .tokens import unique_tokens_for_rows
-from .types import Answers, Limits, ParsedRequest, Question, ScoreRequest
+from .types import Answers, Limits, ParsedRequest, Question, ScoreRequest, SetLimits, SetScoreRequest
 
 # Test-only diagnostics: when set (not "" / "0") include the raw row logits under
 # ``x_tintero.logits``.  Off by default so normal responses are unchanged.
@@ -77,6 +78,9 @@ class _Capabilities:
     model_version_label: Any
     config_sha256: Any
     tokenizer_sha256: Any
+    readout: str
+    null_state: bool
+    require_question_type: bool
 
 
 def _error_response(exc: SystemOneError) -> tuple[int, dict[str, Any]]:
@@ -159,6 +163,19 @@ def _parse_capabilities(caps: Mapping[str, Any], model_id: str) -> _Capabilities
     if not isinstance(joint, bool) or not isinstance(images, bool):
         raise ModelConfigError("adapter capabilities 'joint' and 'images' must be booleans")
     state_formats = _str_list(caps, "state_formats", ("text", "json"))
+    readout = caps.get("readout", "rows")
+    if not isinstance(readout, str) or readout not in ("rows", "set"):
+        raise ModelConfigError(
+            "adapter capability 'readout' must be 'rows' or 'set'"
+        )
+    null_state = caps.get("null_state", True)
+    if not isinstance(null_state, bool):
+        raise ModelConfigError("adapter capability 'null_state' must be a boolean")
+    require_question_type = caps.get("require_question_type", False)
+    if not isinstance(require_question_type, bool):
+        raise ModelConfigError(
+            "adapter capability 'require_question_type' must be a boolean"
+        )
     try:
         limits = limit_utils.normalize_limits(caps.get("limits"))
     except ValueError as exc:
@@ -182,6 +199,9 @@ def _parse_capabilities(caps: Mapping[str, Any], model_id: str) -> _Capabilities
         model_version_label=caps.get("model_version_label"),
         config_sha256=caps.get("config_sha256"),
         tokenizer_sha256=caps.get("tokenizer_sha256"),
+        readout=readout,
+        null_state=null_state,
+        require_question_type=require_question_type,
     )
 
 
@@ -245,7 +265,7 @@ def _get_adapter(registry: Any, model_id: str) -> DecisionAdapter:
         ) from exc
 
 
-def _get_backend(backends: Any, model_id: str) -> Any:
+def _get_backend(backends: Any, model_id: str, *, readout: str = "rows") -> Any:
     if isinstance(backends, Mapping):
         try:
             backend = backends[model_id]
@@ -255,23 +275,44 @@ def _get_backend(backends: Any, model_id: str) -> Any:
         backend = backends
     if backend is None:
         raise ModelNotLoaded(f"no backend configured for model {model_id!r}")
-    if not hasattr(backend, "score") or not hasattr(backend, "describe"):
+    if readout == "set":
+        if not callable(getattr(backend, "score_set", None)) or not hasattr(backend, "describe"):
+            raise EngineError("backend does not implement score_set() and describe()")
+    elif not hasattr(backend, "score") or not hasattr(backend, "describe"):
         raise EngineError("backend does not implement score() and describe()")
     return backend
 
 
-def _resolve_model_id(body: dict[str, Any], registry: Any) -> str:
+def select_model_id(body: Any, registry: Any) -> str | None:
+    """The model id a parsed body selects, or None when it cannot be resolved.
+
+    Shared by API validation and HTTP admission so both resolve ``model`` and the
+    single-model default identically (None for non-dict bodies, an explicit empty or
+    non-string model, or a missing model when the registry does not expose one model).
+    """
+    if not isinstance(body, Mapping):
+        return None
     model = body.get("model")
     if model is None:
         ids = _registry_ids(registry)
-        if len(ids) != 1:
-            raise InvalidRequest(
-                "model is required when the registry does not expose exactly one model"
-            )
-        return ids[0]
+        if len(ids) == 1:
+            return ids[0]
+        return None
     if not isinstance(model, str) or not model:
-        raise InvalidRequest("model must be a non-empty string")
+        return None
     return model
+
+
+def _resolve_model_id(body: dict[str, Any], registry: Any) -> str:
+    selected = select_model_id(body, registry)
+    if selected is not None:
+        return selected
+    model = body.get("model")
+    if model is None:
+        raise InvalidRequest(
+            "model is required when the registry does not expose exactly one model"
+        )
+    raise InvalidRequest("model must be a non-empty string")
 
 
 def _canonical_layout(value: Any, caps: _Capabilities) -> str:
@@ -328,6 +369,10 @@ def _parse_request(body: dict[str, Any], model_id: str, caps: _Capabilities) -> 
     if "state" not in body:
         raise InvalidRequest("state is required")
     state = body["state"]
+    if state is None and not caps.null_state:
+        raise UnsupportedCapability(
+            f"model {model_id!r} does not support state=null (media-only requests)"
+        )
     if not isinstance(state, (str, dict, list)):
         raise InvalidRequest("state must be a string, object or array")
     state_format = "text" if isinstance(state, str) else "json"
@@ -398,6 +443,8 @@ def _parse_request(body: dict[str, Any], model_id: str, caps: _Capabilities) -> 
             raise InvalidRequest("question ids must be non-empty strings")
         if not isinstance(spec, dict):
             raise InvalidRequest(f"question {qid!r} must be an object")
+        if "type" not in spec and caps.require_question_type:
+            raise InvalidRequest(f"question {qid!r}: type is required")
         raw_type = spec.get("type", caps.default_question_type)
         if not isinstance(raw_type, str):
             raise InvalidRequest(f"question {qid!r}: type must be a string")
@@ -482,6 +529,43 @@ def _validate_logits(score_request: ScoreRequest, logits: Any) -> None:
                     )
 
 
+def _validate_set_logits(score_request: SetScoreRequest, logits: Any) -> None:
+    if not isinstance(logits, (list, tuple)) or len(logits) != len(score_request.sets):
+        got = len(logits) if isinstance(logits, (list, tuple)) else type(logits).__name__
+        raise EngineError(
+            f"backend returned {got} sets for {len(score_request.sets)} planned sets"
+        )
+    for set_i, (row, set_logits) in enumerate(zip(score_request.sets, logits)):
+        if not isinstance(set_logits, (list, tuple)) or len(set_logits) != len(row.slots):
+            got = len(set_logits) if isinstance(set_logits, (list, tuple)) else type(set_logits).__name__
+            raise EngineError(
+                f"backend returned {got} slots for set {set_i} with {len(row.slots)} slots"
+            )
+        for slot_i, (candidates, slot_logits) in enumerate(zip(row.candidate_ids, set_logits)):
+            if not isinstance(slot_logits, (list, tuple)) or len(slot_logits) != len(candidates):
+                got = len(slot_logits) if isinstance(slot_logits, (list, tuple)) else type(slot_logits).__name__
+                raise EngineError(
+                    f"backend returned {got} logits for set {set_i} slot {slot_i} "
+                    f"with {len(candidates)} candidates"
+                )
+            for value in slot_logits:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise EngineError(
+                        f"backend returned a non-numeric logit at set {set_i} slot {slot_i}"
+                    )
+                if not math.isfinite(float(value)):
+                    raise EngineError(
+                        f"backend returned a non-finite logit at set {set_i} slot {slot_i}"
+                    )
+
+
+def _set_limits(backend_desc: Mapping[str, Any]) -> SetLimits:
+    try:
+        return limit_utils.normalize_set_limits(backend_desc.get("set_limits"))
+    except ValueError as exc:
+        raise EngineError(f"backend describe() set_limits is invalid: {exc}") from exc
+
+
 def _adapter_describe(adapter: Any, model_id: str) -> dict[str, Any]:
     fn = getattr(adapter, "describe", None)
     if not callable(fn):
@@ -532,6 +616,10 @@ def handle_systemone(
         if "state" not in body:
             raise InvalidRequest("state is required")
         state = body["state"]
+        if state is None and not caps.null_state:
+            raise UnsupportedCapability(
+                f"model {model_id!r} does not support state=null (media-only requests)"
+            )
         if not isinstance(state, (str, dict, list)):
             raise InvalidRequest("state must be a string, object or array")
         # Request-work limits are enforced before any heavy planning/tokenizing.
@@ -544,11 +632,23 @@ def handle_systemone(
         score_request, plan_state = adapter.plan(request)
         plan_ms = (time.perf_counter() - t_plan) * 1000.0
 
-        # max_rows bounds rows; slots per row are bounded by the engine's
-        # score_max_slots (SERR too_long -> 413).
-        limit_utils.check_row_count(len(score_request.rows), caps.limits)
+        is_set_readout = caps.readout == "set"
+        if is_set_readout:
+            if not isinstance(score_request, SetScoreRequest):
+                raise EngineError(
+                    f"model {model_id!r} declares readout 'set' but adapter.plan() did not return a SetScoreRequest"
+                )
+            limit_utils.check_row_count(len(score_request.sets), caps.limits)
+        else:
+            if not isinstance(score_request, ScoreRequest):
+                raise EngineError(
+                    f"model {model_id!r} declares readout 'rows' but adapter.plan() did not return a ScoreRequest"
+                )
+            # max_rows bounds rows; slots per row are bounded by the engine's
+            # score_max_slots (SERR too_long -> 413).
+            limit_utils.check_row_count(len(score_request.rows), caps.limits)
 
-        backend = _get_backend(backends, model_id)
+        backend = _get_backend(backends, model_id, readout=caps.readout)
         try:
             backend_desc = backend.describe()
         except SystemOneError:
@@ -562,22 +662,70 @@ def handle_systemone(
             raise EngineError("backend describe() must provide a positive integer max_context")
 
         prefix_len = len(score_request.prefix_ids)
-        for row_i, row in enumerate(score_request.rows):
-            row_len = prefix_len + len(row.suffix_ids)
-            if row_len > max_context:
-                raise StateTooLong(
-                    f"row {row_i} has {row_len} tokens, exceeding backend max_context {max_context}"
+        if is_set_readout:
+            set_limits = _set_limits(backend_desc)
+            if len(score_request.sets) > set_limits.max_sets_per_request:
+                raise RequestTooLarge(
+                    f"too many sets: {len(score_request.sets)}, setscore_max_sets is "
+                    f"{set_limits.max_sets_per_request}"
                 )
+            for set_i, row in enumerate(score_request.sets):
+                if len(row.q_lens) > set_limits.max_questions_per_set:
+                    raise RequestTooLarge(
+                        f"set {set_i} has {len(row.q_lens)} questions, exceeding setscore_max_questions "
+                        f"{set_limits.max_questions_per_set}"
+                    )
+                if len(row.slots) > set_limits.max_slots_per_set:
+                    raise RequestTooLarge(
+                        f"set {set_i} has {len(row.slots)} slots, exceeding setscore_max_slots "
+                        f"{set_limits.max_slots_per_set}"
+                    )
+                for slot_i, candidates in enumerate(row.candidate_ids):
+                    if len(candidates) > set_limits.max_candidates_per_slot:
+                        raise RequestTooLarge(
+                            f"set {set_i} slot {slot_i} has {len(candidates)} candidates, exceeding "
+                            f"setscore_max_candidates {set_limits.max_candidates_per_slot}"
+                        )
+                set_len = prefix_len + len(row.suffix_ids)
+                if set_len > set_limits.max_tokens_per_set:
+                    raise StateTooLong(
+                        f"set {set_i} has {set_len} tokens, exceeding setscore_max_tokens "
+                        f"{set_limits.max_tokens_per_set}"
+                    )
+                if set_len > max_context:
+                    raise StateTooLong(
+                        f"set {set_i} has {set_len} tokens, exceeding backend max_context {max_context}"
+                    )
+            if not callable(getattr(backend, "score_set", None)):
+                raise ModelNotLoaded(
+                    f"backend for model {model_id!r} does not support SETSCORE"
+                )
+            t_score = time.perf_counter()
+            try:
+                logits = backend.score_set(score_request)
+            except SystemOneError:
+                raise
+            except Exception as exc:
+                raise EngineError(f"backend score failed: {type(exc).__name__}: {exc}") from exc
+            score_ms = (time.perf_counter() - t_score) * 1000.0
+            _validate_set_logits(score_request, logits)
+        else:
+            for row_i, row in enumerate(score_request.rows):
+                row_len = prefix_len + len(row.suffix_ids)
+                if row_len > max_context:
+                    raise StateTooLong(
+                        f"row {row_i} has {row_len} tokens, exceeding backend max_context {max_context}"
+                    )
 
-        t_score = time.perf_counter()
-        try:
-            logits = backend.score(score_request)
-        except SystemOneError:
-            raise
-        except Exception as exc:
-            raise EngineError(f"backend score failed: {type(exc).__name__}: {exc}") from exc
-        score_ms = (time.perf_counter() - t_score) * 1000.0
-        _validate_logits(score_request, logits)
+            t_score = time.perf_counter()
+            try:
+                logits = backend.score(score_request)
+            except SystemOneError:
+                raise
+            except Exception as exc:
+                raise EngineError(f"backend score failed: {type(exc).__name__}: {exc}") from exc
+            score_ms = (time.perf_counter() - t_score) * 1000.0
+            _validate_logits(score_request, logits)
         try:
             answers = adapter.read(plan_state, logits)
         except SystemOneError:
@@ -602,11 +750,19 @@ def handle_systemone(
         state_tokens = score_request.state_tokens
         if state_tokens is None:
             state_tokens = state_tokens_used
+        if is_set_readout:
+            input_tokens = sum(
+                len(score_request.prefix_ids) + len(row.suffix_ids) for row in score_request.sets
+            )
+            row_count = len(score_request.sets)
+        else:
+            input_tokens = unique_tokens_for_rows(score_request.prefix_ids, score_request.rows)
+            row_count = len(score_request.rows)
         payload = {
             "model": model_id,
             "answers": answers_map,
             "usage": {
-                "input_tokens": unique_tokens_for_rows(score_request.prefix_ids, score_request.rows),
+                "input_tokens": input_tokens,
                 "output_tokens": 0,
             },
             "x_tintero": {
@@ -621,19 +777,23 @@ def handle_systemone(
                 "latency_ms": round(latency_ms, 3),
                 "plan_ms": round(plan_ms, 3),
                 "score_ms": round(score_ms, 3),
-                "rows": len(score_request.rows),
+                "rows": row_count,
             },
         }
         engine_timings = getattr(backend, "last_timings", None)
         if isinstance(engine_timings, Mapping):
             prefill_ms = engine_timings.get("prefill_ms")
+            timing_key = "rows_ms"
             rows_ms = engine_timings.get("rows_ms")
+            if rows_ms is None and is_set_readout:
+                timing_key = "sets_ms"
+                rows_ms = engine_timings.get("sets_ms")
             if (isinstance(prefill_ms, (int, float)) and not isinstance(prefill_ms, bool)
                     and isinstance(rows_ms, (int, float)) and not isinstance(rows_ms, bool)
                     and math.isfinite(prefill_ms) and math.isfinite(rows_ms)):
                 payload["x_tintero"]["engine_timings"] = {
                     "prefill_ms": float(prefill_ms),
-                    "rows_ms": float(rows_ms),
+                    timing_key: float(rows_ms),
                 }
         if include_logits_enabled():
             payload["x_tintero"]["logits"] = logits

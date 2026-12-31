@@ -690,6 +690,9 @@ public:
     void will_need(uint64_t offset, size_t bytes) const {
         (void)::posix_fadvise(fd_, (off_t)offset, (off_t)bytes, POSIX_FADV_WILLNEED);
     }
+    void advise_random() const {
+        if (!direct_ && fd_ >= 0) (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
+    }
 #endif
 
     // Thread-safe exact read of `bytes` at 64-bit `offset` into `dst` (arbitrary alignment).

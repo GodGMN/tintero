@@ -57,7 +57,7 @@ static __device__ __forceinline__ void verify_conv4(
         int qk_channels, float eps, float* __restrict__ snapshots,
         float* __restrict__ saved_qkv, const float* beta, const float* alpha,
         size_t ba_stride, int heads, float* __restrict__ saved_ba) {
-    static_assert(Rows >= 2 && Rows <= 4);
+    static_assert(Rows >= 2 && Rows <= 8);
     const int base = blockIdx.x * 128;
     const int lane = threadIdx.x;
     const int slot = *pos & 3;
@@ -299,7 +299,7 @@ __device__ __forceinline__ void wy_transform_rdna4(const __half t[32][40], const
     }
 }
 
-#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA) && defined(__gfx1151__)
+#if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA) && (defined(__gfx1151__) || defined(__gfx1100__))
 // Every wave owns a 16x64 FP32 state tile. Two waves share a 16-row strip of S
 // and produce disjoint 16-token halves of V and O. Keep S in the native WMMA
 // accumulator layout between chunks, rounding only the inputs to S*W and S*Q.

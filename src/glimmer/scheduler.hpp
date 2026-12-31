@@ -127,8 +127,18 @@ class Scheduler {
         int limit;
         if ((op != "GEN" && op != "GENI") || !(in >> limit)) throw std::runtime_error("expected GEN");
         bool valid = limit > 0 && limit < engine.capacity;
+        bool mongrel_kv_requested = false;
+        bool cache_salt_requested = false;
         while (in >> field) {
             if (field == "temperature=0") continue;
+            if (field.starts_with("cache_salt=")) {
+                if (field.size() > 11) cache_salt_requested = true;
+                continue;
+            }
+            if (field.starts_with("mongrel_kv_")) {
+                mongrel_kv_requested = true;
+                continue;
+            }
             if (field.starts_with("rid=")) {
                 const char* end = field.data() + field.size();
                 auto result = std::from_chars(field.data() + 4, end, rid);
@@ -138,6 +148,15 @@ class Scheduler {
             else csv = std::move(field);
         }
         if (rid <= 0) throw std::runtime_error("multi requires a positive rid");
+        if (mongrel_kv_requested) {
+            std::cout << "ERR " << rid << " mongrel_kv:unsupported_architecture: MongrelKV requires single-slot Glimmer mode"
+                      << std::endl;
+            return true;
+        }
+        if (cache_salt_requested) {
+            std::cout << "ERR " << rid << " cache_salt requires single-slot Glimmer mode" << std::endl;
+            return true;
+        }
         std::vector<int> prompt;
         const char* p = csv.data();
         const char* end = p + csv.size();

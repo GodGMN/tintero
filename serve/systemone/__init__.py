@@ -22,7 +22,18 @@ from .errors import (
 )
 from .fake_backend import FakeBackend
 from .registry import ModelRegistry, default_registry
-from .types import Answers, Limits, ParsedRequest, Question, ScoreRequest, ScoreRow, SystemOneRequest
+from .types import (
+    Answers,
+    Limits,
+    ParsedRequest,
+    Question,
+    ScoreRequest,
+    ScoreRow,
+    SetLimits,
+    SetRow,
+    SetScoreRequest,
+    SystemOneRequest,
+)
 
 __all__ = [
     "Answers",
@@ -40,6 +51,9 @@ __all__ = [
     "RequestTooLarge",
     "ScoreRequest",
     "ScoreRow",
+    "SetLimits",
+    "SetRow",
+    "SetScoreRequest",
     "StateTooLong",
     "SystemOneError",
     "SystemOneRequest",

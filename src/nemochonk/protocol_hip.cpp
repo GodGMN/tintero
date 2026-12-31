@@ -375,6 +375,12 @@ struct Session {
                 }
                 else if (key == "logit_bias") req.add_bias(value);
                 else if (key == "seed") req.seed = std::stoll(value);
+                else if (key == "cache_salt") {
+                    if (!value.empty())
+                        throw std::invalid_argument("cache_salt is not supported by NemoChonk");
+                }
+                else if (key.starts_with("mongrel_kv_"))
+                    throw std::invalid_argument("mongrel_kv:unsupported_architecture: NemoChonk does not support MongrelKV");
                 else req.sampling.read_key(key,value.c_str());
             }
             generate(std::move(req),stop,true);

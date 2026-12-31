@@ -962,6 +962,11 @@ bool Weights::can_batch() const {
            (impl_->arch.moe ? !impl_->resident.empty() : true);
 }
 
+void Weights::synchronize() {
+    if (impl_->shared_queue) impl_->shared_queue->wait_and_throw();
+    if (impl_->queue) impl_->queue->wait_and_throw();
+}
+
 void Weights::note_host_layer(const std::string& description) {
     impl_->note_host_layer(description);
 }
