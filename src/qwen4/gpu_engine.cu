@@ -13844,6 +13844,7 @@ struct GpuModel::Impl {
     bool prefer_chunked_recurrent = false;
     bool hip_gdn_wmma = false;
     bool rdna2 = false;
+    bool gfx1100 = false;
     bool gfx1201 = false;
     bool gfx1151_wmma = false;
     bool rdna4_fp16 = false;
@@ -14206,6 +14207,7 @@ struct GpuModel::Impl {
             gfx1151_wmma = arch_name.substr(0, arch_name.find(':')) == "gfx1151";
 #endif
             rdna2 = std::strncmp(prop.gcnArchName, "gfx103", 6) == 0;
+            gfx1100 = std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0;
             gfx1201 = std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0;
             rdna4_fp16 = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_FP16");
             rdna4_recurrent = gfx1201 && env_flag_default_on("TINTERO_QWEN4_RDNA4_RECURRENT");
@@ -14716,7 +14718,7 @@ struct GpuModel::Impl {
             ple_dilation = static_cast<int>(mults.size());
             ple_hist_cap = (ple_kernel - 1) * ple_dilation + 1;
 
-            if (gfx1201 || env_flag("TINTERO_QWEN4_PLE_READ_AHEAD")) {
+            if (gfx1201 || gfx1100 || env_flag("TINTERO_QWEN4_PLE_READ_AHEAD")) {
                 ple_prefetch = {mults, offsets, vocabs, ple_heads_per_ngram, ple_eos};
             }
             d_ple_mults.alloc(mults.size() * sizeof(int64_t));
@@ -15112,21 +15114,32 @@ struct GpuModel::Impl {
             init_ple_gather();
             // With resident experts each window is one chunk. Fetch the following
             // chunk while the GPU runs this one. Respect explicit cache policies.
-            ple_auto_window = gfx1201 && !cache.total_rows && all_gpu && experts_gpu &&
-                              ple_file.is_open() && !ple_file.is_direct() &&
-                              env_tristate("TINTERO_QWEN4_PLE_READ_AHEAD") < 0 &&
-                              env_tristate("TINTERO_QWEN4_PLE_ROW_CACHE") < 0 &&
-                              env_tristate("TINTERO_QWEN4_PLE_NEXT_WINDOW") < 0;
+            const bool gfx1201_auto = gfx1201 &&
+                                      env_tristate("TINTERO_QWEN4_PLE_READ_AHEAD") < 0 &&
+                                      env_tristate("TINTERO_QWEN4_PLE_ROW_CACHE") < 0 &&
+                                      env_tristate("TINTERO_QWEN4_PLE_NEXT_WINDOW") < 0;
+            const bool gfx1100_auto = gfx1100 &&
+                                      env_tristate("TINTERO_QWEN4_PLE_READ_AHEAD") != 0 &&
+                                      env_tristate("TINTERO_QWEN4_PLE_ROW_CACHE") != 0 &&
+                                      env_tristate("TINTERO_QWEN4_PLE_NEXT_WINDOW") != 0;
+            ple_auto_window = (gfx1201_auto || gfx1100_auto) && !cache.total_rows && all_gpu && experts_gpu &&
+                              ple_file.is_open() && (!ple_file.is_direct() || gfx1100);
             ple_read_ahead = (ple_auto_window || env_flag("TINTERO_QWEN4_PLE_READ_AHEAD")) &&
                              ple_prefetch.valid(ple_table.rows);
             if (ple_file.is_open() && (env_flag("TINTERO_QWEN4_PLE_ROW_CACHE") || ple_read_ahead)) {
                 size_t ple_mib = 32u << 20;
                 if (size_t parsed = 0; parse_env_mib("TINTERO_QWEN4_PLE_ROW_CACHE_MIB", parsed) && parsed > 0) {
                     ple_mib = parsed;
+                } else if (gfx1100 && !cache.total_rows) {
+                    size_t available = 0;
+                    query_cgroup_memory_limit(&available);
+                    available = std::min(available, ik2::tier::query_host_ram().avail);
+                    ple_mib = std::clamp<size_t>(available / 8, 32u << 20, 1120u << 20);
                 }
                 ple_rows.init(ple_table.row_bytes, ple_mib);
                 if (ple_auto_window && ple_rows.enabled())
-                    std::fprintf(stderr, "tintero: Qwen4 PLE automatic next-window reads on gfx1201\n");
+                    std::fprintf(stderr, "tintero: Qwen4 PLE automatic next-window reads on %s (RAM cache %.0f MiB)\n",
+                                 gfx1201 ? "gfx1201" : "gfx1100", double(ple_mib) / double(1u << 20));
             }
             ple_on_host = !(ple_table.on_gpu && d_ple_table);
         }
@@ -17724,8 +17737,11 @@ struct GpuModel::Impl {
                 // On Windows, unbuffered reads from an already mapped shard can serialize.
                 const bool direct = env_flag("TINTERO_QWEN4_PLE_DIRECT");
                 ple_file.open(weights.shard_paths()[ple_table.file_idx], direct);
+#if defined(__linux__)
+                ple_file.advise_random();
+#endif
                 const unsigned hw = std::thread::hardware_concurrency();
-                ple_io.start(static_cast<int>(std::clamp<unsigned>(hw * 2, 4u, 16u)));
+                ple_io.start(static_cast<int>(std::clamp<unsigned>(hw * 2, 4u, 32u)));
             } catch (...) {
                 ple_file.close();
             }
@@ -17783,12 +17799,19 @@ struct GpuModel::Impl {
 
     void init_ple_device_rows(size_t keep, int batch, bool live_lora) {
         size_t limit = 0;
-        if (!parse_env_mib("TINTERO_QWEN4_PLE_VRAM_CACHE_MIB", limit) || !limit) return;
+        const bool explicit_vram = parse_env_mib("TINTERO_QWEN4_PLE_VRAM_CACHE_MIB", limit);
+        if (explicit_vram) {
+            if (!limit) return;
+        } else if (gfx1100 && has_any_ple && ple_auto_window && ple_rows.enabled() && !live_lora && batch == 1) {
+            limit = size_t(3072) << 20;
+        } else {
+            return;
+        }
         auto ignored = [](const char* reason) {
             std::fprintf(stderr, "tintero: TINTERO_QWEN4_PLE_VRAM_CACHE_MIB ignored (%s)\n", reason);
         };
         if (!has_any_ple) return ignored("model has no PLE");
-        if (!gfx1201) return ignored("requires gfx1201");
+        if (!gfx1201 && !gfx1100) return ignored("requires gfx1201 or gfx1100");
         if (live_lora || (batch != 1 && !defer_ple_cache)) return ignored("requires single sequence or batch PLE and no live LoRA");
         if (!ple_auto_window || !ple_rows.enabled()) return ignored("requires automatic buffered PLE reads");
         // Only formats with a matching packed gather and host unpack path.
@@ -17825,8 +17848,9 @@ struct GpuModel::Impl {
                      double(d_ple_rows.bytes) / (1 << 20), ple_device.size());
 #if defined(__linux__)
         const long page = ::sysconf(_SC_PAGESIZE);
-        const size_t depth = size_t(std::clamp(parse_env_float("TINTERO_QWEN4_PLE_IO_DEPTH", 64), 0.f, 256.f));
-        if (ple_device.size() && page > 0 && depth) {
+        const float default_depth = gfx1100 ? 0.f : 64.f;
+        const size_t depth = size_t(std::clamp(parse_env_float("TINTERO_QWEN4_PLE_IO_DEPTH", default_depth), 0.f, 256.f));
+        if (ple_device.size() && page > 0 && depth && !ple_file.is_direct()) {
             ple_hint_drafts = has_mtp && ple_read_ahead && env_flag_default_on("TINTERO_QWEN4_PLE_MTP_HINTS");
             ple_pages = {ple_table.file_offset, size_t(page), depth, [this](int64_t row, size_t size) {
                 ple_file.will_need(ple_table.file_offset + uint64_t(row) * ple_table.row_bytes, size);
@@ -17842,7 +17866,7 @@ struct GpuModel::Impl {
             [&](int n, auto&& fn) { ple_io.parallel_for(n, fn); },
             [&](int64_t row, size_t size, uint8_t* dst) {
                 ple_file.pread_exact(ple_table.file_offset + uint64_t(row) * ple_table.row_bytes, size, dst,
-                                     !ple_pages.depth);
+                                     !ple_pages.depth && !ple_auto_window);
             }, consume, (profile || ple_stats) ? &stats : nullptr, ple_pages.depth ? &ple_pages : nullptr);
     }
 
@@ -17984,7 +18008,7 @@ struct GpuModel::Impl {
             launch_ple_prefill(d_residual.as<float>(), d_ple_key.as<float>(), d_ple_val.as<float>(),
                                L.d_ple_norm_key, L.d_ple_norm_query, L.d_ple_norm_conv, d_ple_norm_buf.as<float>(),
                                d_ple_gates.as<float>(), L.d_ple_conv, L.d_ple_hist.as<float>(), width, streams,
-                               ple_kernel, ple_dilation, ple_hist_cap, d_pos.as<int>(), M, eps, gfx1201, stream);
+                               ple_kernel, ple_dilation, ple_hist_cap, d_pos.as<int>(), M, eps, gfx1201 || gfx1100, stream);
             const size_t hist_n = size_t(std::min(M, ple_hist_cap)) * ch;
             ple_commit_hist_kernel<<<(hist_n + 255) / 256, 256, 0, stream>>>(
                 d_ple_norm_buf.as<float>(), L.d_ple_hist.as<float>(), ch, ple_hist_cap, d_pos.as<int>(), M);
