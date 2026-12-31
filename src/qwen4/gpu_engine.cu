@@ -16457,14 +16457,15 @@ struct GpuModel::Impl {
                              double(head_bitplane.total_bytes()) / double(size_t(1) << 20));
             }
         }
-        // Build compact 2-bit/1-bit batched LM-head proxy for DFlash2 draft head (lossless speculative drafting).
-        // Default 2-bit (k_cand=256, ~152 MiB) on Blackwell sm_120a with Q8_0 output_w; override with TINTERO_QWEN4_DFLASH_HEAD_PROXY=0|1|2.
+        // Build compact 1-bit/2-bit batched LM-head proxy for DFlash2 draft head (lossless speculative drafting).
+        // Default 1-bit (k_cand=256, ~92 MiB) on Blackwell sm_120a with Q8_0 output_w (R12 A/B beat both 2-bit
+        // and brute-force Q8_0 on conv/struct/prose with 99.2% struct acc); override via TINTERO_QWEN4_DFLASH_HEAD_PROXY=0|1|2.
         if (has_dflash && output_w.on_gpu && (width % 32 == 0) && width <= 4096) {
             int df_proxy_bits = 0;
             if (const char* v = std::getenv("TINTERO_QWEN4_DFLASH_HEAD_PROXY"); v && v[0] != '\0') {
                 df_proxy_bits = std::atoi(v);
             } else if (cuda_sm120a_fp4_mma && all_gpu && experts_gpu && output_w.type == QUANT_Q8_0) {
-                df_proxy_bits = 2;
+                df_proxy_bits = 1;
             }
             if (df_proxy_bits == 1 || df_proxy_bits == 2) {
                 const int df_proxy_k_raw = []() {
@@ -19174,7 +19175,7 @@ struct GpuModel::Impl {
                     d_nvfp4_x_outer.as<float>(), d_hc_down_part.as<float>(),
                     d_low_fp4.as<uint8_t>(), d_low_sf.as<uint8_t>(), d_low_outer.as<float>(),
                     d_scatter.as<float>(), M, mx.down.width, rank, streams, down_rows, stream,
-                    (d_hc_done_cnt.ptr && env_flag_default_on("TINTERO_QWEN4_HC_DOWN_FUSED"))
+                    (d_hc_done_cnt.ptr && env_flag("TINTERO_QWEN4_HC_DOWN_FUSED"))
                         ? d_hc_done_cnt.as<int>() : nullptr);
                 nvfp4_dense::launch_hc_up_reduce_nvfp4_mma_small_fp4(
                     mx.up.data, d_low_fp4.as<uint8_t>(), d_low_sf.as<uint8_t>(), d_low_outer.as<float>(),
@@ -20238,7 +20239,7 @@ struct GpuModel::Impl {
             const bool sm120_verify_gdn_fused = sm120_verify_conv_l2 &&
                                                 (ssm_key_heads > 0) && (ssm_val_heads % ssm_key_heads == 0) &&
                                                 d_gdn_conv_cnt.ptr != nullptr &&
-                                                env_flag_default_on("TINTERO_QWEN4_VERIFY_GDN_FUSED");
+                                                env_flag("TINTERO_QWEN4_VERIFY_GDN_FUSED");
 #else
             const bool sm120_prefill_conv_l2 = false;
             const bool sm120_verify_conv_l2 = false;
