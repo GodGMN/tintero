@@ -15,7 +15,7 @@ head="$PWD/models/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
 printf '%s  %s\n' 634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce "$head" | sha256sum -c -
 unset NEMO_MTP_B50 NEMO_MTP_OVERLAP NEMO_MTP_POLICY
 export NEMO_MTP_HIP="$head" NEMO_MTP_STEPS=3 NEMO_MTP_HIP_ROWS=16384
-export NEMO_MTP_RECENT=2048 NEMO_MTP_MIN_GAP=1.8
+export NEMO_MTP_RECENT=2048 NEMO_MTP_MIN_GAP=2.5
 export TINTERO_NEMOCHONK_SPEC=1 TINTERO_NEMOCHONK_SUFFIX_MAX_DRAFT=3 TINTERO_NEMOCHONK_SUFFIX_MIN_MATCH=6
 python3 -m serve.server --engine tintero --config docs/nemochonk/dmix-hip-1m.json --model "$GGUF"
 ```
@@ -57,12 +57,14 @@ ROCm 7.2.1, Linux, gfx1151, 124 GiB reported system RAM. All runs used the full 
 | --- | ---: | ---: | ---: | ---: |
 | Tintero `6dd057ab`, DMix | 30.0 | 6/6 | 34.0 | 7/7 |
 | Tintero fused decode, DMix, no drafts | 44.9 | 6/6 | 46.2 | 7/7 |
-| Tintero `06a93bc2`, DMix, MTP and suffixes | 76.0 | 6/6 | 76.2 | 7/7 |
+| Tintero `06a93bc2`, DMix, MTP and suffixes | 76.4 | 6/6 | 76.3 | 7/7 |
 | Strata HIP Halo, GSQ IQ2_XXS, DMTP5 | 88.8 | 5/6 | 87.0 | 7/7 |
 | Tintero `06a93bc2`, shared values, MTP and suffixes | 65.6 | 6/6 | 65.6 | 7/7 |
 | Strata HIP Halo, shared values, DMTP5 | 68.3 | 5/6 | 62.4 | 6/7 |
 
-The final Tintero and Strata rates are medians of two runs. Earlier Tintero controls ran once per suite. The final DMix runs reproduced all 4,070 and 6,266 output IDs and stop reasons from the initial revision. Including time to the first token, those suites took 75.9 and 83.7 seconds, down from 206.0 and 187.7 seconds. Checks ran in isolated containers. The shared function appears twice, for 12 distinct tasks overall. These are small, workload-specific tests.
+The final Tintero and Strata rates are medians of two runs. For DMix, a minimum logit gap of 2.5 gave 76.46 and 76.43 tok/s in editing, and 76.30 and 76.34 on new functions. The earlier 1.8 setting gave 76.0 and 76.2 tok/s. The small difference may vary by task. Shared-weight and long-prompt checks used 1.8.
+
+Earlier Tintero controls ran once per suite. The final DMix runs reproduced all 4,070 and 6,266 output IDs and stop reasons from the initial revision. Including time to the first token, those suites took 75.6 and 83.6 seconds, down from 206.0 and 187.7 seconds. Checks ran in isolated containers. The shared function appears twice, for 12 distinct tasks overall. These are small, workload-specific tests.
 
 The [official Strata v0.2.47 HIP Halo binary](https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-nemochonk-0.1.99-linux-x86_64-hip-halo.tar.gz) (engine 0.1.99) rejected the DMix Q6_K output tensor. The native Strata run used [GSQ IQ2_XXS](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/tree/e91443894077fb5c48c426c242fe05e277bf9137). For the second comparison we combined the AtomicChat IQ2_XXS trunk with the DMix routed experts. The only tensor representation difference between the two resulting files was lossless FP16 to FP32 widening of 72 small residual mixing matrices for Strata. The same Q8_0 head served both engines. Strata used `--dmtp5` and `NCX_W2_COLSKIP=0` to leave space for the head. With its default lookup drafting and no head, Strata achieved 66.3/60.8 tok/s on GSQ and 46.9/39.7 on the shared weights.
 
