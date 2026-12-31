@@ -73,7 +73,8 @@ class CompareRecordLogitsTest(unittest.TestCase):
 
 FAKE_ENGINE = textwrap.dedent("""\
     #!{python}
-    import sys, time
+    import os, sys, time
+    from pathlib import Path
     mode = sys.argv[sys.argv.index("--fake-mode") + 1]
     sys.stderr.write("x" * 200000)          # more than a pipe buffer: must be drained
     sys.stderr.flush()
@@ -81,6 +82,23 @@ FAKE_ENGINE = textwrap.dedent("""\
         time.sleep(30)
         sys.exit(0)
     print("READY 256 stop", flush=True)
+    if mode.startswith("dump-"):
+        dump = Path(os.environ["TINTERO_QWEN4_DUMP_LOGITS"])
+        sys.stdin.readline()
+        dump.write_bytes(b"abcd")
+        print("T 7")
+        print("T 8")
+        print("DONE 2", flush=True)
+        sys.stdin.readline()
+        if mode == "dump-slow":
+            time.sleep(0.7)
+        if mode != "dump-missing":
+            dump.write_bytes(b"" if mode == "dump-empty" else b"efgh")
+        if mode != "dump-no-token":
+            print("T 8")
+        print("DONE 1", flush=True)
+        sys.stdin.readline()
+        sys.exit(0)
     line = sys.stdin.readline()
     if mode == "slow":
         time.sleep(0.5)
@@ -103,6 +121,27 @@ class ServeGenTokensTimeoutTest(unittest.TestCase):
             return m04_run.Runner._serve_gen_tokens(
                 None, exe, Path(td) / "model.gguf", [[1, 2, 3]], 1, 256, dict(os.environ),
                 ["--fake-mode", mode], None, timeout=timeout)
+
+    def _parity(self, mode, timeout=5.0):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            return m04_run.Runner._serve_gen_prompts(
+                None, self._engine(root), root / "model.gguf", [[1, 2]], 2, 256,
+                dict(os.environ), ["--fake-mode", mode], None, root / "logits", timeout)
+
+    def test_parity_checks_both_dumps(self):
+        row, = self._parity("dump-ok")
+        self.assertEqual(row["tokens"], [7, 8])
+        self.assertNotEqual(row["step1_logits_sha256"], row["step2_logits_sha256"])
+
+    def test_parity_rejects_incomplete_second_step(self):
+        for mode in ("dump-missing", "dump-empty", "dump-no-token"):
+            with self.subTest(mode=mode), self.assertRaises(RuntimeError):
+                self._parity(mode)
+
+    def test_parity_timeout_during_second_step(self):
+        with self.assertRaises(TimeoutError):
+            self._parity("dump-slow", 0.3)
 
     def test_fast_engine_returns_tokens(self):
         self.assertEqual(self._run("fast", 10.0), [[7]])
