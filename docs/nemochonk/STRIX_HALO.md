@@ -45,15 +45,20 @@ This file mixes IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S across l
 
 HIP accepts up to 15 suffix tokens plus one target row. With a local HIP head and overlap disabled, `NEMO_MTP_STEPS` accepts 1 through 7. Rebuild both binaries together. Lookahead and the B50 worker still support at most three drafts. With serial HIP MTP and suffixes enabled, the engine first checks the committed text. If it needs a neural prediction, it temporarily indexes the predicted chain to look for a continuation, then restores the index before verification. Only target tokens enter the conversation. The default HIP suffix limit stays at three.
 
-For a 16-row ceiling, set `TINTERO_NEMOCHONK_SUFFIX_MAX_DRAFT=15` before starting the server. With hybrid drafting, matches shorter than six tokens use at most four rows. Matches of six to eleven use up to eight. Only direct matches of at least twelve can use sixteen. A neural chain shorter than three tokens can be extended to four rows including the anchor. The remaining generation budget and chunk size also bound verification. Larger windows need extra recurrent snapshots and scratch memory.
+For a 16-row ceiling, set `TINTERO_NEMOCHONK_SUFFIX_MAX_DRAFT=15` before starting the server. With hybrid drafting, matches shorter than six tokens use at most four rows. Matches of six to eleven use up to eight. A direct match of at least twelve or a tracked edit that has rejoined the original text can use sixteen. Neural extensions still use at most eight rows. A neural chain shorter than three tokens can be extended to four rows including the anchor. The remaining generation budget and chunk size also bound verification. Larger windows need extra recurrent snapshots and scratch memory.
 
-For the GSQ coding profile, set these variables after the build instructions above. Five neural steps and a gap of 3.5 gave the shortest combined time across the two suites in the five-step runs. Strong suffix matches use an eight-row window. Use three steps and a gap of 2.5 to reproduce the earlier eight-row measurements. The 16-row ceiling increased the cost per cycle in these workloads.
+For GSQ code edits, set these variables after the build instructions above. The optional HIP shortlist scores groups of eight vocabulary rows with a two-bit approximation and rescores the winner of each group with the original Q8 head. Recent IDs bypass the filter. The approximation can change proposals and their confidence. The target still verifies every token. The row count must be divisible by eight with this option enabled.
 
 ```sh
 export NEMO_MTP_STEPS=5 NEMO_MTP_MIN_GAP=3.5
-export TINTERO_NEMOCHONK_SUFFIX_MAX_DRAFT=7
+export NEMO_MTP_HIP_ROWS=32768 NEMO_MTP_SHORTLIST=1
+export TINTERO_NEMOCHONK_SUFFIX_MAX_DRAFT=15
 export TINTERO_NEMOCHONK_SUFFIX_MIN_MATCH=8
 ```
+
+To reproduce the earlier five-step configuration, unset `NEMO_MTP_SHORTLIST`, set `NEMO_MTP_HIP_ROWS=16384` and set `TINTERO_NEMOCHONK_SUFFIX_MAX_DRAFT=7`.
+
+When all experts fit on gfx1151 and the memory budget has room, the engine caches expanded IQ3 layer weights for prompt chunks of at least 128 tokens. This uses 1,111 MiB extra for GSQ. The output head and decode path keep the original layout.
 
 Dense IQ prompt projections use Wave32 matrix instructions on gfx1151 and gfx1201. BF16 projections share weights across eight prompt rows. These paths also work with the default draft limit.
 
@@ -142,6 +147,12 @@ These single runs used the same prompts, settings and GGUF as the wide verificat
 The new Tintero runs reproduced all 6,550 output IDs and stop reasons from the previous greedy baseline. Tintero passed four edits and all seven new functions. Strata passed five edits and all seven new functions. Output lengths differ between engines.
 
 The sum of first-token latencies for the six edits rose from 22.68 to 24.36 seconds without drafting. That cost also affects speculative runs. Compared with the earlier eight-row profile, five-step drafting saved time on new functions and took longer overall on edits. On edits at a gap of 3.5 Tintero emitted 2.56 tokens per 30.97 ms cycle compared with 2.74 per 30.66 ms for Strata. The small differences in rates should be checked again on other prompts.
+
+### Tracked edits and draft shortlist
+
+With the GSQ editing settings above, `39490417` reached 87.27 tok/s across the six edits (58.03 seconds including prompt processing) and 90.96 tok/s across the seven new functions (39.45 seconds). The previous five-step profile with gap 3.5 reached 82.50 and 88.12 tok/s. All runs used the same single-sequence setup. The final run matched all 6,550 greedy output IDs and stop reasons, including the failed notes and history edits.
+
+An edit run with the same 32,768-row vocabulary and no shortlist reached 86.04 tok/s. A separate shortlist run reached 87.34 tok/s. The final run averaged 2.67 tokens per 30.59 ms cycle on edits. Strata DMTP5 averaged 2.74 per 30.66 ms. Summed time to first token was 22.54 seconds for Tintero and 15.37 seconds for Strata. The engines produced different continuations.
 
 ### Longer prompts
 
