@@ -197,6 +197,16 @@ def first_meta(files: list[dict[str, Any]], keys: tuple[str, ...]) -> dict[str, 
     return out
 
 
+def display_path(path: Path, hip_dir: Path, sycl_dir: Path) -> str:
+    """Show a source file relative to a placeholder, never as a local absolute path."""
+    for base, label in ((hip_dir, "<m04-bench-out>"), (sycl_dir, "<m06-sycl-bench-out>")):
+        try:
+            return f"{label}/{Path(path).resolve().relative_to(Path(base).resolve()).as_posix()}"
+        except ValueError:
+            continue
+    return f"<local>/{Path(path).name}"
+
+
 def build(hip_dir: Path, sycl_dir: Path) -> str:
     hip_files: dict[str, dict[str, Path]] = {}
     sycl_files: dict[str, dict[str, Path | None]] = {}
@@ -468,11 +478,14 @@ def build(hip_dir: Path, sycl_dir: Path) -> str:
     lines += [
         "## Source files (sha256)",
         "",
+        "These files are local benchmark outputs and are not committed to the repository; "
+        "the paths use neutral placeholders for the local output directories.",
+        "",
         "| file | sha256 |",
         "| --- | --- |",
     ]
     for path in sorted(set(source_paths)):
-        lines.append(f"| `{path}` | `{sha256_file(path)}` |")
+        lines.append(f"| `{display_path(path, hip_dir, sycl_dir)}` | `{sha256_file(path)}` |")
     lines.append("")
     return "\n".join(lines) + "\n"
 
