@@ -735,6 +735,120 @@ void test_sparse_mkkv_empty_swa_and_glimmer_isolation(const fs::path& conf) {
             Status::InvalidRequest);
     T_CHECK(hydrate_glimmer_mkkv_fp16(mkkv_b.data(), mkkv_b.size(), 0, 52, 2, 128, salt, gh, err) ==
             Status::UnsupportedArchitecture);
+
+    // Real 52-layer Muse Glimmer 1.5 generic_global (scope_id=8) MKKV v1 + v2 hydration & fail-closed checks.
+    {
+        constexpr uint32_t kGlimmerLayers = 52u;
+        constexpr uint32_t kGlobalCount = 13u;
+        constexpr uint32_t kTokens = 8u;
+        constexpr uint16_t kKvHeads = 2u;
+        constexpr uint16_t kHeadDim = 128u;
+        const size_t elems = static_cast<size_t>(kTokens) * kKvHeads * kHeadDim;
+        const mk_mkkv_quant_t quants[3] = {
+            MK_MKKV_QUANT_INT8_G32,
+            MK_MKKV_QUANT_INT4_G32,
+            MK_MKKV_QUANT_BF16,
+        };
+
+        std::vector<std::vector<float>> k_store(kGlobalCount, std::vector<float>(elems));
+        std::vector<std::vector<float>> v_store(kGlobalCount, std::vector<float>(elems));
+        std::vector<mk_mkkv_layer_input_t> inputs(kGlobalCount);
+        for (uint32_t idx = 0; idx < kGlobalCount; ++idx) {
+            const uint16_t lid = static_cast<uint16_t>(idx * 4u + 3u);
+            for (size_t e = 0; e < elems; ++e) {
+                k_store[idx][e] = std::sin(static_cast<float>(e + idx * 17u) * 0.031f) * 0.45f;
+                v_store[idx][e] = std::cos(static_cast<float>(e + idx * 29u) * 0.027f) * 0.45f;
+            }
+            inputs[idx] = mk_mkkv_layer_input_t{
+                lid, kHeadDim, 1u, quants[idx % 3u], k_store[idx].data(), v_store[idx].data(),
+            };
+        }
+
+        // 1. MKKV v2 (mixed INT8_G32 / INT4_G32 / BF16) with generic_global (scope_id=8)
+        uint8_t* v2_ptr = nullptr;
+        size_t v2_len = 0;
+        T_CHECK(mk_mkkv_encode_v2(MK_SCOPE_GENERIC_GLOBAL, kTokens, kKvHeads,
+                                  inputs.data(), inputs.size(), 0, &v2_ptr, &v2_len) == MK_OK);
+        T_CHECK(v2_ptr != nullptr && v2_len > 0u);
+        std::vector<uint8_t> glimmer_v2(v2_ptr, v2_ptr + v2_len);
+        mk_free(v2_ptr);
+
+        GlimmerMkkvHydration g_v2;
+        const std::string gsalt = compute_cache_salt("glimmer-52l", 0, "", "", {sha256_hex_of(glimmer_v2.data(), glimmer_v2.size())});
+        T_CHECK_MSG(hydrate_glimmer_mkkv_fp16(glimmer_v2.data(), glimmer_v2.size(), 0,
+                                              kGlimmerLayers, kKvHeads, kHeadDim, gsalt, g_v2, err) == Status::Ok, err);
+        T_CHECK(g_v2.n_tokens == kTokens);
+        T_CHECK(g_v2.pos_offset == 0);
+        T_CHECK(g_v2.swa_min_pos == static_cast<int64_t>(kTokens));
+        T_CHECK(g_v2.global_layers.size() == kGlobalCount);
+
+        // Verify numerical parity of direct FP16 hydration against canonical SDK FP32 dequantization.
+        mk_mkkv_page_t parsed_v2{};
+        T_CHECK(mk_mkkv_parse(glimmer_v2.data(), glimmer_v2.size(), 0, &parsed_v2) == MK_OK);
+        std::vector<float> ref_k(elems), ref_v(elems);
+        for (uint32_t idx = 0; idx < kGlobalCount; ++idx) {
+            const auto& hl = g_v2.global_layers[idx];
+            T_CHECK(hl.layer_id == static_cast<uint16_t>(idx * 4u + 3u));
+            T_CHECK(hl.k_f16.size() == elems && hl.v_f16.size() == elems);
+            T_CHECK(mk_mkkv_dequantize_layer(&parsed_v2, idx, ref_k.data(), ref_v.data(), elems) == MK_OK);
+            for (size_t e = 0; e < elems; ++e) {
+                uint16_t want_k = 0, want_v = 0;
+                T_CHECK(mk_f32_to_f16_finite(ref_k[e], &want_k) == MK_OK);
+                T_CHECK(mk_f32_to_f16_finite(ref_v[e], &want_v) == MK_OK);
+                T_CHECK(hl.k_f16[e] == want_k);
+                T_CHECK(hl.v_f16[e] == want_v);
+            }
+        }
+        mk_mkkv_page_free(&parsed_v2);
+
+        // 2. MKKV v1 (BF16) with generic_global (scope_id=8)
+        auto inputs_v1 = inputs;
+        for (auto& inp : inputs_v1) inp.quant = MK_MKKV_QUANT_BF16;
+        uint8_t* v1_ptr = nullptr;
+        size_t v1_len = 0;
+        T_CHECK(mk_mkkv_encode_v1(MK_SCOPE_GENERIC_GLOBAL, MK_MKKV_QUANT_BF16, kTokens, kKvHeads,
+                                  inputs_v1.data(), inputs_v1.size(), 0, &v1_ptr, &v1_len) == MK_OK);
+        std::vector<uint8_t> glimmer_v1(v1_ptr, v1_ptr + v1_len);
+        mk_free(v1_ptr);
+        GlimmerMkkvHydration g_v1;
+        T_CHECK_MSG(hydrate_glimmer_mkkv_fp16(glimmer_v1.data(), glimmer_v1.size(), 0,
+                                              kGlimmerLayers, kKvHeads, kHeadDim, gsalt, g_v1, err) == Status::Ok, err);
+        T_CHECK(g_v1.global_layers.size() == kGlobalCount);
+
+        // 3. Generic global-only scope allows pos_offset > 0 in general hydrate_mkkv_fp16_planes (NoPE)
+        RopeConfig nope{};
+        nope.style = RopeStyle::None;
+        nope.head_dim = kHeadDim;
+        nope.rot_dim = 0;
+        GlimmerMkkvHydration g_shifted;
+        T_CHECK_MSG(hydrate_mkkv_fp16_planes(glimmer_v2.data(), glimmer_v2.size(), 16, 0,
+                                             nope, gsalt, false, g_shifted, err) == Status::Ok, err);
+        T_CHECK(g_shifted.pos_offset == 16 && g_shifted.swa_min_pos == 16 + static_cast<int64_t>(kTokens));
+
+        // 4. Fail-closed rejections for Glimmer 52L: pos_offset > 0, missing 13th global layer, wrong head_dim, wrong layer_id
+        T_CHECK(hydrate_glimmer_mkkv_fp16(glimmer_v2.data(), glimmer_v2.size(), 4,
+                                          kGlimmerLayers, kKvHeads, kHeadDim, gsalt, gh, err) == Status::InvalidRequest);
+        T_CHECK(hydrate_glimmer_mkkv_fp16(glimmer_v2.data(), glimmer_v2.size(), 0,
+                                          kGlimmerLayers, kKvHeads, 256u, gsalt, gh, err) == Status::UnsupportedArchitecture);
+
+        uint8_t* partial_ptr = nullptr;
+        size_t partial_len = 0;
+        T_CHECK(mk_mkkv_encode_v2(MK_SCOPE_GENERIC_GLOBAL, kTokens, kKvHeads,
+                                  inputs.data(), kGlobalCount - 1u, 0, &partial_ptr, &partial_len) == MK_OK);
+        T_CHECK(hydrate_glimmer_mkkv_fp16(partial_ptr, partial_len, 0,
+                                          kGlimmerLayers, kKvHeads, kHeadDim, gsalt, gh, err) == Status::UnsupportedArchitecture);
+        mk_free(partial_ptr);
+
+        auto bad_lid_inputs = inputs;
+        bad_lid_inputs[0].layer_id = 5u; // not i % 4 == 3
+        uint8_t* bad_lid_ptr = nullptr;
+        size_t bad_lid_len = 0;
+        T_CHECK(mk_mkkv_encode_v2(MK_SCOPE_GENERIC_GLOBAL, kTokens, kKvHeads,
+                                  bad_lid_inputs.data(), bad_lid_inputs.size(), 0, &bad_lid_ptr, &bad_lid_len) == MK_OK);
+        T_CHECK(hydrate_glimmer_mkkv_fp16(bad_lid_ptr, bad_lid_len, 0,
+                                          kGlimmerLayers, kKvHeads, kHeadDim, gsalt, gh, err) == Status::UnsupportedArchitecture);
+        mk_free(bad_lid_ptr);
+    }
     ++g_passed;
 }
 

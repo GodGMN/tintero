@@ -153,11 +153,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Fetch pinned MongrelKV v1.0.0 SDK, C header and conformance vectors
+      - name: Fetch pinned MongrelKV v1.0.2 SDK, C header and conformance vectors
         run: |
           mkdir -p "$RUNNER_TEMP/mongrelkv"
           git -C "$RUNNER_TEMP/mongrelkv" init -q
-          git -C "$RUNNER_TEMP/mongrelkv" fetch -q --depth 1 https://github.com/visorcraft/MongrelKV.git 32055651dee1cbd1549d876656e5ef5a449c1d42
+          git -C "$RUNNER_TEMP/mongrelkv" fetch -q --depth 1 https://github.com/visorcraft/MongrelKV.git bb0d396e6eab54580093d73088504206217fc30e
           git -C "$RUNNER_TEMP/mongrelkv" checkout -q --detach FETCH_HEAD
       - name: Python packages
         run: |

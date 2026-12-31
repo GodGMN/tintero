@@ -2445,7 +2445,9 @@ Status SparseGlobalKvCache::hydrate_mkkv(const uint8_t* wire,
     const int64_t end_pos = pos_offset + static_cast<int64_t>(n_tokens);
 
     const int64_t delta_pos = pos_offset - captured_token_origin;
-    bool has_local_scope = (mg.page.scope != MK_SCOPE_FA_5_11_17_23 && mg.page.scope != MK_SCOPE_DONOR_23_ONLY);
+    bool has_local_scope = (mg.page.scope != MK_SCOPE_FA_5_11_17_23 &&
+                            mg.page.scope != MK_SCOPE_DONOR_23_ONLY &&
+                            mg.page.scope != MK_SCOPE_GENERIC_GLOBAL);
     for (uint32_t li = 0; li < mg.page.n_layers; ++li) {
         if (!mg.page.layers[li].is_global) has_local_scope = true;
     }
@@ -2697,7 +2699,9 @@ Status hydrate_mkkv_fp16_planes(const uint8_t* wire,
     mg.active = true;
 
     const int64_t delta_pos = pos_offset - captured_token_origin;
-    bool has_local = (mg.page.scope != MK_SCOPE_FA_5_11_17_23 && mg.page.scope != MK_SCOPE_DONOR_23_ONLY);
+    bool has_local = (mg.page.scope != MK_SCOPE_FA_5_11_17_23 &&
+                      mg.page.scope != MK_SCOPE_DONOR_23_ONLY &&
+                      mg.page.scope != MK_SCOPE_GENERIC_GLOBAL);
     for (uint32_t li = 0; li < mg.page.n_layers; ++li) {
         if (!mg.page.layers[li].is_global) has_local = true;
     }
@@ -2797,7 +2801,9 @@ Status hydrate_glimmer_mkkv_fp16(const uint8_t* wire,
     }
     mg.active = true;
     const int64_t delta_pos = pos_offset - captured_token_origin;
-    bool has_local = (mg.page.scope != MK_SCOPE_FA_5_11_17_23 && mg.page.scope != MK_SCOPE_DONOR_23_ONLY);
+    bool has_local = (mg.page.scope != MK_SCOPE_FA_5_11_17_23 &&
+                      mg.page.scope != MK_SCOPE_DONOR_23_ONLY &&
+                      mg.page.scope != MK_SCOPE_GENERIC_GLOBAL);
     for (uint32_t li = 0; li < mg.page.n_layers; ++li) {
         if (!mg.page.layers[li].is_global) has_local = true;
     }

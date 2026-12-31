@@ -47,7 +47,7 @@ On low-VRAM setups, quantized KV (`K8V4`) and multi-token prediction (`MTP`) are
 ### Muse Glimmer 1.5 (`MKKV`)
 
 - **Single-slot plain KV:** requires single-slot `tintero-glimmer` without a draft model, `tiled_kv`, or `q8_kv`.
-- **Geometry and offset:** requires `mongrel_kv_pos_offset == 0` and coverage of all 13 global NoPE layers (`layer_id % 4 == 3`, `n_kv_heads = 2`, `head_dim = 128`).
+- **Scope, geometry, and offset:** requires `generic_global` (`scope_id=8`, MongrelKV SDK `>= v1.0.2`), `mongrel_kv_pos_offset == 0`, and coverage of all 13 global NoPE layers (`layer_id % 4 == 3`, `n_kv_heads = 2`, `head_dim = 128`).
 - **Modes:** no thinking/reasoning effort override, multimodal inputs, or live LoRA on MongrelKV turns.
 
 ## Examples

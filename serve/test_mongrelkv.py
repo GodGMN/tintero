@@ -1394,6 +1394,159 @@ class TestTinteroMongrelKV(unittest.TestCase):
             with self.assertRaises(mk_srv.MongrelKVRequestError):
                 mk_srv.validate_mhsp_headers("not-bytes")  # type: ignore[arg-type]
 
+    def test_glimmer_52l_generic_global_mkkv_non_mock_and_rejections(self) -> None:
+        """Muse Glimmer 1.5 (52L, 13 global NoPE layers i % 4 == 3) validates end-to-end with
+        generic_global (scope_id=8) in non-mock mode on the zero-copy fast path, and fails closed
+        on incomplete layers, wrong geometry, pos_offset > 0, strict Bolt mode, or malformed order."""
+        import numpy as np
+        from mongrelkv import KvQuantKind, encode_mkkv_v1, encode_mkkv_v2
+
+        glimmer_globals = tuple(i for i in range(52) if (i % 4) == 3)
+        self.assertEqual(len(glimmer_globals), 13)
+        n_tokens, n_kv_heads, head_dim = 8, 2, 128
+        rng = np.random.default_rng(7)
+        quants = (KvQuantKind.INT8_G32, KvQuantKind.INT4_G32, KvQuantKind.BF16)
+        layers_kv = {
+            lid: (
+                rng.standard_normal((n_tokens, n_kv_heads, head_dim)).astype(np.float32) * 0.1,
+                rng.standard_normal((n_tokens, n_kv_heads, head_dim)).astype(np.float32) * 0.1,
+            )
+            for lid in glimmer_globals
+        }
+        layer_quants = {lid: quants[idx % 3] for idx, lid in enumerate(glimmer_globals)}
+
+        v2_blob = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=n_tokens,
+            layers_kv=layers_kv,
+            layer_quants=layer_quants,
+            n_kv_heads=n_kv_heads,
+            strict_bolt_geometry=False,
+        )
+        v1_blob = encode_mkkv_v1(
+            scope="generic_global",
+            quant=KvQuantKind.BF16,
+            n_tokens=n_tokens,
+            layers_kv=layers_kv,
+            n_kv_heads=n_kv_heads,
+            strict_bolt_geometry=False,
+        )
+        partial_blob = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=n_tokens,
+            layers_kv={lid: layers_kv[lid] for lid in glimmer_globals[:-1]},
+            layer_quants={lid: layer_quants[lid] for lid in glimmer_globals[:-1]},
+            n_kv_heads=n_kv_heads,
+            strict_bolt_geometry=False,
+        )
+        bad_lid_kv = dict(layers_kv)
+        bad_lid_q = dict(layer_quants)
+        bad_lid_kv[5] = bad_lid_kv.pop(3)
+        bad_lid_q[5] = bad_lid_q.pop(3)
+        bad_lid_blob = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=n_tokens,
+            layers_kv=bad_lid_kv,
+            layer_quants=bad_lid_q,
+            n_kv_heads=n_kv_heads,
+            strict_bolt_geometry=False,
+        )
+        wrong_hd_blob = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=n_tokens,
+            layers_kv={
+                lid: (
+                    np.zeros((n_tokens, n_kv_heads, 256), dtype=np.float32),
+                    np.zeros((n_tokens, n_kv_heads, 256), dtype=np.float32),
+                )
+                for lid in glimmer_globals
+            },
+            layer_quants=layer_quants,
+            n_kv_heads=n_kv_heads,
+            strict_bolt_geometry=False,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            pages = Path(td) / "pages"
+            pages.mkdir()
+            (pages / "glimmer_v2.mkkv").write_bytes(v2_blob)
+            (pages / "glimmer_v1.mkkv").write_bytes(v1_blob)
+            (pages / "partial.mkkv").write_bytes(partial_blob)
+            (pages / "bad_lid.mkkv").write_bytes(bad_lid_blob)
+            (pages / "wrong_hd.mkkv").write_bytes(wrong_hd_blob)
+            pol = mk_srv.MongrelKVPolicy(allowed_dirs=[str(pages)])
+
+            # 1. Valid 52L Glimmer generic_global v1 & v2 succeed in non-mock mode WITHOUT eager FP32 decode
+            with (
+                patch.object(mk_srv, "parse_mkkv", side_effect=AssertionError("eager parse_mkkv called")),
+                patch("mongrelkv.mkkv.dequantize_mkkv_tensor", side_effect=AssertionError("eager FP32 dequant called")),
+            ):
+                p_v2 = mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "glimmer_v2.mkkv"},
+                    policy=pol,
+                    store=None,
+                    model_arch="glimmer",
+                    is_mock=False,
+                )
+                p_v1 = mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "glimmer_v1.mkkv"},
+                    policy=pol,
+                    store=None,
+                    model_arch="glimmer",
+                    is_mock=False,
+                )
+            assert p_v2 is not None and p_v1 is not None
+            self.assertEqual(p_v2.fmt, "mkkv")
+            self.assertEqual(p_v2.n_tokens, n_tokens)
+            self.assertEqual(p_v1.fmt, "mkkv")
+            self.assertEqual(p_v1.n_tokens, n_tokens)
+
+            # 2. Fail-closed rejections in non-mock Glimmer mode
+            for fname, exp_code in (
+                ("partial.mkkv", "unsupported_architecture"),
+                ("bad_lid.mkkv", "unsupported_architecture"),
+                ("wrong_hd.mkkv", "unsupported_architecture"),
+            ):
+                with self.assertRaises(mk_srv.MongrelKVRequestError, msg=fname) as cm:
+                    mk_srv.validate_and_prepare_request(
+                        {"mongrel_kv_page_path": fname},
+                        policy=pol,
+                        store=None,
+                        model_arch="glimmer",
+                        is_mock=False,
+                    )
+                self.assertEqual(cm.exception.code, exp_code, fname)
+
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "glimmer_v2.mkkv", "mongrel_kv_pos_offset": 4},
+                    policy=pol,
+                    store=None,
+                    model_arch="glimmer",
+                    is_mock=False,
+                )
+            self.assertEqual(cm.exception.code, "invalid_request")
+
+            # 3. strict_bolt_geometry rejects generic_global; v1 is_global=0 and non-ascending layer_ids fail closed
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_mkkv_headers(v2_blob, strict_bolt_geometry=True)
+            self.assertEqual(cm.exception.code, "invalid_request")
+
+            # Flip v1 first layer is_global byte (header=20 bytes, desc offset 4 = is_global) from 1 -> 0
+            bad_v1_glob = bytearray(v1_blob)
+            bad_v1_glob[20 + 4] = 0
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_mkkv_headers(bytes(bad_v1_glob))
+            self.assertEqual(cm.exception.code, "invalid_request")
+
+            # Corrupt first layer_id in v2 to 7 (equal to second layer_id=7 -> not strictly ascending)
+            bad_order = bytearray(v2_blob)
+            bad_order[20] = 7
+            bad_order[21] = 0
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_mkkv_headers(bytes(bad_order))
+            self.assertEqual(cm.exception.code, "invalid_request")
+
 
 if __name__ == "__main__":
     unittest.main()
