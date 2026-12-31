@@ -26,6 +26,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string_view>
 
@@ -57,11 +58,12 @@ __device__ __forceinline__ void stage_16(const void* row, int k, __half* dst) {
     }
 }
 
-template <int Warps, int Group = 1>
+template <int Warps, int Group = 1, bool Bf16 = false>
 __global__ void __launch_bounds__(Warps * 32) dense_gemm_kernel(const __half* __restrict__ w,
                                                                const __half* __restrict__ x,
                                                                float* __restrict__ y,
-                                                               int M, int N, int K) {
+                                                               int M, int N, int K, int stride = 0) {
+    if (!stride) stride = K;
     constexpr int kTokens = (Warps / 4) * 64;   // 64 tokens per four warps
     __shared__ __align__(16) __half s_w[kRows][kStride];
     __shared__ __align__(16) __half s_x[kTokens][kStride];
@@ -79,8 +81,8 @@ __global__ void __launch_bounds__(Warps * 32) dense_gemm_kernel(const __half* __
     const bool stage_weight = tid < 2 * kRows;
     const int w_row = row0 + (stage_row & (kRows - 1));
     const int t_row = tok0 + stage_row;
-    const void* w_src = (Group > 1 || (stage_weight && w_row < N)) ? w + size_t(w_row) * K : nullptr;
-    const void* x_src = (Group > 1 || t_row < M) ? x + size_t(t_row) * K : nullptr;
+    const void* w_src = (Group > 1 || (stage_weight && w_row < N)) ? w + size_t(w_row) * stride : nullptr;
+    const void* x_src = (Group > 1 || t_row < M) ? x + size_t(t_row) * stride : nullptr;
 
     // Four warps cover the 64 weight rows; the next four (128-token blocks) take the second token half.
     const int row_group = warp & 3;
@@ -98,7 +100,9 @@ __global__ void __launch_bounds__(Warps * 32) dense_gemm_kernel(const __half* __
             const __half* w_col = &s_w[tile_row][column];
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
-                qwen4::mma_emu::wmma_product_16(w_col, &s_x[tok_part + g * 16 + (lane & 15)][column], c[g]);
+                const __half* x_col = &s_x[tok_part + g * 16 + (lane & 15)][column];
+                if constexpr (Bf16) qwen4::mma_emu::wmma_product_16_bf16(w_col, x_col, c[g]);
+                else qwen4::mma_emu::wmma_product_16(w_col, x_col, c[g]);
             }
         }
         __syncthreads();
@@ -117,39 +121,183 @@ __global__ void __launch_bounds__(Warps * 32) dense_gemm_kernel(const __half* __
     // where the arch-specific device pass compiles this kernel with QWEN4_HAS_RDNA3_WMMA == 0.
 }
 
+// Eight wave32s cover 128 tokens x 64 output rows with K-step 64.
+// Targets narrow/tall projections like hc_down (N=260, K=8192) and shexp_gate/up (N=512, K=2048).
+template <bool Bf16 = false>
+__global__ void __launch_bounds__(256, 2) narrow_k64_gemm_kernel(const __half* __restrict__ w,
+                                                              const __half* __restrict__ x,
+                                                              float* __restrict__ y,
+                                                              int M, int N, int K, int stride = 0) {
+#if defined(__gfx1151__) || defined(__gfx1100__)
+    if (!stride) stride = K;
+    constexpr int kS = 72;
+    __shared__ __align__(16) __half s_w[64][kS];
+    __shared__ __align__(16) __half s_x[128][kS];
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int row0 = blockIdx.x * 64, tok0 = blockIdx.y * 128;
+    const int r_load = tid >> 2, col = (tid & 3) * 16;
+    const int w_row = row0 + r_load;
+    const __half* w_src = (w_row < N) ? (w + size_t(w_row) * stride) : nullptr;
+    const __half* x_src0 = (tok0 + r_load < M) ? (x + size_t(tok0 + r_load) * stride) : nullptr;
+    const __half* x_src1 = (tok0 + 64 + r_load < M) ? (x + size_t(tok0 + 64 + r_load) * stride) : nullptr;
+    const int row_group = wave & 3;
+    const int tok_part = (wave >> 2) * 64;
+    const int tile_row = row_group * 16 + (lane & 15);
+    qwen4::mma_emu::WmmaFloat8 c[4] = {};
+    for (int k = 0; k < K; k += 64) {
+        stage_16(w_src, k + col, &s_w[r_load][col]);
+        stage_16(x_src0, k + col, &s_x[r_load][col]);
+        stage_16(x_src1, k + col, &s_x[64 + r_load][col]);
+        __syncthreads();
+        #pragma unroll 2
+        for (int s = 0; s < 64; s += 16) {
+            const __half* w_col = &s_w[tile_row][s];
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const __half* x_col = &s_x[tok_part + g * 16 + (lane & 15)][s];
+                if constexpr (Bf16) qwen4::mma_emu::wmma_product_16_bf16(w_col, x_col, c[g]);
+                else qwen4::mma_emu::wmma_product_16(w_col, x_col, c[g]);
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int token = tok0 + tok_part + g * 16 + (lane & 15);
+            const int row = row0 + row_group * 16 + 2 * i + (lane >> 4);
+            if (token < M && row < N) y[size_t(token) * N + row] = c[g][i];
+        }
+    }
+#else
+    (void)w; (void)x; (void)y; (void)M; (void)N; (void)K; (void)stride;
+#endif
+}
+
+// Eight wave32s cover two token bands by four output bands (128x256). Each wave reuses
+// four fragments of each operand across sixteen 16x16 products per K slice.
+template <int Step, bool Tail = false, bool Bf16 = false>
+__global__ void __launch_bounds__(256) wide_gemm_kernel(const __half* __restrict__ w,
+                                                        const __half* __restrict__ x,
+                                                        float* __restrict__ y,
+                                                        int N, int K, int stride, int M = 0) {
+#if defined(__gfx1151__) || defined(__gfx1100__)
+    static_assert(Step == 32 || Step == 64);
+    constexpr int pitch = Step + 8;
+    __shared__ __align__(16) __half weights[256][pitch];
+    __shared__ __align__(16) __half tokens[128][pitch];
+    const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+    const int token0 = blockIdx.x * 128, row0 = blockIdx.y * 256;
+    const int row_band = (wave % 4) * 64, token_band = (wave / 4) * 64;
+    constexpr int rows_per_load = 256 * 16 / Step;
+    const int first = tid / (Step / 16), col = (tid % (Step / 16)) * 16;
+    qwen4::mma_emu::WmmaFloat8 acc[4][4] = {};
+    for (int k = 0; k < K; k += Step) {
+        #pragma unroll
+        for (int r = 0; r < 256; r += rows_per_load)
+            stage_16(w + size_t(row0 + first + r) * stride, k + col, &weights[first + r][col]);
+        #pragma unroll
+        for (int t = 0; t < 128; t += rows_per_load) {
+            const int tok = token0 + first + t;
+            const __half* src = (!Tail || tok < M) ? x + size_t(tok) * stride : nullptr;
+            stage_16(src, k + col, &tokens[first + t][col]);
+        }
+        __syncthreads();
+        #pragma unroll 2
+        for (int slice = 0; slice < Step; slice += 16) {
+            using Frag = std::conditional_t<Bf16, qwen4::mma_emu::WmmaBf16, qwen4::mma_emu::WmmaHalf16>;
+            Frag a_frag[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r)
+                __builtin_memcpy(&a_frag[r], &weights[row_band + r * 16 + lane % 16][slice], sizeof(Frag));
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                Frag b_frag;
+                __builtin_memcpy(&b_frag, &tokens[token_band + t * 16 + lane % 16][slice], sizeof(Frag));
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    if constexpr (Bf16) acc[t][r] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_frag[r], b_frag, acc[t][r]);
+                    else acc[t][r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag[r], b_frag, acc[t][r]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int token = token0 + token_band + t * 16 + lane % 16;
+        if constexpr (Tail) {
+            if (token >= M) continue;
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = row0 + row_band + r * 16 + 2 * i + lane / 16;
+                y[size_t(token) * N + row] = acc[t][r][i];
+            }
+        }
+    }
+#else
+    (void)w; (void)x; (void)y; (void)N; (void)K; (void)stride; (void)M;
+#endif
+}
+
+constexpr bool wide_shape(int M, int N, int K, int step) {
+    return (step == 32 || step == 64) && M >= 256 && M % 128 == 0 &&
+           N >= 1024 && N % 256 == 0 && K > 0 && K % step == 0;
+}
+
 constexpr bool supported_arch(std::string_view arch) {
     arch = arch.substr(0, arch.find(':'));
     return arch == "gfx1100" || arch == "gfx1151";
 }
 
 // Use the launch stream's device, not the thread's current device: the latter can differ on mixed HIP systems.
-inline bool available(cudaStream_t stream = nullptr, bool* is_gfx1151 = nullptr) {
+inline bool available(cudaStream_t stream = nullptr, bool* is_gfx1151 = nullptr, bool* is_gfx1100 = nullptr) {
 #if defined(QWEN4_MMA_RDNA3_WMMA)
     hipDevice_t device = 0;
     const hipError_t status = stream ? hipStreamGetDevice(stream, &device) : hipGetDevice(&device);
     if (status != hipSuccess) return false;
     static thread_local int cached_device = -1;
-    static thread_local bool supported = false, gfx1151 = false;
+    static thread_local bool supported = false, gfx1151 = false, gfx1100 = false;
     if (cached_device != device) {
         hipDeviceProp_t properties{};
         if (hipGetDeviceProperties(&properties, device) != hipSuccess) return false;
         supported = supported_arch(properties.gcnArchName);
         gfx1151 = supported && std::strncmp(properties.gcnArchName, "gfx1151", 7) == 0;
+        gfx1100 = supported && std::strncmp(properties.gcnArchName, "gfx1100", 7) == 0;
         cached_device = device;
     }
     if (is_gfx1151) *is_gfx1151 = gfx1151;
+    if (is_gfx1100) *is_gfx1100 = gfx1100;
     return supported;
 #else
     (void)stream;
+    if (is_gfx1151) *is_gfx1151 = false;
+    if (is_gfx1100) *is_gfx1100 = false;
     return false;
 #endif
 }
 
+inline int product_rows(int rows, bool is_rdna3) {
+    static const bool split = [] {
+        const char* value = std::getenv("TINTERO_QWEN4_HALO_SPLIT_DENSE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return is_rdna3 && split && rows > 2048 ? 2048 : rows;
+}
+
 // y = w^T x with the exact strides of the dense projection, or false when this device, shape or alignment
 // does not fit the tile and the caller must keep its hipBLAS product.
-inline bool launch_gemm(const void* w, const void* x, float* y, int M, int N, int K, cudaStream_t s) {
-    bool is_gfx1151 = false;
-    if (!available(s, &is_gfx1151)) return false;
+template <bool Bf16 = false>
+inline bool launch_gemm_impl(const void* w, const void* x, float* y, int M, int N, int K, cudaStream_t s,
+                             int stride = 0, int wide_step = 0, bool tail = false) {
+    if (!stride) stride = K;
+    if (stride < K || stride % kColumns) return false;
+    bool is_gfx1151 = false, is_gfx1100 = false;
+    if (!available(s, &is_gfx1151, &is_gfx1100)) return false;
     if (M < 1 || N < 1 || K < kColumns || (K % kColumns) != 0) return false;
     // Rows are 32-byte aligned once K is a multiple of the 32-half staging span, and the staging stores are
     // 8 bytes wide, so 16-byte aligned operands and outputs cover every load and store below.
@@ -157,29 +305,75 @@ inline bool launch_gemm(const void* w, const void* x, float* y, int M, int N, in
         (reinterpret_cast<uintptr_t>(y) & 3)) {
         return false;
     }
+    const bool use_rdna3_wide = is_gfx1151 || is_gfx1100;
+    if (is_gfx1100 && wide_step == 0) {
+        static const int default_step = [] {
+            const char* v = std::getenv("TINTERO_QWEN4_HALO_WIDE");
+            if (v && std::strcmp(v, "0") == 0) return 0;
+            if (v && std::strcmp(v, "32") == 0) return 32;
+            return 64;
+        }();
+        wide_step = default_step;
+        tail = true;
+    }
+    const int rows = M;
+    const int step = product_rows(rows, use_rdna3_wide);
     const __half* w_halves = static_cast<const __half*>(w);
     const __half* x_halves = static_cast<const __half*>(x);
-    if (is_gfx1151 && M % 2048 == 0 && N % kRows == 0 && N >= 4096) {
-        dense_gemm_kernel<8, 16><<<dim3(N / kRows, M / 128), 256, 0, s>>>(w_halves, x_halves, y, M, N, K);
-    } else if (is_gfx1151 && M % 256 == 0 && N % kRows == 0 && N >= 1024) {
-        dense_gemm_kernel<8, 2><<<dim3(N / kRows, M / 128), 256, 0, s>>>(w_halves, x_halves, y, M, N, K);
-    } else if (is_gfx1151 && M >= 256 && N <= 320) {
-        dense_gemm_kernel<4><<<dim3((N + kRows - 1) / kRows, (M + 63) / 64), 128, 0, s>>>(
-            w_halves, x_halves, y, M, N, K);
-    } else if (M > 64) {
-        dense_gemm_kernel<8><<<dim3((N + kRows - 1) / kRows, (M + 127) / 128), 256, 0, s>>>(
-            w_halves, x_halves, y, M, N, K);
-    } else {
-        dense_gemm_kernel<4><<<dim3((N + kRows - 1) / kRows, (M + 63) / 64), 128, 0, s>>>(
-            w_halves, x_halves, y, M, N, K);
+    for (int offset = 0; offset < rows;) {
+        M = rows - offset < step ? rows - offset : step;
+        if (use_rdna3_wide && tail && (wide_step == 32 || wide_step == 64) && M >= 256 && M % 128 &&
+            N >= 1024 && N % 256 == 0 && K % wide_step == 0) {
+            const dim3 grid((M + 127) / 128, N / 256);
+            if (wide_step == 64)
+                wide_gemm_kernel<64, true, Bf16><<<grid, 256, 0, s>>>(w_halves, x_halves, y, N, K, stride, M);
+            else
+                wide_gemm_kernel<32, true, Bf16><<<grid, 256, 0, s>>>(w_halves, x_halves, y, N, K, stride, M);
+        } else if (use_rdna3_wide && wide_shape(M, N, K, wide_step)) {
+            const dim3 grid(M / 128, N / 256);
+            if (wide_step == 64)
+                wide_gemm_kernel<64, false, Bf16><<<grid, 256, 0, s>>>(w_halves, x_halves, y, N, K, stride);
+            else
+                wide_gemm_kernel<32, false, Bf16><<<grid, 256, 0, s>>>(w_halves, x_halves, y, N, K, stride);
+        } else if (is_gfx1100 && M >= 256 && N <= 512 && K >= 512 && K % 64 == 0) {
+            narrow_k64_gemm_kernel<Bf16><<<dim3((N + kRows - 1) / kRows, (M + 127) / 128), 256, 0, s>>>(
+                w_halves, x_halves, y, M, N, K, stride);
+        } else if (use_rdna3_wide && M % 2048 == 0 && N % kRows == 0 && N >= 4096) {
+            dense_gemm_kernel<8, 16, Bf16><<<dim3(N / kRows, M / 128), 256, 0, s>>>(w_halves, x_halves, y, M, N, K, stride);
+        } else if (use_rdna3_wide && M % 256 == 0 && N % kRows == 0 && N >= 1024) {
+            dense_gemm_kernel<8, 2, Bf16><<<dim3(N / kRows, M / 128), 256, 0, s>>>(w_halves, x_halves, y, M, N, K, stride);
+        } else if (use_rdna3_wide && M >= 256 && N <= 320) {
+            dense_gemm_kernel<4, 1, Bf16><<<dim3((N + kRows - 1) / kRows, (M + 63) / 64), 128, 0, s>>>(
+                w_halves, x_halves, y, M, N, K, stride);
+        } else if (M > 64) {
+            dense_gemm_kernel<8, 1, Bf16><<<dim3((N + kRows - 1) / kRows, (M + 127) / 128), 256, 0, s>>>(
+                w_halves, x_halves, y, M, N, K, stride);
+        } else {
+            dense_gemm_kernel<4, 1, Bf16><<<dim3((N + kRows - 1) / kRows, (M + 63) / 64), 128, 0, s>>>(
+                w_halves, x_halves, y, M, N, K, stride);
+        }
+        offset += M;
+        x_halves += size_t(M) * stride;
+        y += size_t(M) * N;
     }
     return true;
+}
+
+inline bool launch_gemm(const void* w, const void* x, float* y, int M, int N, int K, cudaStream_t s,
+                        int stride = 0, int wide_step = 0, bool tail = false) {
+    return launch_gemm_impl<false>(w, x, y, M, N, K, s, stride, wide_step, tail);
+}
+
+inline bool launch_gemm_bf16(const void* w, const void* x, float* y, int M, int N, int K, cudaStream_t s,
+                             int stride = 0, int wide_step = 0, bool tail = false) {
+    return launch_gemm_impl<true>(w, x, y, M, N, K, s, stride, wide_step, tail);
 }
 
 #else  // CUDA and every other backend keep their own product: no tile, no dead kernels.
 
 inline bool available(cudaStream_t = nullptr) { return false; }
-inline bool launch_gemm(const void*, const void*, float*, int, int, int, cudaStream_t) { return false; }
+inline bool launch_gemm(const void*, const void*, float*, int, int, int, cudaStream_t, int = 0, int = 0, bool = false) { return false; }
+inline bool launch_gemm_bf16(const void*, const void*, float*, int, int, int, cudaStream_t, int = 0, int = 0, bool = false) { return false; }
 
 #endif  // STRATA_USE_HIP
 
