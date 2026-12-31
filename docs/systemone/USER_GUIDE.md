@@ -1,19 +1,22 @@
 # System One User Guide
 
 System One adds a structured-decision endpoint, `POST /v1/systemone`, to
-Tintero. It serves TypeSafe / `decider-ai`-compatible choices, scores and
-noul (yes/no) questions from a **separate resident decision engine** started
-with `--decision`; the generative model, its presets and its existing
-endpoints are untouched. Without a `decision` configuration block,
-`POST /v1/systemone` answers `503 model_not_loaded` and `/v1/models` is
-unchanged. See `API.md` for the complete HTTP reference and `CONTRACT.md` for
-the frozen API-to-engine contract.
+Tintero. It supports TypeSafe / `decider-ai`-compatible choices, scores and
+noul (yes/no) questions. Configure one model with a `decision` object or several with a
+`decisions` array. The two settings are mutually exclusive. Each model runs in
+its own resident engine with `--decision`. The generative model, its presets
+and its existing endpoints remain unchanged.
+
+If neither setting is present, `POST /v1/systemone` returns
+`503 model_not_loaded` and `/v1/models` lists no decision models.
+See [API.md](API.md) for the HTTP reference and [CONTRACT.md](CONTRACT.md)
+for the engine protocols.
 
 ## 1. What System One is
 
 System One takes a state (text, JSON object or JSON array) and a map of
-questions, plans scoring rows with an adapter, sends one `SCORE` request to the
-decision engine, and turns the raw float32 logits back into
+questions. The selected model’s adapter plans rows for `SCORE` (Decider) or
+question sets for `SETSCORE` (D1). It turns the engine’s float32 logits into
 `answers[id]` objects with probabilities/confidence/certainty and
 `x_tintero` metadata. `usage.output_tokens` is always `0` (no generation).
 Supported question types for the Decider adapter are `choice`, `score` and
