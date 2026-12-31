@@ -1464,38 +1464,19 @@ __global__ void shexp_fused_gate_up_nvfp4_mma_kernel(const uint8_t* __restrict__
     const uint8_t* xs_self = x_sf  + size_t(tok_self) * sf_rb;
 
     float sum[4] = {};
-    if ((K & 127) == 0) {
-        const int n128 = K >> 7;
-        #pragma unroll 2
-        for (int k128 = warp; k128 < n128; k128 += 4) {
-            const size_t off64 = size_t(k128) * 64;
-            const size_t off8  = size_t(k128) * 8;
-            uint32_t g0_e, g2_e, g0_o, g2_o;
-            uint32_t u0_e, u2_e, u0_o, u2_o;
-            uint32_t x0_e, x1_e, x0_o, x1_o;
-            load_2k64_u4(g_fp4, off64, tid, g0_e, g2_e, g0_o, g2_o);
-            load_2k64_u4(u_fp4, off64, tid, u0_e, u2_e, u0_o, u2_o);
-            load_2k64_u4(xf_self, off64, tid, x0_e, x1_e, x0_o, x1_o);
-            const uint2 ws2 = __ldg(reinterpret_cast<const uint2*>(sf_row + off8));
-            const uint2 xs2 = __ldg(reinterpret_cast<const uint2*>(xs_self + off8));
-            mma_m16n8k64_acc(sum, g0_e, u0_e, g2_e, u2_e, sanitize_ue4m3x4(ws2.x), x0_e, x1_e, xs2.x);
-            mma_m16n8k64_acc(sum, g0_o, u0_o, g2_o, u2_o, sanitize_ue4m3x4(ws2.y), x0_o, x1_o, xs2.y);
-        }
-    } else {
-        #pragma unroll 4
-        for (int k64 = warp; k64 < n64; k64 += 4) {
-            const size_t off32 = size_t(k64) * 32;
-            const size_t off4  = size_t(k64) * 4;
-            const uint32_t q0 = __ldg(reinterpret_cast<const uint32_t*>(g_fp4 + off32 + 4 * tid));
-            const uint32_t q1 = __ldg(reinterpret_cast<const uint32_t*>(u_fp4 + off32 + 4 * tid));
-            const uint32_t q2 = __ldg(reinterpret_cast<const uint32_t*>(g_fp4 + off32 + 16 + 4 * tid));
-            const uint32_t q3 = __ldg(reinterpret_cast<const uint32_t*>(u_fp4 + off32 + 16 + 4 * tid));
-            const uint32_t w_scales = sanitize_ue4m3x4(__ldg(reinterpret_cast<const uint32_t*>(sf_row + off4)));
-            const uint32_t xq0 = __ldg(reinterpret_cast<const uint32_t*>(xf_self + off32 + 4 * tid));
-            const uint32_t xq1 = __ldg(reinterpret_cast<const uint32_t*>(xf_self + off32 + 16 + 4 * tid));
-            const uint32_t x_scales = __ldg(reinterpret_cast<const uint32_t*>(xs_self + off4));
-            mma_m16n8k64_acc(sum, q0, q1, q2, q3, w_scales, xq0, xq1, x_scales);
-        }
+    #pragma unroll 4
+    for (int k64 = warp; k64 < n64; k64 += 4) {
+        const size_t off32 = size_t(k64) * 32;
+        const size_t off4  = size_t(k64) * 4;
+        const uint32_t q0 = __ldg(reinterpret_cast<const uint32_t*>(g_fp4 + off32 + 4 * tid));
+        const uint32_t q1 = __ldg(reinterpret_cast<const uint32_t*>(u_fp4 + off32 + 4 * tid));
+        const uint32_t q2 = __ldg(reinterpret_cast<const uint32_t*>(g_fp4 + off32 + 16 + 4 * tid));
+        const uint32_t q3 = __ldg(reinterpret_cast<const uint32_t*>(u_fp4 + off32 + 16 + 4 * tid));
+        const uint32_t w_scales = sanitize_ue4m3x4(__ldg(reinterpret_cast<const uint32_t*>(sf_row + off4)));
+        const uint32_t xq0 = __ldg(reinterpret_cast<const uint32_t*>(xf_self + off32 + 4 * tid));
+        const uint32_t xq1 = __ldg(reinterpret_cast<const uint32_t*>(xf_self + off32 + 16 + 4 * tid));
+        const uint32_t x_scales = __ldg(reinterpret_cast<const uint32_t*>(xs_self + off4));
+        mma_m16n8k64_acc(sum, q0, q1, q2, q3, w_scales, xq0, xq1, x_scales);
     }
 
     __shared__ float s_g[4][8][8];
@@ -1609,24 +1590,19 @@ __global__ void shexp_down_nvfp4_mma_kernel(const uint8_t* __restrict__ w_slab,
     const int tok_self = (group < M) ? group : 0;
 
     float sum[4] = {};
-    {
-        const size_t off64 = size_t(warp) * 64;
-        const size_t off8  = size_t(warp) * 8;
-        uint32_t a0_e, a2_e, a0_o, a2_o;
-        uint32_t b0_e, b2_e, b0_o, b2_o;
-        load_2k64_u4(a_fp4, off64, tid, a0_e, a2_e, a0_o, a2_o);
-        load_2k64_u4(b_fp4, off64, tid, b0_e, b2_e, b0_o, b2_o);
-        const uint2 ws2 = __ldg(reinterpret_cast<const uint2*>(sf_row + off8));
-        const int k64_e = warp * 2;
-        const int k64_o = k64_e + 1;
-        const uint32_t xq0_e = *reinterpret_cast<const uint32_t*>(&s_xfp4[tok_self][k64_e * 32 + 4 * tid]);
-        const uint32_t xq1_e = *reinterpret_cast<const uint32_t*>(&s_xfp4[tok_self][k64_e * 32 + 16 + 4 * tid]);
-        const uint32_t xs_e  = *reinterpret_cast<const uint32_t*>(&s_xsf[tok_self][k64_e * 4]);
-        const uint32_t xq0_o = *reinterpret_cast<const uint32_t*>(&s_xfp4[tok_self][k64_o * 32 + 4 * tid]);
-        const uint32_t xq1_o = *reinterpret_cast<const uint32_t*>(&s_xfp4[tok_self][k64_o * 32 + 16 + 4 * tid]);
-        const uint32_t xs_o  = *reinterpret_cast<const uint32_t*>(&s_xsf[tok_self][k64_o * 4]);
-        mma_m16n8k64_acc(sum, a0_e, b0_e, a2_e, b2_e, sanitize_ue4m3x4(ws2.x), xq0_e, xq1_e, xs_e);
-        mma_m16n8k64_acc(sum, a0_o, b0_o, a2_o, b2_o, sanitize_ue4m3x4(ws2.y), xq0_o, xq1_o, xs_o);
+    #pragma unroll
+    for (int k64 = warp; k64 < 8; k64 += 4) {
+        const size_t off32 = size_t(k64) * 32;
+        const size_t off4  = size_t(k64) * 4;
+        const uint32_t q0 = __ldg(reinterpret_cast<const uint32_t*>(a_fp4 + off32 + 4 * tid));
+        const uint32_t q1 = __ldg(reinterpret_cast<const uint32_t*>(b_fp4 + off32 + 4 * tid));
+        const uint32_t q2 = __ldg(reinterpret_cast<const uint32_t*>(a_fp4 + off32 + 16 + 4 * tid));
+        const uint32_t q3 = __ldg(reinterpret_cast<const uint32_t*>(b_fp4 + off32 + 16 + 4 * tid));
+        const uint32_t w_scales = sanitize_ue4m3x4(__ldg(reinterpret_cast<const uint32_t*>(sf_row + off4)));
+        const uint32_t xq0 = *reinterpret_cast<const uint32_t*>(&s_xfp4[tok_self][off32 + 4 * tid]);
+        const uint32_t xq1 = *reinterpret_cast<const uint32_t*>(&s_xfp4[tok_self][off32 + 16 + 4 * tid]);
+        const uint32_t x_scales = *reinterpret_cast<const uint32_t*>(&s_xsf[tok_self][off4]);
+        mma_m16n8k64_acc(sum, q0, q1, q2, q3, w_scales, xq0, xq1, x_scales);
     }
 
     __shared__ float s_red[4][16][8];

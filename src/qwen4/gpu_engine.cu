@@ -16353,7 +16353,10 @@ struct GpuModel::Impl {
         if (has_dflash && all_gpu && experts_gpu && cuda_sm120a_fp4_mma && (width % 128 == 0)) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-                const bool want_df_head_fp4 = env_flag_default_on("TINTERO_QWEN4_DFLASH_HEAD_NVFP4");
+                // Keep exact Q8_0 DFlash2 draft LM head by default: R11 A/B on RTX 5090
+                // showed NVFP4 head drops draft acceptance (~4% on conv, 484.2 vs 508.5 tok/s)
+                // by more than the ~90 us saved. Keep opt-in via TINTERO_QWEN4_DFLASH_HEAD_NVFP4=1.
+                const bool want_df_head_fp4 = env_flag("TINTERO_QWEN4_DFLASH_HEAD_NVFP4");
                 const size_t head_slab = nvfp4::expert_bytes(vocab, width);
                 if (want_df_head_fp4 && output_w.on_gpu && output_w.type == QUANT_Q8_0 && output_w.width == width &&
                     free_b >= head_slab + vram_headroom + (size_t(1024) << 20)) {
