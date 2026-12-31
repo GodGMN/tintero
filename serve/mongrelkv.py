@@ -130,6 +130,7 @@ except ImportError as _exc:  # pragma: no cover - surfaced cleanly if SDK unavai
     compute_crc32 = None
     compute_sha256_hex = None
     MONGRELKV_SDK_AVAILABLE = False
+    MKKV_MAX_GENERIC_LAYERS = 64
     _SDK_IMPORT_ERROR = str(_exc)
 
 
@@ -1829,11 +1830,43 @@ def validate_and_prepare_request(
                 "invalid_request",
                 "Glimmer MKKV requires mongrel_kv_pos_offset == 0 (global attention begins at position 0)",
             )
-        if not is_mock and arch_norm not in ("glimmer", "muse-glimmer", "gemma4"):
+        _GEMMA4_VARIANT_GLOBALS: dict[str, tuple[frozenset[int], int, int]] = {
+            "gemma-4-e2b": (frozenset({4, 9, 14}), 1, 512),
+            "gemma4-e2b": (frozenset({4, 9, 14}), 1, 512),
+            "gemma-4-e4b": (frozenset({5, 11, 17, 23}), 2, 512),
+            "gemma4-e4b": (frozenset({5, 11, 17, 23}), 2, 512),
+            "gemma-4-26b-a4b": (frozenset({5, 11, 17, 23, 29}), 2, 512),
+            "gemma4-30l": (frozenset({5, 11, 17, 23, 29}), 2, 512),
+            "gemma-4-31b": (frozenset({5, 11, 17, 23, 29, 35, 41, 47, 53, 59}), 4, 512),
+            "gemma4-60l": (frozenset({5, 11, 17, 23, 29, 35, 41, 47, 53, 59}), 4, 512),
+        }
+        if not is_mock and arch_norm not in ("glimmer", "muse-glimmer", "gemma4") and arch_norm not in _GEMMA4_VARIANT_GLOBALS:
             raise MongrelKVRequestError(
                 "unsupported_architecture",
                 f"UnsupportedArchitecture: MKKV sparse KV is unsupported on Tintero '{arch_norm}' (use tintero-glimmer for MKKV or MHSP for Qwen4)",
             )
+        if not is_mock and arch_norm in _GEMMA4_VARIANT_GLOBALS:
+            exp_globals, exp_kv_heads, exp_hd = _GEMMA4_VARIANT_GLOBALS[arch_norm]
+            if mp_kv.n_kv_heads != exp_kv_heads:
+                raise MongrelKVRequestError(
+                    "unsupported_architecture",
+                    f"UnsupportedArchitecture: {arch_norm} global layers require n_kv_heads == {exp_kv_heads} (got {mp_kv.n_kv_heads})",
+                )
+            covered_globals: set[int] = set()
+            for layer in mp_kv.layers:
+                lid = int(layer.layer_id)
+                if layer.is_global:
+                    if lid not in exp_globals or int(layer.head_dim) != exp_hd:
+                        raise MongrelKVRequestError(
+                            "unsupported_architecture",
+                            f"UnsupportedArchitecture: MKKV global layer {lid} does not match {arch_norm} geometry",
+                        )
+                    covered_globals.add(lid)
+            if covered_globals != exp_globals:
+                raise MongrelKVRequestError(
+                    "unsupported_architecture",
+                    f"UnsupportedArchitecture: MKKV page must cover all {len(exp_globals)} {arch_norm} global layers (got {sorted(covered_globals)})",
+                )
         if not is_mock and arch_norm in ("glimmer", "muse-glimmer"):
             if mp_kv.n_kv_heads != 2:
                 raise MongrelKVRequestError(

@@ -1518,6 +1518,12 @@ Format detect_format(const uint8_t* data, size_t len) noexcept {
     return Format::Unknown;
 }
 
+bool mkkv_scope_is_global_only(mk_mkkv_scope_t scope) noexcept {
+    return scope == MK_SCOPE_FA_5_11_17_23 ||
+           scope == MK_SCOPE_DONOR_23_ONLY ||
+           scope == MK_SCOPE_GENERIC_GLOBAL;
+}
+
 mk_rope_style_t to_mk_rope_style(RopeStyle s) noexcept {
     switch (s) {
         case RopeStyle::None: return MK_ROPE_NONE;
@@ -2445,9 +2451,7 @@ Status SparseGlobalKvCache::hydrate_mkkv(const uint8_t* wire,
     const int64_t end_pos = pos_offset + static_cast<int64_t>(n_tokens);
 
     const int64_t delta_pos = pos_offset - captured_token_origin;
-    bool has_local_scope = (mg.page.scope != MK_SCOPE_FA_5_11_17_23 &&
-                            mg.page.scope != MK_SCOPE_DONOR_23_ONLY &&
-                            mg.page.scope != MK_SCOPE_GENERIC_GLOBAL);
+    bool has_local_scope = !mkkv_scope_is_global_only(mg.page.scope);
     for (uint32_t li = 0; li < mg.page.n_layers; ++li) {
         if (!mg.page.layers[li].is_global) has_local_scope = true;
     }
@@ -2478,7 +2482,13 @@ Status SparseGlobalKvCache::hydrate_mkkv(const uint8_t* wire,
     };
     std::vector<StagedLayer> staged(mg.page.n_layers);
 
-    // Pre-validate all layer mappings & RoPE geometry before launching parallel workers.
+    // Pre-validate all layer mappings, 100% global-layer coverage & RoPE geometry before launching parallel workers.
+    size_t expected_global_count = 0;
+    for (const auto& l : layers_) {
+        if (l.cfg.is_global) ++expected_global_count;
+    }
+    std::vector<uint8_t> seen_cache_idx(layers_.size(), 0u);
+    size_t covered_global_count = 0;
     for (uint32_t li = 0; li < mg.page.n_layers; ++li) {
         const mk_mkkv_layer_view_t& ml = mg.page.layers[li];
         size_t cidx = SIZE_MAX;
@@ -2492,6 +2502,11 @@ Status SparseGlobalKvCache::hydrate_mkkv(const uint8_t* wire,
             err = "MKKV layer_id " + std::to_string(ml.layer_id) + " not present in model cache";
             return Status::UnsupportedArchitecture;
         }
+        if (seen_cache_idx[cidx]) {
+            err = "duplicate MKKV layer_id " + std::to_string(ml.layer_id);
+            return Status::InvalidRequest;
+        }
+        seen_cache_idx[cidx] = 1u;
         const auto& cfg = layers_[cidx].cfg;
         if (static_cast<bool>(ml.is_global) != cfg.is_global) {
             err = "MKKV layer_id " + std::to_string(ml.layer_id) +
@@ -2510,7 +2525,13 @@ Status SparseGlobalKvCache::hydrate_mkkv(const uint8_t* wire,
                 return Status::UnsupportedArchitecture;
             }
         }
+        if (cfg.is_global) ++covered_global_count;
         staged[li].cache_idx = cidx;
+    }
+    if (covered_global_count != expected_global_count) {
+        err = "MKKV page must cover 100% of target global full-attention layers (covered " +
+              std::to_string(covered_global_count) + " of " + std::to_string(expected_global_count) + ")";
+        return Status::UnsupportedArchitecture;
     }
 
     const Status par_st = parallel_for_checked(mg.page.n_layers, err, [&](size_t li, std::string& lerr) -> Status {
@@ -2699,9 +2720,7 @@ Status hydrate_mkkv_fp16_planes(const uint8_t* wire,
     mg.active = true;
 
     const int64_t delta_pos = pos_offset - captured_token_origin;
-    bool has_local = (mg.page.scope != MK_SCOPE_FA_5_11_17_23 &&
-                      mg.page.scope != MK_SCOPE_DONOR_23_ONLY &&
-                      mg.page.scope != MK_SCOPE_GENERIC_GLOBAL);
+    bool has_local = !mkkv_scope_is_global_only(mg.page.scope);
     for (uint32_t li = 0; li < mg.page.n_layers; ++li) {
         if (!mg.page.layers[li].is_global) has_local = true;
     }
@@ -2801,9 +2820,7 @@ Status hydrate_glimmer_mkkv_fp16(const uint8_t* wire,
     }
     mg.active = true;
     const int64_t delta_pos = pos_offset - captured_token_origin;
-    bool has_local = (mg.page.scope != MK_SCOPE_FA_5_11_17_23 &&
-                      mg.page.scope != MK_SCOPE_DONOR_23_ONLY &&
-                      mg.page.scope != MK_SCOPE_GENERIC_GLOBAL);
+    bool has_local = !mkkv_scope_is_global_only(mg.page.scope);
     for (uint32_t li = 0; li < mg.page.n_layers; ++li) {
         if (!mg.page.layers[li].is_global) has_local = true;
     }
