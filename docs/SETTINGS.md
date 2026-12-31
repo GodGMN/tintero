@@ -126,7 +126,7 @@ NemoChonk can also draft tokens by copying text that already appeared in the con
 | --- | --- | --- |
 | `TINTERO_NEMOCHONK_SPEC` | `0` | Set to `1` to enable suffix drafts. **This can change answers**, even with greedy decoding or a fixed seed, and two identical runs can differ. See [NemoChonk](nemochonk/README.md#memory-and-features). |
 | `TINTERO_NEMOCHONK_SUFFIX_MIN_MATCH` | `6` | Tokens that must match before drafting. Useful range `4` to `24`. Values above `24` stop repeated-text matches. |
-| `TINTERO_NEMOCHONK_SUFFIX_MAX_DRAFT` | `7` | Longest draft, from `1` to `7`. |
+| `TINTERO_NEMOCHONK_SUFFIX_MAX_DRAFT` | HIP `3`, CUDA `7` | Maximum suffix length. HIP accepts 1–15 and CUDA accepts 1–7. On HIP, values above 3 also allow a text match to extend a serial MTP draft. See [Strix Halo](nemochonk/STRIX_HALO.md#wide-verification). |
 | `TINTERO_NEMOCHONK_SUFFIX_EDIT` | `1` | Learn small replacements while copying the prompt. `0` drafts exact copies only. |
 
 ## Persistent image projections

@@ -37,7 +37,13 @@ void projection(int type, int block, int scale, std::array<double, 6> expected) 
     }
     for (size_t j = 0; j < 2*stride; j += block) {
         auto* d = reinterpret_cast<half*>(data.data+j+scale);
-        d[0] = __float2half(1.f/1024);
+        if (type == 29) {
+            // IQ1_M stores the FP16 scale in four separate high nibbles.
+            for (int k = 0; k < 4; ++k) {
+                auto& byte = data.data[j+49+2*k];
+                byte = (byte & 15) | (((0x1400 >> (4*k)) & 15) << 4);
+            }
+        } else d[0] = __float2half(1.f/1024);
         if (type == 10) d[1] = __float2half(1.f/512);
     }
     for (int t = 0; t < 3; ++t)
@@ -45,7 +51,7 @@ void projection(int type, int block, int scale, std::array<double, 6> expected) 
             x.data[t*cols+i] = (i%32 == 0 ? 127 : (i*37+49*t)%255-127) * (.5f*(1<<t));
     nemo::Weight w{data.data, type, cols, 2, 1, 2*stride};
     nemo::Projections mv{q.data, scales.data};
-    for (int batch : {3, 1}) {
+    auto compare = [&](int batch) {
         mv(w, x.data, y.data, batch);
         check(cudaDeviceSynchronize());
         for (int i = 0; i < 2*batch; ++i)
@@ -53,7 +59,24 @@ void projection(int type, int block, int scale, std::array<double, 6> expected) 
                 std::cerr << "type " << type << " at " << i << " got " << y.data[i] << " expected " << expected[i] << '\n';
                 throw std::runtime_error("incorrect quantized projection");
             }
+    };
+    for (int batch : {3, 1}) compare(batch);
+#ifdef STRATA_USE_HIP
+    if (type != 10) {
+        mv.shared_iq = mv.fast_decode = mv.verifying = true;
+        for (int batch : {1, 2, 3}) compare(batch);
+        mv.shared_iq = mv.fast_decode = mv.verifying = false;
     }
+    if (type == 18 || type == 21) {
+        Buffer<nemo::PackedIQ3> packed(4);
+        if (type == 18) nemo::repack_iq3<18><<<4,32>>>(data.data, packed.data);
+        else nemo::repack_iq3<21><<<4,32>>>(data.data, packed.data);
+        w = {reinterpret_cast<const uint8_t*>(packed.data), -type, cols, 2, 1, 4*sizeof(nemo::PackedIQ3)};
+        compare(3);
+        mv.fast_decode = mv.verifying = true;
+        for (int batch : {1, 2, 3}) compare(batch);
+    }
+#endif
 }
 
 #ifdef STRATA_USE_HIP
@@ -102,7 +125,12 @@ void grouped_projection_test(int type, int block) {
     for (size_t j = 0; j < bins*stride; ++j) data.data[j] = rng();
     for (size_t j = 0; j < bins*stride; j += block) {
         auto* d = reinterpret_cast<half*>(data.data+j+(type == 10 ? 80 : 0));
-        d[0] = __float2half((1+rng()%1000)/31271.f);
+        if (type == 29) {
+            for (int k = 0; k < 4; ++k) {
+                auto& byte = data.data[j+49+2*k];
+                byte = (byte & 15) | (((0x1400 >> (4*k)) & 15) << 4);
+            }
+        } else d[0] = __float2half((1+rng()%1000)/31271.f);
         if (type == 10) d[1] = __float2half(1.f/512);
     }
     for (int i = 0; i < inputs; ++i) q.data[i] = int(rng()%255)-127;
@@ -133,9 +161,25 @@ void grouped_projection_test(int type, int block) {
     cudaDeviceProp props{};
     check(cudaGetDevice(&device));
     check(cudaGetDeviceProperties(&props, device));
-    if (type != 10 && std::string(props.gcnArchName).starts_with("gfx1201")) {
-        mv.gfx1201 = true;
+    if (type != 10 && (std::string(props.gcnArchName).starts_with("gfx1201") || std::string(props.gcnArchName).starts_with("gfx1151"))) {
+        mv.fast_decode = true;
         compare.template operator()<16>();
+        if constexpr (Cols == nemo::hidden) {
+            // Compare ungrouped verification and a partial final WMMA tile
+            // against the same dense matrix applied one vector at a time.
+            for (int n : {8, 16, 19}) {
+                Buffer<float> dense(n*rows);
+                mv.verifying = n <= 16;
+                mv.apply(w, dense.data, n, nullptr, 1);
+                for (int t = 0; t < n; ++t) {
+                    nemo::Projections serial{q.data+t*Cols, scales.data+t*Cols/32};
+                    serial.apply(w, out.data+t*rows, 1, nullptr, 1);
+                }
+                check(cudaDeviceSynchronize());
+                if (std::memcmp(dense.data, out.data, n*rows*sizeof(float)))
+                    throw std::runtime_error("dense IQ verification differs from serial");
+            }
+        }
         for (int batch : {1, 2}) {
             mv.verifying = batch == 2;
             check(cudaMemset(out.data, 0xff, count*rows*sizeof(float)));
@@ -204,7 +248,7 @@ void greedy_test() {
         check(cudaMemset(winner.data, 0xff, sizeof(nemo::GreedyKey)));
         nemo::read_decode<true><<<1,256>>>(streams.data, read.data, gains.data, nullptr,
             nullptr, nullptr, nullptr, q.data, scales.data, nullptr, nullptr, winner.data);
-        nemo::project_q6_greedy<<<rows/4,dim3(32,4)>>>(data.data, q.data, scales.data, winner.data);
+        nemo::project_dense_greedy<14><<<rows/4,dim3(32,4)>>>(data.data, q.data, scales.data, winner.data);
         check(cudaDeviceSynchronize());
         const auto best = std::max_element(scores.data, scores.data+rows);
         if (~unsigned(*winner.data) != unsigned(best-scores.data))
@@ -429,7 +473,7 @@ void shared_input_test(int cols) {
     cudaDeviceProp props{};
     check(cudaGetDevice(&device));
     check(cudaGetDeviceProperties(&props, device));
-    const bool wmma = std::string(props.gcnArchName).starts_with("gfx1201");
+    const bool wmma = (std::string(props.gcnArchName).starts_with("gfx1201") || std::string(props.gcnArchName).starts_with("gfx1151"));
     const size_t weight_bytes = size_t(rows)*cols*5/4;
     Buffer<uint8_t> scratch(weight_bytes);
 #endif
@@ -443,20 +487,20 @@ void shared_input_test(int cols) {
     nemo::Weight q6{data.data, 14, cols, rows, 1, q6_bytes};
     nemo::Weight q8{data.data + q6_bytes, 8, cols, rows, 1, q8_bytes};
     nemo::Projections mv{q.data, scales.data};
-    for (int n : {1, 2, 7, 8, 9, 15, 16, 17, 32, 33
+    for (int n : {1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 32, 33
 #ifdef STRATA_USE_HIP
                   , 383, 384, 385, 401, 495, 511, batch
 #endif
                   }) {
 #ifdef STRATA_USE_HIP
-        mv.gfx1201 = false;
+        mv.fast_decode = false;
         mv.verifying = false;
 #endif
         mv(q6, x.data, ref.data, n);
         mv(q8, x.data, ref.data + n*rows, n);
 #ifdef STRATA_USE_HIP
-        mv.gfx1201 = true;
-        mv.verifying = n == 2;
+        mv.fast_decode = true;
+        mv.verifying = n >= 2 && n <= 4;
 #endif
         auto input = mv.prepare(x.data, cols, n);
         input(q6, result.data);
@@ -515,8 +559,8 @@ void shared_input_test(int cols) {
                 const float* shared = Cols == nemo::latent ? x.data+3 : nullptr;
                 nemo::write_streams<<<1,rows>>>(separate.data, mix.data, x.data,
                     shared ? shared : ref.data, shared ? ref.data : nullptr);
-                nemo::project_q6_residual<Cols><<<rows/4,dim3(32,4)>>>(
-                    q6.data, q.data, scales.data, fused.data, mix.data, x.data, shared);
+                nemo::project_dense_residual<Cols,1,14><<<rows/4,dim3(32,4)>>>(
+                    q6.data, q.data, scales.data, fused.data, reinterpret_cast<const uint8_t*>(mix.data), 1, x.data, shared);
                 check(cudaDeviceSynchronize());
                 if (std::memcmp(separate.data, fused.data, rows*sizeof(float3)))
                     throw std::runtime_error("fused Q6_K residual differs");
@@ -857,6 +901,21 @@ void route_prefill_test() {
                 std::memcmp(weights.data, expected_weights.data, n*selected*sizeof(float)))
                 throw std::runtime_error("batched routing differs at " + std::to_string(n));
         }
+    }
+    Buffer<uint16_t> compact(experts*width);
+    for (int i = 0; i < experts*width; ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, w.data+i, sizeof(bits));
+        compact.data[i] = bits >> 16;
+        bits &= 0xffff0000u;
+        std::memcpy(w.data+i, &bits, sizeof(bits));
+    }
+    for (int n : {11, 37, 129}) {
+        route_logits<<<dim3(experts/4,n),dim3(32,4)>>>(x.data, w.data, ref.data);
+        route_prefill(x.data, compact.data, result.data, batch*experts + (experts+batch)*width, n, nullptr);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(result.data, ref.data, n*experts*sizeof(float)))
+            throw std::runtime_error("compact router differs");
     }
 }
 #endif
@@ -1262,11 +1321,15 @@ int main() {
     for (int cols : {768, 1536, 3072, 4096, 12288}) shared_input_test(cols);
     index_test();
 #ifdef STRATA_USE_HIP
+    projection(19, 50, 0, {2.61407470703125, 1.06475830078125, -0.0943603515625, -21.2943115234375, -36.483154296875, -11.367431640625});
+    projection(21, 110, 0, {-53.27685546875, 107.47021484375, -90.7568359375, 401.0322265625, -265.466796875, 438.134765625});
+    projection(22, 82, 0, {37.26312255859375, -56.6763916015625, 150.3814697265625, -90.0985107421875, 22.34765625, -43.977783203125});
+    projection(29, 56, 0, {-9.06524658203125, 2.78656005859375, 11.8675537109375, -5.8397216796875, 43.140380859375, -39.983642578125});
     schedule_test<2>(32);
     schedule_test<4>(129);
     schedule_test<8>(512);
     schedule_test<16>(512);
-    for (auto [type, block] : {std::pair{10,84}, {16,66}, {17,74}, {18,98}}) {
+    for (auto [type, block] : {std::pair{10,84}, {16,66}, {17,74}, {18,98}, {19,50}, {21,110}, {22,82}, {29,56}}) {
         grouped_projection_test<nemo::latent>(type, block);
         grouped_projection_test<nemo::hidden>(type, block);
     }

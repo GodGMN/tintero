@@ -27,8 +27,8 @@ void dense(const uint8_t*, int, int, const int8_t*, const half*, float*, int,
     src = folder/"engine_profile.hip"
     inc = '#include "research/mistral-nano/iq_probe.cuh"'
     engine = once(src.read_text(), inc, inc+'\n#include "research/mistral-nano/tiles_probe.cuh"')
-    point = "                if (w.mv.gfx1201 && count >= index_query_tile) {"
-    engine = once(engine, point, """                if ((profile_mask & (512|256|128)) && w.mv.gfx1201 && !verify && !start &&
+    point = "                if (w.mv.fast_decode && count >= index_query_tile) {"
+    engine = once(engine, point, """                if ((profile_mask & (512|256|128)) && w.mv.fast_decode && !verify && !start &&
                     (n == 512 || n == 2048) && pos >= index_limit && visible <= 65536 && count >= index_query_tile) {
                     tiles::sparse(q, weights, s.kv, w.scores, indices, pos+first, visible, count, n, w.mv.stream);
                     continue;
