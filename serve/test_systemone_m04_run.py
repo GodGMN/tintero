@@ -1,0 +1,124 @@
+"""Unit tests for tools/systemone/m04_run.py: determinism comparison and GEN session timeout (no GPU)."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+for path in (ROOT, ROOT / "tools" / "systemone"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+import m04_run  # noqa: E402
+
+
+def _record(ci: int, rows: list[list[list[float]]], answers=None) -> dict:
+    return {"case_index": ci, "answers": answers if answers is not None else {"q0": {"p": [0.5, 0.5]}},
+            "rows": [{"logits": slots} for slots in rows]}
+
+
+ROWS = [[[0.25, -1.5], [2.0, 0.5, -0.75]], [[1.0, 3.0]]]
+
+
+class CompareRecordLogitsTest(unittest.TestCase):
+    def _cmp(self, recs_a, recs_b):
+        with tempfile.TemporaryDirectory() as td:
+            pa, pb = Path(td) / "a.jsonl", Path(td) / "b.jsonl"
+            pa.write_text("".join(json.dumps(r) + "\n" for r in recs_a), encoding="utf-8")
+            pb.write_text("".join(json.dumps(r) + "\n" for r in recs_b), encoding="utf-8")
+            return m04_run.compare_record_logits(pa, pb)
+
+    def test_identical_records_are_bitwise_identical(self):
+        recs = [_record(0, ROWS), _record(1, ROWS)]
+        self.assertTrue(self._cmp(recs, recs)["bitwise_identical"])
+
+    def test_different_case_sets_are_not_identical(self):
+        res = self._cmp([_record(0, ROWS), _record(1, ROWS)], [_record(0, ROWS), _record(2, ROWS)])
+        self.assertFalse(res["bitwise_identical"])
+        self.assertEqual(res["only_a"], [1])
+        self.assertEqual(res["only_b"], [2])
+
+    def test_missing_row_is_not_identical(self):
+        res = self._cmp([_record(0, ROWS)], [_record(0, ROWS[:1])])
+        self.assertFalse(res["bitwise_identical"])
+        self.assertTrue(res["structure_mismatches"])
+
+    def test_missing_slot_is_not_identical(self):
+        res = self._cmp([_record(0, ROWS)], [_record(0, [ROWS[0][:1], ROWS[1]])])
+        self.assertFalse(res["bitwise_identical"])
+        self.assertTrue(res["structure_mismatches"])
+
+    def test_shorter_logit_vector_is_not_identical(self):
+        res = self._cmp([_record(0, ROWS)], [_record(0, [[ROWS[0][0], ROWS[0][1][:2]], ROWS[1]])])
+        self.assertFalse(res["bitwise_identical"])
+        self.assertTrue(res["structure_mismatches"])
+
+    def test_duplicate_case_index_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self._cmp([_record(0, ROWS), _record(1, ROWS), _record(1, ROWS)],
+                      [_record(0, ROWS), _record(1, ROWS)])
+
+    def test_one_bit_difference_is_not_identical(self):
+        other = [[[0.25, -1.5], [2.0, 0.5, -0.7500001]], [[1.0, 3.0]]]
+        self.assertFalse(self._cmp([_record(0, ROWS)], [_record(0, other)])["bitwise_identical"])
+
+
+FAKE_ENGINE = textwrap.dedent("""\
+    #!{python}
+    import sys, time
+    mode = sys.argv[sys.argv.index("--fake-mode") + 1]
+    sys.stderr.write("x" * 200000)          # more than a pipe buffer: must be drained
+    sys.stderr.flush()
+    if mode == "silent":
+        time.sleep(30)
+        sys.exit(0)
+    print("READY 256 stop", flush=True)
+    line = sys.stdin.readline()
+    if mode == "slow":
+        time.sleep(0.5)
+    print("T 7", flush=True)
+    print("DONE", flush=True)
+    sys.stdin.readline()
+""")
+
+
+class ServeGenTokensTimeoutTest(unittest.TestCase):
+    def _engine(self, tmp: Path) -> Path:
+        exe = tmp / "fake-engine"
+        exe.write_text(FAKE_ENGINE.replace("{python}", sys.executable), encoding="utf-8")
+        exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+        return exe
+
+    def _run(self, mode: str, timeout: float):
+        with tempfile.TemporaryDirectory() as td:
+            exe = self._engine(Path(td))
+            return m04_run.Runner._serve_gen_tokens(
+                None, exe, Path(td) / "model.gguf", [[1, 2, 3]], 1, 256, dict(os.environ),
+                ["--fake-mode", mode], None, timeout=timeout)
+
+    def test_fast_engine_returns_tokens(self):
+        self.assertEqual(self._run("fast", 10.0), [[7]])
+
+    def test_slow_gen_output_times_out(self):
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            self._run("slow", 0.15)
+        self.assertLess(time.monotonic() - started, 3.0)
+
+    def test_silent_engine_times_out_waiting_for_ready(self):
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            self._run("silent", 0.3)
+        self.assertLess(time.monotonic() - started, 3.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -366,11 +366,15 @@ def align_ref_for_test(ref_path: Path, test_path: Path, out_dir: Path, tag: str)
 
 
 def load_records(path: Path) -> dict[int, dict]:
+    """case_index -> record.  A duplicate case_index is an error, never an overwrite."""
     out = {}
     for line in path.read_text().splitlines():
         if line.strip():
             rec = json.loads(line)
-            out[int(rec["case_index"])] = rec
+            ci = int(rec["case_index"])
+            if ci in out:
+                raise ValueError(f"{path}: duplicate case_index {ci}")
+            out[ci] = rec
     return out
 
 
@@ -383,6 +387,9 @@ def compare_record_logits(path_a: Path, path_b: Path) -> dict:
     a = load_records(path_a)
     b = load_records(path_b)
     common = sorted(set(a) & set(b))
+    # Structural differences (missing cases, or unequal row / slot / logit counts) are counted, never
+    # skipped: zip() alone would silently compare only the shared prefix.
+    structure_mismatches = []
     exact_values = 0
     total_values = 0
     exact_slots = 0
@@ -394,8 +401,18 @@ def compare_record_logits(path_a: Path, path_b: Path) -> dict:
         ra, rb = a[ci], b[ci]
         if ra.get("answers") == rb.get("answers"):
             answers_equal += 1
-        for row_a, row_b in zip(ra["rows"], rb["rows"]):
-            for slot_a, slot_b in zip(row_a["logits"], row_b["logits"]):
+        rows_a, rows_b = ra.get("rows") or [], rb.get("rows") or []
+        if len(rows_a) != len(rows_b):
+            structure_mismatches.append(f"case {ci}: {len(rows_a)} vs {len(rows_b)} rows")
+        for ri, (row_a, row_b) in enumerate(zip(rows_a, rows_b)):
+            slots_a, slots_b = row_a.get("logits") or [], row_b.get("logits") or []
+            if len(slots_a) != len(slots_b):
+                structure_mismatches.append(f"case {ci} row {ri}: {len(slots_a)} vs {len(slots_b)} slots")
+            for si, (slot_a, slot_b) in enumerate(zip(slots_a, slots_b)):
+                if len(slot_a) != len(slot_b):
+                    structure_mismatches.append(
+                        f"case {ci} row {ri} slot {si}: {len(slot_a)} vs {len(slot_b)} logits")
+                    continue
                 arr_a = np.asarray(slot_a, dtype=np.float64)
                 arr_b = np.asarray(slot_b, dtype=np.float64)
                 total_slots += 1
@@ -421,8 +438,10 @@ def compare_record_logits(path_a: Path, path_b: Path) -> dict:
         "slots": total_slots,
         "exact_slots": exact_slots,
         "answers_equal_cases": answers_equal,
+        "structure_mismatches": structure_mismatches,
         "bitwise_identical": bool(total_values > 0 and exact_values == total_values
-                                  and answers_equal == len(common) and len(a) == len(b)),
+                                  and set(a) == set(b) and not structure_mismatches
+                                  and answers_equal == len(common)),
         "raw_abs_logit_max": raw_max,
         "centered_row_max_abs_logit": {
             "n_slots": int(arr.size),
@@ -1389,7 +1408,16 @@ class Runner:
     def _serve_gen_tokens(self, binary: Path, model: Path, prompts: list[list[int]], gen: int,
                           ctx: int, env: dict, extra_args: list[str], eos_sentinel: int | None,
                           timeout: float = 1800.0) -> list[list[int]]:
-        """Greedy GEN tokens only; supports both single-serve and batched rid= protocols."""
+        """Greedy GEN tokens only; supports both single-serve and batched rid= protocols.
+
+        ``timeout`` is one monotonic deadline for the whole session (READY and every GEN line).
+        stdout and stderr are read on threads so a silent engine cannot block past it and a chatty
+        stderr cannot fill its pipe; on timeout or error the child is killed and reaped."""
+        import collections
+        import queue
+        import threading
+
+        deadline = time.monotonic() + float(timeout)
         session_env = dict(env)
         cmd = [str(binary), "--model", str(model), "--max-context", str(ctx), "--serve"]
         if eos_sentinel is not None:
@@ -1397,17 +1425,47 @@ class Runner:
         cmd += extra_args
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, bufsize=1, env=session_env)
-        ready = None
+        lines: queue.Queue = queue.Queue()
+        err_tail: collections.deque = collections.deque(maxlen=200)
+
+        def pump_stdout():
+            try:
+                for raw in proc.stdout:
+                    lines.put(raw)
+            finally:
+                lines.put(None)
+
+        def pump_stderr():
+            for raw in proc.stderr:
+                err_tail.append(raw)
+
+        readers = [threading.Thread(target=pump_stdout, daemon=True),
+                   threading.Thread(target=pump_stderr, daemon=True)]
+        for t in readers:
+            t.start()
+
+        def next_line(what: str) -> str | None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"{binary} serve timed out after {timeout:g} s waiting for {what}")
+            try:
+                return lines.get(timeout=remaining)
+            except queue.Empty:
+                raise TimeoutError(f"{binary} serve timed out after {timeout:g} s waiting for {what}") from None
+
         try:
-            assert proc.stdin is not None and proc.stdout is not None
-            for line in proc.stdout:
-                text = line.rstrip("\r\n")
-                if text.startswith("READY"):
-                    ready = text
+            assert proc.stdin is not None
+            ready = None
+            while True:
+                raw = next_line("READY")
+                if raw is None:
+                    break
+                if raw.startswith("READY"):
+                    ready = raw.rstrip("\r\n")
                     break
             if ready is None:
-                raise RuntimeError(f"{binary} serve exited before READY: "
-                                   f"{proc.stderr.read()[-2000:] if proc.stderr else ''}")
+                readers[1].join(timeout=1.0)
+                raise RuntimeError(f"{binary} serve exited before READY: {''.join(err_tail)[-2000:]}")
             use_rid = "multi=" in ready
             out = []
             for index, prompt in enumerate(prompts):
@@ -1420,11 +1478,10 @@ class Runner:
                 tokens = []
                 done = False
                 while True:
-                    raw = proc.stdout.readline()
-                    if raw == "":
+                    raw = next_line(f"GEN output for prompt {index}")
+                    if raw is None:
                         raise RuntimeError("engine EOF during GEN")
-                    text = raw.rstrip("\r\n")
-                    parts = text.split()
+                    parts = raw.split()
                     if not parts:
                         continue
                     if parts[0] == "T":
@@ -1436,7 +1493,7 @@ class Runner:
                                 tokens.append(int(parts[1]))
                     elif parts[0] == "ERR":
                         if not use_rid or (len(parts) >= 2 and parts[1] == rid):
-                            raise RuntimeError(f"engine GEN error: {text}")
+                            raise RuntimeError(f"engine GEN error: {raw.strip()}")
                     elif parts[0] == "DONE":
                         if not use_rid or (len(parts) >= 2 and parts[1] == rid):
                             done = True
@@ -1449,12 +1506,15 @@ class Runner:
                 proc.stdin.flush()
             except Exception:
                 pass
-            proc.wait(timeout=30)
+            proc.wait(timeout=max(0.1, min(30.0, deadline - time.monotonic())))
             return out
         finally:
             if proc.poll() is None:
                 proc.kill()
+            with contextlib.suppress(Exception):
                 proc.wait(timeout=5)
+            for t in readers:
+                t.join(timeout=1.0)
 
     def step_production_parity_original_env(self):
         out_dir = self.out / "gen"
