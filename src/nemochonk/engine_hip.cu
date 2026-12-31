@@ -335,6 +335,8 @@ struct Engine::Impl {
     Model model;
     int context, batch, pos = 0, saved = -1;
     Device dense, workspace, rec, checkpoint, kv, slots, scratch, anchor;
+    Device prompt_weights;
+    std::array<Layer, layers> prompt_blocks;
     int steps, pending = 0;
     Workspace w;
     std::array<State, layers> states;
@@ -352,6 +354,40 @@ struct Engine::Impl {
 #ifdef STRATA_USE_HIP
     DecodeGraphs graphs;
 #endif
+
+    // Keep decode in native IQ3. Prompt tiles reuse the expanded view
+    // across token groups, but must never displace resident experts.
+    void cache_prompt_weights(size_t budget) {
+        Model packed = model;
+        auto each = [&](auto visit) {
+            packed.visit_dense([&](Weight& weight) {
+                if (&weight != &packed.output && (weight.type == 18 || weight.type == 21)) visit(weight);
+            });
+        };
+        Arena size;
+        each([&](Weight& weight) { size.take<uint8_t>(WeightLoader::dense_size(weight)); });
+        if (!size.off || size.off > budget) return;
+        auto status = cudaMalloc(&prompt_weights.ptr, size.off);
+        if (status == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            prompt_weights.ptr = nullptr;
+            return;
+        }
+        check(status);
+        Arena layout{prompt_weights.as<uint8_t>()};
+        each([&](Weight& weight) {
+            const size_t blocks = size_t(weight.cols/256)*weight.rows;
+            auto* dst = layout.take<PackedIQ3>(blocks);
+            if (weight.type == 18) repack_iq3<18><<<blocks,32>>>(weight.data, dst);
+            else repack_iq3<21><<<blocks,32>>>(weight.data, dst);
+            weight.type = weight.type == 18 ? packed_iq3_xxs : packed_iq3_s;
+            weight.data = reinterpret_cast<const uint8_t*>(dst);
+            weight.stride = blocks*sizeof(PackedIQ3);
+        });
+        check(cudaGetLastError());
+        prompt_blocks = packed.block;
+        std::fprintf(stderr, "Nano: cached %.1f MiB IQ3 for prefill\n", double(size.off)/MiB);
+    }
 
     Impl(const std::string& path, int ctx, Limits limits)
         : file(path), model(file), context(ctx), batch(limits.batch), steps(std::max(limits.mtp_steps, limits.suffix_steps)) {
@@ -431,6 +467,8 @@ struct Engine::Impl {
         if (!resident) copy.init(batch*selected);
         slots.allocate(slot_bytes);
         scratch.allocate(std::max(0, max_unique-capacity)*max_pair);
+        if (resident && w.mv.shared_iq && batch >= 128)
+            cache_prompt_weights(free-slot_bytes-reserve);
         auto* current = slots.as<uint8_t>();
         auto* r = rec.as<float>();
         auto* keys = kv.as<half>();
@@ -773,8 +811,9 @@ struct Engine::Impl {
             embed_bf16<<<n,256,0,w.mv.stream>>>(reinterpret_cast<const uint16_t*>(w.embeddings), w.streams);
         else embed<<<n,256,0,w.mv.stream>>>(w.embeddings, w.streams);
         overlay_images(images, pos, n, w.x, w.streams, w.mv.stream);
+        const auto& blocks = prompt_weights.ptr && !verify && n >= 128 ? prompt_blocks : model.block;
         for (int l = 0; l < layers; ++l) {
-            const Layer& b = model.block[l];
+            const Layer& b = blocks[l];
             State& s = states[l];
             bool grouped = false;
 #ifdef STRATA_USE_HIP

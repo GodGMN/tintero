@@ -97,8 +97,11 @@ class SpecController {
         int match = 0;
         const int copied = suffix_.propose_direct(dest.data(), room, cfg_.min_match, &match);
         if (cfg_.max_draft <= 3) return copied;
+        // A learned replacement has already matched its right context.
+        // Only committed anchors may use the widest copy window.
+        const bool wide = !predicted && (match >= 12 || suffix_.has_active_edit());
         const int cap = match < 6 || (predicted && predicted < 3) ? 3 :
-                        match < 12 || predicted ? 7 : 15;
+                        wide ? 15 : 7;
         return std::min(copied, std::max(0, cap-predicted));
     }
 

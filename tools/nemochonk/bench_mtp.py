@@ -149,6 +149,7 @@ if __name__ == "__main__":
                                       worker=args.worker, context=args.context,
                                       vocab=(os.getenv("NEMO_MTP_HIP_ROWS", "32768") if args.worker == "hip"
                                              else os.getenv("NEMO_MTP_VOCAB", "shortlist")) if depth else None,
+                                      shortlist=os.getenv("NEMO_MTP_SHORTLIST", "0") if depth and args.worker == "hip" else None,
                                       recent=int(os.getenv("NEMO_MTP_RECENT", "0")) if depth and args.worker == "hip" else None,
                                       min_gap=os.getenv("NEMO_MTP_MIN_GAP") if depth and args.worker == "hip" else None,
                                       results=rows)), file=out)

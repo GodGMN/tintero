@@ -171,6 +171,7 @@ inline void dispatch_rows(int n, Run run) {
     case 5: run.template operator()<5>(); break;
     case 6: run.template operator()<6>(); break;
     case 7: run.template operator()<7>(); break;
+    case 8: run.template operator()<8>(); break;
     default: throw std::invalid_argument("invalid verification width");
     }
 }
@@ -1069,7 +1070,7 @@ struct Projections {
     }
 
     bool decode_rows(int n) const {
-        return fast_decode && (n == 1 || (verifying && n >= 2 && n <= (shared_iq ? 7 : 4)));
+        return fast_decode && (n == 1 || (verifying && n >= 2 && n <= (shared_iq ? 8 : 4)));
     }
 
     bool can_group(const Layer& b, int tokens, bool sparse) const {
@@ -1192,7 +1193,7 @@ struct Projections {
                     w.data, w.cols, w.rows, tokens, q, scales, y);
                 return;
             }
-            if (!routes && verifying && tokens == 8 && fast_decode) {
+            if (!routes && verifying && tokens == 8 && fast_decode && !shared_iq) {
                 project_iq_dense<Type,8><<<(w.rows+3)/4,dim3(32,4),0,stream>>>(
                     w.data, w.cols, q, scales, y, w.rows);
                 return;

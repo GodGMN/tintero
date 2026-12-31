@@ -65,6 +65,60 @@ __global__ void add(float* x, const float* y, const float* z) {
     int i = blockIdx.x * 256 + threadIdx.x;
     x[i] += y[i] + (z ? z[i] : 0.f);
 }
+// Shortlist one row per eight vocabulary entries, then rescore the winners
+// with the original Q8 head alongside the recent context.
+struct ProxyBlock {
+    uint32_t codes[64];
+    float scale[32];
+};
+
+__global__ void pack_proxy(const uint8_t* output, ProxyBlock* proxy) {
+    const int lane = threadIdx.x;
+    const auto* p = output + size_t(blockIdx.x*32+lane)*34;
+    const auto* q = reinterpret_cast<const int8_t*>(p+2);
+    uint32_t a = 0, b = 0;
+    float sum = 0, norm = 0;
+    for (int i = 0; i < 32; ++i) {
+        const int x = q[i];
+        // Signed levels -3, -1, 1, 3 with a fitted scale per Q8 block.
+        const int code = (x >= 0 ? 2 : 0) + (x >= 48 || (x < 0 && x > -48));
+        const int v = 2*code-3;
+        sum += x*v;
+        norm += v*v;
+        (i < 16 ? a : b) |= uint32_t(code) << ((i%4)*8 + (i%16)/4*2);
+    }
+    auto& block = proxy[blockIdx.x];
+    block.codes[2*lane] = a;
+    block.codes[2*lane+1] = b;
+    block.scale[lane] = iq::ld_half_aligned2(p)*sum/norm;
+}
+
+__global__ void shortlist(const ProxyBlock* proxy, const int8_t* x, const half* scales, int* ids) {
+    const int lane = threadIdx.x, row = blockIdx.x*8 + threadIdx.y;
+    float sum = 0;
+    #pragma unroll
+    for (int k = 0; k < width/32; k += 32) {
+        const auto& block = proxy[row*(width/1024) + k/32];
+        int dot = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint32_t code = (block.codes[2*lane+i/4] >> (2*(i%4))) & 0x03030303u;
+            uint32_t v = (code*2 + 0x7d7d7d7du) ^ 0x80808080u;
+            dot = dot4(v, x + (k+lane)*32 + 4*i, dot);
+        }
+        sum += block.scale[lane] * __half2float(scales[k+lane]) * dot;
+    }
+    sum = sum_warp(sum);
+    __shared__ float score[8];
+    if (!lane) score[threadIdx.y] = sum;
+    __syncthreads();
+    if (!threadIdx.y && !lane) {
+        int best = 0;
+        for (int i = 1; i < 8; ++i) if (score[i] > score[best]) best = i;
+        ids[blockIdx.x] = row+best;
+    }
+}
+
 // Score the frequent vocabulary prefix and the latest token IDs in one pass.
 // Duplicate IDs have identical scores, so no host-side deduplication is needed.
 __global__ void draft_vocab(const uint8_t* output, const int8_t* x, const half* scales, int rows, const int* recent,
@@ -133,6 +187,9 @@ struct Head : MtpWeights {
     const int rows = setting("NEMO_MTP_HIP_ROWS", 32768, 256, vocab);
     const int recent = setting("NEMO_MTP_RECENT", 0, 0, 1048576);
     int* history;
+    const bool screen = setting("NEMO_MTP_SHORTLIST", 0, 0, 1);
+    ProxyBlock* proxy = nullptr;
+    int* candidates = nullptr;
     GreedyKey* winner;
     half* kv;
     float *kk, *vv, *ix;
@@ -148,6 +205,12 @@ struct Head : MtpWeights {
         emb = load("token_embd", width, vocab);
 
         output = load("output", width, vocab, 1, recent ? vocab : rows);
+        if (screen) {
+            if (rows%8) throw std::invalid_argument("proxy rows must be divisible by 8");
+            proxy = alloc<ProxyBlock>(rows*(width/1024));
+            candidates = alloc<int>(rows/8 + std::min(ctx, recent));
+            pack_proxy<<<rows*(width/1024),32>>>(output.data, proxy);
+        }
         history = alloc<int>(ctx);
         winner = alloc<GreedyKey>(1);
         en = fp("nextn.enorm", width);
@@ -263,11 +326,20 @@ struct Head : MtpWeights {
         const int count = std::min(recent, length);
         quantize<<<width / 256, 256>>>(in, mv.q, mv.scales, width);
         check_hip(cudaMemsetAsync(winner, 0, sizeof(GreedyKey)));
-        draft_vocab<<<(rows + count + 3) / 4, dim3(32, 4)>>>(
-            output.data, mv.q, mv.scales, rows, history + length - count, count, winner, evaluate ? scratch : nullptr);
+        const int* ids = count ? history + length - count : nullptr;
+        int prefix = rows, extra = count;
+        if (screen) {
+            shortlist<<<rows/8,dim3(32,8)>>>(proxy, mv.q, mv.scales, candidates);
+            if (count) check_hip(cudaMemcpyAsync(candidates+rows/8, ids, count*sizeof(int), cudaMemcpyDeviceToDevice));
+            ids = candidates;
+            prefix = 0;
+            extra += rows/8;
+        }
+        draft_vocab<<<(prefix + extra + 3) / 4, dim3(32, 4)>>>(
+            output.data, mv.q, mv.scales, prefix, ids, extra, winner, evaluate ? scratch : nullptr);
         unpack_id<<<1, 1>>>(winner, proposals + step);
         if (evaluate)
-            draft_gap<<<1, 256>>>(scratch, proposals + step, history + length - count, rows, count, scores);
+            draft_gap<<<1, 256>>>(scratch, proposals + step, ids, prefix, extra, scores);
     }
     // Keep the worker frame fixed-size. A trailing -1 ends a short chain.
     void reply(int start, int count, int pad = 0) {

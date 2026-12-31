@@ -588,6 +588,17 @@ void test_nemochonk_hybrid() {
     check(ctrl.suffix().tokens() == prompt, "unverified tokens leaked into the suffix index");
     ctrl.commit_token(99);
     check(ctrl.extend_mtp(chain, tail) == 0, "extended a rejected continuation");
+
+    ctrl.config().max_draft = 15;
+    ctrl.config().min_match = 8;
+    const std::vector<int> source{10,11,12,13,14,15,16,20,21,30,31,32,20,21,40,41,42,43,44,45,46,47,48,49,50,51};
+    ctrl.start_request(source);
+    for (int id : {10,11,12,13,14,15,16,60,61,62,30,31,32}) ctrl.commit_token(id);
+    std::array<int,15> copy{};
+    check(ctrl.hybrid_copy(copy) == 15 && copy[0] == 60 && copy[3] == 40 && copy[14] == 51,
+          "tracked edit did not use the full verification window");
+    check(ctrl.hybrid_copy(std::span(copy).first(5)) == 5, "tracked edit exceeded the remaining budget");
+    check(ctrl.hybrid_copy(copy, 3) == 4, "unverified neural draft triggered a wide edit copy");
 }
 
 void test_nemochonk_speculation_is_opt_in() {
