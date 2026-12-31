@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -144,6 +145,21 @@ std::string sanitize_message(std::string_view message, const std::string& fallba
 double elapsed_ms(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
+
+// Scope the profiling request id to the active SCORE call: restore whatever
+// thread-local id was active before on every exit (success or error).
+class RequestIdGuard {
+public:
+    explicit RequestIdGuard(uint64_t id) : previous_(profile::current_request_id()) {
+        profile::current_request_id() = id;
+    }
+    ~RequestIdGuard() { profile::current_request_id() = previous_; }
+    RequestIdGuard(const RequestIdGuard&) = delete;
+    RequestIdGuard& operator=(const RequestIdGuard&) = delete;
+
+private:
+    uint64_t previous_;
+};
 
 template <class Fn>
 void timed_phase(ScoreEngine& engine, bool prof, const char* name, int tokens, int logits, Fn&& fn) {
@@ -313,9 +329,10 @@ ScoreResult run_score(const ScoreRequest& request, ScoreEngine& engine, int voca
     profile::Range request_range("score_request");
     const bool prof = profile::enabled();
     const double request_start_us = prof ? profile::now_us() : 0.0;
+    std::optional<RequestIdGuard> request_id_guard;
     if (prof) {
         const uint64_t req_id = profile::next_request_id();
-        profile::current_request_id() = req_id;
+        request_id_guard.emplace(req_id);
         profile::log_line("req_begin req=%llu rid=%s rows=%zu prefix_tokens=%zu snapshot=%d start_us=%.1f",
                           static_cast<unsigned long long>(req_id), request.rid.c_str(),
                           request.rows.size(), request.prefix_ids.size(),

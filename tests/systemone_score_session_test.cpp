@@ -1,3 +1,4 @@
+#include "../src/systemone/score_profile.hpp"
 #include "../src/systemone/score_session.hpp"
 
 #include <cmath>
@@ -148,6 +149,26 @@ void test_errors() {
           "engine_error SERR");
 }
 
+void test_profiling_request_id_scope() {
+    systemone::profile::current_request_id() = 0;
+    FakeEngine engine(12, true);
+    const auto lines = run_request(engine);
+    check(!lines.empty(), "SCORE produced output");
+    check(systemone::profile::current_request_id() == 0,
+          "SCORE leaked profiling request id after success");
+
+    systemone::profile::current_request_id() = 4242;
+    engine.fail_ = true;
+    std::vector<std::string> out;
+    const bool ok = systemone::handle_score_line(
+        "SCORE rid=8 v=2 prefix=1 row=0/0/2", 12, 32, systemone::kDefaultScoreLimits, engine,
+        [&](const std::string& l) { out.push_back(l); });
+    check(!ok, "failing SCORE should fail");
+    check(systemone::profile::current_request_id() == 4242,
+          "SCORE leaked profiling request id after error");
+    systemone::profile::current_request_id() = 0;
+}
+
 void test_format_helpers() {
     check(systemone::score_error_rid("SCORE rid=000123 v=2") == "000123", "numeric rid kept");
     check(systemone::score_error_rid("SCORE rid=1 rid=2 v=2") == "0", "repeated rid -> 0");
@@ -168,6 +189,7 @@ int main() {
     try {
         test_snapshot_and_recompute();
         test_errors();
+        test_profiling_request_id_scope();
         test_format_helpers();
         std::puts("systemone score_session tests passed");
         return 0;
