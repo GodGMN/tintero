@@ -22,6 +22,7 @@ AdapterFactory = Callable[[], DecisionAdapter]
 # model directory and optional limits as keyword arguments.
 MODEL_ADAPTERS: dict[str, tuple[str, str]] = {
     "decider-2b": ("serve.systemone.adapters.decider", "DeciderAdapter"),
+    "d1-2b": ("serve.systemone.adapters.d1", "D1Adapter"),
 }
 
 # adapter name (what a server config's "decision.adapter" names) -> (module, class).
@@ -29,6 +30,7 @@ MODEL_ADAPTERS: dict[str, tuple[str, str]] = {
 # generic HTTP/server layers: adding a model family is one entry here.
 ADAPTERS: dict[str, tuple[str, str]] = {
     "decider": ("serve.systemone.adapters.decider", "DeciderAdapter"),
+    "d1": ("serve.systemone.adapters.d1", "D1Adapter"),
 }
 
 

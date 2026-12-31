@@ -21,11 +21,13 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
-from .backend import DecisionBackend
+from .backend import DecisionBackend, decision_protocol_supported
 from .errors import EngineError, InvalidRequest, ModelNotLoaded, StateTooLong
+from .limits import set_limits_from_info, set_limits_to_dict
 from .transport import ScoreTransport
-from .types import ScoreRequest
+from .types import ScoreRequest, SetScoreRequest
 from .wire import WireError, decode_score, encode_score
+from .wire_set import decode_set_score, encode_set_score
 
 
 def _valid_rid(rid: Any) -> bool:
@@ -76,9 +78,12 @@ class NativeBackend(DecisionBackend):
             raise EngineError(
                 "engine is not in decision mode (INFO decision=1 is missing; start it with --decision)"
             )
-        if info.get("score_v") != "2":
+        self.supports_score_v2 = info.get("score_v") == "2"
+        self.supports_setscore = info.get("setscore_v") == "1"
+        if not decision_protocol_supported(info):
             raise EngineError(
-                f"engine SCORE protocol version {info.get('score_v')!r} is not supported (need score_v=2)"
+                f"engine protocol version score_v={info.get('score_v')!r} setscore_v="
+                f"{info.get('setscore_v')!r} is not supported (need score_v=2 or setscore_v=1)"
             )
         raw_ctx = info.get("ctx")
         if not isinstance(raw_ctx, str) or not raw_ctx.isascii() or not raw_ctx.isdigit():
@@ -88,6 +93,12 @@ class NativeBackend(DecisionBackend):
             raise EngineError(f"engine INFO ctx= must be positive, got {ctx}")
         self.info = info
         self.max_context = ctx
+        self.set_limits = None
+        if self.supports_setscore:
+            try:
+                self.set_limits = set_limits_from_info(info)
+            except ValueError as exc:
+                raise EngineError(f"engine INFO setscore limits invalid: {exc}") from exc
         # Timings are a per-request snapshot: concurrent scores on the shared
         # backend must not attach another request's SDONE timings (api.py reads
         # last_timings after score() returns, on the same worker thread).
@@ -119,9 +130,17 @@ class NativeBackend(DecisionBackend):
         }
         if self.model_sha256 is not None:
             desc["model_sha256"] = self.model_sha256
+        if self.supports_setscore:
+            desc["readout"] = "set"
+            desc["set_limits"] = set_limits_to_dict(self.set_limits)
         return desc
 
     def score(self, request: ScoreRequest) -> list[list[list[float]]]:
+        if not self.supports_score_v2:
+            raise ModelNotLoaded(
+                f"engine does not support SCORE v2 (INFO score_v=2 is missing; "
+                f"engine advertises setscore_v={self.info.get('setscore_v')!r})"
+            )
         # The transport owns serialization and the whole-wait timeout.
         self._timings_tls.last_timings = None
         try:
@@ -151,6 +170,45 @@ class NativeBackend(DecisionBackend):
             "rows_ms": float(timings.rows_ms),
             "prefix_tokens": int(timings.prefix_tokens),
             "row_tokens": int(timings.row_tokens),
+        }
+        return logits
+
+    def score_set(self, request: SetScoreRequest) -> list[list[list[float]]]:
+        if not self.supports_setscore:
+            raise ModelNotLoaded(
+                "engine does not support SETSCORE (INFO setscore_v=1 is missing; "
+                f"engine advertises setscore_v={self.info.get('setscore_v')!r})"
+            )
+        # The transport owns serialization and the whole-wait timeout.
+        self._timings_tls.last_timings = None
+        try:
+            rid = self.transport.next_rid()
+        except Exception as exc:
+            raise EngineError(f"engine transport failed allocating rid: {exc}") from exc
+        if not _valid_rid(rid):
+            raise EngineError(f"transport.next_rid() returned invalid rid {rid!r}")
+        try:
+            line = encode_set_score(rid, request)
+        except WireError as exc:
+            raise _map_wire_error(exc) from exc
+        try:
+            lines = list(self.transport.score_lines(rid, line))
+        except WireError as exc:
+            raise _map_wire_error(exc) from exc
+        except Exception as exc:
+            raise EngineError(f"engine transport failed: {exc}") from exc
+        try:
+            logits, timings = decode_set_score(rid, request, lines)
+        except WireError as exc:
+            raise _map_wire_error(exc) from exc
+        except Exception as exc:  # defensive; decode_set_score promises WireError only
+            raise EngineError(f"malformed SETSCORE response: {exc}") from exc
+        self._timings_tls.last_timings = {
+            "prefill_ms": float(timings.prefill_ms),
+            "sets_ms": float(timings.sets_ms),
+            "prefix_tokens": int(timings.prefix_tokens),
+            "set_tokens": int(timings.set_tokens),
+            "sets": int(timings.sets),
         }
         return logits
 
