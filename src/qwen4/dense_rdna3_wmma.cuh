@@ -121,6 +121,60 @@ __global__ void __launch_bounds__(Warps * 32) dense_gemm_kernel(const __half* __
     // where the arch-specific device pass compiles this kernel with QWEN4_HAS_RDNA3_WMMA == 0.
 }
 
+// Eight wave32s cover 128 tokens x 64 output rows with K-step 64.
+// Targets narrow/tall projections like hc_down (N=260, K=8192) and shexp_gate/up (N=512, K=2048).
+template <bool Bf16 = false>
+__global__ void __launch_bounds__(256) narrow_k64_gemm_kernel(const __half* __restrict__ w,
+                                                              const __half* __restrict__ x,
+                                                              float* __restrict__ y,
+                                                              int M, int N, int K, int stride = 0) {
+#if defined(__gfx1151__) || defined(__gfx1100__)
+    if (!stride) stride = K;
+    constexpr int kS = 72;
+    __shared__ __align__(16) __half s_w[64][kS];
+    __shared__ __align__(16) __half s_x[128][kS];
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int row0 = blockIdx.x * 64, tok0 = blockIdx.y * 128;
+    const int r_load = tid >> 2, col = (tid & 3) * 16;
+    const int w_row = row0 + r_load;
+    const __half* w_src = (w_row < N) ? (w + size_t(w_row) * stride) : nullptr;
+    const __half* x_src0 = (tok0 + r_load < M) ? (x + size_t(tok0 + r_load) * stride) : nullptr;
+    const __half* x_src1 = (tok0 + 64 + r_load < M) ? (x + size_t(tok0 + 64 + r_load) * stride) : nullptr;
+    const int row_group = wave & 3;
+    const int tok_part = (wave >> 2) * 64;
+    const int tile_row = row_group * 16 + (lane & 15);
+    qwen4::mma_emu::WmmaFloat8 c[4] = {};
+    for (int k = 0; k < K; k += 64) {
+        stage_16(w_src, k + col, &s_w[r_load][col]);
+        stage_16(x_src0, k + col, &s_x[r_load][col]);
+        stage_16(x_src1, k + col, &s_x[64 + r_load][col]);
+        __syncthreads();
+        #pragma unroll 2
+        for (int s = 0; s < 64; s += 16) {
+            const __half* w_col = &s_w[tile_row][s];
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const __half* x_col = &s_x[tok_part + g * 16 + (lane & 15)][s];
+                if constexpr (Bf16) qwen4::mma_emu::wmma_product_16_bf16(w_col, x_col, c[g]);
+                else qwen4::mma_emu::wmma_product_16(w_col, x_col, c[g]);
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int token = tok0 + tok_part + g * 16 + (lane & 15);
+            const int row = row0 + row_group * 16 + 2 * i + (lane >> 4);
+            if (token < M && row < N) y[size_t(token) * N + row] = c[g][i];
+        }
+    }
+#else
+    (void)w; (void)x; (void)y; (void)M; (void)N; (void)K; (void)stride;
+#endif
+}
+
 // Eight wave32s cover two token bands by four output bands (128x256). Each wave reuses
 // four fragments of each operand across sixteen 16x16 products per K slice.
 template <int Step, bool Tail = false, bool Bf16 = false>
@@ -276,6 +330,9 @@ inline bool launch_gemm_impl(const void* w, const void* x, float* y, int M, int 
                 wide_gemm_kernel<64, false, Bf16><<<grid, 256, 0, s>>>(w_halves, x_halves, y, N, K, stride);
             else
                 wide_gemm_kernel<32, false, Bf16><<<grid, 256, 0, s>>>(w_halves, x_halves, y, N, K, stride);
+        } else if (is_gfx1100 && M >= 256 && N <= 512 && K >= 512 && K % 64 == 0) {
+            narrow_k64_gemm_kernel<Bf16><<<dim3((N + kRows - 1) / kRows, (M + 127) / 128), 256, 0, s>>>(
+                w_halves, x_halves, y, M, N, K, stride);
         } else if (use_rdna3_wide && M % 2048 == 0 && N % kRows == 0 && N >= 4096) {
             dense_gemm_kernel<8, 16, Bf16><<<dim3(N / kRows, M / 128), 256, 0, s>>>(w_halves, x_halves, y, M, N, K, stride);
         } else if (use_rdna3_wide && M % 256 == 0 && N % kRows == 0 && N >= 1024) {
