@@ -479,5 +479,13 @@ class CliRequirementsTest(unittest.TestCase):
             self.assertIn("TINTERO_HIP_DEVICE", msg)
 
 
+
+class HipDevicePinTest(unittest.TestCase):
+    def test_pin_overrides_foreign_rocr_selection(self):
+        with mock.patch.dict(os.environ, {"TINTERO_HIP_DEVICE": "GPU-aa", "ROCR_VISIBLE_DEVICES": "GPU-aa"}):
+            env = {"ROCR_VISIBLE_DEVICES": "1"}
+            self.assertEqual(m04_run.pin_hip_device(env)["ROCR_VISIBLE_DEVICES"], "GPU-aa")
+            self.assertEqual(m04_run.clean_engine_env(None, keep_hip=True)["ROCR_VISIBLE_DEVICES"], "GPU-aa")
+
 if __name__ == "__main__":
     unittest.main()

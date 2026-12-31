@@ -174,10 +174,22 @@ def http_get_json(url: str, timeout: float = 5.0):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def selected_hip_device() -> str | None:
+    return os.environ.get("TINTERO_HIP_DEVICE") or os.environ.get("ROCR_VISIBLE_DEVICES")
+
+
+def pin_hip_device(env: dict) -> dict:
+    """Re-apply the run's device selection after merging a foreign env block."""
+    selected = selected_hip_device()
+    if selected:
+        env["ROCR_VISIBLE_DEVICES"] = selected
+    return env
+
+
 def clean_engine_env(extra: dict | None = None, *, keep_hip: bool = False) -> dict:
     env = {k: v for k, v in os.environ.items() if not k.startswith("TINTERO_")}
     if keep_hip:
-        selected = os.environ.get("TINTERO_HIP_DEVICE") or os.environ.get("ROCR_VISIBLE_DEVICES")
+        selected = selected_hip_device()
         if selected:
             env["ROCR_VISIBLE_DEVICES"] = selected
         env["TINTERO_QWEN4_MTP"] = "0"
@@ -1454,6 +1466,7 @@ class Runner:
             env = clean_engine_env(None, keep_hip=True)
             for k, v in (reduced.get("env") or {}).items():
                 env[str(k)] = str(v)
+            pin_hip_device(env)
             env["TINTERO_QWEN4_MTP"] = "0"   # window constraint, same for both binaries
             env["TINTERO_QWEN4_BATCH"] = "1"  # single-session GEN protocol for the parity replay
             # Tokenize fixed text prompts with the model's own tokenizer.
@@ -1624,6 +1637,7 @@ class Runner:
                 raise RuntimeError(f"production model missing: {model}")
             env = clean_engine_env(None, keep_hip=True)
             env.update({str(k): str(v) for k, v in (orig.get("env") or {}).items()})
+            pin_hip_device(env)
             prompts_text = [
                 "The capital of France is",
                 "What is 17 + 17?",
@@ -1863,7 +1877,10 @@ class Runner:
                 lock = None
                 raise
             if self.hip_device:
+                # Export the one selection everywhere so engines, labels and the
+                # energy PCI all refer to the same device.
                 os.environ["ROCR_VISIBLE_DEVICES"] = self.hip_device
+                os.environ["TINTERO_HIP_DEVICE"] = self.hip_device
             os.environ["TINTERO_QWEN4_MTP"] = "0"
         try:
             if not self.dry and self.device != "hip":
