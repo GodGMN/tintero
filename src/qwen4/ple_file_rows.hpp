@@ -254,7 +254,7 @@ void read_ple_rows(const int64_t* ids, size_t count, size_t width, PleRowCache& 
         pages->hint(row, size_t(misses[runs[r + 1] - 1].row - row + 1) * width);
     };
     for (size_t r = 0; r < depth; ++r) hint(r);
-    parallel_for(static_cast<int>(nr), [&](int r) {
+    auto run_one = [&](int r) {
         if (depth && r + depth < nr) hint(r + depth);
         const size_t first = runs[r], end = runs[r + 1];
         const int64_t row = misses[first].row;
@@ -268,7 +268,9 @@ void read_ple_rows(const int64_t* ids, size_t count, size_t width, PleRowCache& 
             if (!packed.empty() && (i == first || misses[i].row != misses[i - 1].row))
                 std::memcpy(packed.data() + i * width, src, width);
         }
-    });
+    };
+    if (nr == 1) run_one(0);
+    else parallel_for(static_cast<int>(nr), run_one);
     if (!packed.empty()) {
         for (size_t i = 0; i < misses.size(); ++i) {
             if (i == 0 || misses[i].row != misses[i - 1].row)

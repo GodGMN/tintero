@@ -4,7 +4,7 @@ const Arch& Weights::arch() const {
 }
 
 bool Weights::has(const std::string& name) const {
-    return impl_->tensors.count(name) != 0 || impl_->files[0]->get(name) != nullptr;
+    return impl_->tensors.count(name) != 0 || impl_->meta_get(name) != nullptr;
 }
 
 std::vector<int64_t> Weights::dims(const std::string& name) const {
@@ -28,7 +28,7 @@ std::vector<int64_t> Weights::integers(const std::string& key) const {
     if (meta.type != strata::MetaType::ARRAY) throw std::runtime_error("Qwen4: expected array for " + key);
     strata::MetaValue full;
     const auto* array = &meta;
-    if (meta.items.size() != meta.count) {
+    if (meta.items.size() != meta.count && !impl_->files.empty()) {
         impl_->files[0]->get_full(key, full);
         array = &full;
     }

@@ -1,0 +1,117 @@
+#pragma once
+
+// Host-callable launchers for native Blackwell sm_120a NVFP4 dense, Hyper-Connection,
+// shared-expert, and double-buffered 128x64 prefill kernels (compiled in nvfp4_dense_kernels.cu).
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace qwen4::nvfp4_dense {
+
+// M=1 SMEM-cached __half2 NVFP4 dense GEMV (K % 256 == 0).
+void launch_gemv_nvfp4_m1(const uint8_t* w_slab, const float* x, float* y,
+                          int K, int N, cudaStream_t s);
+
+// M=1 fused NVFP4 Hyper-Connections & Shared-Expert Gate+Up+SwiGLU.
+// If x_h2 != nullptr, reads pre-converted FP16x2 normalized residual directly (zero f32->f16).
+void launch_hc_down_nvfp4_m1(const uint8_t* w_slab, const float* x, const __half2* x_h2,
+                             float* low, float* scatter,
+                             int K, int rank, int streams, int down_rows, cudaStream_t s);
+
+void launch_hc_up_reduce_nvfp4_m1(const uint8_t* w_slab, const float* d_low,
+                                  const float* normalized, float* hidden,
+                                  int width, cudaStream_t s);
+
+void launch_shexp_gate_up_nvfp4_m1(const uint8_t* g_slab, const uint8_t* u_slab,
+                                   const float* hidden, float* out,
+                                   int K, int ff_dim, cudaStream_t s);
+
+// M=2..8 direct-register Blackwell m16n8k64 NVFP4 dense GEMM (zero weight SMEM, zero memset for N>=2048).
+void launch_nvfp4_mma_small(const uint8_t* w_slab,
+                            const uint8_t* x_fp4, const uint8_t* x_sf, const float* x_outer,
+                            float* y, int M, int K, int N, cudaStream_t s);
+
+// M=2..8 non-atomic split-K=8 NVFP4 HC down + fused reduction & activation.
+// tmp_part must hold at least 8 * M * down_rows floats.
+void launch_hc_down_nvfp4_mma(const uint8_t* w_slab,
+                              const uint8_t* x_fp4, const uint8_t* x_sf, const float* x_outer,
+                              float* tmp_part, float* low, float* scatter,
+                              int M, int K, int rank, int streams, int down_rows, cudaStream_t s);
+
+// Fused HC residual add + per-stream RMSNorm + compact FP16 norm_h2 + NVFP4 quantization (streams=4, width=2048).
+void launch_hc_rmsnorm_nvfp4(float* residual, const float* gamma,
+                             const float* block_out, const float* scatter,
+                             __half2* norm_h2, uint8_t* x_fp4, uint8_t* x_sf, float* x_outer,
+                             int M, float eps, cudaStream_t s, bool fast_barriers = false);
+
+// M=2..8 non-atomic split-K=8 NVFP4 HC down + fused reduction, SiLU activation, and single-pass NVFP4 quant of low[M, 256].
+// If done_cnt != nullptr (1 zero-initialized device int), fuses split-K reduction + SiLU + NVFP4 quant into ONE kernel!
+void launch_hc_down_nvfp4_mma_quant(const uint8_t* w_slab,
+                                    const uint8_t* x_fp4, const uint8_t* x_sf, const float* x_outer,
+                                    float* tmp_part, uint8_t* low_fp4, uint8_t* low_sf, float* low_outer,
+                                    float* scatter, int M, int K, int rank, int streams, int down_rows, cudaStream_t s,
+                                    int* done_cnt = nullptr);
+
+// Prefill (M > 8) fused HC low activation + scatter + NVFP4 quantization (eliminates d_low FP32 & quant launch).
+void launch_hc_low_act_quant_prefill(const float* down_out,
+                                     uint8_t* low_fp4, uint8_t* low_sf, float* low_outer,
+                                     float* scatter, int M, int rank, int streams, int down_rows,
+                                     bool merged, cudaStream_t s);
+
+// M=2..8 fused NVFP4 HC up + stream reduction (128 CTAs x 4 warps, 3.3 KiB SMEM).
+void launch_hc_up_reduce_nvfp4_mma_small(const uint8_t* w_slab, const float* d_low,
+                                         const float* normalized, float* hidden,
+                                         int M, int width, cudaStream_t s);
+
+// M=2..8 fused NVFP4 HC up + stream reduction reading pre-quantized low_fp4 & compact FP16 norm_h2 (zero redundant quant!).
+void launch_hc_up_reduce_nvfp4_mma_small_fp4(const uint8_t* w_slab,
+                                             const uint8_t* low_fp4, const uint8_t* low_sf, const float* low_outer,
+                                             const __half* normalized_h, float* hidden,
+                                             int M, int width, cudaStream_t s);
+
+// M=2..8 fused NVFP4 Shared-Expert Gate+Up+SwiGLU (8 gate + 8 up in one m16n8k64).
+void launch_shexp_gate_up_nvfp4_mma_small(const uint8_t* g_slab, const uint8_t* u_slab,
+                                          const uint8_t* x_fp4, const uint8_t* x_sf, const float* x_outer,
+                                          float* out, int M, int K, int ff_dim, cudaStream_t s);
+
+// M=2..8 fused NVFP4 Shared-Expert Down (quantizes d_shexp_g[M, 512] in SMEM + m16n8k64 -> zero quant launch!).
+// If shexp_logit != nullptr, scales each token's output by sigmoid(shexp_logit[m]) directly into y.
+void launch_shexp_down_nvfp4_mma_small(const uint8_t* w_slab, const float* x_f32, float* y,
+                                       int M, int width, cudaStream_t s,
+                                       const float* shexp_logit = nullptr);
+
+// Prefill (M > 8) fused NVFP4 HC Up + Stream Reduction (eliminates d_gate 64 MiB DRAM roundtrip!).
+void launch_hc_up_reduce_nvfp4_mma_prefill(const uint8_t* w_slab,
+                                           const uint8_t* low_fp4, const uint8_t* low_sf, const float* low_outer,
+                                           const float* normalized, float* hidden,
+                                           int M, int width, cudaStream_t s);
+
+// Prefill (M > 8) fused NVFP4 HC Up + Stream Reduction reading compact FP16 norm_h (2x less norm bandwidth!).
+void launch_hc_up_reduce_nvfp4_mma_prefill_h2(const uint8_t* w_slab,
+                                              const uint8_t* low_fp4, const uint8_t* low_sf, const float* low_outer,
+                                              const __half* normalized_h, float* hidden,
+                                              int M, int width, cudaStream_t s);
+
+// Prefill (M > 8) double-buffered 128x64 (K_TILE=128) & 64x32 NVFP4 Tensor Core GEMM.
+void launch_nvfp4_mma_prefill(const uint8_t* w_slab,
+                              const uint8_t* x_fp4, const uint8_t* x_sf, const float* x_outer,
+                              float* y, int M, int N, int K, cudaStream_t s);
+
+// M=2..8 BF16 Tensor Core (m16n8k16) small-M GEMM for BF16 projections (router, ssm_ba, qsa_idx_q, ple_proj).
+void launch_bf16_mma_small(const uint8_t* w_bf16, size_t row_bytes,
+                           const float* x, float* y,
+                           int M, int K, int N, cudaStream_t s);
+
+// M=2..8 BF16 Tensor Core small-M GEMM with fused 1-row auxiliary output (MoE router + shared-expert gate).
+void launch_bf16_mma_small_aux(const uint8_t* w_bf16, size_t row_bytes,
+                               const uint8_t* w_aux_bf16,
+                               const float* x, float* y, float* y_aux,
+                               int M, int K, int N, cudaStream_t s);
+
+// On-GPU conversion from resident QUANT_Q8_0 [N, K] (row_bytes = (K/32)*34) to planar QUANT_NVFP4 slab.
+// Requires K % 64 == 0 and slab_out allocated with at least nvfp4::expert_bytes(N, K) bytes.
+void launch_quantize_q8_0_to_nvfp4(const uint8_t* q8_src, size_t q8_row_bytes,
+                                   uint8_t* nvfp4_slab, int N, int K, cudaStream_t s);
+
+} // namespace qwen4::nvfp4_dense

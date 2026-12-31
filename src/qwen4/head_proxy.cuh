@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace qwen4 {
 
@@ -793,6 +794,306 @@ __global__ void unpack_top20_candidates_kernel(const uint64_t* __restrict__ keys
     out[i] = {id, score};
 }
 
+// Batched multi-query (1 <= B <= 8) 1-bit / 2-bit dp4a proxy GEMV.
+// Compile-time B keeps acc[B] in registers (zero local-memory spills) and reads codes+scales ONCE for all B rows.
+template <int BITS, int B>
+__global__ void proxy_gemv_dp4a_batch_kernel(const void* __restrict__ codes_v,
+                                             const __half* __restrict__ scales,
+                                             const float* __restrict__ x,
+                                             float* __restrict__ scores,
+                                             uint32_t* __restrict__ aux,
+                                             int K, int vocab) {
+#if defined(STRATA_USE_HIP) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
+    extern __shared__ uint32_t smem_u32[];
+    const int n_groups = K >> 5;
+    const int groups = B * n_groups;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    int32_t* sx_q8 = reinterpret_cast<int32_t*>(smem_u32);
+    float* sx_sc = reinterpret_cast<float*>(sx_q8 + 8 * groups);
+    int32_t* sx_qsum = reinterpret_cast<int32_t*>(sx_sc + groups);
+
+    for (int g = warp; g < groups; g += 8) {
+        const float xv = x[(g << 5) + lane];
+        float amax = fabsf(xv);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        const bool fin = isfinite(amax);
+        const float inv = (fin && amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int32_t q = fin ? max(-127, min(127, __float2int_rn(xv * inv))) : 0;
+        int32_t qsum = q;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) qsum += __shfl_xor_sync(0xffffffffu, qsum, off);
+        if (lane == 0) {
+            sx_sc[g] = fin ? (amax * (1.0f / 127.0f)) : amax;
+            sx_qsum[g] = qsum;
+        }
+        const int32_t q0 = q & 0xFF;
+        const int32_t q1 = __shfl_down_sync(0xffffffffu, q, 8) & 0xFF;
+        const int32_t q2 = __shfl_down_sync(0xffffffffu, q, 16) & 0xFF;
+        const int32_t q3 = __shfl_down_sync(0xffffffffu, q, 24) & 0xFF;
+        if (lane < 8) {
+            sx_q8[lane * groups + g] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        }
+    }
+    __syncthreads();
+
+    float local_max[B], local_min[B];
+    int local_nf[B];
+    #pragma unroll
+    for (int t = 0; t < B; ++t) {
+        local_max[t] = -INFINITY;
+        local_min[t] = INFINITY;
+        local_nf[t] = 0;
+    }
+
+    const int row_step = gridDim.x * 8;
+    for (int row = blockIdx.x * 8 + warp; row < vocab; row += row_step) {
+        float acc[B];
+        #pragma unroll
+        for (int t = 0; t < B; ++t) acc[t] = 0.0f;
+        const size_t base = size_t(row) * n_groups;
+        for (int g = lane; g < n_groups; g += 32) {
+            const float scale = __half2float(scales[base + g]);
+            if constexpr (BITS == 1) {
+                const uint32_t m0 = static_cast<const uint32_t*>(codes_v)[base + g];
+                #pragma unroll
+                for (int t = 0; t < B; ++t) {
+                    const int gt = t * n_groups + g;
+                    int32_t s0 = 0;
+                    #pragma unroll
+                    for (int b = 0; b < 8; ++b) {
+                        s0 = __dp4a(static_cast<int32_t>((m0 >> b) & 0x01010101u), sx_q8[b * groups + gt], s0);
+                    }
+                    acc[t] = fmaf(static_cast<float>(2 * s0 - sx_qsum[gt]), scale * sx_sc[gt], acc[t]);
+                }
+            } else {
+                const uint2 m = static_cast<const uint2*>(codes_v)[base + g];
+                const uint32_t m0 = m.x, m1 = m.y;
+                #pragma unroll
+                for (int t = 0; t < B; ++t) {
+                    const int gt = t * n_groups + g;
+                    int32_t s0 = 0, s1 = 0;
+                    #pragma unroll
+                    for (int b = 0; b < 8; ++b) {
+                        const int32_t xq = sx_q8[b * groups + gt];
+                        s0 = __dp4a(static_cast<int32_t>((m0 >> b) & 0x01010101u), xq, s0);
+                        s1 = __dp4a(static_cast<int32_t>((m1 >> b) & 0x01010101u), xq, s1);
+                    }
+                    acc[t] = fmaf(static_cast<float>(4 * s1 + 2 * s0 - 3 * sx_qsum[gt]), scale * sx_sc[gt], acc[t]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < B; ++t) {
+            const float score = wp_sum(acc[t]);
+            if (lane == 0) {
+                scores[size_t(t) * vocab + row] = score;
+                if (isfinite(score)) {
+                    local_max[t] = fmaxf(local_max[t], score);
+                    local_min[t] = fminf(local_min[t], score);
+                } else {
+                    local_nf[t] = 1;
+                }
+            }
+        }
+    }
+
+    __shared__ float sm_max[B][8], sm_min[B][8];
+    __shared__ int sm_nf[B][8];
+    if (lane == 0) {
+        #pragma unroll
+        for (int t = 0; t < B; ++t) {
+            sm_max[t][warp] = local_max[t];
+            sm_min[t][warp] = local_min[t];
+            sm_nf[t][warp] = local_nf[t];
+        }
+    }
+    __syncthreads();
+    if (tid < B) {
+        float bmax = -INFINITY, bmin = INFINITY;
+        int bnf = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            bmax = fmaxf(bmax, sm_max[tid][w]);
+            bmin = fminf(bmin, sm_min[tid][w]);
+            bnf |= sm_nf[tid][w];
+        }
+        uint32_t* row_aux = aux + tid * kAuxInts;
+        if (isfinite(bmax)) atomicMax(&row_aux[kAuxMaxOrd], f32_to_ord(bmax));
+        if (isfinite(bmin)) atomicMin(&row_aux[kAuxMinOrd], f32_to_ord(bmin));
+        if (bnf) atomicOr(&row_aux[kAuxNonFinite], 1u);
+    }
+#else
+    (void)codes_v; (void)scales; (void)x; (void)scores; (void)aux; (void)K; (void)vocab;
+#endif
+}
+
+__global__ void proxy_hist_batch_kernel(const float* __restrict__ scores,
+                                        const uint32_t* __restrict__ aux,
+                                        uint32_t* __restrict__ hist,
+                                        int vocab) {
+    const int q = blockIdx.y;
+    scores += size_t(q) * vocab;
+    aux += q * kAuxInts;
+    hist += q * kHistBins;
+    __shared__ uint32_t sh[kHistBins];
+    for (int i = threadIdx.x; i < kHistBins; i += blockDim.x) sh[i] = 0u;
+    __syncthreads();
+
+    const float hi = ord_to_f32(aux[kAuxMaxOrd]);
+    const float raw_lo = ord_to_f32(aux[kAuxMinOrd]);
+    const float lo = fmaxf(raw_lo, hi - 64.0f);
+    const float inv_span = (hi > lo) ? (float(kHistBins - 1) / (hi - lo)) : 0.0f;
+
+    const int stride = gridDim.x * blockDim.x;
+    for (int row = blockIdx.x * blockDim.x + threadIdx.x; row < vocab; row += stride) {
+        const float v = scores[row];
+        int bin = kHistBins - 1;
+        if (isfinite(v) && inv_span > 0.0f) {
+            bin = __float2int_rd((v - lo) * inv_span);
+            bin = max(0, min(kHistBins - 1, bin));
+        }
+        atomicAdd(&sh[bin], 1u);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < kHistBins; i += blockDim.x) {
+        if (sh[i]) atomicAdd(&hist[i], sh[i]);
+    }
+}
+
+__global__ void proxy_find_cut_batch_kernel(const uint32_t* __restrict__ hist,
+                                            uint32_t* __restrict__ aux,
+                                            int k_cand) {
+    static_assert(kHistBins % 256 == 0, "kHistBins must be a multiple of 256");
+    constexpr int kPerThread = kHistBins / 256;
+    const int q = blockIdx.x;
+    hist += q * kHistBins;
+    aux += q * kAuxInts;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    uint32_t csum = 0u;
+    #pragma unroll
+    for (int i = 0; i < kPerThread; ++i) {
+        csum += hist[(kHistBins - 1) - (tid * kPerThread + i)];
+    }
+    uint32_t wsum = csum;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t up = __shfl_up_sync(0xffffffffu, wsum, off);
+        if (lane >= off) wsum += up;
+    }
+    __shared__ uint32_t sm_w[8];
+    __shared__ uint32_t sm_woff[8];
+    if (lane == 31) sm_w[warp] = wsum;
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t run = 0u;
+        for (int w = 0; w < 8; ++w) {
+            sm_woff[w] = run;
+            run += sm_w[w];
+        }
+    }
+    __syncthreads();
+    const uint32_t end_above = sm_woff[warp] + wsum;
+    const uint32_t start_above = end_above - csum;
+    const uint32_t target = static_cast<uint32_t>(k_cand);
+    if (target == 0u) {
+        if (tid == 0) {
+            aux[kAuxCutBin] = kHistBins - 1;
+            aux[kAuxEqBudget] = 0u;
+        }
+        return;
+    }
+    if (start_above < target && end_above >= target) {
+        uint32_t above = start_above;
+        for (int i = 0; i < kPerThread; ++i) {
+            const int b = (kHistBins - 1) - (tid * kPerThread + i);
+            const uint32_t c = hist[b];
+            if (above + c >= target) {
+                aux[kAuxCutBin] = static_cast<uint32_t>(b);
+                aux[kAuxEqBudget] = target - above;
+                return;
+            }
+            above += c;
+        }
+    } else if (tid == 255 && end_above < target) {
+        aux[kAuxCutBin] = 0u;
+        aux[kAuxEqBudget] = target;
+    }
+}
+
+__global__ void proxy_collect_batch_kernel(const float* __restrict__ scores,
+                                           uint32_t* __restrict__ aux,
+                                           int* __restrict__ cand_ids,
+                                           int vocab, int k_cand) {
+    const int q = blockIdx.y;
+    scores += size_t(q) * vocab;
+    aux += q * kAuxInts;
+    cand_ids += size_t(q) * k_cand;
+    const float hi = ord_to_f32(aux[kAuxMaxOrd]);
+    const float raw_lo = ord_to_f32(aux[kAuxMinOrd]);
+    const float lo = fmaxf(raw_lo, hi - 64.0f);
+    const float inv_span = (hi > lo) ? (float(kHistBins - 1) / (hi - lo)) : 0.0f;
+    const int cut_bin = static_cast<int>(aux[kAuxCutBin]);
+    const uint32_t eq_budget = aux[kAuxEqBudget];
+
+    const int stride = gridDim.x * blockDim.x;
+    for (int row = blockIdx.x * blockDim.x + threadIdx.x; row < vocab; row += stride) {
+        const float v = scores[row];
+        int bin = kHistBins - 1;
+        if (isfinite(v) && inv_span > 0.0f) {
+            bin = __float2int_rd((v - lo) * inv_span);
+            bin = max(0, min(kHistBins - 1, bin));
+        }
+        bool take = (bin > cut_bin);
+        if (!take && bin == cut_bin) {
+            take = (atomicAdd(&aux[kAuxEqTaken], 1u) < eq_budget);
+        }
+        if (take) {
+            const uint32_t pos = atomicAdd(&aux[kAuxOutCount], 1u);
+            if (pos < static_cast<uint32_t>(k_cand)) {
+                cand_ids[pos] = row;
+            }
+        }
+    }
+}
+
+// Single-block-per-row top-20 sort directly over <= 1024 exact-rescored candidates.
+__global__ void proxy_top20_batch_kernel(const int* __restrict__ cand_ids,
+                                         const float* __restrict__ cand_scores,
+                                         const uint32_t* __restrict__ aux,
+                                         int k_cap, RankedLogit* __restrict__ out, int out_stride) {
+    using Sort = cub::BlockRadixSort<uint64_t, 128, 8>;
+    __shared__ typename Sort::TempStorage storage;
+    const int q = blockIdx.x;
+    const int* cids = cand_ids + size_t(q) * k_cap;
+    const float* csc = cand_scores + size_t(q) * k_cap;
+    const uint32_t* qaux = aux + q * kAuxInts;
+    const int n_cand = min(static_cast<int>(qaux[kAuxOutCount]), min(k_cap, top_tile));
+    uint64_t items[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int idx = threadIdx.x + 128 * i;
+        items[i] = (idx < n_cand) ? rank_logit(csc[idx], static_cast<unsigned>(cids[idx])) : 0ull;
+    }
+    Sort(storage).SortDescendingBlockedToStriped(items);
+    if (threadIdx.x < shortlist) {
+        RankedLogit* dst = out + size_t(q) * out_stride;
+        const uint64_t key = items[0];
+        if (qaux[kAuxNonFinite] || !key || key == UINT64_MAX) {
+            dst[threadIdx.x] = {-1, 0.0f};
+        } else {
+            const int id = static_cast<int>(~static_cast<unsigned>(key));
+            const uint32_t ord = static_cast<uint32_t>(key >> 32);
+            dst[threadIdx.x] = {id, ord_to_f32(ord)};
+        }
+    }
+}
+
 } // namespace head_proxy_detail
 
 struct HeadProxy {
@@ -1032,6 +1333,53 @@ struct HeadProxy {
         }
         head_proxy_detail::unpack_top20_candidates_kernel<<<1, shortlist, 0, stream>>>(
             keys, d_cand_ids, d_cand_scores, d_aux, k_cand, out);
+    }
+
+    // Batched multi-query shortlist for DFlash2 draft head (1 <= B <= 8, k_cand <= 1024, no row mapping).
+    void shortlist_batch_candidates(const float* d_x, int B,
+                                    float* d_scores_batch, uint32_t* d_aux_batch,
+                                    uint32_t* d_hist_batch, int* d_cand_ids_batch,
+                                    cudaStream_t stream) const {
+        if (B <= 0 || B > 8 || !ready() || d_row_ids != nullptr || !use_dp4a) return;
+        head_proxy_detail::proxy_reset_aux_kernel<<<B, 256, 0, stream>>>(d_aux_batch, d_hist_batch);
+        const int n_groups = width >> 5;
+        const size_t smem_bytes = size_t(B) * size_t(n_groups) * (8 * sizeof(int32_t) + sizeof(float) + sizeof(int32_t));
+        const int grid = std::min((vocab + 7) / 8, sm_count * 12);
+        auto launch_b = [&](auto b_tag) {
+            constexpr int kB = decltype(b_tag)::value;
+            if (bits == 1) {
+                head_proxy_detail::proxy_gemv_dp4a_batch_kernel<1, kB><<<grid, 256, smem_bytes, stream>>>(
+                    d_codes, d_scales, d_x, d_scores_batch, d_aux_batch, width, vocab);
+            } else {
+                head_proxy_detail::proxy_gemv_dp4a_batch_kernel<2, kB><<<grid, 256, smem_bytes, stream>>>(
+                    d_codes, d_scales, d_x, d_scores_batch, d_aux_batch, width, vocab);
+            }
+        };
+        switch (B) {
+            case 1: launch_b(std::integral_constant<int, 1>{}); break;
+            case 2: launch_b(std::integral_constant<int, 2>{}); break;
+            case 3: launch_b(std::integral_constant<int, 3>{}); break;
+            case 4: launch_b(std::integral_constant<int, 4>{}); break;
+            case 5: launch_b(std::integral_constant<int, 5>{}); break;
+            case 6: launch_b(std::integral_constant<int, 6>{}); break;
+            case 7: launch_b(std::integral_constant<int, 7>{}); break;
+            default: launch_b(std::integral_constant<int, 8>{}); break;
+        }
+        const int hgrid = std::min((vocab + 255) / 256, sm_count * 4);
+        head_proxy_detail::proxy_hist_batch_kernel<<<dim3(hgrid, B), 256, 0, stream>>>(
+            d_scores_batch, d_aux_batch, d_hist_batch, vocab);
+        head_proxy_detail::proxy_find_cut_batch_kernel<<<B, 256, 0, stream>>>(
+            d_hist_batch, d_aux_batch, k_cand);
+        head_proxy_detail::proxy_collect_batch_kernel<<<dim3(hgrid, B), 256, 0, stream>>>(
+            d_scores_batch, d_aux_batch, d_cand_ids_batch, vocab, k_cand);
+    }
+
+    void top20_batch_candidates(const int* d_cand_ids_batch, const float* d_cand_scores_batch,
+                                const uint32_t* d_aux_batch, int B,
+                                RankedLogit* out, int out_stride, cudaStream_t stream) const {
+        if (B <= 0) return;
+        head_proxy_detail::proxy_top20_batch_kernel<<<B, 128, 0, stream>>>(
+            d_cand_ids_batch, d_cand_scores_batch, d_aux_batch, k_cand, out, out_stride);
     }
 };
 

@@ -41,8 +41,11 @@ namespace tintero::bitplane {
 
 struct HeadBitplane {
     static constexpr int kMaxT = tintero::bitplane::kMaxT;
+    static constexpr int kMaxTopK = 20;
     static bool supported() { return false; }
     bool ready() const { return false; }
+    bool topk_ready() const { return false; }
+    bool prepare_topk() { return false; }
     bool owns_q8_planes() const { return false; }
     size_t total_bytes() const { return 0; }
     size_t net_extra_bytes() const { return 0; }
@@ -735,7 +738,7 @@ static __global__ void __launch_bounds__(128) bitplane_prep_f32_kernel(
 
 // ---- Stage 1 Screen: INT8 Tensor Core m16n8k32 over 4-bit hi_tiled ----
 // MODE: 0 = Q8_0 (16*hi4 + 8), 1 = Q6_K (zero offset), 2 = Q4_K/Q5_K (m_tiled offset).
-template <int MODE, int MAX_NTILES>
+template <int MODE, int MAX_NTILES, bool WRITE_AP = false>
 static __global__ void __launch_bounds__(128) bitplane_stage1_tc_kernel(
     const uint2* __restrict__ hi_tiled,
     const uint16_t* __restrict__ d_tiled,
@@ -751,7 +754,8 @@ static __global__ void __launch_bounds__(128) bitplane_stage1_tc_kernel(
     int n_in, int n_vocab, int T,
     unsigned int* __restrict__ d_max_lo,
     float* __restrict__ d_tile_hi,
-    unsigned long long* __restrict__ d_seed_best) {
+    unsigned long long* __restrict__ d_seed_best,
+    float* __restrict__ d_tile_ap = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr bool IS_Q6K = (MODE == 1);
     constexpr bool HAS_OFF = (MODE == 2);
@@ -952,17 +956,22 @@ static __global__ void __launch_bounds__(128) bitplane_stage1_tc_kernel(
                 }
             }
             if (active && g == 0) {
-                d_tile_hi[static_cast<size_t>(tc) * static_cast<size_t>(n_tiles) + static_cast<size_t>(tile)] = tile_hi;
-                if (isfinite(tile_lo)) {
-                    const unsigned int lo_ord = float_to_u32_ordered(tile_lo);
-                    if (lo_ord > *reinterpret_cast<volatile unsigned int*>(d_max_lo + tc)) {
-                        atomicMax(d_max_lo + tc, lo_ord);
+                const size_t t_idx = static_cast<size_t>(tc) * static_cast<size_t>(n_tiles) + static_cast<size_t>(tile);
+                d_tile_hi[t_idx] = tile_hi;
+                if constexpr (WRITE_AP) {
+                    d_tile_ap[t_idx] = best_ap;
+                } else {
+                    if (isfinite(tile_lo)) {
+                        const unsigned int lo_ord = float_to_u32_ordered(tile_lo);
+                        if (lo_ord > *reinterpret_cast<volatile unsigned int*>(d_max_lo + tc)) {
+                            atomicMax(d_max_lo + tc, lo_ord);
+                        }
                     }
-                }
-                if (isfinite(best_ap)) {
-                    const unsigned long long seed_cand = pack_val_row(best_ap, best_r);
-                    if (seed_cand > *reinterpret_cast<volatile unsigned long long*>(d_seed_best + tc)) {
-                        atomicMax(d_seed_best + tc, seed_cand);
+                    if (isfinite(best_ap)) {
+                        const unsigned long long seed_cand = pack_val_row(best_ap, best_r);
+                        if (seed_cand > *reinterpret_cast<volatile unsigned long long*>(d_seed_best + tc)) {
+                            atomicMax(d_seed_best + tc, seed_cand);
+                        }
                     }
                 }
             }
@@ -971,7 +980,7 @@ static __global__ void __launch_bounds__(128) bitplane_stage1_tc_kernel(
 #else
     (void)hi_tiled; (void)d_tiled; (void)m_tiled; (void)rho_sb; (void)w_norm;
     (void)xq_qs; (void)xq_dx; (void)x_sum; (void)x_norm; (void)dx_norm; (void)x_norm_sb;
-    (void)n_in; (void)n_vocab; (void)T; (void)d_max_lo; (void)d_tile_hi; (void)d_seed_best;
+    (void)n_in; (void)n_vocab; (void)T; (void)d_max_lo; (void)d_tile_hi; (void)d_seed_best; (void)d_tile_ap;
 #endif
 }
 
@@ -1306,6 +1315,310 @@ static __global__ void __launch_bounds__(32) bitplane_extract_tokens_kernel(
     if (out_scores) out_scores[t] = score;
 }
 
+// ---- Exact 2-stage Top-K (K <= 20) refinement kernels ----
+
+inline constexpr int kMaxTopK = 20;
+inline constexpr int kTopKSeedTiles = 20;
+inline constexpr int kTopKStage2Blocks = 32;
+
+// Select the top `kTopKSeedTiles` tiles by approximate max score `d_tile_ap[t][tile]`.
+static __global__ void __launch_bounds__(256) bitplane_select_seed_tiles_kernel(
+    const float* __restrict__ d_tile_ap,
+    const float* __restrict__ d_x_norm,
+    int n_tiles,
+    int* __restrict__ d_seed_tiles) {
+    const int t = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    int* out = d_seed_tiles + static_cast<size_t>(t) * kTopKSeedTiles;
+    if (!isfinite(d_x_norm[t])) {
+        if (tid < kTopKSeedTiles) out[tid] = -1;
+        return;
+    }
+    const float* ap = d_tile_ap + static_cast<size_t>(t) * static_cast<size_t>(n_tiles);
+
+    // Keep each thread's local top-4 tiles so even clustered peaks on one stride are captured.
+    constexpr int kLocal = 4;
+    float lv[kLocal] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    int lt[kLocal] = {-1, -1, -1, -1};
+    for (int tile = tid; tile < n_tiles; tile += 256) {
+        const float v = ap[tile];
+        if (v > lv[kLocal - 1]) {
+            int pos = kLocal - 1;
+            while (pos > 0 && v > lv[pos - 1]) {
+                lv[pos] = lv[pos - 1];
+                lt[pos] = lt[pos - 1];
+                --pos;
+            }
+            lv[pos] = v;
+            lt[pos] = tile;
+        }
+    }
+
+    __shared__ float s_cur_v[256];
+    __shared__ int s_cur_t[256];
+    __shared__ float s_red_v[256];
+    __shared__ int s_red_tid[256];
+    __shared__ int s_win_tid;
+
+    int cursor = 0;
+    s_cur_v[tid] = lv[0];
+    s_cur_t[tid] = lt[0];
+    __syncthreads();
+
+    for (int s = 0; s < kTopKSeedTiles; ++s) {
+        s_red_v[tid] = s_cur_v[tid];
+        s_red_tid[tid] = tid;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) {
+                const float ov = s_red_v[tid + off];
+                const int ot = s_red_tid[tid + off];
+                if (ov > s_red_v[tid] || (ov == s_red_v[tid] && ot < s_red_tid[tid])) {
+                    s_red_v[tid] = ov;
+                    s_red_tid[tid] = ot;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            const int w = s_red_tid[0];
+            s_win_tid = w;
+            out[s] = isfinite(s_cur_v[w]) ? s_cur_t[w] : -1;
+        }
+        __syncthreads();
+        if (tid == s_win_tid) {
+            ++cursor;
+            if (cursor < kLocal) {
+                s_cur_v[tid] = lv[cursor];
+                s_cur_t[tid] = lt[cursor];
+            } else {
+                s_cur_v[tid] = -INFINITY;
+                s_cur_t[tid] = -1;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Evaluate all 16 exact dot products in each of the `kTopKSeedTiles` seed tiles per token.
+template <int SRC>
+static __global__ void __launch_bounds__(128) bitplane_eval_seed_topk_kernel(
+    ExactWeightSource src,
+    const float* __restrict__ x,
+    const float* __restrict__ d_x_norm,
+    int n_in, int n_vocab,
+    const int* __restrict__ d_seed_tiles,
+    unsigned long long* __restrict__ d_seed_scores) {
+    const int s = static_cast<int>(blockIdx.x);
+    const int t = static_cast<int>(blockIdx.y);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    unsigned long long* dst = d_seed_scores + (static_cast<size_t>(t) * kTopKSeedTiles + s) * 16u;
+    const int tile = isfinite(d_x_norm[t]) ? d_seed_tiles[static_cast<size_t>(t) * kTopKSeedTiles + s] : -1;
+    if (tile < 0) {
+        if (threadIdx.x < 16) dst[threadIdx.x] = 0ull;
+        return;
+    }
+    const float* xt = x + static_cast<size_t>(t) * static_cast<size_t>(n_in);
+    const int r0 = tile << 4;
+    for (int j = 0; j < 4; ++j) {
+        const int in_tile = warp + j * 4;
+        const int row = r0 + in_tile;
+        unsigned long long pk = 0ull;
+        if (row < n_vocab) {
+            const float val = exact_dot_dispatch<SRC>(src, row, xt, n_in, lane);
+            if (lane == 0 && isfinite(val)) pk = pack_val_row(val, row);
+        }
+        if (lane == 0) dst[in_tile] = pk;
+    }
+}
+
+// Extract the `top_k`-th largest exact score from the seed tiles as a sound lower bound `d_max_lo[t]`.
+static __global__ void __launch_bounds__(256) bitplane_kth_lo_kernel(
+    const unsigned long long* __restrict__ d_seed_scores,
+    const float* __restrict__ d_x_norm,
+    int top_k,
+    unsigned int* __restrict__ d_max_lo) {
+    const int t = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (!isfinite(d_x_norm[t])) {
+        if (tid == 0) d_max_lo[t] = 0xFFFFFFFFu;
+        return;
+    }
+    constexpr int kN = kTopKSeedTiles * 16;  // 320
+    const unsigned long long* src = d_seed_scores + static_cast<size_t>(t) * kN;
+    __shared__ unsigned long long s_pk[kN];
+    for (int i = tid; i < kN; i += 256) s_pk[i] = src[i];
+    __syncthreads();
+
+    __shared__ unsigned long long s_red_v[256];
+    __shared__ int s_red_i[256];
+    unsigned long long kth = 0ull;
+
+    for (int k = 0; k < top_k; ++k) {
+        unsigned long long bv = s_pk[tid];
+        int bi = tid;
+        if (tid + 256 < kN && s_pk[tid + 256] > bv) {
+            bv = s_pk[tid + 256];
+            bi = tid + 256;
+        }
+        s_red_v[tid] = bv;
+        s_red_i[tid] = bi;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off && s_red_v[tid + off] > s_red_v[tid]) {
+                s_red_v[tid] = s_red_v[tid + off];
+                s_red_i[tid] = s_red_i[tid + off];
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            kth = s_red_v[0];
+            if (kth != 0ull) s_pk[s_red_i[0]] = 0ull;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        d_max_lo[t] = (kth != 0ull) ? static_cast<uint32_t>(kth >> 32) : 0u;
+    }
+}
+
+// Stage 2 exact refinement for Top-K: skip every tile with tile_hi < kth_lo, keep per-block top-K.
+template <int SRC>
+static __global__ void __launch_bounds__(128) bitplane_stage2_topk_tiles_kernel(
+    ExactWeightSource src,
+    const float* __restrict__ x,
+    const float* __restrict__ d_x_norm,
+    int n_in, int n_vocab, int n_tiles, int top_k,
+    const unsigned int* __restrict__ d_max_lo,
+    const float* __restrict__ d_tile_hi,
+    unsigned long long* __restrict__ d_topk_parts) {
+    const int t = static_cast<int>(blockIdx.y);
+    const int blk = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    unsigned long long* dst = d_topk_parts + (static_cast<size_t>(t) * kTopKStage2Blocks + blk) * kMaxTopK;
+
+    if (!isfinite(d_x_norm[t])) {
+        if (tid < top_k) dst[tid] = 0ull;
+        return;
+    }
+
+    const unsigned int lo_ord = d_max_lo[t];
+    const float final_lo = (lo_ord > 0u) ? u32_ordered_to_float(lo_ord) : -INFINITY;
+    const float* th = d_tile_hi + static_cast<size_t>(t) * static_cast<size_t>(n_tiles);
+    const float* xt = x + static_cast<size_t>(t) * static_cast<size_t>(n_in);
+
+    __shared__ unsigned long long s_top[kMaxTopK];
+    __shared__ unsigned long long s_cand[16];
+    if (tid < kMaxTopK) s_top[tid] = 0ull;
+    __syncthreads();
+
+    for (int tile = blk; tile < n_tiles; tile += kTopKStage2Blocks) {
+        if (th[tile] < final_lo) continue;
+        const int r0 = tile << 4;
+        for (int j = 0; j < 4; ++j) {
+            const int in_tile = warp + j * 4;
+            const int row = r0 + in_tile;
+            unsigned long long pk = 0ull;
+            if (row < n_vocab) {
+                const float val = exact_dot_dispatch<SRC>(src, row, xt, n_in, lane);
+                if (lane == 0 && isfinite(val)) pk = pack_val_row(val, row);
+            }
+            if (lane == 0) s_cand[in_tile] = pk;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            unsigned long long min_v = s_top[top_k - 1];
+            for (int i = 0; i < 16; ++i) {
+                const unsigned long long c = s_cand[i];
+                if (c > min_v) {
+                    int pos = top_k - 1;
+                    while (pos > 0 && c > s_top[pos - 1]) {
+                        s_top[pos] = s_top[pos - 1];
+                        --pos;
+                    }
+                    s_top[pos] = c;
+                    min_v = s_top[top_k - 1];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid < top_k) dst[tid] = s_top[tid];
+}
+
+// Merge `kTopKStage2Blocks * top_k` (<= 640) exact candidates per token into final sorted Top-K output.
+template <typename OutEntry>
+static __global__ void __launch_bounds__(256) bitplane_merge_topk_kernel(
+    const unsigned long long* __restrict__ d_topk_parts,
+    const float* __restrict__ d_x_norm,
+    int top_k, int out_stride,
+    OutEntry* __restrict__ out) {
+    const int t = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    OutEntry* dst = out + static_cast<size_t>(t) * out_stride;
+
+    if (!isfinite(d_x_norm[t])) {
+        if (tid < out_stride) dst[tid] = OutEntry{-1, 0.0f};
+        return;
+    }
+
+    constexpr int kMaxCand = kTopKStage2Blocks * kMaxTopK;  // 640
+    const int n_cand = kTopKStage2Blocks * top_k;
+    const unsigned long long* base = d_topk_parts + static_cast<size_t>(t) * kTopKStage2Blocks * kMaxTopK;
+
+    __shared__ unsigned long long s_pk[kMaxCand];
+    for (int i = tid; i < n_cand; i += 256) {
+        const int b = i / top_k;
+        const int j = i - b * top_k;
+        s_pk[i] = base[b * kMaxTopK + j];
+    }
+    __syncthreads();
+
+    __shared__ unsigned long long s_red_v[256];
+    __shared__ int s_red_i[256];
+
+    for (int k = 0; k < top_k; ++k) {
+        unsigned long long bv = 0ull;
+        int bi = -1;
+        for (int i = tid; i < n_cand; i += 256) {
+            const unsigned long long v = s_pk[i];
+            if (v > bv) {
+                bv = v;
+                bi = i;
+            }
+        }
+        s_red_v[tid] = bv;
+        s_red_i[tid] = bi;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off && s_red_v[tid + off] > s_red_v[tid]) {
+                s_red_v[tid] = s_red_v[tid + off];
+                s_red_i[tid] = s_red_i[tid + off];
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            const unsigned long long win = s_red_v[0];
+            if (win != 0ull) {
+                s_pk[s_red_i[0]] = 0ull;
+                const int id = static_cast<int>(0xFFFFFFFFu - static_cast<uint32_t>(win & 0xFFFFFFFFull));
+                const float sc = u32_ordered_to_float(static_cast<uint32_t>(win >> 32));
+                dst[k] = OutEntry{id, sc};
+            } else {
+                dst[k] = OutEntry{-1, 0.0f};
+            }
+        }
+        __syncthreads();
+    }
+    for (int k = top_k + tid; k < out_stride; k += 256) {
+        dst[k] = OutEntry{-1, 0.0f};
+    }
+}
+
 // ---- Exact full-GEMV and FP16-decode helpers for split-plane Q8_0 (0-ULP match to mv_q8p) ----
 
 static __global__ void __launch_bounds__(128) mv_exact_q8_split_kernel(
@@ -1364,6 +1677,7 @@ static __global__ void __launch_bounds__(256) decode_q8_split_rows_f16_kernel(
 
 struct HeadBitplane {
     static constexpr int kMaxT = tintero::bitplane::kMaxT;
+    static constexpr int kMaxTopK = detail::kMaxTopK;
 
     int type = 0;
     int src_kind = detail::kSrcQ8Raw;
@@ -1398,6 +1712,12 @@ struct HeadBitplane {
     unsigned long long* d_seed_best = nullptr;
     unsigned long long* d_best = nullptr;
 
+    // Optional Top-K scratch (allocated once via prepare_topk(); ~1.1 MiB for 248K vocab).
+    float* d_tile_ap = nullptr;
+    int* d_topk_seed_tiles = nullptr;
+    unsigned long long* d_topk_seed_scores = nullptr;
+    unsigned long long* d_topk_parts = nullptr;
+
     BitplaneBytes bytes{};
 
     HeadBitplane() = default;
@@ -1420,12 +1740,39 @@ struct HeadBitplane {
     }
 
     bool ready() const { return hi_tiled != nullptr && n_in > 0 && n_vocab > 0; }
+    bool topk_ready() const {
+        return ready() && d_tile_ap != nullptr && d_topk_seed_tiles != nullptr &&
+               d_topk_seed_scores != nullptr && d_topk_parts != nullptr;
+    }
     bool owns_q8_planes() const { return ready() && src_kind == detail::kSrcQ8Split && lo_tiled != nullptr; }
     size_t total_bytes() const { return bytes.total; }
     size_t net_extra_bytes() const { return bytes.net_extra; }
     int quant_type() const { return type; }
     int vocab_rows() const { return n_vocab; }
     int matrix_rows() const { return n_rows; }
+
+    bool prepare_topk() {
+        if (!ready()) return false;
+        if (topk_ready()) return true;
+        auto alloc_ok = [](auto** p, size_t nbytes) -> bool {
+            return cudaMalloc(reinterpret_cast<void**>(p), nbytes) == cudaSuccess;
+        };
+        const bool ok =
+            alloc_ok(&d_tile_ap, static_cast<size_t>(kMaxT) * static_cast<size_t>(n_tiles) * sizeof(float)) &&
+            alloc_ok(&d_topk_seed_tiles, static_cast<size_t>(kMaxT) * detail::kTopKSeedTiles * sizeof(int)) &&
+            alloc_ok(&d_topk_seed_scores, static_cast<size_t>(kMaxT) * detail::kTopKSeedTiles * 16u * sizeof(unsigned long long)) &&
+            alloc_ok(&d_topk_parts, static_cast<size_t>(kMaxT) * detail::kTopKStage2Blocks * detail::kMaxTopK * sizeof(unsigned long long));
+        if (!ok) {
+            (void)cudaGetLastError();
+            auto cu_free = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+            cu_free(d_tile_ap);
+            cu_free(d_topk_seed_tiles);
+            cu_free(d_topk_seed_scores);
+            cu_free(d_topk_parts);
+            return false;
+        }
+        return true;
+    }
 
     void free() {
         auto cu_free = [](auto*& p) {
@@ -1450,6 +1797,10 @@ struct HeadBitplane {
         cu_free(d_tile_hi);
         cu_free(d_seed_best);
         cu_free(d_best);
+        cu_free(d_tile_ap);
+        cu_free(d_topk_seed_tiles);
+        cu_free(d_topk_seed_scores);
+        cu_free(d_topk_parts);
         ref_q8 = nullptr;
         ref_q8d = nullptr;
         ref_raw = nullptr;
@@ -1644,6 +1995,94 @@ struct HeadBitplane {
 
         detail::bitplane_extract_tokens_kernel<<<1, 32, 0, stream>>>(
             d_best, d_x_norm, T, out_tokens, out_scores);
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    // Exact top-K (1 <= top_k <= 20) over [0, n_vocab) for T tokens (d_x [T][n_in] FP32).
+    // 0-ULP mathematically exact via Cauchy-Schwarz tile upper bounds; 100% CUDA Graph capturable.
+    // `OutEntry` must be aggregate-constructible as OutEntry{int id, float score} (e.g. qwen4::RankedLogit).
+    template <typename OutEntry>
+    bool topk_f32(const float* d_x, int T, int top_k, OutEntry* out, int out_stride, cudaStream_t stream) const {
+        if (!topk_ready() || !d_x || !out || T < 1 || top_k < 1 || top_k > kMaxTopK || out_stride < top_k) return false;
+        if (T > kMaxT) {
+            for (int t0 = 0; t0 < T; t0 += kMaxT) {
+                const int nt = std::min(kMaxT, T - t0);
+                if (!topk_f32(d_x + static_cast<size_t>(t0) * n_in, nt, top_k,
+                              out + static_cast<size_t>(t0) * out_stride, out_stride, stream)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        const int eff_k = std::min(top_k, n_vocab);
+
+        detail::bitplane_prep_f32_kernel<<<static_cast<unsigned>(T), 128, 0, stream>>>(
+            d_x, n_in, T, d_xq_qs, d_xq_dx, d_x_sum, d_x_norm, d_dx_norm, d_x_norm_sb,
+            d_max_lo, d_seed_best, d_best);
+
+        const int active_tiles = (n_vocab + 15) >> 4;
+        const unsigned grid_s1 = static_cast<unsigned>((active_tiles + 3) / 4);
+        const int ntiles_n = (T <= 8) ? 1 : 2;
+        const bool is_q6k = (type == kTypeQ6_K);
+        const bool has_off = type_has_offset(type);
+        if (is_q6k) {
+            if (ntiles_n == 1) {
+                detail::bitplane_stage1_tc_kernel<1, 1, true><<<grid_s1, 128, 0, stream>>>(
+                    hi_tiled, d_tiled, nullptr, rho_sb, w_norm, d_xq_qs, d_xq_dx, d_x_sum,
+                    d_x_norm, d_dx_norm, d_x_norm_sb, n_in, n_vocab, T, d_max_lo, d_tile_hi, d_seed_best, d_tile_ap);
+            } else {
+                detail::bitplane_stage1_tc_kernel<1, 2, true><<<grid_s1, 128, 0, stream>>>(
+                    hi_tiled, d_tiled, nullptr, rho_sb, w_norm, d_xq_qs, d_xq_dx, d_x_sum,
+                    d_x_norm, d_dx_norm, d_x_norm_sb, n_in, n_vocab, T, d_max_lo, d_tile_hi, d_seed_best, d_tile_ap);
+            }
+        } else if (has_off) {
+            if (ntiles_n == 1) {
+                detail::bitplane_stage1_tc_kernel<2, 1, true><<<grid_s1, 128, 0, stream>>>(
+                    hi_tiled, d_tiled, m_tiled, rho_sb, w_norm, d_xq_qs, d_xq_dx, d_x_sum,
+                    d_x_norm, d_dx_norm, d_x_norm_sb, n_in, n_vocab, T, d_max_lo, d_tile_hi, d_seed_best, d_tile_ap);
+            } else {
+                detail::bitplane_stage1_tc_kernel<2, 2, true><<<grid_s1, 128, 0, stream>>>(
+                    hi_tiled, d_tiled, m_tiled, rho_sb, w_norm, d_xq_qs, d_xq_dx, d_x_sum,
+                    d_x_norm, d_dx_norm, d_x_norm_sb, n_in, n_vocab, T, d_max_lo, d_tile_hi, d_seed_best, d_tile_ap);
+            }
+        } else {
+            if (ntiles_n == 1) {
+                detail::bitplane_stage1_tc_kernel<0, 1, true><<<grid_s1, 128, 0, stream>>>(
+                    hi_tiled, d_tiled, nullptr, rho_sb, w_norm, d_xq_qs, d_xq_dx, d_x_sum,
+                    d_x_norm, d_dx_norm, d_x_norm_sb, n_in, n_vocab, T, d_max_lo, d_tile_hi, d_seed_best, d_tile_ap);
+            } else {
+                detail::bitplane_stage1_tc_kernel<0, 2, true><<<grid_s1, 128, 0, stream>>>(
+                    hi_tiled, d_tiled, nullptr, rho_sb, w_norm, d_xq_qs, d_xq_dx, d_x_sum,
+                    d_x_norm, d_dx_norm, d_x_norm_sb, n_in, n_vocab, T, d_max_lo, d_tile_hi, d_seed_best, d_tile_ap);
+            }
+        }
+
+        detail::bitplane_select_seed_tiles_kernel<<<static_cast<unsigned>(T), 256, 0, stream>>>(
+            d_tile_ap, d_x_norm, active_tiles, d_topk_seed_tiles);
+
+        const detail::ExactWeightSource src{hi_tiled, lo_tiled, d_tiled, ref_q8, ref_q8d, ref_raw};
+        const dim3 grid_seed(detail::kTopKSeedTiles, static_cast<unsigned>(T));
+        const dim3 grid_s2(detail::kTopKStage2Blocks, static_cast<unsigned>(T));
+        auto launch_exact = [&](auto src_tag) {
+            constexpr int kSrc = decltype(src_tag)::value;
+            detail::bitplane_eval_seed_topk_kernel<kSrc><<<grid_seed, 128, 0, stream>>>(
+                src, d_x, d_x_norm, n_in, n_vocab, d_topk_seed_tiles, d_topk_seed_scores);
+            detail::bitplane_kth_lo_kernel<<<static_cast<unsigned>(T), 256, 0, stream>>>(
+                d_topk_seed_scores, d_x_norm, eff_k, d_max_lo);
+            detail::bitplane_stage2_topk_tiles_kernel<kSrc><<<grid_s2, 128, 0, stream>>>(
+                src, d_x, d_x_norm, n_in, n_vocab, active_tiles, eff_k, d_max_lo, d_tile_hi, d_topk_parts);
+        };
+        switch (src_kind) {
+            case detail::kSrcQ8Split:  launch_exact(std::integral_constant<int, detail::kSrcQ8Split>{}); break;
+            case detail::kSrcQ8Planar: launch_exact(std::integral_constant<int, detail::kSrcQ8Planar>{}); break;
+            case detail::kSrcQ6K:      launch_exact(std::integral_constant<int, detail::kSrcQ6K>{}); break;
+            case detail::kSrcQ4K:      launch_exact(std::integral_constant<int, detail::kSrcQ4K>{}); break;
+            case detail::kSrcQ5K:      launch_exact(std::integral_constant<int, detail::kSrcQ5K>{}); break;
+            default:                   launch_exact(std::integral_constant<int, detail::kSrcQ8Raw>{}); break;
+        }
+
+        detail::bitplane_merge_topk_kernel<OutEntry><<<static_cast<unsigned>(T), 256, 0, stream>>>(
+            d_topk_parts, d_x_norm, eff_k, out_stride, out);
         return cudaGetLastError() == cudaSuccess;
     }
 
