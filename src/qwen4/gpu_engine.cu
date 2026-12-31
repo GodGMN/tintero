@@ -19169,7 +19169,7 @@ struct GpuModel::Impl {
                     combine_pending ? d_block_out.as<float>() : nullptr, d_scatter.as<float>(),
                     d_norm_h2.as<__half2>(), d_nvfp4_x_fp4.as<uint8_t>(),
                     d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(), M, eps, stream,
-                    env_flag("TINTERO_QWEN4_HC_RMSNORM_FAST"));
+                    env_flag_default_on("TINTERO_QWEN4_HC_RMSNORM_FAST"));
                 combine_pending = false;
                 nvfp4_dense::launch_hc_down_nvfp4_mma_quant(
                     mx.down.data, d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
@@ -19195,7 +19195,7 @@ struct GpuModel::Impl {
                     combine_pending ? d_block_out.as<float>() : nullptr, d_scatter.as<float>(),
                     d_norm_h2.as<__half2>(), d_nvfp4_x_fp4.as<uint8_t>(),
                     d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(), M, eps, stream,
-                    env_flag("TINTERO_QWEN4_HC_RMSNORM_FAST"));
+                    env_flag_default_on("TINTERO_QWEN4_HC_RMSNORM_FAST"));
                 combine_pending = false;
                 nvfp4_dense::launch_nvfp4_mma_prefill(
                     mx.down.data, d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
