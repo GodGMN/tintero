@@ -302,7 +302,7 @@ struct Engine::Impl {
 #endif
 
     Impl(const std::string& path, int ctx, Limits limits)
-        : file(path), model(file), context(ctx), batch(limits.batch), steps(limits.mtp_steps) {
+        : file(path), model(file), context(ctx), batch(limits.batch), steps(std::max(limits.mtp_steps, limits.suffix_steps)) {
         if (ctx <= 0 || ctx > model.max_context || batch < 1 || batch > 512)
             throw std::invalid_argument("invalid NemoChonk context or batch");
         if (steps < 0 || steps > 3 || steps >= std::min(ctx, batch))
@@ -315,10 +315,10 @@ struct Engine::Impl {
         const std::string arch(props.gcnArchName);
         w.mv.gfx1201 = arch.substr(0, arch.find(':')) == "gfx1201";
         w.mv.fast_decode = w.mv.gfx1201 || arch.substr(0, arch.find(':')) == "gfx1151";
-        if (steps && !w.mv.gfx1201) throw std::invalid_argument("B50 MTP requires a gfx1201 target");
+        if (limits.mtp_steps && !w.mv.gfx1201) throw std::invalid_argument("B50 MTP requires a gfx1201 target");
 #endif
         batch = std::min(batch, ctx);
-        if (steps) prefill.init(batch);
+        if (limits.mtp_steps) prefill.init(batch);
         embeddings.resize(batch * width/32 * 34);
         rows.resize(batch*selected);
         pointers.resize(rows.size()*2);

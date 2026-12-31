@@ -4,6 +4,7 @@
 #include "model.hpp"
 #include "mtp_client.hpp"
 #include "prefix_cache.hpp"
+#include "suffix_draft.hpp"
 #include "../ik2/ik2_metal_dispatch.h"
 #include "../ik2/ik2_sampler.hpp"
 
@@ -100,6 +101,8 @@ struct Session {
     int steps;
     std::vector<float> prefix_state;
 
+    SpecController spec;
+
     void ready() {
         std::printf("INFO engine=nemochonk-native engine_kind=nemochonk model=NemoChonk gpus=%d "
                     "cache_slots=1 active_slots=1 image_input=%s dflash=0 mtp=%d logit_bias=1 "
@@ -179,12 +182,23 @@ struct Session {
         MtpSelection selection(mtp ? mtp->policy : DraftPolicy::always);
         bool ahead = false, aligned = false, reuse_window = false;
         int launched = 0, reused = 0, skipped = 0;
+        const bool suffix = greedy && spec.config().enabled && images.empty();
+        if (suffix) spec.start_request(req.prompt);
         int row = 0, drafts = 0;
         for (int i = 0; i < req.limit && !stop && (i || !logits.empty()); ++i) {
             if (i && !drafts) {
                 const auto action = mtp && i+1 < req.limit ? selection.next(req.limit-i)
                                                            : MtpSelection::Action::target;
-                if (action == MtpSelection::Action::draft) {
+                const auto started = Clock::now();
+                if (suffix) drafts = spec.propose_next(req.limit-i-1, window.data()+1);
+                if (drafts) {
+                    window[0] = output.back();
+                    proposed += drafts;
+                    gpu.verify_greedy(std::span(window).first(1+drafts), {}, std::span(winners).first(1+drafts));
+                    int matched = 0;
+                    while (matched < drafts && winners[matched] == window[matched+1]) ++matched;
+                    spec.record_verify(drafts, matched, ms(started, Clock::now()));
+                } else if (action == MtpSelection::Action::draft) {
                     // Rebuild speculative KV entries from the accepted target
                     // states and append the new anchor in the same update.
                     drafts = std::min(steps, req.limit-i-1);
@@ -232,6 +246,7 @@ struct Session {
                     }
                     if (greedy) winners[0] = gpu.decode_greedy(output.back(), state);
                     else logits = gpu.forward(std::span(output).last(1), true, state);
+                    if (suffix) spec.record_serial(ms(started, Clock::now()));
                     if (!mtp) prefix.decoded(output.back());
                 }
             }
@@ -252,7 +267,16 @@ struct Session {
                     id = ik2::engine::pick_weighted(candidates, req.sampling, rng);
                 }
             }
-            if (drafts) {
+            if (drafts && suffix) {
+                prefix.decoded(window[row]);
+                if (row < drafts && id == window[row+1]) {
+                    ++accepted;
+                    ++row;
+                } else {
+                    if (row < drafts) gpu.reject_draft(row);
+                    row = drafts = 0;
+                }
+            } else if (drafts) {
                 if (row < drafts && id == window[row+1]) {
                     ++accepted;
                     ++row;
@@ -275,6 +299,7 @@ struct Session {
             else if (id == req.think_end) thinking = false;
             else if (thinking) ++thought;
             output.push_back(id);
+            if (suffix) spec.commit_token(id);
             if (stream) {
                 std::printf("T %d\n", id);
                 std::fflush(stdout);
@@ -285,6 +310,7 @@ struct Session {
             }
             history.push(id);
         }
+        if (suffix && drafts) gpu.reject_draft(row-1);
         if (stop) reason = "cancel";
         double prompt_ms = ms(start,prefilled), decode_ms = ms(prefilled,Clock::now());
         if (mtp && mtp->overlap != OverlapMode::off && std::getenv("NEMO_MTP_STATS"))
@@ -366,6 +392,12 @@ int run(const std::string& path, const std::string& tokens, int generate, int co
             if (auto flag = std::getenv("NEMO_MTP_POLICY")) worker.policy = parse_draft_policy(flag);
             worker.start(head, context, limits.mtp_steps);
         }
+        auto cfg = SpecConfig::from_env();
+        cfg.enabled = cfg.enabled && !limits.mtp_steps && std::min(context, limits.batch) > 1;
+        if (cfg.enabled) {
+            cfg.max_draft = std::min({cfg.max_draft, 3, context-1, limits.batch-1});
+            limits.suffix_steps = cfg.max_draft;
+        }
         Engine gpu(path, context, limits);
         if (eos.empty()) eos.push_back(2);
         // The MTP worker keeps its own rows for one conversation, so it reuses the last prompt only.
@@ -376,7 +408,7 @@ int run(const std::string& path, const std::string& tokens, int generate, int co
             archive.open({path}, "nemochonk/1/" + std::to_string(gpu.batch_size()) + "/" +
                          std::to_string(options.turns), gpu.capacity(), gpu.state_bytes(), true);
         PrefixCache prefix(options, gpu.batch_size(), archive ? &archive : nullptr);
-        Session session{gpu, std::move(eos), prefix, limits.mtp_steps ? &worker : nullptr, limits.mtp_steps, {}};
+        Session session{gpu, std::move(eos), prefix, limits.mtp_steps ? &worker : nullptr, limits.mtp_steps, {}, SpecController(cfg)};
         if (serve) ik2_metal::serve(session, std::cin);
         else session.generate({generate, parse_ids(tokens),session.eos}, std::atomic_bool{false},false);
         return 0;
