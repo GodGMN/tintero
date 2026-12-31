@@ -38,6 +38,10 @@ ENGINE="${M06_HIP_ENGINE:-$ROOT/build-hip/tintero}"
 MODEL="$M06_MODEL"
 MODEL_DIR="$M06_MODEL_DIR"
 PY="${M06_PY:-python3}"
+if [[ "$PY" != */* ]]; then
+    PY="$(command -v "$PY" || true)"
+    [[ -n "$PY" ]] || { echo "refusing: python interpreter not found (set M06_PY)" >&2; exit 2; }
+fi
 ROCPROF="${ROCPROF_BIN:-/opt/rocm/bin/rocprofv3}"
 REPEATS="${M06_REPEATS:-3}"
 WARMUP="${M06_WARMUP:-1}"
