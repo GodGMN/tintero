@@ -232,6 +232,19 @@ if(TINTERO_ENABLE_HIP)
   # engine, not the vendor).
   target_sources(tintero PRIVATE ${qwen4_sources})
   target_compile_definitions(tintero PRIVATE TINTERO_QWEN4_CUDA=1)
+  # Optional ROCTx ranges for TINTERO_SCORE_PROFILE=1 (default OFF: no libroctx64 dependency).
+  option(TINTERO_ENABLE_ROCTX "Link ROCm ROCTx ranges for TINTERO_SCORE_PROFILE=1" OFF)
+  if(TINTERO_ENABLE_ROCTX)
+    find_path(TINTERO_ROCTX_INCLUDE_DIR NAMES roctracer/roctx.h
+              HINTS /opt/rocm/include ${ROCM_PATH}/include $ENV{ROCM_PATH}/include)
+    find_library(TINTERO_ROCTX_LIBRARY NAMES roctx64
+                 HINTS /opt/rocm/lib ${ROCM_PATH}/lib $ENV{ROCM_PATH}/lib)
+    if(TINTERO_ROCTX_INCLUDE_DIR AND TINTERO_ROCTX_LIBRARY)
+      target_compile_definitions(tintero PRIVATE TINTERO_HAVE_ROCTX=1)
+      target_include_directories(tintero PRIVATE ${TINTERO_ROCTX_INCLUDE_DIR})
+      target_link_libraries(tintero PRIVATE ${TINTERO_ROCTX_LIBRARY})
+    endif()
+  endif()
   # Glimmer takes the shim and HIP runtime from ik2_kernels.
   add_executable(tintero-glimmer EXCLUDE_FROM_ALL src/glimmer/main.cu)
   target_compile_options(tintero-glimmer PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
@@ -355,6 +368,10 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME utf8_path_test COMMAND utf8_path_test)
   add_executable(systemone_score_session_test tests/systemone_score_session_test.cpp src/systemone/score_session.cpp)
   add_test(NAME systemone_score_session_test COMMAND systemone_score_session_test)
+  add_test(NAME systemone_score_session_profile_test
+           COMMAND ${CMAKE_COMMAND}
+                   -DTEST_BINARY=$<TARGET_FILE:systemone_score_session_test>
+                   -P ${PROJECT_SOURCE_DIR}/tests/systemone_score_session_profile_test.cmake)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(glimmer_prefix_test tests/glimmer_prefix_test.cpp)
     add_test(NAME glimmer_prefix_test COMMAND glimmer_prefix_test)

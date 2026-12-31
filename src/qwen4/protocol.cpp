@@ -13,6 +13,7 @@
 #include "../prefix_store.hpp"
 #include "../prefix_archive.hpp"
 #include "../prefix_identity.hpp"
+#include "../systemone/score_profile.hpp"
 #include "../systemone/score_session.hpp"
 #include "../utf8_path.hpp"
 
@@ -238,12 +239,27 @@ public:
     }
     void prefill(const int* tokens, int count, bool want_logits) override {
         if (count <= 0) return;
+        const bool prof = systemone::profile::enabled();
+        const double t0 = prof ? systemone::profile::now_us() : 0.0;
         Vec out = gpu_.prefill_chunk(tokens, count, want_logits, -1, nullptr, -1, 0);
+        if (prof) {
+            systemone::profile::log_line(
+                "engine_phase req=%llu name=prefill_chunk tokens=%d want_logits=%d host_us=%.1f out=%zu vocab=%d",
+                static_cast<unsigned long long>(systemone::profile::current_request_id()), count,
+                want_logits ? 1 : 0, systemone::profile::now_us() - t0, out.size(), vocab_);
+        }
         if (want_logits) {
             if (out.size() == static_cast<size_t>(vocab_)) {
                 last_ = std::move(out);
             } else {
+                const double d0 = prof ? systemone::profile::now_us() : 0.0;
                 last_ = gpu_.download_last_logits_row(0);
+                if (prof) {
+                    systemone::profile::log_line(
+                        "engine_phase req=%llu name=logits_download_fallback bytes=%zu us=%.1f",
+                        static_cast<unsigned long long>(systemone::profile::current_request_id()),
+                        last_.size() * sizeof(float), systemone::profile::now_us() - d0);
+                }
             }
             if (last_.size() < static_cast<size_t>(vocab_))
                 throw std::runtime_error("Qwen4 SCORE: full logits row is shorter than vocabulary");
@@ -251,19 +267,36 @@ public:
     }
     const std::vector<float>& read_logits() const override { return last_; }
     void save_state() override {
+        const bool prof = systemone::profile::enabled();
+        const double t0 = prof ? systemone::profile::now_us() : 0.0;
         saved_pos_ = gpu_.position();
         if (saved_pos_ > 0) saved_ = gpu_.save_window_state(saved_pos_);
         else saved_.clear();
         has_saved_ = true;
+        if (prof) {
+            systemone::profile::log_line(
+                "engine_phase req=%llu name=save_state pos=%d bytes=%zu host_us=%.1f",
+                static_cast<unsigned long long>(systemone::profile::current_request_id()), saved_pos_,
+                saved_.size(), systemone::profile::now_us() - t0);
+        }
     }
     void restore_state() override {
         if (!has_saved_) throw std::logic_error("Qwen4 SCORE: restore_state before save_state");
+        const bool prof = systemone::profile::enabled();
+        const double t0 = prof ? systemone::profile::now_us() : 0.0;
         if (saved_pos_ > 0) {
             gpu_.restore_window_state(saved_pos_, saved_);
         } else {
             gpu_.reset();
         }
+        if (prof) {
+            systemone::profile::log_line(
+                "engine_phase req=%llu name=restore_state pos=%d bytes=%zu host_us=%.1f",
+                static_cast<unsigned long long>(systemone::profile::current_request_id()), saved_pos_,
+                saved_.size(), systemone::profile::now_us() - t0);
+        }
     }
+    void profile_sync() override { gpu_.profile_sync(); }
 
 private:
     GpuModel& gpu_;
@@ -734,12 +767,24 @@ struct Session {
         }
         GenGpuState gen;
         std::string guard_error;
-        if (!capture_gen_state(gen, guard_error)) {
+        const bool score_prof = systemone::profile::enabled();
+        if (score_prof) {
+            systemone::profile::Range range("capture_gen_state");
+            const double t0 = systemone::profile::now_us();
+            const bool ok = capture_gen_state(gen, guard_error);
+            systemone::profile::log_line("cmd_phase name=capture_gen_state ok=%d us=%.1f",
+                                         ok ? 1 : 0, systemone::profile::now_us() - t0);
+            if (!ok) {
+                emit(systemone::format_serr_line(request.rid, "engine_error", guard_error));
+                return;
+            }
+        } else if (!capture_gen_state(gen, guard_error)) {
             emit(systemone::format_serr_line(request.rid, "engine_error", guard_error));
             return;
         }
         systemone::ScoreResult result;
         std::string restore_error;
+        const double score_start_us = score_prof ? systemone::profile::now_us() : 0.0;
         try {
             if (gpu_model) {
                 GpuScoreEngine engine(*gpu_model, vocab, score_snapshot);
@@ -763,12 +808,25 @@ struct Session {
             emit(systemone::format_serr_line(request.rid, "engine_error", "unknown SCORE failure"));
             return;
         }
-        if (!finish_gen_state(gen, restore_error)) {
+        const double score_done_us = score_prof ? systemone::profile::now_us() : 0.0;
+        if (score_prof) {
+            systemone::profile::log_line("cmd_phase name=run_score us=%.1f",
+                                         score_done_us - score_start_us);
+        }
+        const double restore_start_us = score_prof ? systemone::profile::now_us() : 0.0;
+        const bool restored = finish_gen_state(gen, restore_error);
+        if (score_prof) {
+            systemone::profile::log_line("cmd_phase name=restore_gen_state ok=%d us=%.1f",
+                                         restored ? 1 : 0,
+                                         systemone::profile::now_us() - restore_start_us);
+        }
+        if (!restored) {
             emit(systemone::format_serr_line(request.rid, "engine_error",
                                              "SCORE restore failed: " + restore_error));
             return;
         }
         // All logits are complete and GEN state is restored before the first SL line.
+        const double emit_start_us = score_prof ? systemone::profile::now_us() : 0.0;
         for (size_t r = 0; r < result.logits.size(); ++r) {
             for (size_t s = 0; s < result.logits[r].size(); ++s) {
                 emit(systemone::format_sl_line(request.rid, static_cast<int>(r), static_cast<int>(s),
@@ -776,6 +834,10 @@ struct Session {
             }
         }
         emit(systemone::format_sdone_line(request.rid, result));
+        if (score_prof) {
+            systemone::profile::log_line("cmd_phase name=emit_lines us=%.1f",
+                                         systemone::profile::now_us() - emit_start_us);
+        }
     }
 
     Vec step_model(int token, bool need_logits, CandidateRows* compact = nullptr, bool greedy = false) {

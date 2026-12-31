@@ -63,6 +63,9 @@ public:
     virtual const std::vector<float>& read_logits() const = 0;
     virtual void save_state() = 0;
     virtual void restore_state() = 0;
+    // Called only when TINTERO_SCORE_PROFILE=1 is set, after each timed phase,
+    // to attribute device work to the phase that launched it.
+    virtual void profile_sync() {}
 };
 
 struct ScoreResult {
