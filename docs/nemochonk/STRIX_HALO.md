@@ -82,6 +82,19 @@ The [official Strata v0.2.47 HIP Halo binary](https://github.com/Niko1221/Strata
 
 Strata's GSQ output failed a history edit. With shared weights and DMTP5, Strata reached the cap on the notes edit and the indentation function. Their tokens and time are included. Different outputs and lengths affect throughput even with matching weight values.
 
+### Same-file GSQ comparison
+
+Both engines loaded the GSQ file and Q8_0 head above. Tintero used the same speculation settings as DMix. Strata used DMTP5 with column skipping disabled. The rates below are medians of two Tintero runs and three Strata runs, including a repeat of both earlier Strata suites. The wall times include time to first token and exclude model loading.
+
+| Engine | Edit tok/s | Edit time | Passed | New code tok/s | New code time | Passed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tintero `524eb9ad` | 78.8 | 68.5 s | 4/6 | 82.9 | 43.3 s | 7/7 |
+| Strata HIP Halo 0.1.99 | 89.4 | 52.6 s | 5/6 | 87.2 | 50.1 s | 7/7 |
+
+The faster new-code completion time reflects different output lengths. Tintero generated 3,447 tokens and Strata generated 4,162. On editing they generated 3,103 and 3,339 respectively. Both missed the history change. Tintero also left Markdown delimiters inside the release summary. DMix remains the better tested choice for editing on this small suite.
+
+Without speculation Tintero reached 47.2 and 49.1 tok/s respectively. Both speculative runs reproduced all 6,550 output IDs and stop reasons from plain greedy decoding. The synthetic graph check passed all 13 boundaries through 1,048,576 positions. This checks capacity and rollback with synthetic KV. The suite did not process a million-token prompt.
+
 ### Longer prompts
 
 Two additional edits included real source files before the requested change. Both used a 4,096-token output budget. At 32,768 input tokens the engine returned 3,106 tokens at 70.1 tok/s, compared with 43.9 without drafting. At 65,536 tokens it returned 916 at 73.2 tok/s, compared with 43.2. All output IDs matched the corresponding plain runs. Prompt processing took about 71 and 148 seconds with drafting.
