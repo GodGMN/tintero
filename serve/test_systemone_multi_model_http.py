@@ -203,7 +203,6 @@ def _reap(engine):
         pass
 
 
-
 def _reaped_within(pid: int, timeout_s: float) -> bool:
     """True once ``pid`` no longer exists (it was stopped and reaped by this process)."""
     deadline = time.monotonic() + timeout_s
@@ -215,6 +214,7 @@ def _reaped_within(pid: int, timeout_s: float) -> bool:
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.02)
+
 
 class StartupAdapter:
     """Cheap adapter class for start_decision_stacks tests (no tokenizers needed)."""
