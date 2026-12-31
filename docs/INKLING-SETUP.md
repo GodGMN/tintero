@@ -30,7 +30,7 @@ docker compose --profile cuda up --build --wait
 docker compose --profile hip up --build --wait
 ```
 
-Compose builds from this checkout. To run the prebuilt `v0.4.1` images or release tarballs instead, see [Run a preset](PRESETS.md#run-a-preset).
+Compose builds from this checkout. To run the prebuilt `v0.5.0` images or release tarballs instead, see [Run a preset](PRESETS.md#run-a-preset).
 
 ### 3. Send a message
 

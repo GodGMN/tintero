@@ -5,6 +5,14 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+## v0.5.0 - 2027-01-01
+
+- Qwen4 on the RX 7900 XTX gets a [360K coding preset](docs/qwen4/native-iq3-xxs-code-gfx1100.json), faster prompt processing and improved expert and PLE caching. The nine-case IQ3_XXS coding suite took 33.73 s against 73.16 s in [the baseline run](https://github.com/GodGMN/tintero/pull/361).
+- Qwen4 on NVIDIA Blackwell adds an experimental native NVFP4 safetensors loader for a single GPU, with optimized prompt processing and speculative verification.
+- Mistral 5 Nano on Strix Halo adds [one-million-token presets and an optional HIP draft worker](docs/nemochonk/STRIX_HALO.md). The context budget includes both input and output.
+- [System One](docs/systemone/USER_GUIDE.md) adds structured choices, scores and yes/no decisions at `POST /v1/systemone`. Configure a dedicated model with `decision` or route requests across several with `decisions`. The chat model keeps its own engine.
+- The [Linux HIP package](docs/PRESETS.md) includes the Nano draft worker, LFM3 decision engine and the Nano presets. System One still requires separate weights and tokenizer files.
+
 - New `docs/qwen4/native-iq3-xxs-code-256k.json`: the IQ3_XXS coding preset with a 262,144-token context and inactive conversations parked in RAM. On an RTX 5060 Ti 16 GB, returning to a 233K-token conversation took 1.2 s of prompt reading instead of 95 s. [Prefix slots](docs/qwen4/README.md#concurrent-requests-and-prefix-slots).
 
 - Qwen tool calls no longer lose their arguments without a word. A parameter written as `<path>value</path>` instead of `<parameter=path>`, or a call that lost its `<function=`, is read as meant when the request's tools declare those names. Any other text in place of the parameters makes the call malformed, as it already does in GLM's form.
