@@ -1676,6 +1676,346 @@ void test_generic_global_scope8_gemma4_30l_60l_e2b_and_glimmer() {
     ++g_passed;
 }
 
+void test_zero_dequant_caches_raw_qwen4_and_rollback(const fs::path& conf) {
+    // 9a. Zero-dequant MHSP and CHSP metadata validators (framing + optional zero-alloc numeric check).
+    {
+        std::string err;
+        HybridHeaderSummary hs;
+        const auto chsp_ok = read_raw_file(conf / "positive" / "chsp_v2_int8_g32.chsp");
+        T_CHECK_MSG(validate_chsp_headers(chsp_ok.data(), chsp_ok.size(), hs, err, false) == Status::Ok, err);
+        T_CHECK(hs.format == Format::Chsp && hs.n_pos > 0u && hs.n_recurrent > 0u);
+        T_CHECK_MSG(validate_chsp_headers(chsp_ok.data(), chsp_ok.size(), hs, err, true) == Status::Ok, err);
+
+        const auto chsp_nan = read_raw_file(conf / "negative" / "chsp_nan_last_hidden.chsp");
+        // Framing-only metadata check passes, while numeric check rejects NaN last_hidden fail-closed.
+        T_CHECK(validate_chsp_headers(chsp_nan.data(), chsp_nan.size(), hs, err, false) == Status::Ok);
+        T_CHECK(validate_chsp_headers(chsp_nan.data(), chsp_nan.size(), hs, err, true) == Status::InvalidRequest);
+
+        const auto mhsp_ok = read_raw_file(conf / "positive" / "mhsp_v2_int8_g32.mhsp");
+        T_CHECK_MSG(validate_mhsp_headers(mhsp_ok.data(), mhsp_ok.size(), hs, err, false) == Status::Ok, err);
+        T_CHECK(hs.format == Format::Mhsp && hs.n_pos > 0u && hs.n_recurrent > 0u && hs.n_attn > 0u);
+        T_CHECK_MSG(validate_mhsp_headers(mhsp_ok.data(), mhsp_ok.size(), hs, err, true) == Status::Ok, err);
+
+        // Truncated CHSP / MHSP rejected fail-closed.
+        T_CHECK(validate_chsp_headers(chsp_ok.data(), chsp_ok.size() - 4u, hs, err, false) != Status::Ok);
+        T_CHECK(validate_mhsp_headers(mhsp_ok.data(), mhsp_ok.size() - 4u, hs, err, false) != Status::Ok);
+    }
+
+    // 9b. TOCTOU-safe digest cache + opt-in immutable_page_cache (default OFF, invalidation, pin checks).
+    {
+        clear_validation_caches();
+        const fs::path td = fs::temp_directory_path() / "tintero_mk_cache_test";
+        std::error_code ec;
+        fs::remove_all(td, ec);
+        fs::create_directories(td, ec);
+        const fs::path page_f = td / "hot.mhsp";
+        const auto mhsp_bytes = read_raw_file(conf / "positive" / "mhsp_v2_int8_g32.mhsp");
+        {
+            std::ofstream ofs(page_f, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(mhsp_bytes.data()), static_cast<std::streamsize>(mhsp_bytes.size()));
+        }
+
+        Policy pol_default;
+        pol_default.allowed_dirs = {td.string()};
+        T_CHECK(!pol_default.immutable_page_cache); // disabled by default
+
+        LoadRequest req;
+        req.page_path = "hot.mhsp";
+        req.tenant_id = "tenant_alpha";
+        LoadedPage lp1, lp2;
+        std::string err;
+        T_CHECK_MSG(load_and_verify(pol_default, req, lp1, err) == Status::Ok, err);
+        T_CHECK_MSG(load_and_verify(pol_default, req, lp2, err) == Status::Ok, err);
+        T_CHECK(lp1.sha256_hex == lp2.sha256_hex && lp1.crc32 == lp2.crc32);
+        const auto st_def = get_page_cache_stats();
+        T_CHECK(st_def.digest_cache_hits >= 1u);
+        T_CHECK(st_def.path_cache_hits == 0u);
+
+        // TOCTOU check: replacing file on disk MUST be observed immediately when immutable_page_cache == false.
+        {
+            std::ofstream ofs(page_f, std::ios::binary | std::ios::trunc);
+            const char bad[] = "BAD!CORRUPT";
+            ofs.write(bad, sizeof(bad) - 1u);
+        }
+        LoadedPage lp_mut;
+        T_CHECK(load_and_verify(pol_default, req, lp_mut, err) == Status::InvalidRequest);
+
+        // Opt-in immutable_page_cache == true: serves from RAM after unlink, still enforces pins,
+        // and evicts cleanly on invalidate_immutable_path_cache().
+        clear_validation_caches();
+        {
+            std::ofstream ofs(page_f, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(mhsp_bytes.data()), static_cast<std::streamsize>(mhsp_bytes.size()));
+        }
+        Policy pol_cached = pol_default;
+        pol_cached.immutable_page_cache = true;
+        LoadedPage lc1, lc2;
+        T_CHECK_MSG(load_and_verify(pol_cached, req, lc1, err) == Status::Ok, err);
+        fs::remove(page_f, ec);
+
+        LoadRequest req_pinned = req;
+        req_pinned.check_crc32 = true;
+        req_pinned.expected_crc32 = lc1.crc32;
+        req_pinned.expected_sha256 = lc1.sha256_hex;
+        T_CHECK_MSG(load_and_verify(pol_cached, req_pinned, lc2, err) == Status::Ok, err);
+        T_CHECK(get_page_cache_stats().path_cache_hits >= 1u);
+
+        // Wrong CRC32 or SHA-256 MUST fail closed even on an immutable path cache hit!
+        LoadRequest req_bad_crc = req_pinned;
+        req_bad_crc.expected_crc32 ^= 1u;
+        T_CHECK(load_and_verify(pol_cached, req_bad_crc, lc2, err) == Status::SecurityViolation);
+        LoadRequest req_bad_sha = req_pinned;
+        req_bad_sha.expected_sha256 = std::string(64u, '0');
+        T_CHECK(load_and_verify(pol_cached, req_bad_sha, lc2, err) == Status::SecurityViolation);
+
+        invalidate_immutable_path_cache("hot.mhsp");
+        T_CHECK(get_page_cache_stats().path_cache_entries == 0u);
+        T_CHECK(load_and_verify(pol_cached, req, lc2, err) == Status::IoError);
+        fs::remove_all(td, ec);
+    }
+
+    // 9c. parse_qwen4_mhsp_raw exact parity against hydrate_qwen4_mhsp + pack_qwen4_gpu_snapshot
+    //     across FP32, INT8_G32, BF16 recurrent quants and F16/Q8 KV modes.
+    {
+        Qwen4Geometry geom;
+        geom.n_layers = 4u;
+        geom.n_gdn = 3u;
+        geom.n_qsa = 1u;
+        geom.qsa_interval = 4u;
+        geom.hidden = 16u;
+        geom.hc = 2u;
+        geom.gdn_nk = 2u;
+        geom.gdn_nv = 4u;
+        geom.gdn_dk = 8u;
+        geom.gdn_dv = 8u;
+        geom.gdn_dconv = 4u;
+        geom.n_kv_heads = 2u;
+        geom.head_dim = 32u;
+        geom.idx_hd = 8u;
+        geom.idx_kpool = 4u;
+        geom.ple_index = 1u;
+        geom.ple_conv_k = 3u;
+        geom.ple_ngram = 2u;
+        geom.vocab = 256u;
+        geom.ple_eos = 1;
+
+        Qwen4MhspState src;
+        src.n_pos = 6u;
+        src.tok_hist = {10, 20, 30, 40, 50, 60};
+        src.ple_prev = {60};
+        const size_t hc_dim = static_cast<size_t>(geom.hc) * geom.hidden;
+        src.ple_hist.resize(static_cast<size_t>((geom.ple_conv_k - 1u) * geom.ple_ngram) * hc_dim);
+        for (size_t i = 0; i < src.ple_hist.size(); ++i) src.ple_hist[i] = 0.05f * static_cast<float>((i % 13u) + 1u);
+        src.mtp_h.assign(hc_dim, 0.25f);
+
+        const size_t conv_ch = 2u * geom.gdn_nk * geom.gdn_dk + geom.gdn_nv * geom.gdn_dv;
+        const size_t ssm_el = static_cast<size_t>(geom.gdn_nv) * geom.gdn_dk * geom.gdn_dv;
+        for (uint16_t lid : {uint16_t(0), uint16_t(1), uint16_t(2)}) {
+            Qwen4GdnLayerState gs;
+            gs.layer_id = lid;
+            gs.conv_state.resize(static_cast<size_t>(geom.gdn_dconv - 1u) * conv_ch);
+            for (size_t i = 0; i < gs.conv_state.size(); ++i) gs.conv_state[i] = 0.1f * static_cast<float>((i + lid) % 11u);
+            gs.ssm_state.resize(ssm_el);
+            for (size_t i = 0; i < ssm_el; ++i) {
+                gs.ssm_state[i] = (static_cast<float>(static_cast<int>((i * 7u + lid * 3u) % 21u) - 10)) * 0.125f;
+            }
+            src.gdn_layers.push_back(std::move(gs));
+        }
+        {
+            Qwen4QsaLayerState qs;
+            qs.layer_id = 3u;
+            qs.kv_mode = 0;
+            const size_t kv_el = static_cast<size_t>(src.n_pos) * geom.n_kv_heads * geom.head_dim;
+            qs.k_data.resize(kv_el * 2u);
+            qs.v_data.resize(kv_el * 2u);
+            for (size_t i = 0; i < kv_el; ++i) {
+                const uint16_t h16 = 0x3C00u; // 1.0 in FP16
+                qs.k_data[i * 2u] = static_cast<uint8_t>(h16 & 0xFFu);
+                qs.k_data[i * 2u + 1u] = static_cast<uint8_t>(h16 >> 8);
+                qs.v_data[i * 2u] = static_cast<uint8_t>(h16 & 0xFFu);
+                qs.v_data[i * 2u + 1u] = static_cast<uint8_t>(h16 >> 8);
+            }
+            qs.pooled_keys_f16.assign(static_cast<size_t>(src.n_pos / geom.idx_kpool) * geom.idx_hd, 0x3800u);
+            qs.indexer_ring.assign(64u * geom.idx_hd, 0.25f);
+            qs.pool_sum.assign(geom.idx_hd, 0.5f);
+            src.qsa_layers.push_back(std::move(qs));
+        }
+
+        uint8_t fp[32];
+        std::memset(fp, 0x42, sizeof(fp));
+        Policy pol;
+        pol.allow_inline_pages = true;
+
+        for (int rq : {0, 1, 2}) {
+            for (uint8_t kv_t : {uint8_t(0), uint8_t(1)}) {
+                std::vector<uint8_t> wire;
+                std::string err;
+                T_CHECK_MSG(export_qwen4_mhsp(src, geom, kv_t, rq, fp, fp, fp, wire, err) == Status::Ok, err);
+
+                for (int target_kv : {0, 1}) {
+                    Qwen4MhspOptions opts;
+                    opts.has_ple = true;
+                    opts.has_mtp = false;
+                    opts.target_kv_mode = target_kv;
+
+                    Qwen4MhspState ref_state;
+                    T_CHECK_MSG(hydrate_qwen4_mhsp(wire.data(), wire.size(), geom, opts, 0, pol,
+                                                   "mongrelkv:test", ref_state, err) == Status::Ok, err);
+                    std::vector<uint8_t> ref_snap;
+                    T_CHECK_MSG(pack_qwen4_gpu_snapshot(ref_state, geom, opts, ref_snap, err) == Status::Ok, err);
+
+                    Qwen4MhspRawPlan raw_plan;
+                    T_CHECK_MSG(parse_qwen4_mhsp_raw(wire.data(), wire.size(), geom, opts, 0, pol,
+                                                     "mongrelkv:test", raw_plan, err) == Status::Ok, err);
+                    T_CHECK(raw_plan.n_pos == ref_state.n_pos);
+                    T_CHECK(raw_plan.recurrent_quant == static_cast<uint32_t>(rq));
+                    T_CHECK(raw_plan.tok_hist == ref_state.tok_hist);
+                    T_CHECK(raw_plan.ple_prev == ref_state.ple_prev);
+                    T_CHECK(raw_plan.gdn_layers.size() == geom.n_gdn);
+                    T_CHECK(raw_plan.qsa_layers.size() == geom.n_qsa);
+                    if (kv_t == 0u && target_kv == 0) {
+                        T_CHECK(raw_plan.qsa_layers[0].direct_wire_kv);
+                        T_CHECK(raw_plan.qsa_layers[0].raw_kv_bytes == ref_state.qsa_layers[0].k_data.size());
+                        T_CHECK(std::memcmp(wire.data() + raw_plan.qsa_layers[0].raw_k_offset,
+                                            ref_state.qsa_layers[0].k_data.data(),
+                                            raw_plan.qsa_layers[0].raw_kv_bytes) == 0);
+                    }
+                    // Verify raw GDN wire slice decodes bit-exact against ref_state.
+                    for (size_t gi = 0; gi < geom.n_gdn; ++gi) {
+                        const auto& gl = raw_plan.gdn_layers[gi];
+                        std::vector<float> decoded(gl.ssm_elements, 0.0f);
+                        const mk_status_t dst = mk_hybrid_recurrent_decode(
+                            wire.data() + gl.raw_ssm_offset, gl.raw_ssm_bytes, gl.ssm_elements,
+                            static_cast<mk_hybrid_recurrent_quant_t>(rq), decoded.data());
+                        T_CHECK(dst == MK_OK);
+                        T_CHECK(decoded == ref_state.gdn_layers[gi].ssm_state);
+                    }
+                    T_CHECK(raw_plan.qsa_layers[0].pool_sum == ref_state.qsa_layers[0].pool_sum);
+                    T_CHECK(raw_plan.qsa_layers[0].pooled_keys_f16 == ref_state.qsa_layers[0].pooled_keys_f16);
+                }
+
+                // Corrupt INT8_G32 sentinel (-128) in first GDN layer MUST fail closed in parse_qwen4_mhsp_raw.
+                if (rq == 1 && kv_t == 0u) {
+                    Qwen4MhspOptions opts;
+                    opts.has_ple = true;
+                    opts.target_kv_mode = 0;
+                    Qwen4MhspRawPlan ok_plan;
+                    T_CHECK(parse_qwen4_mhsp_raw(wire.data(), wire.size(), geom, opts, 0, pol,
+                                                 "mongrelkv:test", ok_plan, err) == Status::Ok);
+                    std::vector<uint8_t> bad_wire = wire;
+                    bad_wire[ok_plan.gdn_layers[0].raw_ssm_offset + 2u] = 0x80u; // INT8_MIN forbidden
+                    Qwen4MhspRawPlan bad_plan;
+                    T_CHECK(parse_qwen4_mhsp_raw(bad_wire.data(), bad_wire.size(), geom, opts, 0, pol,
+                                                 "mongrelkv:test", bad_plan, err) == Status::InvalidRequest);
+                }
+            }
+        }
+    }
+
+    // 9d. Bounded pinned ring chunk planner, TenantHydratedCache isolation & VRAM headroom, and F2 rollback guard.
+    {
+        const size_t total = 50u * 1024u * 1024u + 123u;
+        const auto chunks = plan_pinned_ring_chunks(total, kDefaultPinnedRingSlotBytes, kDefaultPinnedRingSlots, 0u);
+        T_CHECK(chunks.size() == 7u);
+        size_t covered = 0u;
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            T_CHECK(chunks[i].offset == covered);
+            T_CHECK(chunks[i].bytes > 0u && chunks[i].bytes <= kDefaultPinnedRingSlotBytes);
+            T_CHECK(chunks[i].slot == (i % kDefaultPinnedRingSlots));
+            covered += chunks[i].bytes;
+        }
+        T_CHECK(covered == total);
+
+        // Tenant-isolated LRU + VRAM headroom gate
+        size_t simulated_vram_free = 1024u;
+        struct MockGpuBuf {
+            size_t bytes = 0;
+            size_t* free_tracker = nullptr;
+            int id = 0;
+            MockGpuBuf(size_t b, size_t* ft, int i) : bytes(b), free_tracker(ft), id(i) { *free_tracker -= b; }
+            MockGpuBuf(MockGpuBuf&& o) noexcept : bytes(o.bytes), free_tracker(o.free_tracker), id(o.id) {
+                o.bytes = 0;
+                o.free_tracker = nullptr;
+            }
+            MockGpuBuf& operator=(MockGpuBuf&& o) noexcept {
+                if (this != &o) {
+                    if (free_tracker) *free_tracker += bytes;
+                    bytes = o.bytes; free_tracker = o.free_tracker; id = o.id;
+                    o.bytes = 0; o.free_tracker = nullptr;
+                }
+                return *this;
+            }
+            ~MockGpuBuf() { if (free_tracker) *free_tracker += bytes; }
+        };
+        HydratedCacheConfig cfg;
+        cfg.max_entries = 2u;
+        cfg.max_bytes = 400u;
+        cfg.min_free_vram_bytes = 600u; // leaves at most 424 bytes usable out of 1024
+        TenantHydratedCache<MockGpuBuf> cache(cfg);
+        auto free_fn = [&]() { return simulated_vram_free; };
+
+        HydratedCacheKey ka{"tenantA", std::string(64, 'a'), 0x11111111u, 0, 0, "mongrelkv:salt1", "g1"};
+        HydratedCacheKey kb{"tenantB", std::string(64, 'a'), 0x11111111u, 0, 0, "mongrelkv:salt1", "g1"};
+        HydratedCacheKey kc{"tenantA", std::string(64, 'c'), 0x22222222u, 0, 0, "mongrelkv:salt2", "g1"};
+
+        T_CHECK(cache.prepare_insert(200u, free_fn));
+        cache.put(ka, 200u, MockGpuBuf{200u, &simulated_vram_free, 1});
+        // Strict tenant isolation: tenantB MUST MISS even with identical sha256/crc32/salt/geometry!
+        T_CHECK(cache.get(kb) == nullptr);
+        auto* hit_a = cache.get(ka);
+        T_CHECK(hit_a != nullptr && hit_a->id == 1);
+
+        T_CHECK(cache.prepare_insert(200u, free_fn));
+        cache.put(kb, 200u, MockGpuBuf{200u, &simulated_vram_free, 2});
+        T_CHECK(simulated_vram_free == 624u);
+
+        // Inserting 300u requires evicting LRU entries to satisfy BOTH max_bytes and VRAM headroom (600u)!
+        T_CHECK(cache.prepare_insert(300u, free_fn));
+        cache.put(kc, 300u, MockGpuBuf{300u, &simulated_vram_free, 3});
+        T_CHECK(simulated_vram_free == 724u);
+        T_CHECK(cache.stats().evictions >= 2u);
+
+        // Request exceeding headroom even when cache is empty MUST be refused cleanly without crashing.
+        T_CHECK(!cache.prepare_insert(500u, free_fn));
+        T_CHECK(cache.stats().skipped_vram_headroom >= 1u);
+
+        // Tenant invalidation removes only target tenant and returns freed VRAM.
+        T_CHECK(cache.invalidate_tenant("tenantA") == 1u);
+        T_CHECK(simulated_vram_free == 1024u);
+
+        // F2 Phase-2 Rollback Guard: exception during Phase-2 zero-scrubs touched slices cleanly.
+        std::vector<uint16_t> gpu_kv_sim(128u, 0x3C00u);
+        int swa_min_sim = 64;
+        bool isolated_sim = true;
+        bool caught = false;
+        try {
+            Phase2RollbackGuard guard([&]() {
+                std::fill(gpu_kv_sim.begin(), gpu_kv_sim.end(), 0u);
+                swa_min_sim = 0;
+                isolated_sim = false;
+            });
+            throw std::runtime_error("simulated CUDA H2D failure");
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        T_CHECK(caught && swa_min_sim == 0 && !isolated_sim);
+        for (uint16_t v : gpu_kv_sim) T_CHECK(v == 0u);
+
+        // Clean path disarms guard so committed slices remain intact.
+        gpu_kv_sim.assign(16u, 0x3C00u);
+        swa_min_sim = 32;
+        {
+            Phase2RollbackGuard guard([&]() {
+                std::fill(gpu_kv_sim.begin(), gpu_kv_sim.end(), 0u);
+                swa_min_sim = 0;
+            });
+            guard.disarm();
+        }
+        T_CHECK(swa_min_sim == 32 && gpu_kv_sim[0] == 0x3C00u);
+    }
+    ++g_passed;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1695,6 +2035,7 @@ int main(int argc, char** argv) {
     test_mhsp_qwen4_and_gpu_snapshot(conf);
     test_fast_hash_crc_direct_fp16_rope_and_fused_q8_parity();
     test_generic_global_scope8_gemma4_30l_60l_e2b_and_glimmer();
+    test_zero_dequant_caches_raw_qwen4_and_rollback(conf);
 
     std::printf("Tintero MongrelKV tests: %s (%d groups passed, %d failed, sha256_hw=%s)\n",
                 g_failed == 0 ? "PASS" : "FAIL", g_passed, g_failed,

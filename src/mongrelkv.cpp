@@ -1870,6 +1870,238 @@ std::string escape_standard_salt(const std::string& caller_salt) {
     return caller_salt;
 }
 
+// ---- TOCTOU-safe digest-keyed validation cache & opt-in immutable path cache ----
+namespace {
+
+struct DigestCacheEntry {
+    std::string key;
+    bool has_manifest = false;
+    std::string observed_sp;
+    std::string observed_vo;
+    bool has_obs_folded = false;
+    bool obs_folded = false;
+    bool has_obs_origin = false;
+    uint32_t obs_origin = 0;
+    std::string manifest_model_fp;
+    int64_t valid_from_ts = 0;
+    int64_t valid_to_ts = 0;
+    bool has_mkkv_local_checked = false;
+    bool mkkv_has_local = false;
+};
+
+struct PathCacheEntry {
+    std::string cache_key;
+    std::string page_path;
+    Format format = Format::Unknown;
+    std::vector<uint8_t> wire_bytes;
+    std::string sha256_hex;
+    uint32_t crc32 = 0;
+    bool has_manifest = false;
+    std::vector<uint8_t> manifest_bytes;
+    std::string manifest_sha256_hex;
+    bool has_raw_sidecar = false;
+    std::vector<uint8_t> raw_sidecar_bytes;
+    std::string raw_sha256_hex;
+    size_t total_bytes = 0;
+};
+
+struct ValidationCacheStore {
+    static constexpr size_t kMaxDigestEntries = 256u;
+
+    std::mutex mu;
+    std::list<DigestCacheEntry> digest_lru;
+    std::unordered_map<std::string, std::list<DigestCacheEntry>::iterator> digest_index;
+
+    std::list<PathCacheEntry> path_lru;
+    std::unordered_map<std::string, std::list<PathCacheEntry>::iterator> path_index;
+    size_t path_bytes = 0;
+
+    PageCacheStats stats;
+
+    void evict_path_to_fit_locked(size_t max_entries, size_t max_bytes, size_t need_bytes) {
+        while (!path_lru.empty() &&
+               (path_lru.size() >= max_entries || path_bytes + need_bytes > max_bytes)) {
+            const auto& back = path_lru.back();
+            path_bytes -= back.total_bytes;
+            path_index.erase(back.cache_key);
+            path_lru.pop_back();
+        }
+        stats.path_cache_entries = path_lru.size();
+        stats.path_cache_bytes = path_bytes;
+    }
+};
+
+ValidationCacheStore& validation_caches() {
+    static ValidationCacheStore store;
+    return store;
+}
+
+std::string sha256_hex_of(const uint8_t* data, size_t len) {
+    uint8_t d[MK_SHA256_BYTES];
+    sha256(data, len, d);
+    char hex[65];
+    mk_hex_encode(d, MK_SHA256_BYTES, hex);
+    return std::string(hex, 64u);
+}
+
+std::string make_allowed_dirs_key(const std::vector<std::string>& dirs) {
+    std::string out;
+    for (const auto& d : dirs) {
+        out.append(std::to_string(d.size()));
+        out.push_back(':');
+        out.append(d);
+        out.push_back('|');
+    }
+    return out;
+}
+
+std::string make_digest_cache_key(Format fmt,
+                                  const std::string& page_sha,
+                                  uint32_t page_crc,
+                                  bool has_manifest,
+                                  const std::string& manifest_sha,
+                                  bool has_raw,
+                                  const std::string& raw_sha,
+                                  bool hmac_active,
+                                  const std::string& hmac_key_sha) {
+    std::string k;
+    k.reserve(256u);
+    k.push_back(static_cast<char>('0' + static_cast<int>(fmt)));
+    k.push_back(':');
+    k.append(page_sha);
+    k.push_back(':');
+    char crc_buf[16];
+    std::snprintf(crc_buf, sizeof(crc_buf), "%08x", page_crc);
+    k.append(crc_buf);
+    k.push_back(':');
+    k.push_back(has_manifest ? '1' : '0');
+    k.push_back(':');
+    k.append(manifest_sha);
+    k.push_back(':');
+    k.push_back(has_raw ? '1' : '0');
+    k.push_back(':');
+    k.append(raw_sha);
+    k.push_back(':');
+    k.push_back(hmac_active ? '1' : '0');
+    k.push_back(':');
+    k.append(hmac_key_sha);
+    return k;
+}
+
+Status validate_recurrent_wire_in_place(const uint8_t* data,
+                                        size_t data_len,
+                                        size_t n_elements,
+                                        mk_hybrid_recurrent_quant_t quant,
+                                        std::string& err) {
+    size_t exp_len = 0u;
+    const mk_status_t lst = mk_hybrid_recurrent_encoded_len(n_elements, quant, &exp_len);
+    if (lst != MK_OK) {
+        err = std::string("invalid MHSP recurrent length: ") + mk_status_str(lst);
+        return map_mk_status(lst);
+    }
+    if (data_len != exp_len) {
+        err = "MHSP recurrent wire byte length mismatch";
+        return Status::InvalidRequest;
+    }
+    if (quant == MK_RECURRENT_FP32) {
+        for (size_t i = 0; i < n_elements; ++i) {
+            float v = 0.0f;
+            std::memcpy(&v, data + i * 4u, sizeof(v));
+            if (!std::isfinite(v)) {
+                err = "MHSP FP32 GDN state contains non-finite value";
+                return Status::InvalidRequest;
+            }
+        }
+        return Status::Ok;
+    }
+    if (quant == MK_RECURRENT_BF16) {
+        for (size_t i = 0; i < n_elements; ++i) {
+            const uint16_t bits = read_u16_le_safe(data + i * 2u);
+            if ((bits & 0x7F80u) == 0x7F80u) {
+                err = "MHSP BF16 GDN state contains non-finite value";
+                return Status::InvalidRequest;
+            }
+        }
+        return Status::Ok;
+    }
+    if (quant == MK_RECURRENT_INT8_G32) {
+        size_t cursor = 0u;
+        size_t remaining = n_elements;
+        while (remaining > 0u) {
+            const size_t group_len = std::min<size_t>(remaining, MK_HYBRID_GROUP_SIZE);
+            const uint16_t s_bits = read_u16_le_safe(data + cursor);
+            cursor += 2u;
+            if ((s_bits & 0x8000u) != 0u || (s_bits & 0x7C00u) == 0x7C00u) {
+                err = "MHSP INT8_G32 GDN scale is negative or non-finite";
+                return Status::InvalidRequest;
+            }
+            const float scale = f16_bits_to_f32_fast(s_bits);
+            for (size_t j = 0; j < group_len; ++j) {
+                const int8_t q = static_cast<int8_t>(data[cursor + j]);
+                if (q == INT8_MIN || (s_bits == 0u && q != 0)) {
+                    err = "MHSP INT8_G32 GDN quantized element violates canonical contract";
+                    return Status::InvalidRequest;
+                }
+                const float v = static_cast<float>(q) * scale;
+                if (!std::isfinite(v)) {
+                    err = "MHSP INT8_G32 GDN state overflows finite FP32";
+                    return Status::InvalidRequest;
+                }
+            }
+            cursor += group_len;
+            remaining -= group_len;
+        }
+        return Status::Ok;
+    }
+    err = "unsupported MHSP recurrent quantization mode";
+    return Status::InvalidRequest;
+}
+
+}  // namespace
+
+PageCacheStats get_page_cache_stats() noexcept {
+    auto& vc = validation_caches();
+    std::lock_guard<std::mutex> lk(vc.mu);
+    return vc.stats;
+}
+
+void invalidate_immutable_path_cache(const std::string& page_path) {
+    auto& vc = validation_caches();
+    std::lock_guard<std::mutex> lk(vc.mu);
+    if (page_path.empty()) {
+        if (!vc.path_lru.empty()) {
+            vc.stats.path_cache_invalidations += vc.path_lru.size();
+        }
+        vc.path_index.clear();
+        vc.path_lru.clear();
+        vc.path_bytes = 0;
+    } else {
+        for (auto it = vc.path_lru.begin(); it != vc.path_lru.end();) {
+            if (it->page_path == page_path) {
+                vc.path_bytes -= it->total_bytes;
+                vc.path_index.erase(it->cache_key);
+                it = vc.path_lru.erase(it);
+                ++vc.stats.path_cache_invalidations;
+            } else {
+                ++it;
+            }
+        }
+    }
+    vc.stats.path_cache_entries = vc.path_lru.size();
+    vc.stats.path_cache_bytes = vc.path_bytes;
+}
+
+void clear_validation_caches() {
+    auto& vc = validation_caches();
+    std::lock_guard<std::mutex> lk(vc.mu);
+    vc.digest_index.clear();
+    vc.digest_lru.clear();
+    vc.path_index.clear();
+    vc.path_lru.clear();
+    vc.path_bytes = 0;
+    vc.stats = PageCacheStats{};
+}
+
 Status load_and_verify(const Policy& policy,
                        const LoadRequest& req,
                        LoadedPage& out,
@@ -1895,6 +2127,14 @@ Status load_and_verify(const Policy& policy,
     bool has_manifest = false;
     int has_raw_sidecar = 0;
 
+    Format fmt = Format::Unknown;
+    uint32_t actual_crc = 0;
+    std::string actual_sha_str;
+    std::string manifest_sha_str;
+    std::string raw_sha_str;
+    bool from_path_cache = false;
+    std::string path_cache_key;
+
     if (req.is_inline) {
         if (!policy.allow_inline_pages) {
             err = "inline MongrelKV payloads are disabled (--mongrel-kv-allow-inline required)";
@@ -1919,41 +2159,76 @@ Status load_and_verify(const Policy& policy,
             err = "MongrelKV page path rejected (must be clean relative path without traversal or NUL)";
             return Status::SecurityViolation;
         }
-        bool found = false;
-        Status last_st = Status::InvalidRequest;
-        std::string last_err;
-        for (const auto& dir : policy.allowed_dirs) {
-            // Read page + sibling .manifest.json + sibling .raw from ONE pinned parent dirfd (TOCTOU-free).
-            BundleGuard bg;
-            const mk_status_t st = mk_read_confined_bundle(dir.c_str(), req.page_path.c_str(), max_page, &bg.bundle);
-            if (st == MK_OK) {
-                bg.active = true;
-                page_bytes.assign(bg.bundle.page_bytes, bg.bundle.page_bytes + bg.bundle.page_len);
-                if (bg.bundle.has_manifest && bg.bundle.manifest_json) {
-                    manifest_bytes.assign(bg.bundle.manifest_json, bg.bundle.manifest_json + bg.bundle.manifest_len);
-                    has_manifest = true;
+        if (policy.immutable_page_cache && policy.max_path_cache_entries > 0u && policy.max_path_cache_bytes > 0u) {
+            path_cache_key = make_allowed_dirs_key(policy.allowed_dirs) + "#" + req.page_path;
+            auto& vc = validation_caches();
+            std::lock_guard<std::mutex> lk(vc.mu);
+            auto it = vc.path_index.find(path_cache_key);
+            if (it != vc.path_index.end()) {
+                vc.path_lru.splice(vc.path_lru.begin(), vc.path_lru, it->second);
+                const PathCacheEntry& pe = *it->second;
+                if (pe.wire_bytes.size() > max_page ||
+                    (pe.has_raw_sidecar && pe.raw_sidecar_bytes.size() > max_page)) {
+                    err = "MongrelKV page or sidecar exceeds size limit";
+                    return Status::CapacityExceeded;
                 }
-                if (bg.bundle.has_raw && bg.bundle.raw_bytes) {
-                    raw_sidecar_bytes.assign(bg.bundle.raw_bytes, bg.bundle.raw_bytes + bg.bundle.raw_len);
-                    has_raw_sidecar = 1;
+                page_bytes = pe.wire_bytes;
+                fmt = pe.format;
+                actual_sha_str = pe.sha256_hex;
+                actual_crc = pe.crc32;
+                has_manifest = pe.has_manifest;
+                if (has_manifest) {
+                    manifest_bytes = pe.manifest_bytes;
+                    manifest_sha_str = pe.manifest_sha256_hex;
                 }
-                found = true;
-                break;
+                has_raw_sidecar = pe.has_raw_sidecar ? 1 : 0;
+                if (pe.has_raw_sidecar) {
+                    raw_sidecar_bytes = pe.raw_sidecar_bytes;
+                    raw_sha_str = pe.raw_sha256_hex;
+                }
+                from_path_cache = true;
+                ++vc.stats.path_cache_hits;
+            } else {
+                ++vc.stats.path_cache_misses;
             }
-            if (st == MK_ERR_SECURITY) {
-                err = "confined bundle open rejected (symlink/FIFO/non-regular/traversal)";
-                return Status::SecurityViolation;
-            }
-            if (st == MK_ERR_SIZE_LIMIT) {
-                err = "MongrelKV page or sidecar exceeds size limit";
-                return Status::CapacityExceeded;
-            }
-            last_st = Status::IoError;
-            last_err = std::string("MongrelKV page read failed: ") + mk_status_str(st);
         }
-        if (!found) {
-            err = last_err.empty() ? ("MongrelKV page not found: " + req.page_path) : last_err;
-            return last_st;
+        if (!from_path_cache) {
+            bool found = false;
+            Status last_st = Status::InvalidRequest;
+            std::string last_err;
+            for (const auto& dir : policy.allowed_dirs) {
+                // Read page + sibling .manifest.json + sibling .raw from ONE pinned parent dirfd (TOCTOU-free).
+                BundleGuard bg;
+                const mk_status_t st = mk_read_confined_bundle(dir.c_str(), req.page_path.c_str(), max_page, &bg.bundle);
+                if (st == MK_OK) {
+                    bg.active = true;
+                    page_bytes.assign(bg.bundle.page_bytes, bg.bundle.page_bytes + bg.bundle.page_len);
+                    if (bg.bundle.has_manifest && bg.bundle.manifest_json) {
+                        manifest_bytes.assign(bg.bundle.manifest_json, bg.bundle.manifest_json + bg.bundle.manifest_len);
+                        has_manifest = true;
+                    }
+                    if (bg.bundle.has_raw && bg.bundle.raw_bytes) {
+                        raw_sidecar_bytes.assign(bg.bundle.raw_bytes, bg.bundle.raw_bytes + bg.bundle.raw_len);
+                        has_raw_sidecar = 1;
+                    }
+                    found = true;
+                    break;
+                }
+                if (st == MK_ERR_SECURITY) {
+                    err = "confined bundle open rejected (symlink/FIFO/non-regular/traversal)";
+                    return Status::SecurityViolation;
+                }
+                if (st == MK_ERR_SIZE_LIMIT) {
+                    err = "MongrelKV page or sidecar exceeds size limit";
+                    return Status::CapacityExceeded;
+                }
+                last_st = Status::IoError;
+                last_err = std::string("MongrelKV page read failed: ") + mk_status_str(st);
+            }
+            if (!found) {
+                err = last_err.empty() ? ("MongrelKV page not found: " + req.page_path) : last_err;
+                return last_st;
+            }
         }
         if (policy.manifest_required() && !has_manifest) {
             err = "manifest provenance is required by security policy (manifest-less page rejected fail closed)";
@@ -1961,18 +2236,23 @@ Status load_and_verify(const Policy& policy,
         }
     }
 
-    const Format fmt = detect_format(page_bytes.data(), page_bytes.size());
-    if (fmt == Format::Unknown) {
-        err = "unrecognized MongrelKV magic (expected MKKV, MHSP, or CHSP)";
-        return Status::InvalidRequest;
+    if (!from_path_cache) {
+        fmt = detect_format(page_bytes.data(), page_bytes.size());
+        if (fmt == Format::Unknown) {
+            err = "unrecognized MongrelKV magic (expected MKKV, MHSP, or CHSP)";
+            return Status::InvalidRequest;
+        }
+        actual_crc = crc32(page_bytes.data(), page_bytes.size());
+        actual_sha_str = sha256_hex_of(page_bytes.data(), page_bytes.size());
+        if (has_manifest) {
+            manifest_sha_str = sha256_hex_of(manifest_bytes.data(), manifest_bytes.size());
+        }
+        if (has_raw_sidecar) {
+            raw_sha_str = sha256_hex_of(raw_sidecar_bytes.data(), raw_sidecar_bytes.size());
+        }
     }
 
-    const uint32_t actual_crc = crc32(page_bytes.data(), page_bytes.size());
-    uint8_t actual_sha[MK_SHA256_BYTES];
-    sha256(page_bytes.data(), page_bytes.size(), actual_sha);
-    char actual_sha_hex[65];
-    mk_hex_encode(actual_sha, MK_SHA256_BYTES, actual_sha_hex);
-
+    // Fail-closed per-request integrity pins (enforced on BOTH cache hits and misses).
     if (req.check_crc32 && actual_crc != req.expected_crc32) {
         err = "MongrelKV CRC32 mismatch";
         return Status::SecurityViolation;
@@ -1983,7 +2263,7 @@ Status load_and_verify(const Policy& policy,
             err = "invalid expected_sha256 format";
             return Status::InvalidRequest;
         }
-        if (!mk_ct_eq(actual_sha_hex, want_sha.c_str(), 64)) {
+        if (!mk_ct_eq(actual_sha_str.c_str(), want_sha.c_str(), 64)) {
             err = "MongrelKV SHA-256 mismatch";
             return Status::SecurityViolation;
         }
@@ -1996,13 +2276,51 @@ Status load_and_verify(const Policy& policy,
     bool has_obs_origin = false;
     uint32_t obs_origin = 0;
     std::string manifest_model_fp;
+    int64_t valid_from_ts = 0;
+    int64_t valid_to_ts = 0;
+    bool has_mkkv_local_checked = false;
+    bool mkkv_has_local = false;
 
-    if (has_manifest) {
-        const bool hmac_active = policy.require_hmac || !policy.hmac_key.empty();
-        if (hmac_active && policy.hmac_key.empty()) {
-            err = "empty HMAC key rejected fail closed";
-            return Status::SecurityViolation;
+    const bool hmac_active = policy.require_hmac || !policy.hmac_key.empty();
+    if (has_manifest && hmac_active && policy.hmac_key.empty()) {
+        err = "empty HMAC key rejected fail closed";
+        return Status::SecurityViolation;
+    }
+    std::string hmac_key_sha;
+    if (has_manifest && hmac_active) {
+        hmac_key_sha = sha256_hex_of(reinterpret_cast<const uint8_t*>(policy.hmac_key.data()), policy.hmac_key.size());
+    }
+    const std::string digest_key = make_digest_cache_key(
+        fmt, actual_sha_str, actual_crc, has_manifest, manifest_sha_str,
+        has_raw_sidecar != 0, raw_sha_str, hmac_active, hmac_key_sha);
+
+    bool digest_hit = false;
+    {
+        auto& vc = validation_caches();
+        std::lock_guard<std::mutex> lk(vc.mu);
+        auto it = vc.digest_index.find(digest_key);
+        if (it != vc.digest_index.end()) {
+            vc.digest_lru.splice(vc.digest_lru.begin(), vc.digest_lru, it->second);
+            const DigestCacheEntry& de = *it->second;
+            observed_sp = de.observed_sp;
+            observed_vo = de.observed_vo;
+            has_obs_folded = de.has_obs_folded;
+            obs_folded = de.obs_folded;
+            has_obs_origin = de.has_obs_origin;
+            obs_origin = de.obs_origin;
+            manifest_model_fp = de.manifest_model_fp;
+            valid_from_ts = de.valid_from_ts;
+            valid_to_ts = de.valid_to_ts;
+            has_mkkv_local_checked = de.has_mkkv_local_checked;
+            mkkv_has_local = de.mkkv_has_local;
+            digest_hit = true;
+            ++vc.stats.digest_cache_hits;
+        } else {
+            ++vc.stats.digest_cache_misses;
         }
+    }
+
+    if (has_manifest && !digest_hit) {
         std::string norm_sp, norm_vo;
         if (!policy.expected_system_prompt_sha256.empty() &&
             !check_hex64_str(policy.expected_system_prompt_sha256, norm_sp)) {
@@ -2084,8 +2402,8 @@ Status load_and_verify(const Policy& policy,
                 return Status::SecurityViolation;
             }
             uint8_t act_raw[MK_SHA256_BYTES], act_comb[MK_SHA256_BYTES];
-            sha256(raw_sidecar_bytes.data(), raw_sidecar_bytes.size(), act_raw);
-            if (!mk_ct_eq(act_raw, exp_ch, MK_SHA256_BYTES)) {
+            if (mk_hex_decode_32(raw_sha_str.c_str(), act_raw) != MK_OK ||
+                !mk_ct_eq(act_raw, exp_ch, MK_SHA256_BYTES)) {
                 err = "manifest content_hash does not match .raw sidecar";
                 return Status::SecurityViolation;
             }
@@ -2106,8 +2424,8 @@ Status load_and_verify(const Policy& policy,
                     err = "invalid manifest content_hash hex";
                     return Status::SecurityViolation;
                 }
-                sha256(raw_sidecar_bytes.data(), raw_sidecar_bytes.size(), act_d);
-                if (!mk_ct_eq(act_d, exp_d, MK_SHA256_BYTES)) {
+                if (mk_hex_decode_32(raw_sha_str.c_str(), act_d) != MK_OK ||
+                    !mk_ct_eq(act_d, exp_d, MK_SHA256_BYTES)) {
                     err = "manifest content_hash mismatch";
                     return Status::SecurityViolation;
                 }
@@ -2176,12 +2494,8 @@ Status load_and_verify(const Policy& policy,
             }
         }
 
-        const int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
-        if (now_ts < mg.manifest.valid_from_ts ||
-            (mg.manifest.valid_to_ts > 0 && now_ts > mg.manifest.valid_to_ts)) {
-            err = "manifest is outside valid_from_ts / valid_to_ts window";
-            return Status::SecurityViolation;
-        }
+        valid_from_ts = mg.manifest.valid_from_ts;
+        valid_to_ts = mg.manifest.valid_to_ts;
 
         if (mg.manifest.has_system_prompt_sha256 && mg.manifest.system_prompt_sha256.ptr) {
             observed_sp = trim_lower_ascii(std::string(mg.manifest.system_prompt_sha256.ptr, mg.manifest.system_prompt_sha256.len));
@@ -2203,6 +2517,15 @@ Status load_and_verify(const Policy& policy,
         }
         if (mg.manifest.model_fingerprint.ptr && mg.manifest.model_fingerprint.len > 0) {
             manifest_model_fp.assign(mg.manifest.model_fingerprint.ptr, mg.manifest.model_fingerprint.len);
+        }
+    }
+
+    // Always check live time validity window against wall clock (even on cache hits).
+    if (has_manifest) {
+        const int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
+        if (now_ts < valid_from_ts || (valid_to_ts > 0 && now_ts > valid_to_ts)) {
+            err = "manifest is outside valid_from_ts / valid_to_ts window";
+            return Status::SecurityViolation;
         }
     }
 
@@ -2257,18 +2580,26 @@ Status load_and_verify(const Policy& policy,
     } else if (fmt == Format::Mkkv) {
         const int64_t delta_pos = req.pos_offset - static_cast<int64_t>(obs_origin);
         if (req.pos_offset > 0 || delta_pos != 0) {
-            MkkvGuard mg;
-            const mk_status_t pst = mk_mkkv_parse(page_bytes.data(), page_bytes.size(), 0, &mg.page);
-            if (pst != MK_OK) {
-                err = std::string("MKKV parse failed: ") + mk_status_str(pst);
-                return map_mk_status(pst);
-            }
-            mg.active = true;
-            for (size_t li = 0; li < mg.page.n_layers; ++li) {
-                if (!mg.page.layers[li].is_global) {
-                    err = "MKKV scopes carrying local SWA layers require pos_offset == 0 and delta_pos == 0";
-                    return Status::InvalidRequest;
+            if (!has_mkkv_local_checked) {
+                MkkvGuard mg;
+                const mk_status_t pst = mk_mkkv_parse(page_bytes.data(), page_bytes.size(), 0, &mg.page);
+                if (pst != MK_OK) {
+                    err = std::string("MKKV parse failed: ") + mk_status_str(pst);
+                    return map_mk_status(pst);
                 }
+                mg.active = true;
+                mkkv_has_local = false;
+                for (size_t li = 0; li < mg.page.n_layers; ++li) {
+                    if (!mg.page.layers[li].is_global) {
+                        mkkv_has_local = true;
+                        break;
+                    }
+                }
+                has_mkkv_local_checked = true;
+            }
+            if (mkkv_has_local) {
+                err = "MKKV scopes carrying local SWA layers require pos_offset == 0 and delta_pos == 0";
+                return Status::InvalidRequest;
             }
         }
     }
@@ -2280,8 +2611,75 @@ Status load_and_verify(const Policy& policy,
         }
     }
 
+    // Populate TOCTOU-safe digest cache (and opt-in immutable path cache if configured).
+    if (!digest_hit || (fmt == Format::Mkkv && has_mkkv_local_checked)) {
+        auto& vc = validation_caches();
+        std::lock_guard<std::mutex> lk(vc.mu);
+        auto it = vc.digest_index.find(digest_key);
+        if (it != vc.digest_index.end()) {
+            it->second->has_mkkv_local_checked = has_mkkv_local_checked;
+            it->second->mkkv_has_local = mkkv_has_local;
+        } else {
+            if (vc.digest_lru.size() >= ValidationCacheStore::kMaxDigestEntries) {
+                vc.digest_index.erase(vc.digest_lru.back().key);
+                vc.digest_lru.pop_back();
+            }
+            DigestCacheEntry de;
+            de.key = digest_key;
+            de.has_manifest = has_manifest;
+            de.observed_sp = observed_sp;
+            de.observed_vo = observed_vo;
+            de.has_obs_folded = has_obs_folded;
+            de.obs_folded = obs_folded;
+            de.has_obs_origin = has_obs_origin;
+            de.obs_origin = obs_origin;
+            de.manifest_model_fp = manifest_model_fp;
+            de.valid_from_ts = valid_from_ts;
+            de.valid_to_ts = valid_to_ts;
+            de.has_mkkv_local_checked = has_mkkv_local_checked;
+            de.mkkv_has_local = mkkv_has_local;
+            vc.digest_lru.push_front(std::move(de));
+            vc.digest_index[digest_key] = vc.digest_lru.begin();
+        }
+    }
+
+    if (!req.is_inline && policy.immutable_page_cache && !from_path_cache &&
+        policy.max_path_cache_entries > 0u && policy.max_path_cache_bytes > 0u) {
+        const size_t entry_bytes = page_bytes.size() + manifest_bytes.size() + raw_sidecar_bytes.size();
+        if (entry_bytes <= policy.max_path_cache_bytes) {
+            auto& vc = validation_caches();
+            std::lock_guard<std::mutex> lk(vc.mu);
+            auto existing = vc.path_index.find(path_cache_key);
+            if (existing != vc.path_index.end()) {
+                vc.path_bytes -= existing->second->total_bytes;
+                vc.path_lru.erase(existing->second);
+                vc.path_index.erase(existing);
+            }
+            vc.evict_path_to_fit_locked(policy.max_path_cache_entries, policy.max_path_cache_bytes, entry_bytes);
+            PathCacheEntry pe;
+            pe.cache_key = path_cache_key;
+            pe.page_path = req.page_path;
+            pe.format = fmt;
+            pe.wire_bytes = page_bytes;
+            pe.sha256_hex = actual_sha_str;
+            pe.crc32 = actual_crc;
+            pe.has_manifest = has_manifest;
+            pe.manifest_bytes = std::move(manifest_bytes);
+            pe.manifest_sha256_hex = std::move(manifest_sha_str);
+            pe.has_raw_sidecar = has_raw_sidecar != 0;
+            pe.raw_sidecar_bytes = std::move(raw_sidecar_bytes);
+            pe.raw_sha256_hex = std::move(raw_sha_str);
+            pe.total_bytes = entry_bytes;
+            vc.path_lru.push_front(std::move(pe));
+            vc.path_index[path_cache_key] = vc.path_lru.begin();
+            vc.path_bytes += entry_bytes;
+            vc.stats.path_cache_entries = vc.path_lru.size();
+            vc.stats.path_cache_bytes = vc.path_bytes;
+        }
+    }
+
     const std::string iso_salt = compute_cache_salt(
-        req.tenant_id, req.pos_offset, observed_sp, observed_vo, {actual_sha_hex});
+        req.tenant_id, req.pos_offset, observed_sp, observed_vo, {actual_sha_str});
     if (iso_salt.empty()) {
         err = "failed to compute canonical MongrelKV prefix-cache isolation salt";
         return Status::SecurityViolation;
@@ -2290,7 +2688,7 @@ Status load_and_verify(const Policy& policy,
     LoadedPage staged;
     staged.format = fmt;
     staged.wire_bytes = std::move(page_bytes);
-    staged.sha256_hex = actual_sha_hex;
+    staged.sha256_hex = actual_sha_str;
     staged.crc32 = actual_crc;
     staged.observed_system_prompt_sha256 = std::move(observed_sp);
     staged.observed_vo_basis_sha256 = std::move(observed_vo);
@@ -2304,19 +2702,475 @@ Status load_and_verify(const Policy& policy,
     return Status::Ok;
 }
 
+Status validate_mhsp_headers(const uint8_t* wire,
+                             size_t wire_len,
+                             HybridHeaderSummary& out,
+                             std::string& err,
+                             bool validate_numeric) {
+    err.clear();
+    out = HybridHeaderSummary{};
+    if (!wire || wire_len < 4u) {
+        err = "truncated MHSP page";
+        return Status::InvalidRequest;
+    }
+    if (std::memcmp(wire, "MHSP", 4u) != 0) {
+        err = "invalid MHSP magic";
+        return Status::InvalidRequest;
+    }
+    mk_hybrid_envelope_t env{};
+    mk_status_t st = mk_hybrid_envelope_decode(wire, wire_len, &env);
+    if (st != MK_OK) {
+        err = std::string("invalid MHSP envelope: ") + mk_status_str(st);
+        return map_mk_status(st);
+    }
+    const size_t fh_len = static_cast<size_t>(env.header_bytes) - MK_HYBRID_ENVELOPE_BYTES;
+    if (fh_len != MK_MHSP_FIXED_HEADER_BYTES) {
+        err = "MHSP family header byte length mismatch";
+        return Status::InvalidRequest;
+    }
+    const uint8_t* fh = wire + MK_HYBRID_ENVELOPE_BYTES;
+    const uint8_t* payload = wire + env.header_bytes;
+    const size_t payload_len = static_cast<size_t>(env.payload_bytes);
+
+    mk_mhsp_header_t h{};
+    h.hidden          = mk_read_u32_le(fh + 0u);
+    h.n_layers        = mk_read_u32_le(fh + 4u);
+    h.n_qsa           = mk_read_u32_le(fh + 8u);
+    h.n_gdn           = mk_read_u32_le(fh + 12u);
+    h.n_kv_heads      = mk_read_u32_le(fh + 16u);
+    h.head_dim        = mk_read_u32_le(fh + 20u);
+    h.idx_hd          = mk_read_u32_le(fh + 24u);
+    h.idx_kpool       = mk_read_u32_le(fh + 28u);
+    h.ple_index       = mk_read_u32_le(fh + 32u);
+    h.hc              = mk_read_u32_le(fh + 36u);
+    h.gdn_nk          = mk_read_u32_le(fh + 40u);
+    h.gdn_nv          = mk_read_u32_le(fh + 44u);
+    h.gdn_dk          = mk_read_u32_le(fh + 48u);
+    h.gdn_dv          = mk_read_u32_le(fh + 52u);
+    h.gdn_dconv       = mk_read_u32_le(fh + 56u);
+    h.ple_conv_k      = mk_read_u32_le(fh + 60u);
+    h.ple_ngram       = mk_read_u32_le(fh + 64u);
+    h.vocab           = mk_read_u32_le(fh + 68u);
+    h.kv_type         = fh[72u];
+    h.has_mtp         = fh[73u];
+    h.enable_thinking = fh[74u];
+    h.reserved        = fh[75u];
+
+    size_t kv_bytes = 0u, kv_fp32_pair_bytes = 0u, ring_el = 0u, conv_el = 0u, state_el = 0u, ple_el = 0u, nextn_el = 0u;
+    st = mk_mhsp_geometry(&h, env.n_pos, &kv_bytes, &kv_fp32_pair_bytes, &ring_el,
+                          &conv_el, &state_el, &ple_el, &nextn_el);
+    if (st != MK_OK) {
+        err = std::string("invalid MHSP geometry: ") + mk_status_str(st);
+        return map_mk_status(st);
+    }
+    uint64_t expected_rows_u64 = 0u;
+    if (!mk_add_u64(static_cast<uint64_t>(h.n_layers), static_cast<uint64_t>(h.has_mtp), &expected_rows_u64) ||
+        expected_rows_u64 > static_cast<uint64_t>(payload_len / MK_MHSP_LAYER_ROW_BYTES)) {
+        err = "MHSP layer row table truncated";
+        return Status::InvalidRequest;
+    }
+    const size_t expected_rows = static_cast<size_t>(expected_rows_u64);
+    std::vector<mk_mhsp_layer_row_t> rows(expected_rows);
+    size_t pos = 0u;
+    for (size_t i = 0; i < expected_rows; ++i) {
+        const uint8_t* rp = payload + pos;
+        rows[i].layer_id    = mk_read_u16_le(rp + 0u);
+        rows[i].layer_type  = rp[2u];
+        rows[i].presence    = rp[3u];
+        rows[i].pool_stride = mk_read_u32_le(rp + 4u);
+        rows[i].n_pool      = mk_read_u32_le(rp + 8u);
+        rows[i].reserved    = mk_read_u32_le(rp + 12u);
+        pos += MK_MHSP_LAYER_ROW_BYTES;
+        st = mk_mhsp_validate_row(&h, &rows[i], env.n_pos);
+        if (st != MK_OK) {
+            err = std::string("invalid MHSP layer row: ") + mk_status_str(st);
+            return map_mk_status(st);
+        }
+    }
+    st = mk_mhsp_validate_table(&h, rows.data(), expected_rows);
+    if (st != MK_OK) {
+        err = std::string("invalid MHSP layer table: ") + mk_status_str(st);
+        return map_mk_status(st);
+    }
+
+    size_t ple_bytes = 0u, tok_hist_bytes = 0u, nextn_bytes = 0u;
+    uint64_t f3[3];
+    f3[0] = ple_el; f3[1] = 4u;
+    st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &ple_bytes);
+    if (st == MK_OK) { f3[0] = env.n_pos; f3[1] = 4u; st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &tok_hist_bytes); }
+    if (st == MK_OK) { f3[0] = nextn_el; f3[1] = 4u; st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &nextn_bytes); }
+    if (st != MK_OK) {
+        err = std::string("MHSP footer byte size overflow: ") + mk_status_str(st);
+        return map_mk_status(st);
+    }
+
+    size_t expected_body = 0u, expanded_body = 0u;
+    for (size_t i = 0; i < expected_rows; ++i) {
+        const uint8_t p = rows[i].presence;
+        if ((p & MK_MHSP_PRESENCE_KV) != 0u) {
+            size_t kv_pair = 0u;
+            f3[0] = 2u; f3[1] = kv_bytes;
+            st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &kv_pair);
+            if (st != MK_OK || !mk_add_size(expected_body, kv_pair, &expected_body) ||
+                !mk_add_size(expanded_body, kv_fp32_pair_bytes, &expanded_body)) {
+                err = "MHSP KV byte length overflow";
+                return Status::CapacityExceeded;
+            }
+        }
+        if ((p & MK_MHSP_PRESENCE_INDEXER) != 0u) {
+            size_t ring_b = 0u, pooled_b = 0u;
+            f3[0] = ring_el; f3[1] = 4u;
+            st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &ring_b);
+            if (st == MK_OK) {
+                f3[0] = rows[i].n_pool; f3[1] = h.idx_hd; f3[2] = 4u;
+                st = mk_checked_byte_len(f3, 3u, MK_MAX_PAGE_BYTES, &pooled_b);
+            }
+            if (st != MK_OK ||
+                !mk_add_size(expected_body, ring_b, &expected_body) ||
+                !mk_add_size(expected_body, pooled_b, &expected_body) ||
+                !mk_add_size(expanded_body, ring_b, &expanded_body) ||
+                !mk_add_size(expanded_body, pooled_b, &expanded_body)) {
+                err = "MHSP indexer byte length overflow";
+                return Status::CapacityExceeded;
+            }
+        }
+        if ((p & MK_MHSP_PRESENCE_CONV) != 0u) {
+            size_t conv_b = 0u;
+            f3[0] = conv_el; f3[1] = 4u;
+            st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &conv_b);
+            if (st != MK_OK || !mk_add_size(expected_body, conv_b, &expected_body) ||
+                !mk_add_size(expanded_body, conv_b, &expanded_body)) {
+                err = "MHSP conv byte length overflow";
+                return Status::CapacityExceeded;
+            }
+        }
+        if ((p & MK_MHSP_PRESENCE_GDN) != 0u) {
+            size_t wire_sb = 0u, fp32_sb = 0u;
+            st = mk_hybrid_recurrent_encoded_len(state_el, env.recurrent_quant, &wire_sb);
+            if (st == MK_OK) {
+                f3[0] = state_el; f3[1] = 4u;
+                st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &fp32_sb);
+            }
+            if (st != MK_OK || !mk_add_size(expected_body, wire_sb, &expected_body) ||
+                !mk_add_size(expanded_body, fp32_sb, &expanded_body)) {
+                err = "MHSP GDN state byte length overflow";
+                return Status::CapacityExceeded;
+            }
+        }
+    }
+    if (!mk_add_size(expected_body, ple_bytes, &expected_body) ||
+        !mk_add_size(expected_body, tok_hist_bytes, &expected_body) ||
+        !mk_add_size(expected_body, nextn_bytes, &expected_body)) {
+        err = "MHSP payload length overflow";
+        return Status::CapacityExceeded;
+    }
+    if (expected_body != (payload_len - pos)) {
+        err = (expected_body > (payload_len - pos)) ? "MHSP payload truncated" : "MHSP payload has trailing bytes";
+        return Status::InvalidRequest;
+    }
+    size_t expanded_total = 0u;
+    if (!mk_add_size(static_cast<size_t>(env.header_bytes), expected_rows * MK_MHSP_LAYER_ROW_BYTES, &expanded_total) ||
+        !mk_add_size(expanded_total, expanded_body, &expanded_total) ||
+        !mk_add_size(expanded_total, ple_bytes, &expanded_total) ||
+        !mk_add_size(expanded_total, tok_hist_bytes, &expanded_total) ||
+        !mk_add_size(expanded_total, nextn_bytes, &expanded_total) ||
+        expanded_total > MK_MAX_PAGE_BYTES) {
+        err = "MHSP expanded FP32 size exceeds 256 MiB ceiling";
+        return Status::CapacityExceeded;
+    }
+
+    // Validate tok_hist bounds & prefix_token_sha256 directly on the wire slice (zero tensor unpack).
+    const size_t tok_off = payload_len - nextn_bytes - tok_hist_bytes;
+    const uint8_t* tok_wire = payload + tok_off;
+    for (uint32_t i = 0; i < env.n_pos; ++i) {
+        const int32_t tok = mk_read_i32_le(tok_wire + static_cast<size_t>(i) * 4u);
+        if (tok < 0 || static_cast<uint64_t>(static_cast<uint32_t>(tok)) >= static_cast<uint64_t>(h.vocab)) {
+            err = "MHSP tok_hist token ID outside vocabulary bounds";
+            return Status::InvalidRequest;
+        }
+    }
+    uint8_t got_tok_sha[MK_SHA256_BYTES];
+    sha256(tok_wire, tok_hist_bytes, got_tok_sha);
+    if (!mk_ct_eq(got_tok_sha, env.prefix_token_sha256, MK_SHA256_BYTES)) {
+        err = "MHSP prefix_token_sha256 mismatch";
+        return Status::SecurityViolation;
+    }
+    if (h.enable_thinking != 0u) {
+        err = "MHSP header has enable_thinking != 0 (fail closed)";
+        return Status::SecurityViolation;
+    }
+
+    if (validate_numeric) {
+        auto check_f32_slice = [&](size_t byte_off, size_t n_el, const char* label) -> Status {
+            for (size_t e = 0; e < n_el; ++e) {
+                float v = 0.0f;
+                std::memcpy(&v, payload + byte_off + e * 4u, sizeof(v));
+                if (!std::isfinite(v)) {
+                    err = std::string(label) + " contains non-finite value";
+                    return Status::InvalidRequest;
+                }
+            }
+            return Status::Ok;
+        };
+        size_t cur = pos;
+        for (size_t i = 0; i < expected_rows; ++i) {
+            if ((rows[i].presence & MK_MHSP_PRESENCE_KV) != 0u) {
+                const mk_status_t kst = mk_hybrid_kv_validate_finite(
+                    payload + cur, kv_bytes, h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim);
+                if (kst != MK_OK) {
+                    err = std::string("MHSP K wire validation failed: ") + mk_status_str(kst);
+                    return map_mk_status(kst);
+                }
+                cur += kv_bytes;
+                const mk_status_t vst = mk_hybrid_kv_validate_finite(
+                    payload + cur, kv_bytes, h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim);
+                if (vst != MK_OK) {
+                    err = std::string("MHSP V wire validation failed: ") + mk_status_str(vst);
+                    return map_mk_status(vst);
+                }
+                cur += kv_bytes;
+            }
+        }
+        for (size_t i = 0; i < expected_rows; ++i) {
+            if ((rows[i].presence & MK_MHSP_PRESENCE_INDEXER) != 0u) {
+                const Status rst = check_f32_slice(cur, ring_el, "MHSP indexer ring");
+                if (rst != Status::Ok) return rst;
+                cur += ring_el * 4u;
+                const size_t pool_el = static_cast<size_t>(rows[i].n_pool) * static_cast<size_t>(h.idx_hd);
+                const Status pst = check_f32_slice(cur, pool_el, "MHSP pooled indexer keys");
+                if (pst != Status::Ok) return pst;
+                cur += pool_el * 4u;
+            }
+        }
+        size_t ssm_wire_bytes = 0u;
+        const mk_status_t slst = mk_hybrid_recurrent_encoded_len(state_el, env.recurrent_quant, &ssm_wire_bytes);
+        if (slst != MK_OK) {
+            err = std::string("MHSP GDN length error: ") + mk_status_str(slst);
+            return map_mk_status(slst);
+        }
+        for (size_t i = 0; i < expected_rows; ++i) {
+            const uint8_t p = rows[i].presence;
+            if ((p & MK_MHSP_PRESENCE_CONV) != 0u) {
+                const Status cst = check_f32_slice(cur, conv_el, "MHSP GDN conv_state");
+                if (cst != Status::Ok) return cst;
+                cur += conv_el * 4u;
+            }
+            if ((p & MK_MHSP_PRESENCE_GDN) != 0u) {
+                const Status gst = validate_recurrent_wire_in_place(
+                    payload + cur, ssm_wire_bytes, state_el, env.recurrent_quant, err);
+                if (gst != Status::Ok) return gst;
+                cur += ssm_wire_bytes;
+            }
+        }
+        const Status plest = check_f32_slice(cur, ple_el, "MHSP ple_conv");
+        if (plest != Status::Ok) return plest;
+        cur += ple_bytes + tok_hist_bytes;
+        const Status nst = check_f32_slice(cur, nextn_el, "MHSP last_h_nextn");
+        if (nst != Status::Ok) return nst;
+    }
+
+    out.format = Format::Mhsp;
+    out.version = env.version;
+    out.recurrent_quant = static_cast<uint32_t>(env.recurrent_quant);
+    out.n_pos = env.n_pos;
+    out.tmax = env.tmax;
+    out.n_layers = h.n_layers;
+    out.n_recurrent = h.n_gdn;
+    out.n_attn = h.n_qsa;
+    out.n_kv_heads = h.n_kv_heads;
+    out.head_dim = h.head_dim;
+    out.kv_type = h.kv_type;
+    out.enable_thinking = h.enable_thinking != 0u;
+    std::memcpy(out.model_fingerprint.data(), env.model_fingerprint, 32u);
+    std::memcpy(out.tokenizer_fingerprint.data(), env.tokenizer_fingerprint, 32u);
+    std::memcpy(out.adapter_fingerprint.data(), env.adapter_fingerprint, 32u);
+    std::memcpy(out.prefix_token_sha256.data(), env.prefix_token_sha256, 32u);
+    return Status::Ok;
+}
+
+Status validate_chsp_headers(const uint8_t* wire,
+                             size_t wire_len,
+                             HybridHeaderSummary& out,
+                             std::string& err,
+                             bool validate_numeric) {
+    err.clear();
+    out = HybridHeaderSummary{};
+    if (!wire || wire_len < 4u) {
+        err = "truncated CHSP page";
+        return Status::InvalidRequest;
+    }
+    if (std::memcmp(wire, "CHSP", 4u) != 0) {
+        err = "invalid CHSP magic";
+        return Status::InvalidRequest;
+    }
+    mk_hybrid_envelope_t env{};
+    mk_status_t st = mk_hybrid_envelope_decode(wire, wire_len, &env);
+    if (st != MK_OK) {
+        err = std::string("invalid CHSP envelope: ") + mk_status_str(st);
+        return map_mk_status(st);
+    }
+    const size_t fh_len = static_cast<size_t>(env.header_bytes) - MK_HYBRID_ENVELOPE_BYTES;
+    if (fh_len < MK_CHSP_FIXED_HEADER_BYTES) {
+        err = "CHSP family header truncated";
+        return Status::InvalidRequest;
+    }
+    const uint8_t* fh = wire + MK_HYBRID_ENVELOPE_BYTES;
+    const size_t payload_len = static_cast<size_t>(env.payload_bytes);
+
+    mk_chsp_header_t h{};
+    h.hidden                = mk_read_u32_le(fh + 0u);
+    h.n_mamba               = mk_read_u32_le(fh + 4u);
+    h.n_attn                = mk_read_u32_le(fh + 8u);
+    h.n_heads               = mk_read_u32_le(fh + 12u);
+    h.n_kv_heads            = mk_read_u32_le(fh + 16u);
+    h.head_dim              = mk_read_u32_le(fh + 20u);
+    h.rope_dim              = mk_read_u32_le(fh + 24u);
+    h.ssm_conv_kernel       = mk_read_u32_le(fh + 28u);
+    h.ssm_inner_size        = mk_read_u32_le(fh + 32u);
+    h.ssm_n_groups          = mk_read_u32_le(fh + 36u);
+    h.ssm_state_size        = mk_read_u32_le(fh + 40u);
+    h.ssm_n_heads           = mk_read_u32_le(fh + 44u);
+    h.ssm_head_dim          = mk_read_u32_le(fh + 48u);
+    h.kv_type               = fh[52u];
+    h.last_hidden_valid     = fh[53u];
+    h.position_contract_len = mk_read_u16_le(fh + 54u);
+    h.layer_pattern_len     = mk_read_u16_le(fh + 56u);
+
+    const size_t need_fh = MK_CHSP_FIXED_HEADER_BYTES +
+                           static_cast<size_t>(h.position_contract_len) +
+                           static_cast<size_t>(h.layer_pattern_len);
+    if (need_fh != fh_len) {
+        err = (need_fh > fh_len) ? "CHSP family header truncated" : "CHSP family header has trailing bytes";
+        return Status::InvalidRequest;
+    }
+    st = mk_chsp_validate_metadata(
+        fh + MK_CHSP_FIXED_HEADER_BYTES, h.position_contract_len,
+        fh + MK_CHSP_FIXED_HEADER_BYTES + h.position_contract_len, h.layer_pattern_len,
+        h.n_mamba, h.n_attn);
+    if (st != MK_OK) {
+        err = std::string("invalid CHSP metadata: ") + mk_status_str(st);
+        return map_mk_status(st);
+    }
+    size_t conv_el = 0u, ssm_el = 0u, attn_bytes = 0u, attn_fp32_pair_bytes = 0u;
+    st = mk_chsp_geometry(&h, env.n_pos, &conv_el, &ssm_el, &attn_bytes, &attn_fp32_pair_bytes);
+    if (st != MK_OK) {
+        err = std::string("invalid CHSP geometry: ") + mk_status_str(st);
+        return map_mk_status(st);
+    }
+
+    size_t conv_bytes = 0u, ssm_bytes = 0u, mamba_layer_b = 0u;
+    size_t total_mamba = 0u, total_attn = 0u, last_hidden_b = 0u, exp_payload = 0u;
+    uint64_t f3[3];
+    f3[0] = conv_el; f3[1] = 4u;
+    st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &conv_bytes);
+    if (st == MK_OK) st = mk_hybrid_recurrent_encoded_len(ssm_el, env.recurrent_quant, &ssm_bytes);
+    if (st == MK_OK && !mk_add_size(conv_bytes, ssm_bytes, &mamba_layer_b)) st = MK_ERR_OVERFLOW;
+    if (st == MK_OK) { f3[0] = h.n_mamba; f3[1] = mamba_layer_b; st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &total_mamba); }
+    if (st == MK_OK) { f3[0] = h.n_attn; f3[1] = 2u; f3[2] = attn_bytes; st = mk_checked_byte_len(f3, 3u, MK_MAX_PAGE_BYTES, &total_attn); }
+    if (st == MK_OK) { f3[0] = h.hidden; f3[1] = 4u; st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &last_hidden_b); }
+    if (st != MK_OK || !mk_add_size(total_mamba, total_attn, &exp_payload) ||
+        !mk_add_size(exp_payload, last_hidden_b, &exp_payload)) {
+        err = "CHSP payload byte length overflow";
+        return Status::CapacityExceeded;
+    }
+    if (exp_payload != payload_len) {
+        err = (exp_payload > payload_len) ? "CHSP payload truncated" : "CHSP payload has trailing bytes";
+        return Status::InvalidRequest;
+    }
+
+    size_t exp_mamba_el = 0u, exp_mamba_layer = 0u, exp_total_mamba = 0u, exp_total_attn = 0u, exp_total = 0u;
+    if (!mk_add_size(conv_el, ssm_el, &exp_mamba_el)) {
+        err = "CHSP expanded element count overflow";
+        return Status::CapacityExceeded;
+    }
+    f3[0] = exp_mamba_el; f3[1] = 4u;
+    st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &exp_mamba_layer);
+    if (st == MK_OK) { f3[0] = h.n_mamba; f3[1] = exp_mamba_layer; st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &exp_total_mamba); }
+    if (st == MK_OK) { f3[0] = h.n_attn; f3[1] = attn_fp32_pair_bytes; st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &exp_total_attn); }
+    if (st != MK_OK ||
+        !mk_add_size(static_cast<size_t>(env.header_bytes), exp_total_mamba, &exp_total) ||
+        !mk_add_size(exp_total, exp_total_attn, &exp_total) ||
+        !mk_add_size(exp_total, last_hidden_b, &exp_total) ||
+        exp_total > MK_MAX_PAGE_BYTES) {
+        err = "CHSP expanded FP32 size exceeds 256 MiB ceiling";
+        return Status::CapacityExceeded;
+    }
+
+    if (validate_numeric) {
+        const uint8_t* payload = wire + env.header_bytes;
+        auto check_f32_slice = [&](size_t byte_off, size_t n_el, const char* label) -> Status {
+            for (size_t e = 0; e < n_el; ++e) {
+                float v = 0.0f;
+                std::memcpy(&v, payload + byte_off + e * 4u, sizeof(v));
+                if (!std::isfinite(v)) {
+                    err = std::string(label) + " contains non-finite value";
+                    return Status::InvalidRequest;
+                }
+            }
+            return Status::Ok;
+        };
+        size_t cur = 0u;
+        for (uint32_t i = 0; i < h.n_mamba; ++i) {
+            const Status cst = check_f32_slice(cur, conv_el, "CHSP mamba conv_state");
+            if (cst != Status::Ok) return cst;
+            cur += conv_bytes;
+            const Status sst = validate_recurrent_wire_in_place(
+                payload + cur, ssm_bytes, ssm_el, env.recurrent_quant, err);
+            if (sst != Status::Ok) return sst;
+            cur += ssm_bytes;
+        }
+        for (uint32_t i = 0; i < h.n_attn; ++i) {
+            const mk_status_t kst = mk_hybrid_kv_validate_finite(
+                payload + cur, attn_bytes, h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim);
+            if (kst != MK_OK) {
+                err = std::string("CHSP K wire validation failed: ") + mk_status_str(kst);
+                return map_mk_status(kst);
+            }
+            cur += attn_bytes;
+            const mk_status_t vst = mk_hybrid_kv_validate_finite(
+                payload + cur, attn_bytes, h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim);
+            if (vst != MK_OK) {
+                err = std::string("CHSP V wire validation failed: ") + mk_status_str(vst);
+                return map_mk_status(vst);
+            }
+            cur += attn_bytes;
+        }
+        const Status lhst = check_f32_slice(cur, h.hidden, "CHSP last_hidden");
+        if (lhst != Status::Ok) return lhst;
+    }
+
+    out.format = Format::Chsp;
+    out.version = env.version;
+    out.recurrent_quant = static_cast<uint32_t>(env.recurrent_quant);
+    out.n_pos = env.n_pos;
+    out.tmax = env.tmax;
+    out.n_layers = h.n_mamba + h.n_attn;
+    out.n_recurrent = h.n_mamba;
+    out.n_attn = h.n_attn;
+    out.n_kv_heads = h.n_kv_heads;
+    out.head_dim = h.head_dim;
+    out.kv_type = h.kv_type;
+    out.enable_thinking = false;
+    std::memcpy(out.model_fingerprint.data(), env.model_fingerprint, 32u);
+    std::memcpy(out.tokenizer_fingerprint.data(), env.tokenizer_fingerprint, 32u);
+    std::memcpy(out.adapter_fingerprint.data(), env.adapter_fingerprint, 32u);
+    std::memcpy(out.prefix_token_sha256.data(), env.prefix_token_sha256, 32u);
+    return Status::Ok;
+}
+
 Status validate_chsp_fail_closed(const uint8_t* wire,
                                  size_t wire_len,
                                  const Policy& policy,
                                  std::string& err) {
     err.clear();
-    ChspGuard cg;
-    const mk_status_t st = mk_chsp_decode(wire, wire_len, &cg.page);
-    if (st != MK_OK) {
-        err = std::string("invalid CHSP page: ") + mk_status_str(st);
-        return map_mk_status(st);
-    }
-    cg.active = true;
-    const Status fp_st = verify_hybrid_envelope_fps(cg.page.envelope, policy, err);
+    HybridHeaderSummary hdr;
+    const Status hst = validate_chsp_headers(wire, wire_len, hdr, err, /*validate_numeric=*/true);
+    if (hst != Status::Ok) return hst;
+    mk_hybrid_envelope_t env{};
+    std::memcpy(env.model_fingerprint, hdr.model_fingerprint.data(), 32u);
+    std::memcpy(env.tokenizer_fingerprint, hdr.tokenizer_fingerprint.data(), 32u);
+    std::memcpy(env.adapter_fingerprint, hdr.adapter_fingerprint.data(), 32u);
+    const Status fp_st = verify_hybrid_envelope_fps(env, policy, err);
     if (fp_st != Status::Ok) return fp_st;
     err = "UnsupportedArchitecture: Tintero does not implement Cascade 3 / Mamba-2 (CHSP) models";
     return Status::UnsupportedArchitecture;
@@ -2342,14 +3196,14 @@ Status validate_mhsp_fail_closed(const uint8_t* wire,
                                  const Policy& policy,
                                  std::string& err) {
     err.clear();
-    MhspGuard mg;
-    const mk_status_t st = mk_mhsp_decode(wire, wire_len, &mg.page);
-    if (st != MK_OK) {
-        err = std::string("invalid MHSP page: ") + mk_status_str(st);
-        return map_mk_status(st);
-    }
-    mg.active = true;
-    const Status fp_st = verify_hybrid_envelope_fps(mg.page.envelope, policy, err);
+    HybridHeaderSummary hdr;
+    const Status hst = validate_mhsp_headers(wire, wire_len, hdr, err, /*validate_numeric=*/true);
+    if (hst != Status::Ok) return hst;
+    mk_hybrid_envelope_t env{};
+    std::memcpy(env.model_fingerprint, hdr.model_fingerprint.data(), 32u);
+    std::memcpy(env.tokenizer_fingerprint, hdr.tokenizer_fingerprint.data(), 32u);
+    std::memcpy(env.adapter_fingerprint, hdr.adapter_fingerprint.data(), 32u);
+    const Status fp_st = verify_hybrid_envelope_fps(env, policy, err);
     if (fp_st != Status::Ok) return fp_st;
     err = "UnsupportedArchitecture: MHSP requires a Tintero Qwen4 hybrid GDN/QSA/PLE model";
     return Status::UnsupportedArchitecture;
@@ -3678,6 +4532,582 @@ Status export_qwen4_mhsp(const Qwen4MhspState& state,
     }
     out_mhsp.assign(encoded.ptr, encoded.ptr + encoded_len);
     return Status::Ok;
+}
+
+Status parse_qwen4_mhsp_raw(const uint8_t* wire,
+                            size_t wire_len,
+                            const Qwen4Geometry& geom,
+                            const Qwen4MhspOptions& opts,
+                            int64_t pos_offset,
+                            const Policy& policy,
+                            const std::string& isolation_salt,
+                            Qwen4MhspRawPlan& out,
+                            std::string& err) {
+    err.clear();
+    out = Qwen4MhspRawPlan{};
+    if (!wire || wire_len < 4u) {
+        err = "empty or truncated MHSP payload";
+        return Status::InvalidRequest;
+    }
+    if (pos_offset != 0) {
+        err = "MHSP pages are full-prefix snapshots and require pos_offset == 0";
+        return Status::InvalidRequest;
+    }
+    if (opts.has_dflash || opts.has_mtp) {
+        err = "UnsupportedArchitecture: direct MHSP GPU hydration requires Qwen4 without MTP/DFlash2";
+        return Status::UnsupportedArchitecture;
+    }
+    if (opts.has_recent_kv_ring || (opts.target_kv_mode != 0 && opts.target_kv_mode != 1)) {
+        err = "UnsupportedArchitecture: Tintero Qwen4 MHSP hydration requires KvMode::F16 or KvMode::Q8 without recent ring";
+        return Status::UnsupportedArchitecture;
+    }
+    if (opts.target_kv_mode == 1 && (geom.head_dim % 32u) != 0u) {
+        err = "UnsupportedArchitecture: Tintero KvMode::Q8 requires head_dim divisible by 32";
+        return Status::UnsupportedArchitecture;
+    }
+    if (std::memcmp(wire, "MHSP", 4u) != 0) {
+        err = "invalid MHSP magic";
+        return Status::InvalidRequest;
+    }
+
+    mk_hybrid_envelope_t env{};
+    mk_status_t st = mk_hybrid_envelope_decode(wire, wire_len, &env);
+    if (st != MK_OK) {
+        err = std::string("MHSP envelope decode failed: ") + mk_status_str(st);
+        return map_mk_status(st);
+    }
+    const Status fp_st = verify_hybrid_envelope_fps(env, policy, err);
+    if (fp_st != Status::Ok) return fp_st;
+
+    const size_t fh_len = static_cast<size_t>(env.header_bytes) - MK_HYBRID_ENVELOPE_BYTES;
+    if (fh_len != MK_MHSP_FIXED_HEADER_BYTES) {
+        err = "MHSP family header length mismatch";
+        return Status::InvalidRequest;
+    }
+    const uint8_t* fh = wire + MK_HYBRID_ENVELOPE_BYTES;
+    const uint8_t* payload = wire + env.header_bytes;
+    const size_t payload_len = static_cast<size_t>(env.payload_bytes);
+
+    mk_mhsp_header_t mh{};
+    mh.hidden          = mk_read_u32_le(fh + 0u);
+    mh.n_layers        = mk_read_u32_le(fh + 4u);
+    mh.n_qsa           = mk_read_u32_le(fh + 8u);
+    mh.n_gdn           = mk_read_u32_le(fh + 12u);
+    mh.n_kv_heads      = mk_read_u32_le(fh + 16u);
+    mh.head_dim        = mk_read_u32_le(fh + 20u);
+    mh.idx_hd          = mk_read_u32_le(fh + 24u);
+    mh.idx_kpool       = mk_read_u32_le(fh + 28u);
+    mh.ple_index       = mk_read_u32_le(fh + 32u);
+    mh.hc              = mk_read_u32_le(fh + 36u);
+    mh.gdn_nk          = mk_read_u32_le(fh + 40u);
+    mh.gdn_nv          = mk_read_u32_le(fh + 44u);
+    mh.gdn_dk          = mk_read_u32_le(fh + 48u);
+    mh.gdn_dv          = mk_read_u32_le(fh + 52u);
+    mh.gdn_dconv       = mk_read_u32_le(fh + 56u);
+    mh.ple_conv_k      = mk_read_u32_le(fh + 60u);
+    mh.ple_ngram       = mk_read_u32_le(fh + 64u);
+    mh.vocab           = mk_read_u32_le(fh + 68u);
+    mh.kv_type         = fh[72u];
+    mh.has_mtp         = fh[73u];
+    mh.enable_thinking = fh[74u];
+    mh.reserved        = fh[75u];
+
+    if (mh.enable_thinking != 0u) {
+        err = "MHSP header has enable_thinking != 0 (fail closed)";
+        return Status::SecurityViolation;
+    }
+    if (mh.n_layers != geom.n_layers || mh.n_qsa != geom.n_qsa || mh.n_gdn != geom.n_gdn ||
+        mh.n_kv_heads != geom.n_kv_heads || mh.head_dim != geom.head_dim ||
+        mh.gdn_nk != geom.gdn_nk || mh.gdn_nv != geom.gdn_nv ||
+        mh.gdn_dk != geom.gdn_dk || mh.gdn_dv != geom.gdn_dv ||
+        mh.gdn_dconv != geom.gdn_dconv || mh.idx_hd != geom.idx_hd ||
+        mh.hidden != geom.hidden || mh.hc != geom.hc) {
+        err = "MHSP geometry does not match Tintero Qwen4 model geometry";
+        return Status::UnsupportedArchitecture;
+    }
+
+    size_t kv_bytes = 0u, kv_fp32_pair_bytes = 0u, ring_el = 0u, conv_el = 0u, state_el = 0u, ple_el = 0u, nextn_el = 0u;
+    st = mk_mhsp_geometry(&mh, env.n_pos, &kv_bytes, &kv_fp32_pair_bytes, &ring_el,
+                          &conv_el, &state_el, &ple_el, &nextn_el);
+    if (st != MK_OK) {
+        err = std::string("MHSP geometry invalid: ") + mk_status_str(st);
+        return map_mk_status(st);
+    }
+
+    const uint32_t n_pos = env.n_pos;
+    if (n_pos == 0u) {
+        err = "MHSP n_pos must be > 0";
+        return Status::InvalidRequest;
+    }
+    if (geom.gdn_nk == 0u || (geom.gdn_nv % geom.gdn_nk) != 0u) {
+        err = "invalid Tintero Qwen4Geometry GDN head counts";
+        return Status::InvalidRequest;
+    }
+    const uint32_t block = geom.idx_kpool ? geom.idx_kpool : kQwen4IdxBlock;
+    if (geom.idx_hd > 0u && mh.idx_kpool != block) {
+        err = "MHSP idx_kpool does not match Tintero Qwen4Geometry idx_kpool";
+        return Status::UnsupportedArchitecture;
+    }
+
+    uint64_t expected_rows_u64 = 0u;
+    if (!mk_add_u64(static_cast<uint64_t>(mh.n_layers), static_cast<uint64_t>(mh.has_mtp), &expected_rows_u64) ||
+        expected_rows_u64 > static_cast<uint64_t>(payload_len / MK_MHSP_LAYER_ROW_BYTES)) {
+        err = "MHSP layer row table truncated";
+        return Status::InvalidRequest;
+    }
+    const size_t expected_rows = static_cast<size_t>(expected_rows_u64);
+    std::vector<mk_mhsp_layer_row_t> rows(expected_rows);
+    size_t pos = 0u;
+    for (size_t i = 0; i < expected_rows; ++i) {
+        const uint8_t* rp = payload + pos;
+        rows[i].layer_id    = mk_read_u16_le(rp + 0u);
+        rows[i].layer_type  = rp[2u];
+        rows[i].presence    = rp[3u];
+        rows[i].pool_stride = mk_read_u32_le(rp + 4u);
+        rows[i].n_pool      = mk_read_u32_le(rp + 8u);
+        rows[i].reserved    = mk_read_u32_le(rp + 12u);
+        pos += MK_MHSP_LAYER_ROW_BYTES;
+        st = mk_mhsp_validate_row(&mh, &rows[i], n_pos);
+        if (st != MK_OK) {
+            err = std::string("MHSP layer row invalid: ") + mk_status_str(st);
+            return map_mk_status(st);
+        }
+    }
+    st = mk_mhsp_validate_table(&mh, rows.data(), expected_rows);
+    if (st != MK_OK) {
+        err = std::string("MHSP layer table invalid: ") + mk_status_str(st);
+        return map_mk_status(st);
+    }
+
+    size_t ple_bytes = 0u, tok_hist_bytes = 0u, nextn_bytes = 0u, ssm_wire_bytes = 0u, conv_bytes = 0u;
+    uint64_t f3[3];
+    f3[0] = ple_el; f3[1] = 4u;
+    st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &ple_bytes);
+    if (st == MK_OK) { f3[0] = n_pos; f3[1] = 4u; st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &tok_hist_bytes); }
+    if (st == MK_OK) { f3[0] = nextn_el; f3[1] = 4u; st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &nextn_bytes); }
+    if (st == MK_OK) { f3[0] = conv_el; f3[1] = 4u; st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &conv_bytes); }
+    if (st == MK_OK) st = mk_hybrid_recurrent_encoded_len(state_el, env.recurrent_quant, &ssm_wire_bytes);
+    if (st != MK_OK) {
+        err = std::string("MHSP section byte length overflow: ") + mk_status_str(st);
+        return map_mk_status(st);
+    }
+
+    // Compute exact per-row wire offsets across Sections 1..4 without copying or expanding GDN states.
+    struct RowOffsets {
+        size_t k_off = 0, v_off = 0;
+        size_t ring_off = 0, pool_off = 0, pool_el = 0;
+        size_t conv_off = 0, ssm_off = 0;
+    };
+    std::vector<RowOffsets> row_offs(expected_rows);
+    size_t cur = pos;
+    size_t expanded_body = 0u;
+
+    // Section 1: KV pairs
+    for (size_t i = 0; i < expected_rows; ++i) {
+        if ((rows[i].presence & MK_MHSP_PRESENCE_KV) != 0u) {
+            size_t kv_pair = 0u;
+            f3[0] = 2u; f3[1] = kv_bytes;
+            if (mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &kv_pair) != MK_OK ||
+                kv_pair > payload_len - cur ||
+                !mk_add_size(expanded_body, kv_fp32_pair_bytes, &expanded_body)) {
+                err = "MHSP KV section truncated or exceeds bounds";
+                return Status::InvalidRequest;
+            }
+            row_offs[i].k_off = cur;
+            row_offs[i].v_off = cur + kv_bytes;
+            cur += kv_pair;
+        }
+    }
+    // Section 2: Indexer state
+    for (size_t i = 0; i < expected_rows; ++i) {
+        if ((rows[i].presence & MK_MHSP_PRESENCE_INDEXER) != 0u) {
+            size_t ring_b = 0u, pool_b = 0u, pool_el = 0u;
+            f3[0] = ring_el; f3[1] = 4u;
+            st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &ring_b);
+            if (st == MK_OK) {
+                f3[0] = rows[i].n_pool; f3[1] = mh.idx_hd;
+                st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &pool_el);
+            }
+            if (st == MK_OK) {
+                f3[0] = pool_el; f3[1] = 4u;
+                st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &pool_b);
+            }
+            if (st != MK_OK || ring_b > payload_len - cur || pool_b > payload_len - cur - ring_b ||
+                !mk_add_size(expanded_body, ring_b, &expanded_body) ||
+                !mk_add_size(expanded_body, pool_b, &expanded_body)) {
+                err = "MHSP indexer section truncated or exceeds bounds";
+                return Status::InvalidRequest;
+            }
+            row_offs[i].ring_off = cur;
+            row_offs[i].pool_off = cur + ring_b;
+            row_offs[i].pool_el = pool_el;
+            cur += ring_b + pool_b;
+        }
+    }
+    // Section 3: GDN conv + GDN raw recurrent state
+    size_t fp32_ssm_bytes = 0u;
+    f3[0] = state_el; f3[1] = 4u;
+    st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &fp32_ssm_bytes);
+    if (st != MK_OK) {
+        err = "MHSP GDN FP32 size overflow";
+        return Status::CapacityExceeded;
+    }
+    for (size_t i = 0; i < expected_rows; ++i) {
+        const uint8_t p = rows[i].presence;
+        if ((p & MK_MHSP_PRESENCE_CONV) != 0u) {
+            if (conv_bytes > payload_len - cur || !mk_add_size(expanded_body, conv_bytes, &expanded_body)) {
+                err = "MHSP GDN conv section truncated";
+                return Status::InvalidRequest;
+            }
+            row_offs[i].conv_off = cur;
+            cur += conv_bytes;
+        }
+        if ((p & MK_MHSP_PRESENCE_GDN) != 0u) {
+            if (ssm_wire_bytes > payload_len - cur || !mk_add_size(expanded_body, fp32_ssm_bytes, &expanded_body)) {
+                err = "MHSP GDN state section truncated";
+                return Status::InvalidRequest;
+            }
+            row_offs[i].ssm_off = cur;
+            cur += ssm_wire_bytes;
+        }
+    }
+    // Section 4: PLE conv + tok_hist + last_h_nextn
+    if (ple_bytes > payload_len - cur ||
+        tok_hist_bytes > payload_len - cur - ple_bytes ||
+        nextn_bytes != payload_len - cur - ple_bytes - tok_hist_bytes) {
+        err = "MHSP payload length mismatch";
+        return Status::InvalidRequest;
+    }
+    const size_t ple_off = cur;
+    const size_t tok_off = cur + ple_bytes;
+    const size_t nextn_off = tok_off + tok_hist_bytes;
+
+    size_t expanded_total = 0u;
+    if (!mk_add_size(static_cast<size_t>(env.header_bytes), expected_rows * MK_MHSP_LAYER_ROW_BYTES, &expanded_total) ||
+        !mk_add_size(expanded_total, expanded_body, &expanded_total) ||
+        !mk_add_size(expanded_total, ple_bytes, &expanded_total) ||
+        !mk_add_size(expanded_total, tok_hist_bytes, &expanded_total) ||
+        !mk_add_size(expanded_total, nextn_bytes, &expanded_total) ||
+        expanded_total > MK_MAX_PAGE_BYTES) {
+        err = "MHSP expanded FP32 size exceeds 256 MiB ceiling";
+        return Status::CapacityExceeded;
+    }
+
+    // Validate tok_hist bounds & prefix_token_sha256 + last_h_nextn finiteness.
+    Qwen4MhspRawPlan staged;
+    staged.n_pos = n_pos;
+    staged.kv_type = mh.kv_type;
+    staged.recurrent_quant = static_cast<uint32_t>(env.recurrent_quant);
+    staged.mongrel_kv_isolated = true;
+    staged.isolation_salt = isolation_salt;
+    staged.isolation_tag = isolation_tag(isolation_salt);
+    staged.tok_hist.resize(n_pos);
+    const uint8_t* tok_wire = payload + tok_off;
+    for (uint32_t i = 0; i < n_pos; ++i) {
+        const int32_t tid = mk_read_i32_le(tok_wire + static_cast<size_t>(i) * 4u);
+        if (tid < 0 || static_cast<uint64_t>(static_cast<uint32_t>(tid)) >= static_cast<uint64_t>(mh.vocab) ||
+            (geom.vocab > 0u && static_cast<uint32_t>(tid) >= geom.vocab)) {
+            err = "MHSP tok_hist token ID outside vocabulary bounds";
+            return Status::InvalidRequest;
+        }
+        staged.tok_hist[i] = tid;
+    }
+    if (opts.verify_prefix_token_sha256) {
+        uint8_t got_tok_sha[MK_SHA256_BYTES];
+        sha256(tok_wire, tok_hist_bytes, got_tok_sha);
+        if (!mk_ct_eq(got_tok_sha, env.prefix_token_sha256, MK_SHA256_BYTES)) {
+            err = "MHSP prefix_token_sha256 mismatch";
+            return Status::SecurityViolation;
+        }
+    }
+    for (size_t i = 0; i < nextn_el; ++i) {
+        float v = 0.0f;
+        std::memcpy(&v, payload + nextn_off + i * 4u, sizeof(v));
+        if (!std::isfinite(v)) {
+            err = "MHSP last_h_nextn contains non-finite value";
+            return Status::InvalidRequest;
+        }
+    }
+
+    // Pack PLE prev + PLE ring directly from wire.
+    const uint32_t ple_rows = (geom.ple_conv_k > 1u && geom.ple_ngram > 0u)
+                                  ? ((geom.ple_conv_k - 1u) * geom.ple_ngram)
+                                  : 0u;
+    const size_t hc_dim = static_cast<size_t>(geom.hc) * geom.hidden;
+    if (opts.has_ple) {
+        if (ple_el == 0u || mh.ple_conv_k <= 1u || mh.ple_ngram == 0u || mh.hc == 0u) {
+            err = "MHSP missing or invalid PLE conv state";
+            return Status::InvalidRequest;
+        }
+        const uint64_t mh_ple_rows = static_cast<uint64_t>(mh.ple_conv_k - 1u) * static_cast<uint64_t>(mh.ple_ngram);
+        if (ple_rows > 0u && mh_ple_rows != static_cast<uint64_t>(ple_rows)) {
+            err = "MHSP ple_hist does not match Tintero Qwen4Geometry";
+            return Status::UnsupportedArchitecture;
+        }
+        if (mh_ple_rows * static_cast<uint64_t>(hc_dim) != ple_el) {
+            err = "MHSP ple_conv element count mismatch";
+            return Status::InvalidRequest;
+        }
+        const size_t n_prev = std::max<size_t>(1u, geom.ple_ngram > 1u ? (geom.ple_ngram - 1u) : 1u);
+        staged.ple_prev.assign(n_prev, geom.ple_eos);
+        for (size_t i = 0; i < n_prev && i < n_pos; ++i) {
+            staged.ple_prev[i] = static_cast<int64_t>(staged.tok_hist[n_pos - 1u - i]);
+        }
+        const uint32_t ple_hist_cap = ple_rows + 1u;
+        staged.ple_ring.assign(static_cast<size_t>(ple_hist_cap) * hc_dim, 0.0f);
+        const uint8_t* ple_wire = payload + ple_off;
+        for (size_t i = 0; i < ple_el; ++i) {
+            float v = 0.0f;
+            std::memcpy(&v, ple_wire + i * 4u, sizeof(v));
+            if (!std::isfinite(v)) {
+                err = "MHSP ple_conv contains non-finite value";
+                return Status::InvalidRequest;
+            }
+        }
+        for (uint32_t r = 0; r < ple_rows; ++r) {
+            const int64_t p = static_cast<int64_t>(n_pos) - static_cast<int64_t>(ple_rows) + static_cast<int64_t>(r);
+            if (p < 0) continue;
+            const size_t slot = static_cast<size_t>(p % static_cast<int64_t>(ple_hist_cap));
+            std::memcpy(staged.ple_ring.data() + slot * hc_dim,
+                        ple_wire + static_cast<size_t>(r) * hc_dim * sizeof(float),
+                        hc_dim * sizeof(float));
+        }
+    }
+
+    // Collect ascending GDN and QSA layer row indices.
+    std::vector<uint8_t> seen_layer(geom.n_layers, 0u);
+    std::vector<std::pair<uint16_t, size_t>> gdn_rows;
+    std::vector<std::pair<uint16_t, size_t>> qsa_rows;
+    gdn_rows.reserve(geom.n_gdn);
+    qsa_rows.reserve(geom.n_qsa);
+    const size_t total_kv_elems = static_cast<size_t>(n_pos) * geom.n_kv_heads * geom.head_dim;
+    const uint32_t idx_dim = geom.idx_hd;
+    const uint32_t n_complete = n_pos / block;
+
+    for (size_t ri = 0; ri < expected_rows; ++ri) {
+        const mk_mhsp_layer_row_t& lr = rows[ri];
+        if (lr.layer_type == MK_MHSP_LAYER_TYPE_GDN) {
+            if (lr.layer_id >= geom.n_layers || seen_layer[lr.layer_id]) {
+                err = "MHSP GDN layer_id out of range or duplicate";
+                return Status::InvalidRequest;
+            }
+            seen_layer[lr.layer_id] = 1u;
+            if ((lr.presence & MK_MHSP_PRESENCE_GDN) == 0u || (lr.presence & MK_MHSP_PRESENCE_CONV) == 0u) {
+                err = "MHSP GDN layer missing state or conv payload";
+                return Status::InvalidRequest;
+            }
+            gdn_rows.emplace_back(lr.layer_id, ri);
+        } else if (lr.layer_type == MK_MHSP_LAYER_TYPE_QSA) {
+            if (lr.layer_id >= geom.n_layers || seen_layer[lr.layer_id]) {
+                err = "MHSP QSA layer_id out of range or duplicate";
+                return Status::InvalidRequest;
+            }
+            seen_layer[lr.layer_id] = 1u;
+            if ((lr.presence & MK_MHSP_PRESENCE_KV) == 0u) {
+                err = "MHSP QSA layer missing KV payload";
+                return Status::InvalidRequest;
+            }
+            if (idx_dim > 0u) {
+                if ((lr.presence & MK_MHSP_PRESENCE_INDEXER) == 0u ||
+                    lr.pool_stride != block || lr.n_pool != n_complete) {
+                    err = "MHSP QSA layer indexer metadata mismatch";
+                    return Status::InvalidRequest;
+                }
+            }
+            qsa_rows.emplace_back(lr.layer_id, ri);
+        } else if (lr.layer_type == MK_MHSP_LAYER_TYPE_MTP) {
+            // MTP layer row ignored when opts.has_mtp == false (still validate KV finiteness if present).
+            if ((lr.presence & MK_MHSP_PRESENCE_KV) != 0u) {
+                const mk_status_t kst = mk_hybrid_kv_validate_finite(
+                    payload + row_offs[ri].k_off, kv_bytes, mh.kv_type, n_pos, mh.n_kv_heads, mh.head_dim);
+                const mk_status_t vst = (kst == MK_OK) ? mk_hybrid_kv_validate_finite(
+                    payload + row_offs[ri].v_off, kv_bytes, mh.kv_type, n_pos, mh.n_kv_heads, mh.head_dim) : kst;
+                if (vst != MK_OK) {
+                    err = "MHSP MTP KV contains non-finite values";
+                    return map_mk_status(vst);
+                }
+            }
+        }
+    }
+    if (gdn_rows.size() != geom.n_gdn || qsa_rows.size() != geom.n_qsa ||
+        gdn_rows.size() + qsa_rows.size() != geom.n_layers) {
+        err = "MHSP layer counts do not match Tintero Qwen4Geometry";
+        return Status::UnsupportedArchitecture;
+    }
+    std::sort(gdn_rows.begin(), gdn_rows.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::sort(qsa_rows.begin(), qsa_rows.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    staged.gdn_layers.resize(gdn_rows.size());
+    staged.qsa_layers.resize(qsa_rows.size());
+
+    const uint32_t vpk = geom.gdn_nv / geom.gdn_nk;
+    const uint32_t qk_ch = 2u * geom.gdn_nk * geom.gdn_dk;
+    const uint32_t taps = geom.gdn_dconv;
+    const uint32_t channels = qk_ch + geom.gdn_nv * geom.gdn_dv;
+    const size_t n_kv_blocks = total_kv_elems / 32u;
+    const size_t total_work = gdn_rows.size() + qsa_rows.size();
+
+    const Status par_st = parallel_for_checked(total_work, err, [&](size_t wi, std::string& lerr) -> Status {
+        if (wi < gdn_rows.size()) {
+            const size_t ri = gdn_rows[wi].second;
+            const RowOffsets& ro = row_offs[ri];
+            Qwen4MhspRawGdnLayer& gl = staged.gdn_layers[wi];
+            gl.layer_id = gdn_rows[wi].first;
+
+            // Validate raw SSM wire slice in-place with ZERO FP32 allocation.
+            const Status vst = validate_recurrent_wire_in_place(
+                payload + ro.ssm_off, ssm_wire_bytes, state_el, env.recurrent_quant, lerr);
+            if (vst != Status::Ok) return vst;
+            gl.raw_ssm_offset = static_cast<size_t>(env.header_bytes) + ro.ssm_off;
+            gl.raw_ssm_bytes = ssm_wire_bytes;
+            gl.ssm_elements = state_el;
+
+            // Validate conv_state finiteness & pack directly into GGUF-reordered ring.
+            const uint8_t* conv_wire = payload + ro.conv_off;
+            gl.conv_ring.assign(static_cast<size_t>(taps) * channels, 0.0f);
+            if (taps > 1u && conv_el == static_cast<size_t>(taps - 1u) * channels) {
+                for (size_t e = 0; e < conv_el; ++e) {
+                    float v = 0.0f;
+                    std::memcpy(&v, conv_wire + e * 4u, sizeof(v));
+                    if (!std::isfinite(v)) {
+                        lerr = "MHSP GDN conv_state contains non-finite value";
+                        return Status::InvalidRequest;
+                    }
+                }
+                for (uint32_t r = 0; r < taps - 1u; ++r) {
+                    const size_t slot = static_cast<size_t>((n_pos + 1u + r) % taps);
+                    const uint8_t* src_row = conv_wire + static_cast<size_t>(r) * channels * sizeof(float);
+                    float* dst_row = gl.conv_ring.data() + slot * channels;
+                    std::memcpy(dst_row, src_row, static_cast<size_t>(qk_ch) * sizeof(float));
+                    for (uint32_t qh = 0; qh < geom.gdn_nk; ++qh) {
+                        for (uint32_t v = 0; v < vpk; ++v) {
+                            const uint32_t src_vh = qh * vpk + v;
+                            const uint32_t dst_vh = v * geom.gdn_nk + qh;
+                            std::memcpy(dst_row + qk_ch + static_cast<size_t>(dst_vh) * geom.gdn_dv,
+                                        src_row + (qk_ch + static_cast<size_t>(src_vh) * geom.gdn_dv) * sizeof(float),
+                                        static_cast<size_t>(geom.gdn_dv) * sizeof(float));
+                        }
+                    }
+                }
+            }
+            return Status::Ok;
+        }
+
+        const size_t qi = wi - gdn_rows.size();
+        const size_t ri = qsa_rows[qi].second;
+        const RowOffsets& ro = row_offs[ri];
+        Qwen4MhspRawQsaLayer& ql = staged.qsa_layers[qi];
+        ql.layer_id = qsa_rows[qi].first;
+        ql.kv_mode = opts.target_kv_mode;
+
+        const uint8_t* k_wire = payload + ro.k_off;
+        const uint8_t* v_wire = payload + ro.v_off;
+        const mk_status_t kst = mk_hybrid_kv_validate_finite(k_wire, kv_bytes, mh.kv_type, n_pos, mh.n_kv_heads, mh.head_dim);
+        if (kst != MK_OK) {
+            lerr = "MHSP QSA K contains non-finite value";
+            return map_mk_status(kst);
+        }
+        const mk_status_t vst = mk_hybrid_kv_validate_finite(v_wire, kv_bytes, mh.kv_type, n_pos, mh.n_kv_heads, mh.head_dim);
+        if (vst != MK_OK) {
+            lerr = "MHSP QSA V contains non-finite value";
+            return map_mk_status(vst);
+        }
+
+        if (opts.target_kv_mode == 0 && mh.kv_type == MK_HYBRID_KV_F16) {
+            // Exact wire-layout match: zero CPU copy!
+            ql.direct_wire_kv = true;
+            ql.raw_k_offset = static_cast<size_t>(env.header_bytes) + ro.k_off;
+            ql.raw_v_offset = static_cast<size_t>(env.header_bytes) + ro.v_off;
+            ql.raw_kv_bytes = kv_bytes;
+        } else if (opts.target_kv_mode == 0) {
+            ql.k_data.resize(total_kv_elems * 2u);
+            ql.v_data.resize(total_kv_elems * 2u);
+            Status cst = convert_q8_0_to_f16_blocks(k_wire, n_kv_blocks, ql.k_data.data(), lerr);
+            if (cst != Status::Ok) return cst;
+            cst = convert_q8_0_to_f16_blocks(v_wire, n_kv_blocks, ql.v_data.data(), lerr);
+            if (cst != Status::Ok) return cst;
+        } else {
+            ql.k_data.resize(total_kv_elems);
+            ql.v_data.resize(total_kv_elems);
+            ql.k_scales.resize(n_kv_blocks);
+            ql.v_scales.resize(n_kv_blocks);
+            if (mh.kv_type == MK_HYBRID_KV_Q8_0) {
+                for (size_t b = 0; b < n_kv_blocks; ++b) {
+                    const uint8_t* kp = k_wire + b * 34u;
+                    const uint8_t* vp = v_wire + b * 34u;
+                    ql.k_scales[b] = read_u16_le_safe(kp);
+                    ql.v_scales[b] = read_u16_le_safe(vp);
+                    std::memcpy(ql.k_data.data() + b * 32u, kp + 2u, 32u);
+                    std::memcpy(ql.v_data.data() + b * 32u, vp + 2u, 32u);
+                }
+            } else {
+                Status cst = convert_f16_to_q8_deinterleaved_blocks(k_wire, n_kv_blocks, ql.k_data.data(), ql.k_scales.data(), lerr);
+                if (cst != Status::Ok) return cst;
+                cst = convert_f16_to_q8_deinterleaved_blocks(v_wire, n_kv_blocks, ql.v_data.data(), ql.v_scales.data(), lerr);
+                if (cst != Status::Ok) return cst;
+            }
+        }
+
+        ql.pool_sum.assign(idx_dim, 0.0f);
+        ql.pooled_keys_f16.assign(static_cast<size_t>(n_complete) * idx_dim, 0u);
+        if (idx_dim > 0u) {
+            const uint8_t* ring_wire = payload + ro.ring_off;
+            for (size_t i = 0; i < ring_el; ++i) {
+                float v = 0.0f;
+                std::memcpy(&v, ring_wire + i * 4u, sizeof(v));
+                if (!std::isfinite(v)) {
+                    lerr = "MHSP indexer ring contains non-finite value";
+                    return Status::InvalidRequest;
+                }
+            }
+            const uint8_t* pool_wire = payload + ro.pool_off;
+            for (size_t i = 0; i < ro.pool_el; ++i) {
+                float v = 0.0f;
+                std::memcpy(&v, pool_wire + i * 4u, sizeof(v));
+                uint16_t h16 = 0u;
+                if (!std::isfinite(v) || !f32_to_f16_finite_fast(v, h16)) {
+                    lerr = "MHSP pooled indexer key is non-finite or overflows FP16";
+                    return Status::InvalidRequest;
+                }
+                ql.pooled_keys_f16[i] = h16;
+            }
+            const uint32_t rem = n_pos % block;
+            const uint32_t tail_start = n_complete * block;
+            for (uint32_t r = 0; r < rem; ++r) {
+                const uint32_t slot = (tail_start + r) & (kQwen4IdxRingLen - 1u);
+                const uint8_t* row_p = ring_wire + static_cast<size_t>(slot) * idx_dim * sizeof(float);
+                for (uint32_t d = 0; d < idx_dim; ++d) {
+                    float v = 0.0f;
+                    std::memcpy(&v, row_p + static_cast<size_t>(d) * sizeof(float), sizeof(v));
+                    ql.pool_sum[d] += v;
+                }
+            }
+        }
+        return Status::Ok;
+    });
+    if (par_st != Status::Ok) return par_st;
+
+    out = std::move(staged);
+    return Status::Ok;
+}
+
+std::vector<PinnedRingChunk> plan_pinned_ring_chunks(size_t total_bytes,
+                                                     size_t slot_bytes,
+                                                     size_t num_slots,
+                                                     size_t start_slot) {
+    std::vector<PinnedRingChunk> out;
+    if (total_bytes == 0u || slot_bytes == 0u || num_slots == 0u) return out;
+    const size_t n = (total_bytes + slot_bytes - 1u) / slot_bytes;
+    out.reserve(n);
+    size_t off = 0u;
+    size_t slot = start_slot % num_slots;
+    while (off < total_bytes) {
+        const size_t chunk = std::min(slot_bytes, total_bytes - off);
+        out.push_back(PinnedRingChunk{off, chunk, slot});
+        off += chunk;
+        slot = (slot + 1u) % num_slots;
+    }
+    return out;
 }
 
 }  // namespace tintero::mongrelkv

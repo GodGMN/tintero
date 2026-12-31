@@ -221,6 +221,10 @@ struct Engine {
     Buffer<uint64_t> keys{batch * vocab_tiles * qwen4::shortlist};
     Buffer<uint64_t> reduced{batch * ((vocab_tiles + 15) / 16) * qwen4::shortlist};
     Buffer<qwen4::RankedLogit> top{batch * qwen4::shortlist};
+    // Persistent device-side per-layer SWA floor table read directly inside attention kernels
+    // so CUDA/HIP graphs and flash-attention stay active across sparse MongrelKV requests.
+    Buffer<int> device_swa_min_pos{layers};
+    std::unique_ptr<int, decltype(&cudaFreeHost)> pinned_swa_min_pos{nullptr, cudaFreeHost};
 
     Engine(const char* path, int context, const char* assistant)
         : capacity(context), target(strata::GgufFile(path), false, int(cache_rows(context)), q8_kv, prefill_chunk) {
@@ -244,6 +248,17 @@ struct Engine {
         check(cudaMemset(quant.p, 0, size_t(prefill_chunk) * taps * width));
         check(cudaMemset(packed_scales.p, 0, size_t(prefill_chunk) * taps * width / 32 * sizeof(float2)));
         check(cudaMemset(scales.p, 0, batch * taps * width / 32 * sizeof(half2)));
+        check(cudaMemset(device_swa_min_pos.p, 0, size_t(layers) * sizeof(int)));
+        void* swa_host = nullptr;
+        if (cudaHostAlloc(&swa_host, size_t(layers) * sizeof(int), cudaHostAllocDefault) == cudaSuccess) {
+            std::memset(swa_host, 0, size_t(layers) * sizeof(int));
+            pinned_swa_min_pos.reset(static_cast<int*>(swa_host));
+        } else {
+            (void)cudaGetLastError();
+        }
+#ifdef TINTERO_HAVE_MONGRELKV
+        configure_mk_gpu_cache();
+#endif
     }
 
     struct Product {
@@ -420,10 +435,37 @@ struct Engine {
             cache + l.cache, l.capacity, v.p + offset, tree, position, tiled_kv && !l.local);
     }
 
-    void attend_group(Model& model, const Layer& l, const Group& group) {
+    void set_device_swa_min_pos(int min_pos, cudaStream_t s = nullptr) {
+        if (min_pos <= 0) {
+            check(cudaMemsetAsync(device_swa_min_pos.p, 0, size_t(layers) * sizeof(int), s));
+            swa_min_pos = 0;
+            return;
+        }
+        int stack_table[layers];
+        int* tbl = pinned_swa_min_pos ? pinned_swa_min_pos.get() : stack_table;
+        for (int i = 0; i < layers; ++i) {
+            tbl[i] = target.layout.blocks[i].local ? min_pos : 0;
+        }
+        if (pinned_swa_min_pos) {
+            check(cudaMemcpyAsync(device_swa_min_pos.p, tbl, size_t(layers) * sizeof(int),
+                                  cudaMemcpyHostToDevice, s));
+        } else {
+            check(cudaMemcpy(device_swa_min_pos.p, tbl, size_t(layers) * sizeof(int),
+                             cudaMemcpyHostToDevice));
+        }
+        swa_min_pos = min_pos;
+    }
+
+    void clear_device_swa_min_pos_noexcept(cudaStream_t s = nullptr) noexcept {
+        (void)cudaMemsetAsync(device_swa_min_pos.p, 0, size_t(layers) * sizeof(int), s);
+        swa_min_pos = 0;
+    }
+
+    void attend_group(Model& model, const Layer& l, int layer_idx, const Group& group) {
         const auto [cache, pos, first, n, tree] = group;
         const bool proposing = &model != &target;
         const int offset = first * queries;
+        const int* swa_min_ptr = (!proposing && l.local) ? (device_swa_min_pos.p + layer_idx) : nullptr;
         if (rdna2) {
             const int kv_offset = first * l.k.rows, kv_heads = l.k.rows / head;
             norm_rope_pair<<<dim3(kv_heads + queries / head, n), head / 2, 0, stream>>>(
@@ -435,7 +477,7 @@ struct Engine {
                                                                         proposing, nullptr, 0, nullptr, tree, position);
         }
 #ifdef STRATA_USE_HIP
-        if (rdna2_flash && partial && !(l.local && swa_min_pos > 0)) {
+        if (rdna2_flash && partial) {
             const bool prompt = n >= 16 && !tree && !proposing;
             // Every local history fits in the window, whatever its position.
             const int splits = prompt ? prompt_splits(n, l.local) : decode_splits(l.local ? 0 : pos);
@@ -443,7 +485,8 @@ struct Engine {
                 constexpr int tokens = 64 / Heads;
                 attention_rdna2_prefill<Local, Q8, Heads>
                     <<<dim3(queries / head / Heads, (n + tokens - 1) / tokens, splits), dim3(32, 4), 0, stream>>>(
-                        q.p + offset, cache + l.cache, partial->p, pos, l.capacity, n, tree, position);
+                        q.p + offset, cache + l.cache, partial->p, pos, l.capacity, n, tree, position,
+                        Local ? swa_min_ptr : nullptr);
             };
             if (proposing) launch.template operator()<true, false, 4>();
             else if (l.local) launch.template operator()<true, false>();
@@ -454,18 +497,19 @@ struct Engine {
             return;
         }
         // The local ring has at most 2048 entries. Its split count stays
-        // independent of the total context and the global graph buckets.
-        const int splits = l.local ? ((local_flash && !proposing && n > batch && swa_min_pos == 0) ? 16 : 0) : global_splits(pos, n);
+        // independent of the total context, global graph buckets, and device_swa_min_pos.
+        const int splits = l.local ? ((local_flash && !proposing && n > batch) ? 16 : 0) : global_splits(pos, n);
         if (partial && splits) {
             auto launch = [&]<bool Local, bool StageKeys = false>() {
                 attention_tiles<Local, StageKeys><<<dim3(2, n, splits), 32, 0, stream>>>(
-                    q.p + offset, cache + l.cache, partial->p, pos, l.capacity, tree, position);
+                    q.p + offset, cache + l.cache, partial->p, pos, l.capacity, tree, position,
+                    Local ? swa_min_ptr : nullptr);
             };
             if (tiled_kv && !l.local) {
                 auto tiled = [&]<KVLoad Load>() {
                     const int waves = Load == KVLoad::Q8Shared ? 8 : (n % 2 == 0 ? 2 : 1);
                     attention_tiles<false, false, Load><<<dim3(2, n / waves, splits), dim3(32, waves), 0, stream>>>(
-                        q.p + offset, cache + l.cache, partial->p, pos, l.capacity, tree, position);
+                        q.p + offset, cache + l.cache, partial->p, pos, l.capacity, tree, position, nullptr);
                 };
                 if (!q8_kv) tiled.operator()<KVLoad::Tiled>();
                 else if (n % 8 == 0) tiled.operator()<KVLoad::Q8Shared>();
@@ -478,16 +522,16 @@ struct Engine {
             // Before the first WMMA split, keep the short-context FP32 algorithm.
             attend<1, true><<<dim3(queries / head, n), dim3(32, 8), 0, stream>>>(
                 q.p + offset, cache + l.cache, gate.p + offset, attention.p + offset, pos, l.capacity, l.k.rows,
-                false, false, tree, position, 0);
+                false, false, tree, position, 0, nullptr);
         } else if (rdna4 && l.local && n > 1 && n <= batch) {
             attend<2><<<dim3(queries / head / 2, n), dim3(32, 8), 0, stream>>>(
                 q.p + offset, cache + l.cache, proposing ? nullptr : gate.p + offset, attention.p + offset, pos, l.capacity, l.k.rows,
-                true, proposing, tree, position, swa_min_pos);
+                true, proposing, tree, position, 0, swa_min_ptr);
         } else
 #endif
             attend<<<dim3(queries / head, n), dim3(32, 8), 0, stream>>>(
                 q.p + offset, cache + l.cache, proposing ? nullptr : gate.p + offset, attention.p + offset, pos, l.capacity, l.k.rows,
-                l.local, proposing, tree, position, l.local ? swa_min_pos : 0);
+                l.local, proposing, tree, position, 0, swa_min_ptr);
     }
 
     void inject(int pos, int n, int first = 0, half* cache = nullptr) {
@@ -594,7 +638,7 @@ struct Engine {
                 project(model, input, n, {{l.k, k.p}, {l.v, v.p}, {l.q, q.p}, {l.attn_gate, gate.p}});
             // Projection and FFN weights are shared. RoPE, attention and tree
             // visibility are local to each conversation, even at equal positions.
-            for (const auto& group : groups) attend_group(model, l, group);
+            for (const auto& group : groups) attend_group(model, l, i - 1, group);
             linear(model, l.out, attention.p, tmp.p, n);
             post(l.post_attn, l.attn_base, &l.ffn_norm);
             input = pre(l.ffn_norm, l.ffn_conv, l.ffn_base);
@@ -957,8 +1001,158 @@ struct Engine {
     std::string active_cache_salt;
 #ifdef TINTERO_HAVE_MONGRELKV
     tintero::mongrelkv::Policy mk_policy;
-    std::unique_ptr<uint16_t, decltype(&cudaFreeHost)> mk_pinned_stage{nullptr, cudaFreeHost};
-    size_t mk_pinned_cap_elems = 0;
+
+    // Bounded fixed-size reusable pinned staging ring (2 x 8 MiB = 16 MiB cap; never grows unboundedly).
+    struct MkPinnedRing {
+        static constexpr size_t kSlots = tintero::mongrelkv::kDefaultPinnedRingSlots;
+        static constexpr size_t kSlotBytes = tintero::mongrelkv::kDefaultPinnedRingSlotBytes;
+        uint8_t* slots[kSlots] = {};
+        cudaEvent_t events[kSlots] = {};
+        bool pending[kSlots] = {};
+        size_t next_slot = 0;
+        bool initialized = false;
+        bool usable = false;
+
+        ~MkPinnedRing() {
+            drain_noexcept();
+            for (size_t i = 0; i < kSlots; ++i) {
+                if (events[i]) (void)cudaEventDestroy(events[i]);
+                if (slots[i]) (void)cudaFreeHost(slots[i]);
+            }
+        }
+
+        void ensure_init() {
+            if (initialized) return;
+            initialized = true;
+            usable = true;
+            for (size_t i = 0; i < kSlots; ++i) {
+                void* ptr = nullptr;
+                if (cudaHostAlloc(&ptr, kSlotBytes, cudaHostAllocDefault) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&events[i], cudaEventDisableTiming) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    usable = false;
+                    for (size_t j = 0; j <= i; ++j) {
+                        if (events[j]) { (void)cudaEventDestroy(events[j]); events[j] = nullptr; }
+                        if (slots[j]) { (void)cudaFreeHost(slots[j]); slots[j] = nullptr; }
+                    }
+                    return;
+                }
+                slots[i] = static_cast<uint8_t*>(ptr);
+            }
+        }
+
+        void upload_async(void* dst_dev, const void* src_host, size_t bytes, cudaStream_t s) {
+            if (bytes == 0u) return;
+            ensure_init();
+            if (!usable) {
+                check(cudaMemcpyAsync(dst_dev, src_host, bytes, cudaMemcpyHostToDevice, s));
+                return;
+            }
+            const auto chunks = tintero::mongrelkv::plan_pinned_ring_chunks(bytes, kSlotBytes, kSlots, next_slot);
+            const auto* src_b = static_cast<const uint8_t*>(src_host);
+            auto* dst_b = static_cast<uint8_t*>(dst_dev);
+            for (const auto& c : chunks) {
+                if (pending[c.slot]) {
+                    check(cudaEventSynchronize(events[c.slot]));
+                    pending[c.slot] = false;
+                }
+                std::memcpy(slots[c.slot], src_b + c.offset, c.bytes);
+                check(cudaMemcpyAsync(dst_b + c.offset, slots[c.slot], c.bytes, cudaMemcpyHostToDevice, s));
+                check(cudaEventRecord(events[c.slot], s));
+                pending[c.slot] = true;
+                next_slot = (c.slot + 1u) % kSlots;
+            }
+        }
+
+        void drain_noexcept() noexcept {
+            for (size_t i = 0; i < kSlots; ++i) {
+                if (pending[i] && events[i]) {
+                    (void)cudaEventSynchronize(events[i]);
+                    pending[i] = false;
+                }
+            }
+        }
+    } mk_pinned_ring;
+
+    // Bounded tenant-isolated GPU hydrated source cache (checked against live VRAM headroom).
+    struct MkHydratedGpuEntry {
+        uint32_t n_tokens = 0;
+        int64_t swa_min_pos = 0;
+        std::vector<uint16_t> layer_ids;
+        size_t layer_plane_elems = 0; // n_tokens * 2 * head per plane (K or V)
+        half* d_planes = nullptr;     // Contiguous [layer_ids.size() * 2 * layer_plane_elems]
+
+        MkHydratedGpuEntry() = default;
+        MkHydratedGpuEntry(MkHydratedGpuEntry&& o) noexcept
+            : n_tokens(o.n_tokens), swa_min_pos(o.swa_min_pos), layer_ids(std::move(o.layer_ids)),
+              layer_plane_elems(o.layer_plane_elems), d_planes(o.d_planes) {
+            o.d_planes = nullptr;
+        }
+        MkHydratedGpuEntry& operator=(MkHydratedGpuEntry&& o) noexcept {
+            if (this != &o) {
+                if (d_planes) (void)cudaFree(d_planes);
+                n_tokens = o.n_tokens;
+                swa_min_pos = o.swa_min_pos;
+                layer_ids = std::move(o.layer_ids);
+                layer_plane_elems = o.layer_plane_elems;
+                d_planes = o.d_planes;
+                o.d_planes = nullptr;
+            }
+            return *this;
+        }
+        MkHydratedGpuEntry(const MkHydratedGpuEntry&) = delete;
+        MkHydratedGpuEntry& operator=(const MkHydratedGpuEntry&) = delete;
+        ~MkHydratedGpuEntry() {
+            if (d_planes) (void)cudaFree(d_planes);
+        }
+    };
+    tintero::mongrelkv::TenantHydratedCache<MkHydratedGpuEntry> mk_gpu_cache;
+
+    void configure_mk_gpu_cache() {
+        auto env_u64 = [](const char* name, size_t fallback) -> size_t {
+            const char* v = std::getenv(name);
+            if (!v || !*v) return fallback;
+            size_t out = fallback;
+            const auto res = std::from_chars(v, v + std::strlen(v), out);
+            return (res.ec == std::errc{} && res.ptr == v + std::strlen(v)) ? out : fallback;
+        };
+        tintero::mongrelkv::HydratedCacheConfig cfg;
+        cfg.max_entries = env_u64("TINTERO_MK_GPU_CACHE_ENTRIES", 8u);
+        cfg.max_bytes = env_u64("TINTERO_MK_GPU_CACHE_MIB", 256u) << 20;
+        cfg.min_free_vram_bytes = env_u64("TINTERO_MK_GPU_MIN_FREE_MIB", 512u) << 20;
+        mk_gpu_cache.configure(cfg);
+    }
+
+    static size_t query_free_vram_bytes() noexcept {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0u;
+        }
+        return free_b;
+    }
+
+    // F2 P0 Rollback: zero-scrub ALL touched GPU KV/state slices, clear CUDA/HIP error state,
+    // reset host isolation/prefix metadata cleanly without terminating the daemon.
+    void rollback_mongrel_kv_phase2(bool clear_gpu_cache = true) noexcept {
+        (void)cudaGetLastError();
+        (void)cudaStreamSynchronize(stream);
+        (void)cudaGetLastError();
+        mk_pinned_ring.drain_noexcept();
+        (void)cudaMemset(target.cache.p, 0, target.layout.cache_size * sizeof(half));
+        if (draft) (void)cudaMemset(draft->cache.p, 0, draft->layout.cache_size * sizeof(half));
+        (void)cudaMemset(device_swa_min_pos.p, 0, size_t(layers) * sizeof(int));
+        (void)cudaDeviceSynchronize();
+        (void)cudaGetLastError();
+        swa_min_pos = 0;
+        saved.ids.clear();
+        saved.first = -1;
+        saved.mongrel_kv_isolated = false;
+        saved.isolation_tag = 0;
+        live_mongrel_kv_isolated = false;
+        active_cache_salt.clear();
+        if (clear_gpu_cache) mk_gpu_cache.clear();
+    }
 #endif
     // Verified on HIP and CUDA (L4, sm_89); TINTERO_GLIMMER_NO_REUSE=1 opts out.
     static bool reuse_enabled() {
@@ -1098,7 +1292,7 @@ struct Engine {
             rows += n;
         }
         check(cudaMemcpy(ids.p, block, rows * sizeof(int), cudaMemcpyHostToDevice));
-        if (count == 1 && !active.front()->rid && swa_min_pos == 0)
+        if (count == 1 && !active.front()->rid)
             run_target(groups[0].pos, rows, rows, groups[0].tree, rows == 1 + proposals);
         else
             forward_groups(target, rows, rows, {groups, active.size()});
@@ -1145,7 +1339,7 @@ struct Engine {
             saved.mongrel_kv_isolated = false;
             saved.isolation_tag = 0;
             live_mongrel_kv_isolated = false;
-            swa_min_pos = 0;
+            set_device_swa_min_pos(0, stream);
             active_cache_salt = cache_salt;
         }
         // Benchmark mode only. Measure a tail at a given position without
@@ -1293,19 +1487,38 @@ struct Engine {
             fail(cst, err);
             return;
         }
+        mk::HydratedCacheKey cache_key;
+        cache_key.tenant_id = mk_req.tenant_id;
+        cache_key.sha256_hex = loaded.sha256_hex;
+        cache_key.crc32 = loaded.crc32;
+        cache_key.pos_offset = mk_req.pos_offset;
+        cache_key.captured_token_origin = static_cast<int64_t>(loaded.captured_token_origin);
+        cache_key.isolation_salt = loaded.isolation_salt;
+        cache_key.geometry_tag = "glimmer:52L:kv2:h128";
+
+        MkHydratedGpuEntry* cached_gpu = mk_gpu_cache.get(cache_key);
         mk::GlimmerMkkvHydration hyd;
-        const mk::Status hst = mk::hydrate_glimmer_mkkv_fp16(
-            loaded.wire_bytes.data(), loaded.wire_bytes.size(),
-            mk_req.pos_offset, static_cast<uint32_t>(layers), 2u, static_cast<uint32_t>(head),
-            loaded.isolation_salt, hyd, err, static_cast<int64_t>(loaded.captured_token_origin));
-        if (hst != mk::Status::Ok) {
-            fail(hst, err);
-            return;
+        uint32_t hydrated_n_tokens = 0;
+        int64_t hydrated_swa_min_pos = 0;
+        if (cached_gpu != nullptr) {
+            hydrated_n_tokens = cached_gpu->n_tokens;
+            hydrated_swa_min_pos = cached_gpu->swa_min_pos;
+        } else {
+            const mk::Status hst = mk::hydrate_glimmer_mkkv_fp16(
+                loaded.wire_bytes.data(), loaded.wire_bytes.size(),
+                mk_req.pos_offset, static_cast<uint32_t>(layers), 2u, static_cast<uint32_t>(head),
+                loaded.isolation_salt, hyd, err, static_cast<int64_t>(loaded.captured_token_origin));
+            if (hst != mk::Status::Ok) {
+                fail(hst, err);
+                return;
+            }
+            hydrated_n_tokens = hyd.n_tokens;
+            hydrated_swa_min_pos = hyd.swa_min_pos;
         }
-        if (hyd.swa_min_pos < 0 || hyd.swa_min_pos > static_cast<int64_t>(capacity) ||
-            suffix_prompt.size() > static_cast<size_t>(capacity) - static_cast<size_t>(hyd.swa_min_pos) ||
+        if (hydrated_swa_min_pos < 0 || hydrated_swa_min_pos > static_cast<int64_t>(capacity) ||
+            suffix_prompt.size() > static_cast<size_t>(capacity) - static_cast<size_t>(hydrated_swa_min_pos) ||
             static_cast<size_t>(limit) >
-                static_cast<size_t>(capacity) - static_cast<size_t>(hyd.swa_min_pos) - suffix_prompt.size()) {
+                static_cast<size_t>(capacity) - static_cast<size_t>(hydrated_swa_min_pos) - suffix_prompt.size()) {
             fail(mk::Status::CapacityExceeded, "hydrated MKKV span + suffix + limit exceeds Glimmer context");
             return;
         }
@@ -1313,131 +1526,175 @@ struct Engine {
             fail(mk::Status::CapacityExceeded, "Glimmer suffix prefill limit exceeded");
             return;
         }
-        for (const auto& hl : hyd.global_layers) {
-            if (hl.layer_id >= static_cast<uint16_t>(layers)) {
-                fail(mk::Status::UnsupportedArchitecture, "hydrated MKKV layer_id out of Glimmer range");
-                return;
-            }
-            const auto& blk = target.layout.blocks[hl.layer_id];
-            if (blk.local || blk.k.rows != int(2 * head) ||
-                mk_req.pos_offset + int64_t(hyd.n_tokens) > int64_t(blk.capacity)) {
-                fail(mk::Status::UnsupportedArchitecture, "hydrated MKKV layer conflicts with Glimmer layout");
-                return;
+        if (cached_gpu == nullptr) {
+            for (const auto& hl : hyd.global_layers) {
+                if (hl.layer_id >= static_cast<uint16_t>(layers)) {
+                    fail(mk::Status::UnsupportedArchitecture, "hydrated MKKV layer_id out of Glimmer range");
+                    return;
+                }
+                const auto& blk = target.layout.blocks[hl.layer_id];
+                if (blk.local || blk.k.rows != int(2 * head) ||
+                    mk_req.pos_offset + int64_t(hyd.n_tokens) > int64_t(blk.capacity)) {
+                    fail(mk::Status::UnsupportedArchitecture, "hydrated MKKV layer conflicts with Glimmer layout");
+                    return;
+                }
             }
         }
 
-        // Phase 2: atomic GPU cache commit with full prior-tenant scrub + strict cache isolation.
+        // Phase 2: atomic GPU cache commit with full prior-tenant scrub, bounded pinned ring,
+        // tenant-isolated GPU source cache, device-side SWA floor, and F2 noexcept rollback.
         const auto begin = Clock::now();
-        saved.ids.clear();
-        saved.first = -1;
-        saved.mongrel_kv_isolated = true;
-        saved.isolation_tag = loaded.isolation_tag;
-        live_mongrel_kv_isolated = true;
-        active_cache_salt.clear();
+        size_t emitted_tokens = 0;
+        const size_t total_prompt = static_cast<size_t>(hydrated_n_tokens) + suffix_prompt.size();
+        mk::Phase2RollbackGuard rollback_guard([this]() { rollback_mongrel_kv_phase2(/*clear_gpu_cache=*/true); });
+        try {
+            saved.ids.clear();
+            saved.first = -1;
+            saved.mongrel_kv_isolated = true;
+            saved.isolation_tag = loaded.isolation_tag;
+            live_mongrel_kv_isolated = true;
+            active_cache_salt.clear();
 
-        size_t total_stage_elems = 0;
-        for (const auto& hl : hyd.global_layers) {
-            total_stage_elems += hl.k_f16.size() + hl.v_f16.size();
-        }
-        uint16_t* pinned = mk_pinned_stage.get();
-        if (total_stage_elems > mk_pinned_cap_elems) {
-            void* new_ptr = nullptr;
-            const cudaError_t alloc_st =
-                cudaHostAlloc(&new_ptr, total_stage_elems * sizeof(uint16_t), cudaHostAllocDefault);
-            if (alloc_st == cudaSuccess) {
-                mk_pinned_stage.reset(static_cast<uint16_t*>(new_ptr));
-                mk_pinned_cap_elems = total_stage_elems;
-                pinned = mk_pinned_stage.get();
+            check(cudaMemsetAsync(target.cache.p, 0, target.layout.cache_size * sizeof(half), stream));
+            if (cached_gpu != nullptr) {
+                const size_t plane_bytes = cached_gpu->layer_plane_elems * sizeof(half);
+                for (size_t li = 0; li < cached_gpu->layer_ids.size(); ++li) {
+                    const auto& blk = target.layout.blocks[cached_gpu->layer_ids[li]];
+                    const size_t row_elems = static_cast<size_t>(blk.k.rows);
+                    const size_t base_off = static_cast<size_t>(mk_req.pos_offset) * row_elems;
+                    const size_t v_plane = static_cast<size_t>(blk.capacity) * row_elems;
+                    const half* src_k = cached_gpu->d_planes + (li * 2u) * cached_gpu->layer_plane_elems;
+                    const half* src_v = src_k + cached_gpu->layer_plane_elems;
+                    check(cudaMemcpyAsync(target.cache.p + blk.cache + base_off,
+                                          src_k, plane_bytes, cudaMemcpyDeviceToDevice, stream));
+                    check(cudaMemcpyAsync(target.cache.p + blk.cache + v_plane + base_off,
+                                          src_v, plane_bytes, cudaMemcpyDeviceToDevice, stream));
+                }
             } else {
-                (void)cudaGetLastError();
-                pinned = nullptr;
+                for (const auto& hl : hyd.global_layers) {
+                    const auto& blk = target.layout.blocks[hl.layer_id];
+                    const size_t row_elems = static_cast<size_t>(blk.k.rows);
+                    const size_t base_off = static_cast<size_t>(mk_req.pos_offset) * row_elems;
+                    const size_t v_plane = static_cast<size_t>(blk.capacity) * row_elems;
+                    const size_t k_bytes = hl.k_f16.size() * sizeof(uint16_t);
+                    const size_t v_bytes = hl.v_f16.size() * sizeof(uint16_t);
+                    mk_pinned_ring.upload_async(target.cache.p + blk.cache + base_off,
+                                                hl.k_f16.data(), k_bytes, stream);
+                    mk_pinned_ring.upload_async(target.cache.p + blk.cache + v_plane + base_off,
+                                                hl.v_f16.data(), v_bytes, stream);
+                }
+                check(cudaStreamSynchronize(stream));
+                mk_pinned_ring.drain_noexcept();
+
+                // Populate bounded tenant-isolated GPU source cache if VRAM headroom allows.
+                if (!hyd.global_layers.empty()) {
+                    const size_t plane_elems = hyd.global_layers[0].k_f16.size();
+                    const size_t total_cache_elems = hyd.global_layers.size() * 2u * plane_elems;
+                    const size_t total_cache_bytes = total_cache_elems * sizeof(half);
+                    if (total_cache_bytes > 0u && mk_gpu_cache.prepare_insert(total_cache_bytes, query_free_vram_bytes)) {
+                        half* d_planes = nullptr;
+                        if (cudaMalloc(&d_planes, total_cache_bytes) == cudaSuccess) {
+                            MkHydratedGpuEntry entry;
+                            entry.n_tokens = hyd.n_tokens;
+                            entry.swa_min_pos = hyd.swa_min_pos;
+                            entry.layer_plane_elems = plane_elems;
+                            entry.d_planes = d_planes;
+                            entry.layer_ids.reserve(hyd.global_layers.size());
+                            const size_t plane_bytes = plane_elems * sizeof(half);
+                            bool copy_ok = true;
+                            for (size_t li = 0; li < hyd.global_layers.size(); ++li) {
+                                const auto& hl = hyd.global_layers[li];
+                                entry.layer_ids.push_back(hl.layer_id);
+                                const auto& blk = target.layout.blocks[hl.layer_id];
+                                const size_t row_elems = static_cast<size_t>(blk.k.rows);
+                                const size_t base_off = static_cast<size_t>(mk_req.pos_offset) * row_elems;
+                                const size_t v_plane = static_cast<size_t>(blk.capacity) * row_elems;
+                                half* dst_k = d_planes + (li * 2u) * plane_elems;
+                                half* dst_v = dst_k + plane_elems;
+                                if (cudaMemcpyAsync(dst_k, target.cache.p + blk.cache + base_off,
+                                                    plane_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+                                    cudaMemcpyAsync(dst_v, target.cache.p + blk.cache + v_plane + base_off,
+                                                    plane_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                                    (void)cudaGetLastError();
+                                    copy_ok = false;
+                                    break;
+                                }
+                            }
+                            if (copy_ok && cudaStreamSynchronize(stream) == cudaSuccess) {
+                                mk_gpu_cache.put(cache_key, total_cache_bytes, std::move(entry));
+                            } else {
+                                (void)cudaGetLastError();
+                            }
+                        } else {
+                            (void)cudaGetLastError();
+                        }
+                    }
+                }
             }
+
+            // Update persistent device-side per-layer SWA floor via async H2D memcpy so
+            // prompt_graph, decode_graph, rdna2_flash, and local_flash all stay active!
+            struct SwaGuard {
+                Engine& eng;
+                ~SwaGuard() noexcept { eng.clear_device_swa_min_pos_noexcept(eng.stream); }
+            } swa_guard{*this};
+            set_device_swa_min_pos(static_cast<int>(hydrated_swa_min_pos), stream);
+
+            const int chunk = rdna2 ? prefill_chunk : (tensor_cores ? prefill : batch);
+            int pos = swa_min_pos;
+            const int end_prompt = swa_min_pos + static_cast<int>(suffix_prompt.size());
+            while (pos < end_prompt) {
+                if (stopped()) {
+                    rollback_guard.disarm();
+                    std::cout << "DONE 0 " << total_prompt << " 0 0 cancel 0 0 " << hydrated_n_tokens
+                              << " tier=mongrelkv" << std::endl;
+                    return;
+                }
+                const int n = std::min(chunk, end_prompt - pos);
+                check(cudaMemcpy(ids.p, suffix_prompt.data() + (pos - swa_min_pos),
+                                 size_t(n) * sizeof(int), cudaMemcpyHostToDevice));
+                const bool last = pos + n == end_prompt;
+                run_target(pos, n, last, nullptr, !last);
+                advance_kv(target.cache.p, pos, n);
+                pos += n;
+            }
+            Decode state;
+            auto& tokens = state.tokens;
+            tokens = predict(1);
+            emitted_tokens = tokens.size();
+            if (serving) std::cout << "T " << tokens.front() << std::endl;
+            const auto ready = Clock::now();
+            state.pos = pos;
+            state.limit = limit;
+            state.cache = target.cache.p;
+            state.draft_cache = nullptr;
+            Decode* one = &state;
+            while (!state.done(false) && !stopped()) {
+                decode({&one, 1}, 0, false);
+                emitted_tokens = state.tokens.size();
+            }
+            const auto end = Clock::now();
+            const double prompt_ms = std::chrono::duration<double, std::milli>(ready - begin).count();
+            const double decode_ms = std::chrono::duration<double, std::milli>(end - ready).count();
+            rollback_guard.disarm();
+            std::cout << "DONE " << tokens.size() << ' ' << total_prompt << ' ' << prompt_ms << ' ' << decode_ms << ' '
+                      << (!state.done()                                  ? "cancel"
+                          : tokens.back() == eos || tokens.back() == eot ? "stop"
+                                                                         : "length")
+                      << " 0 0 " << hydrated_n_tokens << " tier=mongrelkv" << std::endl;
+        } catch (const std::exception& e) {
+            rollback_guard.trigger_now();
+            std::cout << "ERR mongrel_kv:io_error: Phase-2 GPU hydration/execution failed (rolled back): "
+                      << e.what() << std::endl;
+            std::cout << "DONE " << emitted_tokens << ' ' << total_prompt << " 0 0 cancel 0 0 0 tier=mongrelkv"
+                      << std::endl;
+        } catch (...) {
+            rollback_guard.trigger_now();
+            std::cout << "ERR mongrel_kv:io_error: Phase-2 GPU hydration/execution failed (rolled back: unknown error)"
+                      << std::endl;
+            std::cout << "DONE " << emitted_tokens << ' ' << total_prompt << " 0 0 cancel 0 0 0 tier=mongrelkv"
+                      << std::endl;
         }
-
-        // Ensure stream completes before host staging memory (`mk_pinned_stage` or `hyd`) can be
-        // reused or destroyed, including on early exception paths.
-        struct StreamSyncGuard {
-            cudaStream_t s = nullptr;
-            bool armed = false;
-            ~StreamSyncGuard() {
-                if (armed) (void)cudaStreamSynchronize(s);
-            }
-        } sync_guard{stream, false};
-
-        check(cudaMemsetAsync(target.cache.p, 0, target.layout.cache_size * sizeof(half), stream));
-        sync_guard.armed = true;
-        size_t stage_off = 0;
-        for (const auto& hl : hyd.global_layers) {
-            const auto& blk = target.layout.blocks[hl.layer_id];
-            const size_t row_elems = static_cast<size_t>(blk.k.rows);
-            const size_t base_off = static_cast<size_t>(mk_req.pos_offset) * row_elems;
-            const size_t v_plane = static_cast<size_t>(blk.capacity) * row_elems;
-            const size_t k_bytes = hl.k_f16.size() * sizeof(uint16_t);
-            const size_t v_bytes = hl.v_f16.size() * sizeof(uint16_t);
-            if (pinned != nullptr) {
-                uint16_t* k_stage = pinned + stage_off;
-                std::memcpy(k_stage, hl.k_f16.data(), k_bytes);
-                stage_off += hl.k_f16.size();
-                check(cudaMemcpyAsync(target.cache.p + blk.cache + base_off,
-                                      k_stage, k_bytes, cudaMemcpyHostToDevice, stream));
-                uint16_t* v_stage = pinned + stage_off;
-                std::memcpy(v_stage, hl.v_f16.data(), v_bytes);
-                stage_off += hl.v_f16.size();
-                check(cudaMemcpyAsync(target.cache.p + blk.cache + v_plane + base_off,
-                                      v_stage, v_bytes, cudaMemcpyHostToDevice, stream));
-            } else {
-                check(cudaMemcpyAsync(target.cache.p + blk.cache + base_off,
-                                      hl.k_f16.data(), k_bytes, cudaMemcpyHostToDevice, stream));
-                check(cudaMemcpyAsync(target.cache.p + blk.cache + v_plane + base_off,
-                                      hl.v_f16.data(), v_bytes, cudaMemcpyHostToDevice, stream));
-            }
-        }
-        check(cudaStreamSynchronize(stream));
-        sync_guard.armed = false;
-
-        struct SwaGuard {
-            int& ref;
-            ~SwaGuard() { ref = 0; }
-        } swa_guard{swa_min_pos};
-        swa_min_pos = static_cast<int>(hyd.swa_min_pos);
-
-        const int chunk = rdna2 ? prefill_chunk : (tensor_cores ? prefill : batch);
-        int pos = swa_min_pos;
-        const int end_prompt = swa_min_pos + static_cast<int>(suffix_prompt.size());
-        const size_t total_prompt = static_cast<size_t>(hyd.n_tokens) + suffix_prompt.size();
-        while (pos < end_prompt) {
-            if (stopped()) {
-                std::cout << "DONE 0 " << total_prompt << " 0 0 cancel 0 0 " << hyd.n_tokens
-                          << " tier=mongrelkv" << std::endl;
-                return;
-            }
-            const int n = std::min(chunk, end_prompt - pos);
-            check(cudaMemcpy(ids.p, suffix_prompt.data() + (pos - swa_min_pos),
-                             size_t(n) * sizeof(int), cudaMemcpyHostToDevice));
-            const bool last = pos + n == end_prompt;
-            forward(target, pos, n, last, nullptr, nullptr, nullptr);
-            advance_kv(target.cache.p, pos, n);
-            pos += n;
-        }
-        Decode state;
-        auto& tokens = state.tokens;
-        tokens = predict(1);
-        if (serving) std::cout << "T " << tokens.front() << std::endl;
-        const auto ready = Clock::now();
-        state.pos = pos;
-        state.limit = limit;
-        state.cache = target.cache.p;
-        state.draft_cache = nullptr;
-        Decode* one = &state;
-        while (!state.done(false) && !stopped()) decode({&one, 1}, 0, false);
-        const auto end = Clock::now();
-        const double prompt_ms = std::chrono::duration<double, std::milli>(ready - begin).count();
-        const double decode_ms = std::chrono::duration<double, std::milli>(end - ready).count();
-        std::cout << "DONE " << tokens.size() << ' ' << total_prompt << ' ' << prompt_ms << ' ' << decode_ms << ' '
-                  << (!state.done()                                  ? "cancel"
-                      : tokens.back() == eos || tokens.back() == eot ? "stop"
-                                                                     : "length")
-                  << " 0 0 " << hyd.n_tokens << " tier=mongrelkv" << std::endl;
     }
 #endif
 };
@@ -1499,6 +1756,8 @@ int main(int argc, char** argv) try {
             mk_policy.expected_tokenizer_fingerprint = next();
         } else if (a == "--mongrel-kv-adapter-fingerprint") {
             mk_policy.expected_adapter_fingerprint = next();
+        } else if (a == "--mongrel-kv-immutable-page-cache") {
+            mk_policy.immutable_page_cache = true;
 #endif
         } else if (a.starts_with("--")) {
             throw std::runtime_error("unknown option: " + a);
@@ -1715,7 +1974,17 @@ int main(int argc, char** argv) try {
         if (!input.eof() || ids.empty()) throw std::runtime_error("expected token IDs");
 #ifdef TINTERO_HAVE_MONGRELKV
         if (has_mongrel_kv) {
-            engine.request_mongrel_kv(mk_req, ids, limit, proposals, dump.is_open() ? &dump : nullptr);
+            try {
+                engine.request_mongrel_kv(mk_req, ids, limit, proposals, dump.is_open() ? &dump : nullptr);
+            } catch (const std::exception& e) {
+                engine.rollback_mongrel_kv_phase2(/*clear_gpu_cache=*/true);
+                std::cout << "ERR mongrel_kv:io_error: " << e.what() << std::endl;
+                std::cout << "DONE 0 " << ids.size() << " 0 0 cancel 0 0 0 tier=mongrelkv" << std::endl;
+            } catch (...) {
+                engine.rollback_mongrel_kv_phase2(/*clear_gpu_cache=*/true);
+                std::cout << "ERR mongrel_kv:io_error: unexpected MongrelKV failure" << std::endl;
+                std::cout << "DONE 0 " << ids.size() << " 0 0 cancel 0 0 0 tier=mongrelkv" << std::endl;
+            }
             continue;
         }
 #endif

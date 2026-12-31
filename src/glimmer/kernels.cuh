@@ -137,8 +137,9 @@ __global__ void norm_rope_pair(float* k, const float* k_norm, const float* v, fl
 template <int Heads = 1, bool Tiled = false>
 __global__ void attend(const float* q, const half* cache, const float* gate, float* y, int pos, int capacity, int kv,
                        bool local, bool draft, const Paths* paths = nullptr, const int* position = nullptr,
-                       int swa_min_pos = 0) {
+                       int swa_min_pos = 0, const int* swa_min_pos_ptr = nullptr) {
     if (position) pos = *position;
+    if (local && swa_min_pos_ptr) swa_min_pos = *swa_min_pos_ptr;
     constexpr int warps = 8;
     const int lane = threadIdx.x, warp = threadIdx.y;
     const int start = (blockIdx.y * queries + blockIdx.x * Heads * head) + 4 * lane;

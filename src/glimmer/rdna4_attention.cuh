@@ -67,7 +67,7 @@ constexpr int partial_stride = head + 2;
 enum class KVLoad { Linear, Tiled, Q8, Q8Shared };
 template <bool Local, bool StageKeys = false, KVLoad Load = KVLoad::Linear>
 __global__ void attention_tiles(const float* q, const half* cache, float* partial, int pos, int capacity,
-                                const Paths* paths, const int* position) {
+                                const Paths* paths, const int* position, const int* swa_min_pos_ptr = nullptr) {
 #ifdef __gfx1201__
     using H = Fragment;
     using F = float __attribute__((ext_vector_type(8)));
@@ -80,7 +80,8 @@ __global__ void attention_tiles(const float* q, const half* cache, float* partia
     const int token = Tiled ? blockIdx.y * blockDim.y + threadIdx.y : blockIdx.y;
     const int h = blockIdx.x * 16 + lane;
     const int end = pos + (paths ? paths->depth[token] : token) + 1;
-    const int begin = Local ? max(0, end - window) : 0;
+    const int smin = (Local && swa_min_pos_ptr) ? *swa_min_pos_ptr : 0;
+    const int begin = Local ? max(smin, end - window) : 0;
     const int ring = Local ? begin - begin % capacity : 0;
     const int base = (token * 32 + h) * head;
     constexpr int kv = 2 * head;
@@ -255,7 +256,8 @@ template <bool Local, bool Q8 = false, int Heads = 16>
 __launch_bounds__(128)
 __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half* __restrict__ cache,
                                         float* __restrict__ partial, int pos, int capacity, int n,
-                                        const Paths* paths = nullptr, const int* position = nullptr) {
+                                        const Paths* paths = nullptr, const int* position = nullptr,
+                                        const int* swa_min_pos_ptr = nullptr) {
     if (position) pos = *position;
     constexpr bool causal = Heads == 16; // the draft attends to its whole block
     constexpr int tokens = 64 / Heads, kv = 32 / Heads * head, tile = prefill_tile;
@@ -265,7 +267,8 @@ __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half*
     const int tok0 = blockIdx.y * tokens;
     const int tok_count = min(tokens, n - tok0);
     const int end = causal ? pos + tok0 + tok_count : pos + n;
-    const int begin = Local ? max(0, pos + (paths ? 0 : tok0) + 1 - window) : 0;
+    const int smin = (Local && swa_min_pos_ptr) ? *swa_min_pos_ptr : 0;
+    const int begin = Local ? max(smin, pos + (paths ? 0 : tok0) + 1 - window) : 0;
     const int ring = Local ? begin - begin % capacity : 0;
     // Tiles and splits cover absolute positions. A token then adds up its history
     // in the same order whether it is decoded alone or verified in a batch.
@@ -407,7 +410,7 @@ __global__ void attention_rdna2_prefill(const float* __restrict__ q, const half*
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const int k = p + j * 8 + col;
-                    bool visible = k < stop && !(Local && k < next - window);
+                    bool visible = k < stop && !(Local && (k < next - window || k < smin));
                     if (paths && visible && k >= pos) {
                         const int d = paths->depth[k - pos];
                         visible = d <= paths->depth[t] && paths->slot[t][d] == k - pos;

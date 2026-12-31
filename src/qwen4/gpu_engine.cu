@@ -39,6 +39,7 @@
 #include "splitkv.cuh"
 #include "flash_rdna4.cuh"
 
+#include <charconv>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -17839,6 +17840,196 @@ struct GpuModel::Impl {
         if (stream) check_cuda(cudaStreamSynchronize(stream), "profile_sync");
     }
 
+#ifdef TINTERO_HAVE_MONGRELKV
+    // Bounded fixed-size reusable pinned staging ring (2 x 8 MiB = 16 MiB ceiling) eliminating
+    // unpinned pageable double-copies for Qwen4 MHSP hydration.
+    struct MkPinnedRing {
+        static constexpr size_t kSlots = tintero::mongrelkv::kDefaultPinnedRingSlots;
+        static constexpr size_t kSlotBytes = tintero::mongrelkv::kDefaultPinnedRingSlotBytes;
+        uint8_t* slots[kSlots] = {};
+        cudaEvent_t events[kSlots] = {};
+        bool pending[kSlots] = {};
+        size_t next_slot = 0;
+        bool initialized = false;
+        bool usable = false;
+
+        ~MkPinnedRing() {
+            drain_noexcept();
+            for (size_t i = 0; i < kSlots; ++i) {
+                if (events[i]) (void)cudaEventDestroy(events[i]);
+                if (slots[i]) (void)cudaFreeHost(slots[i]);
+            }
+        }
+
+        void ensure_init() {
+            if (initialized) return;
+            initialized = true;
+            usable = true;
+            for (size_t i = 0; i < kSlots; ++i) {
+                void* ptr = nullptr;
+                if (cudaHostAlloc(&ptr, kSlotBytes, cudaHostAllocDefault) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&events[i], cudaEventDisableTiming) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    usable = false;
+                    for (size_t j = 0; j <= i; ++j) {
+                        if (events[j]) { (void)cudaEventDestroy(events[j]); events[j] = nullptr; }
+                        if (slots[j]) { (void)cudaFreeHost(slots[j]); slots[j] = nullptr; }
+                    }
+                    return;
+                }
+                slots[i] = static_cast<uint8_t*>(ptr);
+            }
+        }
+
+        void upload_async(void* dst_dev, const void* src_host, size_t bytes, cudaStream_t s) {
+            if (bytes == 0u) return;
+            ensure_init();
+            if (!usable) {
+                check_cuda(cudaMemcpyAsync(dst_dev, src_host, bytes, cudaMemcpyHostToDevice, s),
+                           "MHSP fallback H2D");
+                return;
+            }
+            const auto chunks = tintero::mongrelkv::plan_pinned_ring_chunks(bytes, kSlotBytes, kSlots, next_slot);
+            const auto* src_b = static_cast<const uint8_t*>(src_host);
+            auto* dst_b = static_cast<uint8_t*>(dst_dev);
+            for (const auto& c : chunks) {
+                if (pending[c.slot]) {
+                    check_cuda(cudaEventSynchronize(events[c.slot]), "MHSP pinned ring wait");
+                    pending[c.slot] = false;
+                }
+                std::memcpy(slots[c.slot], src_b + c.offset, c.bytes);
+                check_cuda(cudaMemcpyAsync(dst_b + c.offset, slots[c.slot], c.bytes, cudaMemcpyHostToDevice, s),
+                           "MHSP pinned ring H2D");
+                check_cuda(cudaEventRecord(events[c.slot], s), "MHSP pinned ring record");
+                pending[c.slot] = true;
+                next_slot = (c.slot + 1u) % kSlots;
+            }
+        }
+
+        void drain_noexcept() noexcept {
+            for (size_t i = 0; i < kSlots; ++i) {
+                if (pending[i] && events[i]) {
+                    (void)cudaEventSynchronize(events[i]);
+                    pending[i] = false;
+                }
+            }
+        }
+    } mk_pinned_ring;
+
+    GpuBuf d_mk_ssm_raw_scratch;
+
+    struct MkHydratedGpuEntry {
+        int n_pos = 0;
+        std::vector<int32_t> tok_hist;
+        uint8_t* d_blob = nullptr;
+        size_t blob_bytes = 0;
+
+        MkHydratedGpuEntry() = default;
+        MkHydratedGpuEntry(MkHydratedGpuEntry&& o) noexcept
+            : n_pos(o.n_pos), tok_hist(std::move(o.tok_hist)), d_blob(o.d_blob), blob_bytes(o.blob_bytes) {
+            o.d_blob = nullptr;
+            o.blob_bytes = 0;
+        }
+        MkHydratedGpuEntry& operator=(MkHydratedGpuEntry&& o) noexcept {
+            if (this != &o) {
+                if (d_blob) (void)cudaFree(d_blob);
+                n_pos = o.n_pos;
+                tok_hist = std::move(o.tok_hist);
+                d_blob = o.d_blob;
+                blob_bytes = o.blob_bytes;
+                o.d_blob = nullptr;
+                o.blob_bytes = 0;
+            }
+            return *this;
+        }
+        MkHydratedGpuEntry(const MkHydratedGpuEntry&) = delete;
+        MkHydratedGpuEntry& operator=(const MkHydratedGpuEntry&) = delete;
+        ~MkHydratedGpuEntry() {
+            if (d_blob) (void)cudaFree(d_blob);
+        }
+    };
+    tintero::mongrelkv::TenantHydratedCache<MkHydratedGpuEntry> mk_gpu_cache;
+    bool mk_gpu_cache_configured = false;
+
+    void ensure_mk_gpu_cache_configured() {
+        if (mk_gpu_cache_configured) return;
+        mk_gpu_cache_configured = true;
+        auto env_u64 = [](const char* name, size_t fallback) -> size_t {
+            const char* v = std::getenv(name);
+            if (!v || !*v) return fallback;
+            size_t out = fallback;
+            const auto res = std::from_chars(v, v + std::strlen(v), out);
+            return (res.ec == std::errc{} && res.ptr == v + std::strlen(v)) ? out : fallback;
+        };
+        tintero::mongrelkv::HydratedCacheConfig cfg;
+        cfg.max_entries = env_u64("TINTERO_MK_GPU_CACHE_ENTRIES", 4u);
+        cfg.max_bytes = env_u64("TINTERO_MK_GPU_CACHE_MIB", 512u) << 20;
+        cfg.min_free_vram_bytes = env_u64("TINTERO_MK_GPU_MIN_FREE_MIB", 512u) << 20;
+        mk_gpu_cache.configure(cfg);
+    }
+
+    static size_t query_mk_free_vram_bytes() noexcept {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0u;
+        }
+        return free_b;
+    }
+
+    void clear_mongrel_kv_cache() {
+        mk_gpu_cache.clear();
+    }
+
+    bool has_mongrel_kv_cache(const tintero::mongrelkv::HydratedCacheKey& key) const {
+        return mk_gpu_cache.contains(key);
+    }
+
+    void rollback_mongrel_kv_phase2() noexcept {
+        (void)cudaGetLastError();
+        (void)cudaStreamSynchronize(stream);
+        (void)cudaGetLastError();
+        mk_pinned_ring.drain_noexcept();
+        mk_gpu_cache.clear();
+        try {
+            forget_prefix();
+            reset();
+        } catch (...) {
+            (void)cudaGetLastError();
+        }
+        (void)cudaGetLastError();
+    }
+
+    bool try_restore_mongrel_kv_cache(const tintero::mongrelkv::HydratedCacheKey& key,
+                                      int& out_n_pos,
+                                      std::vector<int32_t>& out_tok_hist) {
+        ensure_mk_gpu_cache_configured();
+        MkHydratedGpuEntry* hit = mk_gpu_cache.get(key);
+        if (!hit || !hit->d_blob) return false;
+        const size_t need_bytes = checkpoint_bytes(hit->n_pos);
+        if (hit->blob_bytes != need_bytes) return false;
+        ensure_kv_capacity(hit->n_pos);
+        size_t off = 0;
+        auto copy_in = [&](void* live, size_t bytes) {
+            if (!bytes) return;
+            check_cuda(cudaMemcpyAsync(live, hit->d_blob + off, bytes, cudaMemcpyDeviceToDevice, stream),
+                       "MHSP GPU cache D2D restore");
+            off += bytes;
+        };
+        prefix_buffers(copy_in);
+        prefix_kv(hit->n_pos, copy_in);
+        check_cuda(cudaStreamSynchronize(stream), "sync MHSP GPU cache restore");
+        out_n_pos = resume_prefix(hit->n_pos);
+        out_tok_hist = hit->tok_hist;
+        return true;
+    }
+
+    int hydrate_mongrel_kv_direct(const uint8_t* wire,
+                                  size_t wire_len,
+                                  const tintero::mongrelkv::Qwen4MhspRawPlan& plan,
+                                  const tintero::mongrelkv::HydratedCacheKey& cache_key);
+#endif
+
     void reset() {
         if (stashed_decode_M > 0) {
             release_prefill_scratch(/*preserve_graphs=*/true);
@@ -29906,5 +30097,233 @@ GpuModel::MongrelKvLayout GpuModel::mongrel_kv_layout() const {
     }
     return out;
 }
+
+#ifdef TINTERO_HAVE_MONGRELKV
+namespace {
+
+__global__ void mhsp_dequant_tile_gdn_ssm_kernel(const uint8_t* __restrict__ src,
+                                                 float* __restrict__ dst,
+                                                 int gdn_nk,
+                                                 int gdn_nv,
+                                                 int head_elems,
+                                                 int recurrent_quant) {
+    const size_t total = static_cast<size_t>(gdn_nv) * static_cast<size_t>(head_elems);
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid >= total) return;
+    const int vpk = gdn_nv / gdn_nk;
+    const int src_vh = static_cast<int>(tid / static_cast<size_t>(head_elems));
+    const int elem = static_cast<int>(tid % static_cast<size_t>(head_elems));
+    const int qh = src_vh / vpk;
+    const int v = src_vh % vpk;
+    const int dst_vh = v * gdn_nk + qh;
+    float val = 0.0f;
+    if (recurrent_quant == 0) {
+        const uint8_t* p = src + tid * 4u;
+        const uint32_t u = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+        val = __uint_as_float(u);
+    } else if (recurrent_quant == 2) {
+        const uint8_t* p = src + tid * 2u;
+        const uint32_t u = (static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8)) << 16;
+        val = __uint_as_float(u);
+    } else {
+        // MK_RECURRENT_INT8_G32: 2-byte LE FP16 scale followed by up to 32 int8 elements per group.
+        const size_t g = tid >> 5;
+        const size_t off = tid & 31u;
+        const uint8_t* gp = src + g * 34u;
+        const uint16_t s_bits = static_cast<uint16_t>(gp[0]) | (static_cast<uint16_t>(gp[1]) << 8);
+        __half s_h;
+        memcpy(&s_h, &s_bits, sizeof(s_h));
+        const float scale = __half2float(s_h);
+        const int8_t q = static_cast<int8_t>(gp[2u + off]);
+        val = static_cast<float>(q) * scale;
+    }
+    dst[static_cast<size_t>(dst_vh) * static_cast<size_t>(head_elems) + static_cast<size_t>(elem)] = val;
+}
+
+} // namespace
+
+int GpuModel::Impl::hydrate_mongrel_kv_direct(const uint8_t* wire,
+                                              size_t wire_len,
+                                              const tintero::mongrelkv::Qwen4MhspRawPlan& plan,
+                                              const tintero::mongrelkv::HydratedCacheKey& cache_key) {
+    ensure_mk_gpu_cache_configured();
+    const int n_pos = static_cast<int>(plan.n_pos);
+    ensure_kv_capacity(n_pos);
+
+    size_t max_raw_ssm_bytes = 0;
+    for (const auto& gl : plan.gdn_layers) {
+        if (gl.raw_ssm_offset > wire_len || gl.raw_ssm_bytes > wire_len - gl.raw_ssm_offset)
+            throw std::invalid_argument("MHSP raw GDN slice out of wire bounds");
+        max_raw_ssm_bytes = std::max(max_raw_ssm_bytes, gl.raw_ssm_bytes);
+    }
+    if (max_raw_ssm_bytes > 0u) {
+        d_mk_ssm_raw_scratch.alloc(max_raw_ssm_bytes);
+    }
+
+    // 1. Upload PLE previous tokens if active.
+    if (has_any_ple && !plan.ple_prev.empty()) {
+        const size_t bytes = plan.ple_prev.size() * sizeof(int64_t);
+        if (bytes != d_ple_prev.bytes)
+            throw std::invalid_argument("MHSP ple_prev byte size mismatch");
+        mk_pinned_ring.upload_async(d_ple_prev.ptr, plan.ple_prev.data(), bytes, stream);
+    }
+
+    // 2. Upload PLE ring, GDN conv rings + fused GPU dequant/tile for GDN SSM states, and QSA pool_sum.
+    size_t gi = 0, qi = 0;
+    const int head_elems = ssm_dim * ssm_dim;
+    for (int l = 0; l < n_layers; ++l) {
+        GpuLayer& L = layers[l];
+        if (L.has_ple && !plan.ple_ring.empty()) {
+            const size_t bytes = plan.ple_ring.size() * sizeof(float);
+            if (bytes != L.d_ple_hist.bytes)
+                throw std::invalid_argument("MHSP ple_ring byte size mismatch");
+            mk_pinned_ring.upload_async(L.d_ple_hist.ptr, plan.ple_ring.data(), bytes, stream);
+        }
+        if (L.is_recurrent) {
+            if (gi >= plan.gdn_layers.size() || plan.gdn_layers[gi].layer_id != static_cast<uint16_t>(l))
+                throw std::invalid_argument("MHSP missing GDN layer in direct hydration plan");
+            const auto& gl = plan.gdn_layers[gi++];
+            const size_t conv_b = gl.conv_ring.size() * sizeof(float);
+            if (conv_b != L.d_conv_state.bytes)
+                throw std::invalid_argument("MHSP GDN conv_ring byte size mismatch");
+            mk_pinned_ring.upload_async(L.d_conv_state.ptr, gl.conv_ring.data(), conv_b, stream);
+
+            if (gl.raw_ssm_bytes > 0u) {
+                const size_t expect_ssm_bytes = size_t(ssm_val_heads) * size_t(head_elems) * sizeof(float);
+                if (expect_ssm_bytes != L.d_ssm_state.bytes ||
+                    gl.ssm_elements != size_t(ssm_val_heads) * size_t(head_elems)) {
+                    throw std::invalid_argument("MHSP GDN ssm_state byte size mismatch");
+                }
+                mk_pinned_ring.upload_async(d_mk_ssm_raw_scratch.ptr, wire + gl.raw_ssm_offset, gl.raw_ssm_bytes, stream);
+                const size_t total_el = gl.ssm_elements;
+                const int threads = 256;
+                const unsigned int blocks = static_cast<unsigned int>((total_el + threads - 1u) / threads);
+                mhsp_dequant_tile_gdn_ssm_kernel<<<blocks, threads, 0, stream>>>(
+                    d_mk_ssm_raw_scratch.as<uint8_t>(),
+                    L.d_ssm_state.as<float>(),
+                    ssm_key_heads,
+                    ssm_val_heads,
+                    head_elems,
+                    static_cast<int>(plan.recurrent_quant));
+                check_cuda(cudaGetLastError(), "mhsp_dequant_tile_gdn_ssm_kernel");
+            }
+        } else {
+            if (qi >= plan.qsa_layers.size() || plan.qsa_layers[qi].layer_id != static_cast<uint16_t>(l))
+                throw std::invalid_argument("MHSP missing QSA layer in direct hydration plan");
+            const auto& ql = plan.qsa_layers[qi++];
+            if (L.pool_size > 0 && !ql.pool_sum.empty()) {
+                const size_t ps_b = ql.pool_sum.size() * sizeof(float);
+                if (ps_b != L.d_pool_sum.bytes)
+                    throw std::invalid_argument("MHSP QSA pool_sum byte size mismatch");
+                mk_pinned_ring.upload_async(L.d_pool_sum.ptr, ql.pool_sum.data(), ps_b, stream);
+            }
+        }
+    }
+
+    // 3. Upload QSA KV planes (zero-copy directly from wire when F16->F16) + pooled indexer keys.
+    const size_t k_rows = kv_k_data_bytes_per_layer(n_pos);
+    const size_t v_rows = kv_v_data_bytes_per_layer(n_pos);
+    const size_t k_scales = kv_k_scale_bytes_per_layer(n_pos);
+    const size_t v_scales = kv_v_scale_bytes_per_layer(n_pos);
+    qi = 0;
+    for (int l = 0; l < n_layers; ++l) {
+        GpuLayer& L = layers[l];
+        if (L.is_recurrent) continue;
+        const auto& ql = plan.qsa_layers[qi++];
+        if (ql.direct_wire_kv) {
+            if (ql.raw_k_offset > wire_len || ql.raw_kv_bytes > wire_len - ql.raw_k_offset ||
+                ql.raw_v_offset > wire_len || ql.raw_kv_bytes > wire_len - ql.raw_v_offset ||
+                ql.raw_kv_bytes != k_rows || ql.raw_kv_bytes != v_rows) {
+                throw std::invalid_argument("MHSP direct wire KV slice bounds mismatch");
+            }
+            mk_pinned_ring.upload_async(L.d_k_cache.ptr, wire + ql.raw_k_offset, k_rows, stream);
+            mk_pinned_ring.upload_async(L.d_v_cache.ptr, wire + ql.raw_v_offset, v_rows, stream);
+        } else {
+            if (ql.k_data.size() != k_rows || ql.v_data.size() != v_rows ||
+                ql.k_scales.size() * sizeof(uint16_t) != k_scales ||
+                ql.v_scales.size() * sizeof(uint16_t) != v_scales) {
+                throw std::invalid_argument("MHSP converted QSA KV byte size mismatch");
+            }
+            mk_pinned_ring.upload_async(L.d_k_cache.ptr, ql.k_data.data(), k_rows, stream);
+            mk_pinned_ring.upload_async(L.d_v_cache.ptr, ql.v_data.data(), v_rows, stream);
+            if (k_scales > 0u) mk_pinned_ring.upload_async(L.d_k_scales.ptr, ql.k_scales.data(), k_scales, stream);
+            if (v_scales > 0u) mk_pinned_ring.upload_async(L.d_v_scales.ptr, ql.v_scales.data(), v_scales, stream);
+        }
+        if (L.pool_size > 0) {
+            const size_t pools = static_cast<size_t>(n_pos / L.pool_size);
+            const size_t pool_b = pools * static_cast<size_t>(L.index_dim) * sizeof(__half);
+            if (ql.pooled_keys_f16.size() * sizeof(uint16_t) != pool_b)
+                throw std::invalid_argument("MHSP pooled indexer keys byte size mismatch");
+            if (pool_b > 0u) {
+                mk_pinned_ring.upload_async(L.d_pooled_keys.ptr, ql.pooled_keys_f16.data(), pool_b, stream);
+            }
+        }
+    }
+
+    check_cuda(cudaStreamSynchronize(stream), "sync direct MHSP GPU hydration");
+    mk_pinned_ring.drain_noexcept();
+
+    // 4. Populate bounded tenant-isolated GPU hydrated cache when live VRAM headroom allows.
+    const size_t total_cache_bytes = checkpoint_bytes(n_pos);
+    if (total_cache_bytes > 0u && mk_gpu_cache.prepare_insert(total_cache_bytes, query_mk_free_vram_bytes)) {
+        uint8_t* d_blob = nullptr;
+        if (cudaMalloc(&d_blob, total_cache_bytes) == cudaSuccess) {
+            MkHydratedGpuEntry entry;
+            entry.n_pos = n_pos;
+            entry.tok_hist = plan.tok_hist;
+            entry.d_blob = d_blob;
+            entry.blob_bytes = total_cache_bytes;
+            size_t off = 0;
+            bool ok = true;
+            auto copy_out = [&](void* live, size_t bytes) {
+                if (!ok || !bytes) return;
+                if (cudaMemcpyAsync(d_blob + off, live, bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    ok = false;
+                    return;
+                }
+                off += bytes;
+            };
+            prefix_buffers(copy_out);
+            prefix_kv(n_pos, copy_out);
+            if (ok && cudaStreamSynchronize(stream) == cudaSuccess) {
+                mk_gpu_cache.put(cache_key, total_cache_bytes, std::move(entry));
+            } else {
+                (void)cudaGetLastError();
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+
+    return resume_prefix(n_pos);
+}
+
+bool GpuModel::has_mongrel_kv_cache(const tintero::mongrelkv::HydratedCacheKey& key) const {
+    return impl_->has_mongrel_kv_cache(key);
+}
+
+bool GpuModel::try_restore_mongrel_kv_cache(const tintero::mongrelkv::HydratedCacheKey& key,
+                                            int& out_n_pos,
+                                            std::vector<int32_t>& out_tok_hist) {
+    return impl_->try_restore_mongrel_kv_cache(key, out_n_pos, out_tok_hist);
+}
+
+int GpuModel::hydrate_mongrel_kv_direct(const uint8_t* wire,
+                                        size_t wire_len,
+                                        const tintero::mongrelkv::Qwen4MhspRawPlan& plan,
+                                        const tintero::mongrelkv::HydratedCacheKey& cache_key) {
+    return impl_->hydrate_mongrel_kv_direct(wire, wire_len, plan, cache_key);
+}
+
+void GpuModel::clear_mongrel_kv_cache() {
+    impl_->clear_mongrel_kv_cache();
+}
+
+void GpuModel::rollback_mongrel_kv_phase2() noexcept {
+    impl_->rollback_mongrel_kv_phase2();
+}
+#endif
 
 } // namespace qwen4

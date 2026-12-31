@@ -21,6 +21,7 @@ import struct
 import sys
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -243,6 +244,11 @@ class MongrelKVPolicy:
     expected_tokenizer_fingerprint: str | None = None
     expected_adapter_fingerprint: str | None = None
 
+    # Opt-in immutable disk page cache (disabled by default for TOCTOU safety).
+    immutable_page_cache: bool = False
+    max_path_cache_entries: int = 64
+    max_path_cache_bytes: int = 512 * 1024 * 1024
+
     @property
     def enabled(self) -> bool:
         return bool(self.allowed_dirs) or self.allow_inline
@@ -292,6 +298,8 @@ class MongrelKVPolicy:
             args.extend(["--mongrel-kv-tokenizer-fingerprint", self.expected_tokenizer_fingerprint])
         if self.expected_adapter_fingerprint:
             args.extend(["--mongrel-kv-adapter-fingerprint", self.expected_adapter_fingerprint])
+        if self.immutable_page_cache:
+            args.append("--mongrel-kv-immutable-page-cache")
         return args
 
 
@@ -1029,9 +1037,13 @@ class MongrelKVPageStore:
                 )
             self._pages[key] = entry
             self._total_bytes = new_total
+        invalidate_immutable_page_cache()
         return {k: v for k, v in entry.items() if k != "bytes"}
 
     def get_bytes(self, tenant_id: str, page_id: str, *, owner_id: str = "public") -> bytes:
+        return self.get_entry(tenant_id, page_id, owner_id=owner_id)[0]
+
+    def get_entry(self, tenant_id: str, page_id: str, *, owner_id: str = "public") -> tuple[bytes, str, int]:
         oid = _norm_id(owner_id, "owner_id")
         tid = _norm_id(tenant_id, "tenant_id")
         pid = _norm_id(page_id, "page_id")
@@ -1039,7 +1051,7 @@ class MongrelKVPageStore:
             entry = self._pages.get((oid, tid, pid))
         if entry is None:
             raise MongrelKVRequestError("invalid_request", f"unknown MongrelKV page handle '{pid}' for tenant '{tid}'")
-        return entry["bytes"]
+        return entry["bytes"], entry["sha256"], int(entry["crc32"], 16)
 
     def list_meta(self, tenant_id: str, *, owner_id: str = "public") -> list[dict[str, Any]]:
         oid = _norm_id(owner_id, "owner_id")
@@ -1057,7 +1069,8 @@ class MongrelKVPageStore:
             if removed is None:
                 return False
             self._total_bytes = max(0, self._total_bytes - removed["size_bytes"])
-            return True
+        invalidate_immutable_page_cache()
+        return True
 
 
 def _strip_ext(path_s: str) -> str:
@@ -1099,6 +1112,98 @@ class MhspHeaderSummary:
     envelope: Any
     header: Any
     n_tokens: int
+
+
+@dataclass(frozen=True)
+class ChspHeaderSummary:
+    """Zero-dequant CHSP v1/v2 envelope and header summary (no FP32 SSM/KV unpacking)."""
+
+    envelope: Any
+    header: Any
+    n_tokens: int
+
+
+_MAX_DIGEST_CACHE_ENTRIES = 256
+_CACHE_LOCK = threading.Lock()
+_DIGEST_SUMMARY_CACHE: OrderedDict[tuple[str, str, int, bool], Any] = OrderedDict()
+_MANIFEST_DIGEST_CACHE: OrderedDict[tuple[str, str, str, str, str], dict[str, Any]] = OrderedDict()
+_IMMUTABLE_PATH_CACHE: OrderedDict[tuple[tuple[str, ...], str], dict[str, Any]] = OrderedDict()
+_IMMUTABLE_PATH_BYTES: int = 0
+_CACHE_STATS: dict[str, int] = {
+    "digest_summary_hits": 0,
+    "digest_summary_misses": 0,
+    "manifest_digest_hits": 0,
+    "manifest_digest_misses": 0,
+    "path_cache_hits": 0,
+    "path_cache_misses": 0,
+    "path_cache_invalidations": 0,
+}
+
+
+def get_mongrelkv_cache_stats() -> dict[str, int]:
+    """Return a snapshot of digest-keyed and opt-in immutable path cache counters."""
+    with _CACHE_LOCK:
+        out = dict(_CACHE_STATS)
+        out["digest_summary_entries"] = len(_DIGEST_SUMMARY_CACHE)
+        out["manifest_digest_entries"] = len(_MANIFEST_DIGEST_CACHE)
+        out["path_cache_entries"] = len(_IMMUTABLE_PATH_CACHE)
+        out["path_cache_bytes"] = _IMMUTABLE_PATH_BYTES
+        return out
+
+
+def invalidate_immutable_page_cache(page_path: str | None = None) -> int:
+    """Invalidate opt-in immutable path cache entries (all entries if page_path is None)."""
+    global _IMMUTABLE_PATH_BYTES
+    with _CACHE_LOCK:
+        if page_path is None:
+            removed = len(_IMMUTABLE_PATH_CACHE)
+            _IMMUTABLE_PATH_CACHE.clear()
+            _IMMUTABLE_PATH_BYTES = 0
+        else:
+            keys = [k for k in _IMMUTABLE_PATH_CACHE if k[1] == page_path]
+            removed = 0
+            for k in keys:
+                ent = _IMMUTABLE_PATH_CACHE.pop(k, None)
+                if ent is not None:
+                    _IMMUTABLE_PATH_BYTES = max(0, _IMMUTABLE_PATH_BYTES - int(ent["total_bytes"]))
+                    removed += 1
+        _CACHE_STATS["path_cache_invalidations"] += removed
+        return removed
+
+
+def clear_mongrelkv_caches() -> None:
+    """Clear all validation digest caches and opt-in immutable path cache (and reset counters)."""
+    global _IMMUTABLE_PATH_BYTES
+    with _CACHE_LOCK:
+        _DIGEST_SUMMARY_CACHE.clear()
+        _MANIFEST_DIGEST_CACHE.clear()
+        _IMMUTABLE_PATH_CACHE.clear()
+        _IMMUTABLE_PATH_BYTES = 0
+        for k in _CACHE_STATS:
+            _CACHE_STATS[k] = 0
+
+
+def validate_chsp_headers(
+    blob: bytes | bytearray | memoryview,
+    *,
+    validate_numeric: bool = True,
+) -> ChspHeaderSummary:
+    """Zero-dequant CHSP v1/v2 metadata & framing validator (NEVER unpacks Mamba-2 SSM or KV to FP32).
+    When `validate_numeric=True`, runs in-place zero-alloc wire finiteness validation."""
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        raise MongrelKVRequestError("invalid_request", "CHSP payload must be bytes")
+    if parse_chsp is None:
+        raise MongrelKVRequestError("disabled", "canonical mongrelkv SDK unavailable")
+    try:
+        try:
+            cp = parse_chsp(blob, decode_tensors=False, validate_numeric=validate_numeric)
+        except TypeError:
+            cp = parse_chsp(blob)
+    except MongrelKVRequestError:
+        raise
+    except Exception as exc:
+        raise MongrelKVRequestError("invalid_request", f"invalid MongrelKV CHSP page: {exc}") from None
+    return ChspHeaderSummary(envelope=cp.envelope, header=cp.header, n_tokens=int(cp.envelope.n_pos))
 
 
 def validate_mkkv_headers(
@@ -1566,6 +1671,11 @@ def validate_and_prepare_request(
     raw_sidecar_bytes: bytes | None = None
     inline_b64_out: str | None = None
     page_path_out: str | None = None
+    actual_sha: str | None = None
+    actual_crc: int | None = None
+    manifest_sha = ""
+    raw_sha = ""
+    from_path_cache = False
 
     if is_inline:
         if not policy.allow_inline:
@@ -1581,7 +1691,7 @@ def validate_and_prepare_request(
         if page_id is not None:
             if store is None:
                 raise MongrelKVRequestError("security_violation", "MongrelKV page store is unavailable")
-            page_bytes = store.get_bytes(tenant_id, page_id, owner_id=oid)
+            page_bytes, actual_sha, actual_crc = store.get_entry(tenant_id, page_id, owner_id=oid)
             inline_b64_out = base64.b64encode(page_bytes).decode("ascii")
         else:
             if not isinstance(page_b64, str) or not page_b64:
@@ -1603,22 +1713,47 @@ def validate_and_prepare_request(
         if not policy.allowed_dirs:
             raise MongrelKVRequestError("security_violation", "no --enable-mongrel-kv-dir allowlist configured")
         page_bytes = None
-        last_err: MongrelKVRequestError | None = None
-        for d in policy.allowed_dirs:
-            try:
-                bundle = read_confined_bundle(d, page_path, policy.max_page_bytes, missing_ok=True)
-            except MongrelKVRequestError as exc:
-                if exc.code in ("security_violation", "capacity_exceeded"):
-                    raise
-                last_err = exc
-                continue
-            if bundle is not None:
-                page_bytes, manifest_bytes, raw_sidecar_bytes = bundle
-                break
+        path_key = (tuple(policy.allowed_dirs), page_path)
+        if policy.immutable_page_cache and policy.max_path_cache_entries > 0 and policy.max_path_cache_bytes > 0:
+            with _CACHE_LOCK:
+                cached = _IMMUTABLE_PATH_CACHE.get(path_key)
+                if cached is not None:
+                    _IMMUTABLE_PATH_CACHE.move_to_end(path_key)
+                    if len(cached["page_bytes"]) > policy.max_page_bytes or (
+                        cached["raw_bytes"] is not None and len(cached["raw_bytes"]) > policy.max_page_bytes
+                    ):
+                        raise MongrelKVRequestError(
+                            "capacity_exceeded", f"MongrelKV file exceeds limit ({policy.max_page_bytes} bytes)"
+                        )
+                    page_bytes = cached["page_bytes"]
+                    manifest_bytes = cached["manifest_bytes"]
+                    raw_sidecar_bytes = cached["raw_bytes"]
+                    actual_sha = cached["sha256"]
+                    actual_crc = cached["crc32"]
+                    manifest_sha = cached["manifest_sha"]
+                    raw_sha = cached["raw_sha"]
+                    from_path_cache = True
+                    _CACHE_STATS["path_cache_hits"] += 1
+                else:
+                    _CACHE_STATS["path_cache_misses"] += 1
+
         if page_bytes is None:
-            if last_err is not None:
-                raise last_err
-            raise MongrelKVRequestError("io_error", f"MongrelKV page not found in allowed directories: {page_path}")
+            last_err: MongrelKVRequestError | None = None
+            for d in policy.allowed_dirs:
+                try:
+                    bundle = read_confined_bundle(d, page_path, policy.max_page_bytes, missing_ok=True)
+                except MongrelKVRequestError as exc:
+                    if exc.code in ("security_violation", "capacity_exceeded"):
+                        raise
+                    last_err = exc
+                    continue
+                if bundle is not None:
+                    page_bytes, manifest_bytes, raw_sidecar_bytes = bundle
+                    break
+            if page_bytes is None:
+                if last_err is not None:
+                    raise last_err
+                raise MongrelKVRequestError("io_error", f"MongrelKV page not found in allowed directories: {page_path}")
         page_path_out = page_path
         if policy.manifest_required and manifest_bytes is None:
             raise MongrelKVRequestError(
@@ -1638,8 +1773,10 @@ def validate_and_prepare_request(
     else:
         raise MongrelKVRequestError("invalid_request", "unrecognized MongrelKV magic (expected MKKV, MHSP, or CHSP)")
 
-    actual_crc = compute_crc32(page_bytes)
-    actual_sha = compute_sha256_hex(page_bytes)
+    if actual_crc is None:
+        actual_crc = compute_crc32(page_bytes)
+    if actual_sha is None:
+        actual_sha = compute_sha256_hex(page_bytes)
     if exp_crc is not None and actual_crc != exp_crc:
         raise MongrelKVRequestError("security_violation", "MongrelKV CRC32 mismatch")
     if exp_sha is not None and not hmac.compare_digest(actual_sha, exp_sha):
@@ -1654,90 +1791,135 @@ def validate_and_prepare_request(
     mobj: dict[str, Any] | None = None
 
     if manifest_bytes is not None:
-        mobj = _parse_strict_json_object(manifest_bytes, "sidecar manifest.json")
-        _validate_closed_manifest_schema(mobj)
-
-        et = mobj.get("enable_thinking")
-        if et is not None and (not isinstance(et, bool) or et is not False):
-            raise MongrelKVRequestError("security_violation", "manifest.enable_thinking must be absent, null, or false")
-
-        cto = mobj.get("captured_token_origin")
-        if cto is not None:
-            if isinstance(cto, bool) or not isinstance(cto, int) or not (0 <= cto <= 0xFFFFFFFF):
-                raise MongrelKVRequestError(
-                    "security_violation", "manifest.captured_token_origin must be uint32"
-                )
-            obs_origin = cto
-
+        if not from_path_cache:
+            manifest_sha = compute_sha256_hex(manifest_bytes)
+            if raw_sidecar_bytes is not None:
+                raw_sha = compute_sha256_hex(raw_sidecar_bytes)
         hmac_active = policy.require_hmac or (policy.hmac_key is not None)
-        if hmac_active:
-            if not policy.hmac_key:
-                raise MongrelKVRequestError("security_violation", "empty HMAC key rejected fail closed")
-            try:
-                verify_manifest_hmac(mobj, policy.hmac_key)
-            except Exception as exc:
-                raise MongrelKVRequestError(
-                    "security_violation", f"manifest HMAC-SHA256 verification failed: {exc}"
-                ) from None
+        if hmac_active and not policy.hmac_key:
+            raise MongrelKVRequestError("security_violation", "empty HMAC key rejected fail closed")
+        hmac_key_sha = hashlib.sha256(policy.hmac_key).hexdigest() if (hmac_active and policy.hmac_key) else ""
+        md_key = (fmt, actual_sha, manifest_sha, raw_sha, hmac_key_sha)
+        md_hit: dict[str, Any] | None = None
+        with _CACHE_LOCK:
+            md_hit = _MANIFEST_DIGEST_CACHE.get(md_key)
+            if md_hit is not None:
+                _MANIFEST_DIGEST_CACHE.move_to_end(md_key)
+                _CACHE_STATS["manifest_digest_hits"] += 1
+            else:
+                _CACHE_STATS["manifest_digest_misses"] += 1
 
-        now_ts = int(time.time())
-        v_from = mobj.get("valid_from_ts")
-        if v_from is not None:
-            if isinstance(v_from, bool) or not isinstance(v_from, int):
-                raise MongrelKVRequestError("security_violation", "invalid manifest.valid_from_ts")
-            if v_from > 0 and now_ts < v_from:
+        if md_hit is not None:
+            v_from = md_hit["valid_from_ts"]
+            v_to = md_hit["valid_to_ts"]
+            now_ts = int(time.time())
+            if v_from is not None and v_from > 0 and now_ts < v_from:
                 raise MongrelKVRequestError("security_violation", "manifest is not yet valid (valid_from_ts)")
-        v_to = mobj.get("valid_to_ts")
-        if v_to is not None:
-            if isinstance(v_to, bool) or not isinstance(v_to, int):
-                raise MongrelKVRequestError("security_violation", "invalid manifest.valid_to_ts")
+            if v_to is not None and v_to > 0 and now_ts > v_to:
+                raise MongrelKVRequestError("security_violation", "manifest expired (valid_to_ts)")
+            observed_sp = md_hit["observed_sp"]
+            observed_vo = md_hit["observed_vo"]
+            has_obs_folded = md_hit["has_obs_folded"]
+            obs_folded = md_hit["obs_folded"]
+            obs_origin = md_hit["obs_origin"]
+            manifest_model_fp = md_hit["manifest_model_fp"]
+            mobj = md_hit["mobj"]
+        else:
+            mobj = _parse_strict_json_object(manifest_bytes, "sidecar manifest.json")
+            _validate_closed_manifest_schema(mobj)
+
+            et = mobj.get("enable_thinking")
+            if et is not None and (not isinstance(et, bool) or et is not False):
+                raise MongrelKVRequestError("security_violation", "manifest.enable_thinking must be absent, null, or false")
+
+            cto = mobj.get("captured_token_origin")
+            if cto is not None:
+                if isinstance(cto, bool) or not isinstance(cto, int) or not (0 <= cto <= 0xFFFFFFFF):
+                    raise MongrelKVRequestError(
+                        "security_violation", "manifest.captured_token_origin must be uint32"
+                    )
+                obs_origin = cto
+
+            if hmac_active:
+                try:
+                    verify_manifest_hmac(mobj, policy.hmac_key)
+                except Exception as exc:
+                    raise MongrelKVRequestError(
+                        "security_violation", f"manifest HMAC-SHA256 verification failed: {exc}"
+                    ) from None
+
+            v_from = mobj.get("valid_from_ts")
+            if v_from is not None:
+                if isinstance(v_from, bool) or not isinstance(v_from, int):
+                    raise MongrelKVRequestError("security_violation", "invalid manifest.valid_from_ts")
+            v_to = mobj.get("valid_to_ts")
+            if v_to is not None:
+                if isinstance(v_to, bool) or not isinstance(v_to, int):
+                    raise MongrelKVRequestError("security_violation", "invalid manifest.valid_to_ts")
+            now_ts = int(time.time())
+            if v_from is not None and v_from > 0 and now_ts < v_from:
+                raise MongrelKVRequestError("security_violation", "manifest is not yet valid (valid_from_ts)")
             # valid_to_ts == 0 means unbounded (matches spec/SECURITY.md & Rust/Python SDK)
-            if v_to > 0 and now_ts > v_to:
+            if v_to is not None and v_to > 0 and now_ts > v_to:
                 raise MongrelKVRequestError("security_violation", "manifest expired (valid_to_ts)")
 
-        if mobj.get("system_prompt_sha256") is not None:
-            observed_sp = _norm_hex64(mobj["system_prompt_sha256"], "manifest.system_prompt_sha256")
-        if mobj.get("base_fingerprint") is not None:
-            observed_vo, has_obs_folded, obs_folded = _validate_base_fingerprint_obj(
-                mobj["base_fingerprint"], require_schema=False
-            )
-        if mobj.get("model_fingerprint") is not None:
-            if not isinstance(mobj["model_fingerprint"], str):
-                raise MongrelKVRequestError("security_violation", "invalid manifest.model_fingerprint")
-            manifest_model_fp = mobj["model_fingerprint"]
+            if mobj.get("system_prompt_sha256") is not None:
+                observed_sp = _norm_hex64(mobj["system_prompt_sha256"], "manifest.system_prompt_sha256")
+            if mobj.get("base_fingerprint") is not None:
+                observed_vo, has_obs_folded, obs_folded = _validate_base_fingerprint_obj(
+                    mobj["base_fingerprint"], require_schema=False
+                )
+            if mobj.get("model_fingerprint") is not None:
+                if not isinstance(mobj["model_fingerprint"], str):
+                    raise MongrelKVRequestError("security_violation", "invalid manifest.model_fingerprint")
+                manifest_model_fp = mobj["model_fingerprint"]
 
-        ch_val = mobj.get("content_hash")
-        chk_val = mobj.get("checksum")
-        if ch_val is not None and not isinstance(ch_val, str):
-            raise MongrelKVRequestError("security_violation", "manifest.content_hash must be a string")
-        if chk_val is not None and not isinstance(chk_val, str):
-            raise MongrelKVRequestError("security_violation", "manifest.checksum must be a string")
-        has_ch = isinstance(ch_val, str) and bool(ch_val.strip())
-        has_chk = isinstance(chk_val, str) and bool(chk_val.strip())
-        if hmac_active and (not has_ch or not has_chk):
-            raise MongrelKVRequestError(
-                "security_violation",
-                "authenticated HMAC manifest must bind non-empty content_hash and checksum to .raw and page",
-            )
-        if has_ch or has_chk:
-            raw_bytes = raw_sidecar_bytes
-            if raw_bytes is None:
+            ch_val = mobj.get("content_hash")
+            chk_val = mobj.get("checksum")
+            if ch_val is not None and not isinstance(ch_val, str):
+                raise MongrelKVRequestError("security_violation", "manifest.content_hash must be a string")
+            if chk_val is not None and not isinstance(chk_val, str):
+                raise MongrelKVRequestError("security_violation", "manifest.checksum must be a string")
+            has_ch = isinstance(ch_val, str) and bool(ch_val.strip())
+            has_chk = isinstance(chk_val, str) and bool(chk_val.strip())
+            if hmac_active and (not has_ch or not has_chk):
                 raise MongrelKVRequestError(
                     "security_violation",
-                    "manifest declares content_hash/checksum but required .raw sidecar is missing",
+                    "authenticated HMAC manifest must bind non-empty content_hash and checksum to .raw and page",
                 )
-            if has_ch:
-                want_raw = _norm_hex64(ch_val, "manifest.content_hash")
-                got_raw = compute_sha256_hex(raw_bytes)
-                if not hmac.compare_digest(got_raw, want_raw):
-                    raise MongrelKVRequestError("security_violation", "manifest content_hash does not match .raw sidecar")
-            if has_chk:
-                want_chk = _norm_hex64(chk_val, "manifest.checksum")
-                got_chk = compute_combined_page_checksum(raw_bytes, page_bytes)
-                if not hmac.compare_digest(got_chk, want_chk):
+            if has_ch or has_chk:
+                raw_bytes = raw_sidecar_bytes
+                if raw_bytes is None:
                     raise MongrelKVRequestError(
-                        "security_violation", "manifest combined checksum SHA256(raw || 0x01 || page) mismatch"
+                        "security_violation",
+                        "manifest declares content_hash/checksum but required .raw sidecar is missing",
                     )
+                if has_ch:
+                    want_raw = _norm_hex64(ch_val, "manifest.content_hash")
+                    if not hmac.compare_digest(raw_sha, want_raw):
+                        raise MongrelKVRequestError("security_violation", "manifest content_hash does not match .raw sidecar")
+                if has_chk:
+                    want_chk = _norm_hex64(chk_val, "manifest.checksum")
+                    got_chk = compute_combined_page_checksum(raw_bytes, page_bytes)
+                    if not hmac.compare_digest(got_chk, want_chk):
+                        raise MongrelKVRequestError(
+                            "security_violation", "manifest combined checksum SHA256(raw || 0x01 || page) mismatch"
+                        )
+
+            with _CACHE_LOCK:
+                while len(_MANIFEST_DIGEST_CACHE) >= _MAX_DIGEST_CACHE_ENTRIES:
+                    _MANIFEST_DIGEST_CACHE.popitem(last=False)
+                _MANIFEST_DIGEST_CACHE[md_key] = {
+                    "valid_from_ts": v_from,
+                    "valid_to_ts": v_to,
+                    "observed_sp": observed_sp,
+                    "observed_vo": observed_vo,
+                    "has_obs_folded": has_obs_folded,
+                    "obs_folded": obs_folded,
+                    "obs_origin": obs_origin,
+                    "manifest_model_fp": manifest_model_fp,
+                    "mobj": mobj,
+                }
 
     # Policy & effective-request system_prompt_sha256 enforcement (spec/SECURITY.md §2.3)
     if policy.require_system_prompt_sha256 and not observed_sp:
@@ -1778,17 +1960,30 @@ def validate_and_prepare_request(
         if not has_obs_folded or obs_folded != policy.expected_is_oscar_rv_folded:
             raise MongrelKVRequestError("security_violation", "manifest is_oscar_rv_folded mismatch")
 
-    # Canonical binary decode + architecture gating
+    # Zero-dequant metadata validation (digest-cached by exact (fmt, sha256, crc32)) + architecture gating.
+    def _get_or_validate_summary(kind: str, fn: Any, validate_num: bool = False) -> Any:
+        skey = (kind, actual_sha, actual_crc, validate_num)
+        with _CACHE_LOCK:
+            hit = _DIGEST_SUMMARY_CACHE.get(skey)
+            if hit is not None:
+                _DIGEST_SUMMARY_CACHE.move_to_end(skey)
+                _CACHE_STATS["digest_summary_hits"] += 1
+                return hit
+            _CACHE_STATS["digest_summary_misses"] += 1
+        summary = fn()
+        with _CACHE_LOCK:
+            while len(_DIGEST_SUMMARY_CACHE) >= _MAX_DIGEST_CACHE_ENTRIES:
+                _DIGEST_SUMMARY_CACHE.popitem(last=False)
+            _DIGEST_SUMMARY_CACHE[skey] = summary
+        return summary
+
     arch_norm = (model_arch or "").strip().lower()
     if fmt == "chsp":
         if obs_origin != 0:
             raise MongrelKVRequestError("security_violation", "hybrid manifest captured_token_origin must be 0")
         if pos_offset != 0:
             raise MongrelKVRequestError("invalid_request", "CHSP pages require mongrel_kv_pos_offset == 0")
-        try:
-            cp = parse_chsp(page_bytes)
-        except Exception as exc:
-            raise MongrelKVRequestError("invalid_request", f"invalid MongrelKV CHSP page: {exc}") from None
+        cp = _get_or_validate_summary("chsp", lambda: validate_chsp_headers(page_bytes, validate_numeric=True), True)
         _verify_hybrid_envelope_fps(cp.envelope, policy)
         if mobj is not None:
             _verify_hybrid_manifest_matches_envelope(mobj, cp.envelope, fmt)
@@ -1802,7 +1997,7 @@ def validate_and_prepare_request(
             raise MongrelKVRequestError("security_violation", "hybrid manifest captured_token_origin must be 0")
         if pos_offset != 0:
             raise MongrelKVRequestError("invalid_request", "MHSP pages are full-prefix snapshots and require mongrel_kv_pos_offset == 0")
-        mp = validate_mhsp_headers(page_bytes)
+        mp = _get_or_validate_summary("mhsp", lambda: validate_mhsp_headers(page_bytes), False)
         _verify_hybrid_envelope_fps(mp.envelope, policy)
         if mobj is not None:
             _verify_hybrid_manifest_matches_envelope(mobj, mp.envelope, fmt)
@@ -1814,7 +2009,7 @@ def validate_and_prepare_request(
         n_tokens = mp.n_tokens
     else:
         # MKKV v1/v2: zero-copy header/descriptor/bounds validation for forwarding (no FP32 tensor decode).
-        mp_kv = validate_mkkv_headers(page_bytes)
+        mp_kv = _get_or_validate_summary("mkkv", lambda: validate_mkkv_headers(page_bytes), False)
         delta_pos = pos_offset - obs_origin
         has_local = any(not layer.is_global for layer in mp_kv.layers)
         if has_local and (pos_offset > 0 or delta_pos != 0):
@@ -1890,6 +2085,42 @@ def validate_and_prepare_request(
                 )
         n_tokens = int(mp_kv.n_tokens)
 
+    if (
+        not is_inline
+        and page_path_out is not None
+        and policy.immutable_page_cache
+        and not from_path_cache
+        and policy.max_path_cache_entries > 0
+        and policy.max_path_cache_bytes > 0
+    ):
+        total_b = len(page_bytes) + (len(manifest_bytes) if manifest_bytes else 0) + (
+            len(raw_sidecar_bytes) if raw_sidecar_bytes else 0
+        )
+        if total_b <= policy.max_path_cache_bytes:
+            global _IMMUTABLE_PATH_BYTES
+            pkey = (tuple(policy.allowed_dirs), page_path_out)
+            with _CACHE_LOCK:
+                prev = _IMMUTABLE_PATH_CACHE.pop(pkey, None)
+                if prev is not None:
+                    _IMMUTABLE_PATH_BYTES = max(0, _IMMUTABLE_PATH_BYTES - int(prev["total_bytes"]))
+                while _IMMUTABLE_PATH_CACHE and (
+                    len(_IMMUTABLE_PATH_CACHE) >= policy.max_path_cache_entries
+                    or _IMMUTABLE_PATH_BYTES + total_b > policy.max_path_cache_bytes
+                ):
+                    _, evicted = _IMMUTABLE_PATH_CACHE.popitem(last=False)
+                    _IMMUTABLE_PATH_BYTES = max(0, _IMMUTABLE_PATH_BYTES - int(evicted["total_bytes"]))
+                _IMMUTABLE_PATH_CACHE[pkey] = {
+                    "page_bytes": page_bytes,
+                    "manifest_bytes": manifest_bytes,
+                    "raw_bytes": raw_sidecar_bytes,
+                    "sha256": actual_sha,
+                    "crc32": actual_crc,
+                    "manifest_sha": manifest_sha,
+                    "raw_sha": raw_sha,
+                    "total_bytes": total_b,
+                }
+                _IMMUTABLE_PATH_BYTES += total_b
+
     salt = compute_cache_salt(effective_tenant_id, pos_offset, observed_sp, observed_vo, [actual_sha])
     return PreparedMongrelKVRequest(
         fmt=fmt,
@@ -1943,6 +2174,8 @@ def add_cli_arguments(ap: Any) -> None:
                      help="Pin expected 64-hex hybrid envelope tokenizer_fingerprint")
     grp.add_argument("--mongrel-kv-adapter-fingerprint", default=None,
                      help="Pin expected 64-hex hybrid envelope adapter_fingerprint")
+    grp.add_argument("--mongrel-kv-immutable-page-cache", action="store_true",
+                     help="Opt-in bounded LRU cache for immutable on-disk MongrelKV bundles (disabled by default)")
 
 
 def policy_from_args(args: Any) -> MongrelKVPolicy:
@@ -1974,6 +2207,7 @@ def policy_from_args(args: Any) -> MongrelKVPolicy:
         expected_model_fingerprint=getattr(args, "mongrel_kv_model_fingerprint", None) or None,
         expected_tokenizer_fingerprint=getattr(args, "mongrel_kv_tokenizer_fingerprint", None) or None,
         expected_adapter_fingerprint=getattr(args, "mongrel_kv_adapter_fingerprint", None) or None,
+        immutable_page_cache=bool(getattr(args, "mongrel_kv_immutable_page_cache", False)),
     )
     key_file = getattr(args, "mongrel_kv_hmac_key_file", None)
     if key_file:

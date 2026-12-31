@@ -1818,6 +1818,7 @@ int main(int argc, char** argv) {
         else if (a == "--mongrel-kv-model-fingerprint") mk_policy.expected_model_fingerprint = next();
         else if (a == "--mongrel-kv-tokenizer-fingerprint") mk_policy.expected_tokenizer_fingerprint = next();
         else if (a == "--mongrel-kv-adapter-fingerprint") mk_policy.expected_adapter_fingerprint = next();
+        else if (a == "--mongrel-kv-immutable-page-cache") mk_policy.immutable_page_cache = true;
 #endif
         else die("unknown argument " + a);
     }

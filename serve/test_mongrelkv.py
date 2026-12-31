@@ -1716,5 +1716,164 @@ class TestTinteroMongrelKV(unittest.TestCase):
                     mk_srv.validate_mkkv_headers(bytes(bad_ord))
                 self.assertEqual(cm.exception.code, "invalid_request")
 
+    def test_zero_dequant_chsp_digest_cache_and_opt_in_immutable_path_cache(self) -> None:
+        """Zero-dequant CHSP metadata validation, TOCTOU-safe digest cache, and opt-in immutable
+        path cache (disabled by default, invalidated on write/delete, pins enforced on hits)."""
+        conf = _resolve_conformance_dir()
+        assert conf is not None
+        chsp_path = conf / "positive" / "chsp_v2_int8_g32.chsp"
+        chsp_nan_path = conf / "negative" / "chsp_nan_last_hidden.chsp"
+        mhsp_path = conf / "positive" / "mhsp_v2_int8_g32.mhsp"
+        self.assertTrue(chsp_path.is_file() and chsp_nan_path.is_file() and mhsp_path.is_file())
+
+        mk_srv.clear_mongrelkv_caches()
+
+        # 1. Zero-dequant CHSP validation succeeds on valid CHSP without expanding SSM tensors,
+        #    and still rejects NaN last_hidden fail-closed.
+        chsp_bytes = chsp_path.read_bytes()
+        chsp_sum = mk_srv.validate_chsp_headers(chsp_bytes, validate_numeric=True)
+        self.assertGreater(chsp_sum.n_tokens, 0)
+        self.assertEqual(chsp_sum.envelope.magic, b"CHSP")
+
+        with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+            mk_srv.validate_chsp_headers(chsp_nan_path.read_bytes(), validate_numeric=True)
+        self.assertEqual(cm.exception.code, "invalid_request")
+
+        # 2. Policy defaults: immutable_page_cache MUST be False by default (TOCTOU-safe).
+        import argparse
+        ap = argparse.ArgumentParser()
+        mk_srv.add_cli_arguments(ap)
+        pol_default = mk_srv.policy_from_args(ap.parse_args(["--enable-mongrel-kv-dir", "/tmp"]))
+        self.assertFalse(pol_default.immutable_page_cache)
+        self.assertNotIn("--mongrel-kv-immutable-page-cache", pol_default.to_engine_args())
+        pol_optin = mk_srv.policy_from_args(
+            ap.parse_args(["--enable-mongrel-kv-dir", "/tmp", "--mongrel-kv-immutable-page-cache"])
+        )
+        self.assertTrue(pol_optin.immutable_page_cache)
+        self.assertIn("--mongrel-kv-immutable-page-cache", pol_optin.to_engine_args())
+
+        # 3. TOCTOU-safe default (immutable_page_cache=False): digest cache accelerates repeat reads
+        #    of identical bytes while immediately detecting any on-disk file replacement.
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            p_mhsp = td_p / "page.mhsp"
+            mhsp_bytes_a = mhsp_path.read_bytes()
+            p_mhsp.write_bytes(mhsp_bytes_a)
+
+            pol_toctou = mk_srv.MongrelKVPolicy(allowed_dirs=[td], immutable_page_cache=False)
+            r1 = mk_srv.validate_and_prepare_request(
+                {"mongrel_kv_page_path": "page.mhsp"},
+                policy=pol_toctou,
+                store=None,
+                model_arch="qwen4",
+                is_mock=False,
+            )
+            r2 = mk_srv.validate_and_prepare_request(
+                {"mongrel_kv_page_path": "page.mhsp"},
+                policy=pol_toctou,
+                store=None,
+                model_arch="qwen4",
+                is_mock=False,
+            )
+            assert r1 is not None and r2 is not None
+            self.assertEqual(r1.sha256_hex, r2.sha256_hex)
+            st1 = mk_srv.get_mongrelkv_cache_stats()
+            self.assertGreaterEqual(st1["digest_summary_hits"], 1)
+            self.assertEqual(st1["path_cache_hits"], 0)
+
+            # Mutate the file on disk: default mode MUST immediately observe the mutation (fail-closed)!
+            p_mhsp.write_bytes(b"CORRUPT_MUTATED_BYTES")
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "page.mhsp"},
+                    policy=pol_toctou,
+                    store=None,
+                    model_arch="qwen4",
+                    is_mock=False,
+                )
+            self.assertEqual(cm.exception.code, "invalid_request")
+
+            # 4. Opt-in immutable_page_cache=True: serves repeat requests from RAM cache, enforces
+            #    request CRC32/SHA-256 pins fail-closed on cache hits, and invalidates on write/delete.
+            mk_srv.clear_mongrelkv_caches()
+            p_mhsp.write_bytes(mhsp_bytes_a)
+            pol_cached = mk_srv.MongrelKVPolicy(
+                allowed_dirs=[td], allow_inline=True, immutable_page_cache=True
+            )
+            store = mk_srv.MongrelKVPageStore(pol_cached)
+            c1 = mk_srv.validate_and_prepare_request(
+                {"mongrel_kv_page_path": "page.mhsp"},
+                policy=pol_cached,
+                store=store,
+                model_arch="qwen4",
+                is_mock=False,
+            )
+            assert c1 is not None
+            # Remove underlying file to prove hit serves from immutable path cache with zero disk read.
+            p_mhsp.unlink()
+            c2 = mk_srv.validate_and_prepare_request(
+                {
+                    "mongrel_kv_page_path": "page.mhsp",
+                    "mongrel_kv_crc32": f"{c1.crc32:08x}",
+                    "mongrel_kv_sha256": c1.sha256_hex,
+                },
+                policy=pol_cached,
+                store=store,
+                model_arch="qwen4",
+                is_mock=False,
+            )
+            assert c2 is not None
+            self.assertEqual(c2.sha256_hex, c1.sha256_hex)
+            self.assertGreaterEqual(mk_srv.get_mongrelkv_cache_stats()["path_cache_hits"], 1)
+
+            # Wrong CRC32 / SHA-256 pin MUST fail closed even on an immutable path cache hit!
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "page.mhsp", "mongrel_kv_crc32": c1.crc32 ^ 1},
+                    policy=pol_cached,
+                    store=store,
+                    model_arch="qwen4",
+                    is_mock=False,
+                )
+            self.assertEqual(cm.exception.code, "security_violation")
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "page.mhsp", "mongrel_kv_sha256": "0" * 64},
+                    policy=pol_cached,
+                    store=store,
+                    model_arch="qwen4",
+                    is_mock=False,
+                )
+            self.assertEqual(cm.exception.code, "security_violation")
+
+            # Store PUT / DELETE automatically invalidates the immutable path cache.
+            store.put("tenantA", "inline_p1", mhsp_bytes_a)
+            self.assertEqual(mk_srv.get_mongrelkv_cache_stats()["path_cache_entries"], 0)
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "page.mhsp"},
+                    policy=pol_cached,
+                    store=store,
+                    model_arch="qwen4",
+                    is_mock=False,
+                )
+            self.assertEqual(cm.exception.code, "io_error")
+
+            # Re-populate path cache and verify explicit invalidate_immutable_page_cache(page_path) works.
+            p_mhsp.write_bytes(mhsp_bytes_a)
+            mk_srv.validate_and_prepare_request(
+                {"mongrel_kv_page_path": "page.mhsp"},
+                policy=pol_cached,
+                store=store,
+                model_arch="qwen4",
+                is_mock=False,
+            )
+            self.assertEqual(mk_srv.get_mongrelkv_cache_stats()["path_cache_entries"], 1)
+            removed = mk_srv.invalidate_immutable_page_cache("page.mhsp")
+            self.assertEqual(removed, 1)
+            self.assertEqual(mk_srv.get_mongrelkv_cache_stats()["path_cache_entries"], 0)
+            store.delete("tenantA", "inline_p1")
+
+
 if __name__ == "__main__":
     unittest.main()

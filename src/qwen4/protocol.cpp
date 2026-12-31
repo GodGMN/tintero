@@ -962,51 +962,103 @@ struct Session {
             opts.target_kv_mode = layout.kv_mode;
             opts.has_recent_kv_ring = layout.recent_kv;
 
-            mk::Qwen4MhspState mk_state;
-            const mk::Status hst = mk::hydrate_qwen4_mhsp(
-                loaded.wire_bytes.data(), loaded.wire_bytes.size(), geom, opts,
-                req.mk_req.pos_offset, mk_policy, loaded.isolation_salt, mk_state, err);
-            if (hst != mk::Status::Ok) mk_throw(hst, err);
-            // Serving contract (matching tintero-glimmer): `req.prompt` carries the suffix tokens
-            // appended directly at `mk_state.n_pos` on top of the hydrated MHSP prefix snapshot.
+            mk::HydratedCacheKey gpu_key;
+            gpu_key.tenant_id = req.mk_req.tenant_id;
+            gpu_key.sha256_hex = loaded.sha256_hex;
+            gpu_key.crc32 = loaded.crc32;
+            gpu_key.pos_offset = req.mk_req.pos_offset;
+            gpu_key.captured_token_origin = static_cast<int64_t>(loaded.captured_token_origin);
+            gpu_key.isolation_salt = loaded.isolation_salt;
+            gpu_key.geometry_tag = gpu_model->prefix_device_key() + ":kv=" + std::to_string(layout.kv_mode);
+
             if (req.prompt.empty())
                 mk_throw(mk::Status::InvalidRequest, "MHSP request requires at least 1 suffix token");
-            if (static_cast<size_t>(mk_state.n_pos) > static_cast<size_t>(context) ||
-                req.prompt.size() > static_cast<size_t>(context) - static_cast<size_t>(mk_state.n_pos) ||
-                static_cast<size_t>(req.limit) >
-                    static_cast<size_t>(context) - static_cast<size_t>(mk_state.n_pos) - req.prompt.size()) {
-                mk_throw(mk::Status::CapacityExceeded,
-                         "MHSP prefix + suffix prompt + generation limit exceeds Qwen4 context");
-            }
             if (prefill_limit && req.prompt.size() > static_cast<size_t>(prefill_limit)) {
                 mk_throw(mk::Status::CapacityExceeded,
                          "Qwen4 MHSP suffix prompt exceeds TINTERO_QWEN4_MAX_PREFILL");
             }
-            std::vector<uint8_t> snap;
-            const mk::Status pst = mk::pack_qwen4_gpu_snapshot(mk_state, geom, opts, snap, err);
-            if (pst != mk::Status::Ok) mk_throw(pst, err);
-            if (snap.size() != gpu_model->checkpoint_bytes(static_cast<int>(mk_state.n_pos))) {
-                mk_throw(mk::Status::UnsupportedArchitecture,
-                         "packed MHSP snapshot size does not match Qwen4 GPU checkpoint layout");
+
+            // Phase 1 (pure read-only / host validation before ANY GPU state mutation):
+            // Check tenant-isolated GPU hydrated cache first; on miss, parse & validate the compact
+            // raw MHSP wire plan completely on host (ZERO CPU FP32 GDN expansion, ZERO snap copy).
+            int restored_n_pos = 0;
+            std::vector<int32_t> restored_tok_hist;
+            mk::Qwen4MhspRawPlan raw_plan;
+            const bool likely_cache_hit = gpu_model->has_mongrel_kv_cache(gpu_key);
+            uint32_t expected_n_pos = 0;
+            if (likely_cache_hit) {
+                mk::HybridHeaderSummary hdr_sum;
+                const mk::Status hst0 = mk::validate_mhsp_headers(
+                    loaded.wire_bytes.data(), loaded.wire_bytes.size(), hdr_sum, err, /*validate_numeric=*/false);
+                if (hst0 != mk::Status::Ok) mk_throw(hst0, err);
+                expected_n_pos = hdr_sum.n_pos;
+            } else {
+                const mk::Status hst = mk::parse_qwen4_mhsp_raw(
+                    loaded.wire_bytes.data(), loaded.wire_bytes.size(), geom, opts,
+                    req.mk_req.pos_offset, mk_policy, loaded.isolation_salt, raw_plan, err);
+                if (hst != mk::Status::Ok) mk_throw(hst, err);
+                expected_n_pos = raw_plan.n_pos;
             }
-            // Phase 2: atomic GPU commit with strict prefix-cache isolation.
-            prefix = {};
-            resident_prefix.reset();
-            saved_prefixes.clear();
-            active_cache_salt.clear();
-            gpu_model->forget_prefix();
-            reset_model();
-            live_mongrel_kv_isolated = true;
-            gpu_model->import_prefix({std::move(snap), static_cast<int>(mk_state.n_pos), 0});
-            mk_reused = static_cast<size_t>(gpu_model->restore_prefix(GpuModel::PrefixPoint::PromptEnd));
-            if (mk_reused != mk_state.n_pos) {
+            if (static_cast<size_t>(expected_n_pos) > static_cast<size_t>(context) ||
+                req.prompt.size() > static_cast<size_t>(context) - static_cast<size_t>(expected_n_pos) ||
+                static_cast<size_t>(req.limit) >
+                    static_cast<size_t>(context) - static_cast<size_t>(expected_n_pos) - req.prompt.size()) {
+                mk_throw(mk::Status::CapacityExceeded,
+                         "MHSP prefix + suffix prompt + generation limit exceeds Qwen4 context");
+            }
+
+            // Phase 2: atomic GPU commit with strict prefix-cache isolation and noexcept rollback.
+            mk::Phase2RollbackGuard rollback_guard([&]() {
+                if (gpu_model) gpu_model->rollback_mongrel_kv_phase2();
+                prefix = {};
+                resident_prefix.reset();
+                saved_prefixes.clear();
+                active_cache_salt.clear();
+                live_mongrel_kv_isolated = false;
+            });
+            try {
+                prefix = {};
+                resident_prefix.reset();
+                saved_prefixes.clear();
+                active_cache_salt.clear();
                 gpu_model->forget_prefix();
                 reset_model();
-                mk_throw(mk::Status::InvalidRequest, "restored MHSP position mismatch");
+                live_mongrel_kv_isolated = true;
+
+                bool gpu_cache_hit = gpu_model->try_restore_mongrel_kv_cache(gpu_key, restored_n_pos, restored_tok_hist);
+                if (!gpu_cache_hit) {
+                    if (raw_plan.n_pos == 0u) {
+                        const mk::Status hst = mk::parse_qwen4_mhsp_raw(
+                            loaded.wire_bytes.data(), loaded.wire_bytes.size(), geom, opts,
+                            req.mk_req.pos_offset, mk_policy, loaded.isolation_salt, raw_plan, err);
+                        if (hst != mk::Status::Ok) {
+                            rollback_guard.trigger_now();
+                            mk_throw(hst, err);
+                        }
+                    }
+                    restored_n_pos = gpu_model->hydrate_mongrel_kv_direct(
+                        loaded.wire_bytes.data(), loaded.wire_bytes.size(), raw_plan, gpu_key);
+                    if (static_cast<uint32_t>(restored_n_pos) != raw_plan.n_pos) {
+                        rollback_guard.trigger_now();
+                        mk_throw(mk::Status::InvalidRequest, "restored MHSP position mismatch");
+                    }
+                    restored_tok_hist = std::move(raw_plan.tok_hist);
+                }
+                mk_reused = static_cast<size_t>(restored_n_pos);
+                rollback_guard.disarm();
+            } catch (const std::invalid_argument&) {
+                rollback_guard.trigger_now();
+                throw;
+            } catch (const std::exception& e) {
+                rollback_guard.trigger_now();
+                mk_throw(mk::Status::IoError, std::string("Phase-2 GPU hydration failed (rolled back): ") + e.what());
+            } catch (...) {
+                rollback_guard.trigger_now();
+                mk_throw(mk::Status::IoError, "Phase-2 GPU hydration failed (rolled back: unknown error)");
             }
             std::vector<int> full_prompt;
-            full_prompt.reserve(static_cast<size_t>(mk_state.n_pos) + req.prompt.size());
-            for (int32_t tid : mk_state.tok_hist) full_prompt.push_back(static_cast<int>(tid));
+            full_prompt.reserve(static_cast<size_t>(restored_n_pos) + req.prompt.size());
+            for (int32_t tid : restored_tok_hist) full_prompt.push_back(static_cast<int>(tid));
             full_prompt.insert(full_prompt.end(), req.prompt.begin(), req.prompt.end());
             req.prompt = std::move(full_prompt);
             total = req.prompt.size();
