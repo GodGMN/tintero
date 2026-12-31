@@ -13984,7 +13984,7 @@ void launch_linear(cublasHandle_t cublas, const TensorView& tv, const float* d_x
             return;
         }
 #ifndef STRATA_USE_HIP
-        if (cc_major >= 8 && tv.type == QUANT_BF16 && M >= 2 && M <= 8 && (K % 64 == 0) &&
+        if (cc_major >= 8 && tv.type == QUANT_BF16 && M >= 2 && M <= 8 && N >= 1024 && (K % 64 == 0) &&
             tv.row_bytes == size_t(K) * 2 && ((reinterpret_cast<uintptr_t>(w_ptr) & 7) == 0) &&
             env_flag_default_on("TINTERO_QWEN4_BF16_MMA")) {
             nvfp4_dense::launch_bf16_mma_small(w_ptr, tv.row_bytes, d_x, d_y, M, K, N, s);
@@ -16041,10 +16041,6 @@ struct GpuModel::Impl {
             }
             if (build_bp && head_bitplane.init_attached_raw(static_cast<int>(output_w.type), output_w.data,
                                                             width, output_w.rows, vocab, stream)) {
-                const int bp_topk_env = env_tristate("TINTERO_QWEN4_HEAD_BITPLANE_TOPK");
-                if (bp_topk_env > 0 || (bp_topk_env < 0 && cc_major >= 12 && has_dflash)) {
-                    head_bitplane_topk = true;
-                }
                 if (head_bitplane_topk) (void)head_bitplane.prepare_topk();
                 d_bp_tokens.alloc(size_t(kMaxVerifyTokens) * sizeof(int));
                 d_bp_scores.alloc(size_t(kMaxVerifyTokens) * sizeof(float));
@@ -19225,12 +19221,12 @@ struct GpuModel::Impl {
         if (!ple_file.is_open() || !ple_rows.enabled()) return ignored("requires buffered PLE reads with row cache");
         // Only formats with a matching packed gather and host unpack path.
 #ifndef STRATA_USE_HIP
-        const bool cache_bf16 = (ple_table.type == QUANT_BF16);
+        const bool cache_extra_fmt = (ple_table.type == QUANT_BF16 || ple_table.type == QUANT_F8_E4M3);
 #else
-        const bool cache_bf16 = ple_table.type == QUANT_BF16 && env_flag("TINTERO_QWEN4_RDNA4_PLE_BF16");
+        const bool cache_extra_fmt = ple_table.type == QUANT_BF16 && env_flag("TINTERO_QWEN4_RDNA4_PLE_BF16");
 #endif
         if (ple_table.type != QUANT_Q8_0 && ple_table.type != QUANT_IQ4_NL &&
-            ple_table.type != QUANT_Q5_0 && !cache_bf16) return ignored("unsupported PLE format");
+            ple_table.type != QUANT_Q5_0 && !cache_extra_fmt) return ignored("unsupported PLE format");
         const size_t stride = ple_table.row_bytes;
         if (ple_table.width != ple_head_dim || ple_head_dim < 32 || ple_head_dim % 32 ||
             stride + 8 > size_t(ple_head_dim) * sizeof(float)) return ignored("unsupported PLE row layout");
@@ -19844,7 +19840,7 @@ struct GpuModel::Impl {
                 }
 #ifndef STRATA_USE_HIP
                 if (cc_major >= 8 && ssm_dim == 128 && M <= kMaxVerifyTokens && (qkv_stride % 4 == 0) &&
-                    env_flag_default_on("TINTERO_QWEN4_VERIFY_GDN_FAST")) {
+                    env_flag("TINTERO_QWEN4_VERIFY_GDN_FAST")) {
                     recurrent_verify_deltanet_kernel<<<dim3(ssm_val_heads, 8), 128, 0, stream>>>(
                         qkv_base, qkv_stride, b_base, b_stride, a_base, a_stride,
                         L.d_ssm_dt, L.d_ssm_a, L.d_ssm_state.as<float>(), d_ssm_in.as<float>(),
@@ -21050,11 +21046,11 @@ struct GpuModel::Impl {
             const int K = L.gate_inp.width;
             const int N = L.gate_inp.rows;
 #ifndef STRATA_USE_HIP
-            if (cc_major >= 8 && L.gate_inp.type == QUANT_BF16 && M >= 2 && M <= 8 && (K % 64 == 0) &&
+            if (cc_major >= 8 && L.gate_inp.type == QUANT_BF16 && M >= 2 && M <= 8 && N >= 1024 && (K % 64 == 0) &&
                 L.gate_inp.row_bytes == size_t(K) * 2 &&
                 ((reinterpret_cast<uintptr_t>(L.gate_inp.data) & 7) == 0) &&
                 ((reinterpret_cast<uintptr_t>(L.gate_inp_shexp.data) & 7) == 0) &&
-                env_flag_default_on("TINTERO_QWEN4_BF16_MMA")) {
+                env_flag("TINTERO_QWEN4_BF16_MMA_AUX")) {
                 nvfp4_dense::launch_bf16_mma_small_aux(
                     L.gate_inp.data, L.gate_inp.row_bytes, L.gate_inp_shexp.data,
                     d_hidden.as<float>(), d_router_logits.as<float>(), d_shexp_logit.as<float>(),
@@ -22059,7 +22055,7 @@ struct GpuModel::Impl {
                             d_active_experts.as<int>(), d_n_active.as<int>());
                     } else if (M <= kMaxVerifyTokens && width <= 2048 && (width % 128 == 0) &&
                                ff_dim <= 1024 && (ff_dim % 128 == 0) &&
-                               env_flag_default_on("TINTERO_QWEN4_VERIFY_MOE_ASYNC")) {
+                               env_flag("TINTERO_QWEN4_VERIFY_MOE_ASYNC")) {
                         nvfp4_k::moe_nvfp4_mma_gate_up_async_kernel<<<dim3((ff_dim + 31) / 32, max_active), dim3(32, 4), 0, stream>>>(
                             gate_tv.data, gate_tv.expert_bytes,
                             up_tv.data, up_tv.expert_bytes,
