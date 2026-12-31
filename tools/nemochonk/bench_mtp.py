@@ -113,7 +113,7 @@ if __name__ == "__main__":
     parser.add_argument("--worker", choices=("hip", "b50"), default="b50")
     parser.add_argument("--context", type=int, default=8192)
     parser.add_argument("--head", type=Path, required=True)
-    parser.add_argument("--steps", type=int, nargs="+", choices=(1, 2, 3), default=[1])
+    parser.add_argument("--steps", type=int, nargs="+", choices=range(1, 8), default=[1])
     parser.add_argument("--throughput", action="store_true", help="include greedy cases and sparse boundaries")
     parser.add_argument("--compare-graphs", action="store_true", help="also measure direct launches on greedy cases")
     parser.add_argument("--compare-overlap", action="store_true", help="also run with worker lookahead during verification")
@@ -123,6 +123,8 @@ if __name__ == "__main__":
     parser.add_argument("--extended", action="store_true", help="include the 4096 crossing and longer code prompts")
     parser.add_argument("--out", type=Path, help="write one JSON line per run")
     args = parser.parse_args()
+    if max(args.steps) > 3 and (args.worker != "hip" or args.compare_overlap or args.adaptive):
+        parser.error("more than three MTP steps require serial HIP")
     if args.extended and not args.throughput:
         parser.error("--extended requires --throughput")
     if args.compare_graphs and not args.throughput:

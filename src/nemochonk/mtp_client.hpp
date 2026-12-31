@@ -89,8 +89,10 @@ public:
         // The original one-step worker sends -1 and would otherwise leave
         // the client waiting indefinitely for a second token.
         int ready = receive();
-        if (ready != -4 && (overlap != OverlapMode::off || (ready != -3 && !(ready == -1 && steps == 1))))
-            throw std::runtime_error("incompatible MTP worker, rebuild the draft executable");
+        // Protocol -5 also supports serial HIP chains of up to seven drafts.
+        if (ready == -5 || (ready == -4 && steps <= 3)) return;
+        if (overlap == OverlapMode::off && ((ready == -3 && steps <= 3) || (ready == -1 && steps == 1))) return;
+        throw std::runtime_error("incompatible MTP worker, rebuild the draft executable");
 #else
         throw std::runtime_error("MTP requires a Linux HIP build");
 #endif

@@ -199,6 +199,28 @@ struct WeightLoader {
         w.type = Type == 21 ? packed_iq3_s : packed_iq3_xxs;
     }
 
+    // Some GGUF routers are BF16 values widened to FP32. Keep the original
+    // arena budget and narrow only if every input bit is recoverable.
+    bool compact_router(uint8_t* dst, Weight& w, const Model& model) {
+        if (w.type != 0 || w.cols != width || w.rows != experts || w.count != 1) return false;
+        for (const auto& b : model.block) {
+            if (&w != &b.router || b.compress.type != 8 || b.up.type == 8) continue;
+            std::vector<uint16_t> compact(width*experts);
+            for (size_t j = 0; j < compact.size(); ++j) {
+                uint32_t bits;
+                std::memcpy(&bits, w.data+j*sizeof(bits), sizeof(bits));
+                if (bits & 0xffffu) return false;
+                compact[j] = bits >> 16;
+            }
+            check(cudaMemcpy(dst, compact.data(), w.bytes()/2, cudaMemcpyHostToDevice));
+            file.release_pages(w.file_offset, w.bytes());
+            w.type = 30;
+            w.stride /= 2;
+            return true;
+        }
+        return false;
+    }
+
     void load(uint8_t* dst, const Weight& w) {
 #ifdef STRATA_USE_HIP
         if (!staging) check(cudaMallocHost(&staging, chunk));
@@ -344,6 +366,7 @@ struct Engine::Impl {
         check(cudaGetDeviceProperties(&props, device));
         const std::string arch(props.gcnArchName);
         const auto target = arch.substr(0, arch.find(':'));
+        w.mv.shared_iq = target == "gfx1151";
         w.mv.fast_decode = target == "gfx1201" || target == "gfx1151";
         if (limits.mtp_steps && !w.mv.fast_decode) throw std::invalid_argument("MTP requires gfx1201 or gfx1151");
 #endif
@@ -359,7 +382,7 @@ struct Engine::Impl {
         host_rows = int(std::min<size_t>(experts, limits.ram / model.expert_set_bytes));
         WeightLoader loader{file};
         size_t dense_bytes = model.fixed_bytes;
-        if (w.mv.fast_decode) {
+        if (w.mv.fast_decode && !w.mv.shared_iq) {
             Arena layout;
             model.visit_dense([&](Weight& weight) {
                 layout.take<uint8_t>(WeightLoader::dense_size(weight));
@@ -376,7 +399,8 @@ struct Engine::Impl {
             else if (dense_bytes != model.fixed_bytes && weight.type == 18) loader.pack<18>(a, weight);
             else {
                 uint8_t* dst = a.take<uint8_t>(weight.bytes());
-                loader.load(dst, weight);
+                if (!w.mv.shared_iq || !loader.compact_router(dst, weight, model))
+                    loader.load(dst, weight);
                 weight.data = dst;
             }
         });
@@ -455,7 +479,7 @@ struct Engine::Impl {
     void project_residual(const Weight& weight, const Residual& residual, int n) {
         auto run = [&]<int N, int Type>() {
             project_dense_residual<Cols,N,Type><<<width/4,dim3(32,4),0,w.mv.stream>>>(weight.data, w.mv.q, w.mv.scales,
-                w.streams, reinterpret_cast<const half*>(residual.mix.data), residual.write.f32(),
+                w.streams, residual.mix.data, residual.mix.type, residual.write.f32(),
                 Cols == latent ? w.out : nullptr);
         };
         dispatch_rows(n, [&]<int N>() {
@@ -496,7 +520,7 @@ struct Engine::Impl {
         recurrent<<<dim3(heads,16), dim3(32,4), 0, w.mv.stream>>>(s.recurrent, w.mixed, w.alpha, w.beta, b.dt.f32(),
                                                   b.decay.f32(), w.gate, w.out, n, snapshot, stride);
 #ifdef STRATA_USE_HIP
-        if (w.mv.decode_rows(n) && b.attn.mix.type == 1 && (b.out.type == 8 || b.out.type == 14)) {
+        if (w.mv.decode_rows(n) && (b.out.type == 8 || b.out.type == 14)) {
             norm_heads<true><<<n*heads,64,0,w.mv.stream>>>(w.out, b.norm.f32(), w.mv.q, w.mv.scales);
             project_residual<1536>(b.out, b.attn, n);
             return;
@@ -580,7 +604,12 @@ struct Engine::Impl {
 
     void route(const Layer& b, const State& s, int n) {
 #ifdef STRATA_USE_HIP
-        if (w.mv.decode_rows(n)) {
+        if (b.router.type == 30) {
+            if (n >= 8 && !w.mv.verifying)
+                route_prefill(w.routed, reinterpret_cast<const uint16_t*>(b.router.data), w.scores,
+                              w.score_capacity, n, w.mv.stream);
+            else w.mv(b.router, w.routed, w.scores, n);
+        } else if (w.mv.decode_rows(n)) {
             dispatch_rows(n, [&]<int N>() {
                 route_decode<N><<<experts/4,dim3(32,4),0,w.mv.stream>>>(w.routed, b.router.f32(), w.scores);
             });
@@ -692,7 +721,7 @@ struct Engine::Impl {
             down(b.down_exps, w.up, w.down, count, w.pointers+count);
         }
 #ifdef STRATA_USE_HIP
-        if (w.mv.decode_rows(n) && b.ffn.mix.type == 1 && (b.expand.type == 8 || b.expand.type == 14)) {
+        if (w.mv.decode_rows(n) && (b.expand.type == 8 || b.expand.type == 14)) {
             combine_decode<<<n,256,0,w.mv.stream>>>(w.down, w.weights, b.routed_norm.f32(), w.mv.q, w.mv.scales);
             project_residual<latent>(b.expand, b.ffn, n);
             return;
@@ -770,7 +799,8 @@ struct Engine::Impl {
 #ifdef STRATA_USE_HIP
             deferred = resident && w.mv.can_pair(b, n) && (b.down.type == 8 || b.down.type == 14);
 #endif
-            if (b.routed() && !deferred) route(b, s, n);
+            const bool late_router = resident && b.router.type == 30 && w.mv.decode_rows(n);
+            if (b.routed() && !deferred && !late_router) route(b, s, n);
 #ifdef STRATA_USE_HIP
             if (grouped) {
                 // Keep index K in the idle FFN workspace so index Q can
@@ -801,7 +831,7 @@ struct Engine::Impl {
             } else {
                 mqa(b, s, n, visible, position, verify, grouped);
 #ifdef STRATA_USE_HIP
-                if (w.mv.decode_rows(n) && b.attn.mix.type == 1 && (b.out.type == 8 || b.out.type == 14)) {
+                if (w.mv.decode_rows(n) && (b.out.type == 8 || b.out.type == 14)) {
                     quantize<<<n*hidden/256,256,0,w.mv.stream>>>(w.out, w.mv.q, w.mv.scales, n*hidden);
                     project_residual<hidden>(b.out, b.attn, n);
                 } else
@@ -813,7 +843,7 @@ struct Engine::Impl {
             }
             if (!b.ffn.read.data) continue;
 #ifdef STRATA_USE_HIP
-            if (w.mv.decode_rows(n) && !b.routed() && b.ffn.mix.type == 1 && (b.down.type == 8 || b.down.type == 14)) {
+            if (w.mv.decode_rows(n) && !b.routed() && (b.down.type == 8 || b.down.type == 14)) {
                 read_decode<true><<<dim3(1,n),256,0,w.mv.stream>>>(w.streams, b.ffn.read.f32(), b.ffn.norm.f32(),
                     nullptr, nullptr, nullptr, nullptr, w.mv.q, w.mv.scales);
                 w.mv.apply(b.up, w.ff, n, nullptr, 1);
@@ -848,6 +878,18 @@ struct Engine::Impl {
             } else
 #endif
                 down(b.down, w.ff, w.out, n);
+            if (late_router) {
+                quantize<<<n*width/256,256,0,w.mv.stream>>>(w.routed, w.mv.q, w.mv.scales, n*width);
+                dispatch_rows(n, [&]<int N>() {
+                    router_compress<N><<<(experts+latent)/4,dim3(32,4),0,w.mv.stream>>>(
+                        reinterpret_cast<const uint16_t*>(b.router.data), w.routed, w.scores,
+                        b.compress.data, w.mv.q, w.mv.scales, w.x);
+                    DecodeRoutes routes{w.scores, b.bias.f32(), model.route_scale, w.ids, w.weights,
+                                        w.pointers, s.slots, b.up_exps.stride, b.down_exps.stride};
+                    select_routes<N><<<N,dim3(32,4),0,w.mv.stream>>>(routes);
+                });
+                compressed = true;
+            }
             if (b.routed()) moe(b, s, n, compressed);
             else write(w.streams, b.ffn, w.out, nullptr, n, w.mv.stream);
         }

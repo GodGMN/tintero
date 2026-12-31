@@ -69,6 +69,14 @@ int main(int argc, char** argv) {
         check(0, 8, gpu.verify(window.first(8), {}));
         gpu.reject_draft(4);
         check(5, 3, gpu.verify(window.subspan(5,3), {}));
+        for (int n : {5, 6, 7}) {
+            gpu.restore_prefix();
+            std::vector<float> draft_states(n*width);
+            check(0, n, gpu.verify(window.first(n), draft_states));
+            if (std::memcmp(draft_states.data(), pair_states.data(), n*width*sizeof(float))) return 1;
+            gpu.reject_draft(n-2);
+            check(n-1, n, gpu.verify(window.subspan(n-1, n), {}));
+        }
         // A rejected second row must leave the anchor's GDP and convolution
         // history intact when the next pair overwrites the rejected KV entry.
         gpu.restore_prefix();

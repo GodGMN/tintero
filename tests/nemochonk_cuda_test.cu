@@ -62,6 +62,11 @@ void projection(int type, int block, int scale, std::array<double, 6> expected) 
     };
     for (int batch : {3, 1}) compare(batch);
 #ifdef STRATA_USE_HIP
+    if (type != 10) {
+        mv.shared_iq = mv.fast_decode = mv.verifying = true;
+        for (int batch : {1, 2, 3}) compare(batch);
+        mv.shared_iq = mv.fast_decode = mv.verifying = false;
+    }
     if (type == 18 || type == 21) {
         Buffer<nemo::PackedIQ3> packed(4);
         if (type == 18) nemo::repack_iq3<18><<<4,32>>>(data.data, packed.data);
@@ -555,7 +560,7 @@ void shared_input_test(int cols) {
                 nemo::write_streams<<<1,rows>>>(separate.data, mix.data, x.data,
                     shared ? shared : ref.data, shared ? ref.data : nullptr);
                 nemo::project_dense_residual<Cols,1,14><<<rows/4,dim3(32,4)>>>(
-                    q6.data, q.data, scales.data, fused.data, mix.data, x.data, shared);
+                    q6.data, q.data, scales.data, fused.data, reinterpret_cast<const uint8_t*>(mix.data), 1, x.data, shared);
                 check(cudaDeviceSynchronize());
                 if (std::memcmp(separate.data, fused.data, rows*sizeof(float3)))
                     throw std::runtime_error("fused Q6_K residual differs");
@@ -896,6 +901,21 @@ void route_prefill_test() {
                 std::memcmp(weights.data, expected_weights.data, n*selected*sizeof(float)))
                 throw std::runtime_error("batched routing differs at " + std::to_string(n));
         }
+    }
+    Buffer<uint16_t> compact(experts*width);
+    for (int i = 0; i < experts*width; ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, w.data+i, sizeof(bits));
+        compact.data[i] = bits >> 16;
+        bits &= 0xffff0000u;
+        std::memcpy(w.data+i, &bits, sizeof(bits));
+    }
+    for (int n : {11, 37, 129}) {
+        route_logits<<<dim3(experts/4,n),dim3(32,4)>>>(x.data, w.data, ref.data);
+        route_prefill(x.data, compact.data, result.data, batch*experts + (experts+batch)*width, n, nullptr);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(result.data, ref.data, n*experts*sizeof(float)))
+            throw std::runtime_error("compact router differs");
     }
 }
 #endif

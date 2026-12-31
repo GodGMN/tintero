@@ -400,12 +400,14 @@ int run(const std::string& path, const std::string& tokens, int generate, int co
         if (head && *head) {
             auto depth = std::getenv("NEMO_MTP_STEPS");
             limits.mtp_steps = depth ? number(depth) : 1;
-            if (limits.mtp_steps < 1 || limits.mtp_steps > 3)
-                throw std::invalid_argument("NEMO_MTP_STEPS must be 1, 2 or 3");
+            if (limits.mtp_steps < 1 || limits.mtp_steps > 7)
+                throw std::invalid_argument("NEMO_MTP_STEPS must be between 1 and 7");
             if (std::min(limits.batch, context) <= limits.mtp_steps)
                 throw std::invalid_argument("MTP needs chunk and context larger than draft depth");
             if (auto flag = std::getenv("NEMO_MTP_OVERLAP")) worker.overlap = parse_overlap(flag);
             if (auto flag = std::getenv("NEMO_MTP_POLICY")) worker.policy = parse_draft_policy(flag);
+            if (limits.mtp_steps > 3 && (!worker.local_gpu || worker.overlap != OverlapMode::off))
+                throw std::invalid_argument("more than three MTP steps require serial HIP");
             worker.start(head, context, limits.mtp_steps);
         }
         auto cfg = SpecConfig::from_env();

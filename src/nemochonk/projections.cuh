@@ -168,6 +168,9 @@ inline void dispatch_rows(int n, Run run) {
     case 2: run.template operator()<2>(); break;
     case 3: run.template operator()<3>(); break;
     case 4: run.template operator()<4>(); break;
+    case 5: run.template operator()<5>(); break;
+    case 6: run.template operator()<6>(); break;
+    case 7: run.template operator()<7>(); break;
     default: throw std::invalid_argument("invalid verification width");
     }
 }
@@ -224,14 +227,18 @@ __global__ void project_group(const int8_t* x, const half* scales,
     dense_store<N,Type>(target.weights, width, x, scales, target.output, target.rows, row);
 }
 
-template<int N>
-__device__ __forceinline__ void router_rows(int row, const float* routed_input, const float* router, float* logits) {
+__device__ __forceinline__ float router_weight(float value) { return value; }
+__device__ __forceinline__ float router_weight(uint16_t value) { return __uint_as_float(uint32_t(value) << 16); }
+
+template<int N, class T>
+__device__ __forceinline__ void router_rows(int row, const float* routed_input, const T* router, float* logits) {
     float sum[N] = {};
     #pragma unroll 16
     for (int k = threadIdx.x; k < width; k += 32) {
+        const float weight = router_weight(router[row*width+k]);
         #pragma unroll
         for (int t = 0; t < N; ++t)
-            sum[t] = fmaf(router[row*width+k], routed_input[t*width+k], sum[t]);
+            sum[t] = fmaf(weight, routed_input[t*width+k], sum[t]);
     }
     #pragma unroll
     for (int t = 0; t < N; ++t) {
@@ -407,6 +414,51 @@ __global__ void project_iq_dense(const uint8_t* w, int cols, const int8_t* x, co
     for (int t = 0; t < N; ++t) {
         const float sum = sum_warp(sums[t]);
         if (!threadIdx.x) y[t*rows + row] = sum;
+    }
+}
+
+// On Strix Halo a block reuses the same quantized inputs for 16 rows.
+// Each wave decodes two native IQ rows, preserving the per-row reduction.
+template<int Type, int N>
+__global__ void project_iq_shared(const uint8_t* w, int cols, const int8_t* x, const half* scales,
+                                 float* y, int rows) {
+    constexpr int R = 2;
+    const int row = (blockIdx.x * blockDim.y + threadIdx.y)*R;
+    __shared__ uint4 local_x[N*width/16];
+    __shared__ float local_s[N*width/32];
+    const int tid = threadIdx.y*32 + threadIdx.x;
+    for (int i = tid; i < N*cols/16; i += 256)
+        local_x[i] = reinterpret_cast<const uint4*>(x)[i];
+    for (int i = tid; i < N*cols/32; i += 256)
+        local_s[i] = __half2float(scales[i]);
+    __syncthreads();
+    if (row >= rows) return;
+    x = reinterpret_cast<const int8_t*>(local_x);
+    const int stride = cols/256 * expert_block<Type>;
+    auto* p = w + row * stride;
+    float sums[R][N] = {};
+    #pragma unroll 1
+    for (int b = 0; b < cols; b += 256, p += expert_block<Type>) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            uint32_t a, c;
+            float d, minus = 0;
+            unpack_expert<Type, true>(p+r*stride, threadIdx.x, a, c, d, minus);
+            #pragma unroll
+            for (int t = 0; t < N; ++t) {
+                const int i = t*cols + b + 8*threadIdx.x;
+                const float value = d * dot4(c, x+i+4, dot4(a, x+i));
+                sums[r][t] += local_s[i/32] * value;
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        #pragma unroll
+        for (int t = 0; t < N; ++t) {
+            const float sum = sum_warp(sums[r][t]);
+            if (!threadIdx.x) y[t*rows + row+r] = sum;
+        }
     }
 }
 
@@ -714,20 +766,20 @@ __global__ void route_logits(const float* x, const float* w, float* result) {
 #ifdef STRATA_USE_HIP
 // Interleave four expert or token rows so a lane can load them at the
 // same K with a single float4. Pad the final token tile with its last row.
-__global__ void pack_router(const float* x, const float* w, float4* packed, int tokens) {
+template<class T>
+__global__ void pack_router(const float* x, const T* w, float4* packed, int tokens) {
     const int k = blockIdx.x*256 + threadIdx.x, row = blockIdx.y*4;
-    const float* src = row < experts ? w : x;
-    const int first = row < experts ? row : row-experts;
-    const int last = row < experts ? experts-1 : tokens-1;
-    packed[blockIdx.y*width + k] = make_float4(
-        src[min(first, last)*width + k],   src[min(first+1, last)*width + k],
-        src[min(first+2, last)*width + k], src[min(first+3, last)*width + k]);
+    auto load = [&](int i) {
+        return row < experts ? router_weight(w[(row+i)*width + k])
+                             : x[min(row-experts+i, tokens-1)*width + k];
+    };
+    packed[blockIdx.y*width + k] = make_float4(load(0), load(1), load(2), load(3));
 }
 
 // Each Wave32 computes a token-by-expert tile. Preserve the lane's sequence
 // of 96 FP32 FMAs and the XOR tree of route_logits for every output.
-template<int Rows, int Tokens, bool Packed>
-__global__ void route_logits_tile(const float* __restrict__ x, const float* __restrict__ w,
+template<int Rows, int Tokens, bool Packed, class T>
+__global__ void route_logits_tile(const float* __restrict__ x, const T* __restrict__ w,
                                   float* __restrict__ result, int tokens) {
     const int row = (blockIdx.x*4 + threadIdx.y)*Rows, first = blockIdx.y*Tokens;
     float sum[Tokens][Rows] = {};
@@ -744,7 +796,7 @@ __global__ void route_logits_tile(const float* __restrict__ x, const float* __re
                 __builtin_memcpy(b+i, x + (first+i)*width + 4*k, sizeof(float4));
         } else {
             #pragma unroll
-            for (int i = 0; i < Rows; ++i) a[i] = w[(row+i)*width + k];
+            for (int i = 0; i < Rows; ++i) a[i] = router_weight(w[(row+i)*width + k]);
             #pragma unroll
             for (int i = 0; i < Tokens; ++i) b[i] = x[min(first+i,tokens-1)*width + k];
         }
@@ -765,7 +817,8 @@ __global__ void route_logits_tile(const float* __restrict__ x, const float* __re
     }
 }
 
-inline void route_prefill(const float* x, const float* w, float* scores, int capacity, int tokens,
+template<class T>
+inline void route_prefill(const float* x, const T* w, float* scores, int capacity, int tokens,
                           cudaStream_t stream) {
     // The part of the score workspace beyond the logits is free until
     // selection completes. A later projection can reuse it on this stream.
@@ -974,6 +1027,7 @@ struct Projections {
     cudaStream_t stream = nullptr;
 #ifdef STRATA_USE_HIP
     bool fast_decode = false;
+    bool shared_iq = false;
     bool verifying = false;
     size_t q_capacity = 0;  // q elements, with one scale per 32 elements
     uint8_t* weight_scratch = nullptr;
@@ -1015,7 +1069,7 @@ struct Projections {
     }
 
     bool decode_rows(int n) const {
-        return fast_decode && (n == 1 || (verifying && n >= 2 && n <= 4));
+        return fast_decode && (n == 1 || (verifying && n >= 2 && n <= (shared_iq ? 7 : 4)));
     }
 
     bool can_group(const Layer& b, int tokens, bool sparse) const {
@@ -1145,6 +1199,11 @@ struct Projections {
             }
             if (!routes && decode_rows(tokens)) {
                 dispatch_rows(tokens, [&]<int N>() {
+                    if (shared_iq && w.cols <= width && w.rows%2 == 0) {
+                        project_iq_shared<Type,N><<<(w.rows+15)/16,dim3(32,8),0,stream>>>(
+                            w.data, w.cols, q, scales, y, w.rows);
+                        return;
+                    }
                     project_iq_dense<Type,N><<<(w.rows+3)/4,dim3(32,4),0,stream>>>(
                         w.data, w.cols, q, scales, y, w.rows);
                 });

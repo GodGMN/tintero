@@ -137,7 +137,7 @@ __device__ __forceinline__ float ld_half_aligned2(const uint8_t* p) {
 // Pack 4 non-zero unsigned grid bytes (in [1..127]) with 4 sign bits into 4 signed int8 bytes (for __dp4a).
 template <bool Permute = false>
 __device__ __forceinline__ int32_t sign_u8x4_i8(uint32_t g, uint32_t s4) {
-#if QWEN4_DEVICE_RDNA4_WMMA
+#if QWEN4_DEVICE_RDNA4_WMMA || defined(__gfx1151__)
     if constexpr (Permute) {
         // With nonzero grid bytes, subtracting from four packed copies
         // of 256 gives the bytewise negatives. Bit 2 selects the sign.

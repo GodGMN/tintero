@@ -151,17 +151,21 @@ __device__ __forceinline__ float load_mix(const uint8_t* p, int type, int idx) {
     return __half2float(reinterpret_cast<const half*>(p)[idx]);
 }
 
-__global__ void write_streams(float3* streams, const uint8_t* mix, int mix_type, const float* write,
-                              const float* x, const float* add) {
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    const float u = x[j] + (add ? add[j] : 0.0f);
-    const float3 v = streams[j];
+__device__ __forceinline__ float3 mix_streams(float3 v, const uint8_t* mix, int mix_type, const float* write, float u) {
     float y[3];
     #pragma unroll
     for (int k = 0; k < 3; ++k)
         y[k] = v.x * load_mix(mix, mix_type, 3*k) + v.y * load_mix(mix, mix_type, 3*k+1) +
                v.z * load_mix(mix, mix_type, 3*k+2) + u * write[k];
-    streams[j] = make_float3(y[0], y[1], y[2]);
+    return make_float3(y[0], y[1], y[2]);
+}
+
+__global__ void write_streams(float3* streams, const uint8_t* mix, int mix_type, const float* write,
+                              const float* x, const float* add) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const float u = x[j] + (add ? add[j] : 0.0f);
+    const float3 v = streams[j];
+    streams[j] = mix_streams(v, mix, mix_type, write, u);
 }
 
 __global__ void write_streams(float3* streams, const half* mix, const float* write, const float* x,
@@ -175,7 +179,7 @@ __global__ void write_streams(float3* streams, const half* mix, const float* wri
 // adds the shared FFN output, in the same order as write_streams.
 template<int Cols, int N, int Type>
 __global__ void project_dense_residual(const uint8_t* w, const int8_t* x, const half* scales,
-                                    float3* streams, const half* mix, const float* write, const float* shared) {
+                                    float3* streams, const uint8_t* mix, int mix_type, const float* write, const float* shared) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     float values[N] = {};
     dense_rows<N,Type>(w, row, Cols, x, scales, values);
@@ -184,7 +188,7 @@ __global__ void project_dense_residual(const uint8_t* w, const int8_t* x, const 
         if (!threadIdx.x) {
             const int j = t*width + row;
             const float u = Cols == latent ? shared[j] + values[t] : values[t] + 0.0f;
-            streams[j] = mix_streams(streams[j], mix, write, u);
+            streams[j] = mix_streams(streams[j], mix, mix_type, write, u);
         }
     }
 }
@@ -270,6 +274,11 @@ struct DecodeRoutes {
 // lane and slot order without a serial search over all 512 experts.
 template<int N>
 __device__ void choose_decode(DecodeRoutes routes) {
+    // Up pointers for all tokens precede all down pointers.
+    routes.logits += blockIdx.x*experts;
+    routes.ids += blockIdx.x*selected;
+    routes.weights += blockIdx.x*selected;
+    routes.pointers += blockIdx.x*selected;
     static_assert(experts == 4*32*4);
     const int wave = threadIdx.y, lane = threadIdx.x, tid = wave*32+lane;
     __shared__ float peaks[4], wg[selected];
@@ -315,17 +324,30 @@ __device__ void choose_decode(DecodeRoutes routes) {
     }
 }
 
+// Once the shared FFN is done, its input scratch can hold the compressed
+// routed activations. Schedule the longer router dots in the same grid.
+template<int N>
+__global__ void router_compress(const uint16_t* router, const float* routed, float* scores,
+                                const uint8_t* w, const int8_t* q, const half* scales, float* compressed) {
+    const int row = blockIdx.x*4 + threadIdx.y;
+    if (row >= experts) {
+        dense_store<N,8>(w, width, q, scales, compressed, latent, row-experts);
+        return;
+    }
+    router_rows<N>(row, routed, router, scores);
+}
+
+template<int N>
+__global__ void select_routes(DecodeRoutes routes) {
+    choose_decode<N>(routes);
+}
+
 // The shared FFN is independent of the router. Its down projection can
 // run alongside selection, before the next dispatch reads expert pointers.
 template<int N = 1, int Type = 14>
 __global__ void project_router_down(const uint8_t* w, const int8_t* x, const half* scales,
                                     float* output, DecodeRoutes routes) {
     if (blockIdx.x < N) {
-        // Up pointers for all tokens precede all down pointers.
-        routes.logits += blockIdx.x*experts;
-        routes.ids += blockIdx.x*selected;
-        routes.weights += blockIdx.x*selected;
-        routes.pointers += blockIdx.x*selected;
         choose_decode<N>(routes);
         return;
     }

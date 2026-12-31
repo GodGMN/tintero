@@ -10,6 +10,7 @@
 namespace {
 using namespace nemo;
 constexpr int batch = 512;
+constexpr int max_drafts = 7;
 template <class T> T setting(const char* name, T fallback, T minimum, T maximum) {
     const char* value = std::getenv(name);
     if (!value)
@@ -177,7 +178,7 @@ struct Head : MtpWeights {
         ln = fp("ffn_routed_norm", latent);
         on = fp("nextn.shared_head_norm", width);
         tokens = alloc<int>(batch);
-        proposals = alloc<int>(7);
+        proposals = alloc<int>(max_drafts);
 
         mv.q = alloc<int8_t>(batch * width * 2);
         mv.scales = alloc<half>(batch * width * 2 / 32);
@@ -270,7 +271,8 @@ struct Head : MtpWeights {
     }
     // Keep the worker frame fixed-size. A trailing -1 ends a short chain.
     void reply(int start, int count, int pad = 0) {
-        int ids[4] = {-1, -1, -1, -1};
+        int ids[max_drafts];
+        std::fill_n(ids, max_drafts, -1);
         check_hip(cudaMemcpy(ids, proposals + start, count * sizeof(int), cudaMemcpyDeviceToHost));
         for (int i = 0; i < count; ++i)
             if (ids[i] < 0 || ids[i] >= vocab)
@@ -312,4 +314,4 @@ struct Head : MtpWeights {
 };
 } // namespace
 
-int main(int argc, char** argv) { return nemo::serve_mtp<Head>(argc, argv); }
+int main(int argc, char** argv) { return nemo::serve_mtp<Head, max_drafts>(argc, argv); }

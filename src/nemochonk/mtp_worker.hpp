@@ -63,7 +63,7 @@ struct MtpWeights {
     }
 };
 
-template<class Head>
+template<class Head, int MaxDepth = 3>
 int serve_mtp(int argc, char** argv) try {
     constexpr int batch = 512;
     if (argc != 3) throw std::runtime_error("expected MTP GGUF and context");
@@ -71,17 +71,19 @@ int serve_mtp(int argc, char** argv) try {
     if (ctx < 1 || ctx > 1048576) throw std::runtime_error("invalid MTP context");
     Head head(argv[1], ctx);
     // Protocol -4 supports a second, asynchronous lookahead reply.
+    // Protocol -5 extends only positive (serial) requests to seven drafts.
+    static_assert(MaxDepth == 3 || MaxDepth == 7);
     int msg[3], end = 0;
     auto status = [](int code) {
         if (std::fwrite(&code, sizeof(int), 1, stdout) != 1 || std::fflush(stdout))
             throw std::runtime_error("cannot send MTP status");
     };
-    status(-4);
+    status(MaxDepth > 3 ? -5 : -4);
     std::vector<int> ids(batch);
     std::vector<float> states(batch * width);
     while (std::fread(msg, sizeof(msg), 1, stdin) == 1) {
         auto [pos, n, request] = msg;
-        if (request < -3 || request > 3) throw std::runtime_error("invalid MTP depth");
+        if (request < -3 || request > MaxDepth) throw std::runtime_error("invalid MTP depth");
         bool ahead = request < 0;
         int depth = std::abs(request);
         if (n < 1 || n > batch || pos < 0 || pos > end || pos > ctx - n ||
