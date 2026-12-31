@@ -6,6 +6,9 @@ namespace qwen4 {
 
 // RDNA 3 (gfx1100 / gfx1151) can opt into 4096-token chunks. The gfx1201 recent-KV ring
 // reserves room for the standard limit while writing a whole chunk.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
 constexpr int prefill_chunk_limit(bool wide) { return wide ? 4096 : 2048; }
 
 struct PrefillDefaults {
