@@ -30,6 +30,11 @@ Send one or more OpenAI `image_url` parts in user messages. Each projected patch
 
 Run `python3 tools/nemochonk/smoke_vision.py` with Pillow and DejaVu Sans installed. It generates two code cards and a mock orders screen, checks a follow-up question and image order, then asks a text-only question. Run `python3 tools/nemochonk/smoke.py` for tool calls and streaming.
 
+### Radeon 8060S (HIP)
+
+See the [Strix Halo coding profile](STRIX_HALO.md) for a single active sequence with
+1,048,576 positions, an optional same-device MTP worker and reproducible comparisons.
+
 ### Radeon AI PRO R9700 (HIP)
 
 Use ROCm with hipBLAS and select the dedicated GPU before running the tests or the server. On a multi-GPU host, set `ROCR_VISIBLE_DEVICES` to the R9700 UUID from `rocminfo`. Set `GGUF` to the DMix-Q2_K file above.
@@ -65,7 +70,7 @@ With a Q6_K vocabulary matrix on gfx1201, [greedy decode](R9700_PROFILE.md#q6_k-
 
 During [single-token decode](R9700_PROFILE.md#expert-routing-during-decode), resident gfx1201 layers with Q6_K shared FFN and latent compression weights run the FP32 router alongside the shared FFN. They select ten experts and resolve their addresses on the GPU. On-demand layers start routing before attention so that they can overlap expert transfers with computation.
 
-For a single token on gfx1201, [IQ2 and IQ3 expert projections](R9700_PROFILE.md#iq2-and-iq3-expert-projections-in-decode) compute two up rows or four down rows per wave. They use the existing expert pointers and quantized activations in both resident and on-demand modes.
+For a single token on gfx1201, [IQ2 and IQ3 expert projections](R9700_PROFILE.md#iq2-and-iq3-expert-projections-in-decode) compute four rows per wave in both directions. They use the existing expert pointers and quantized activations in both resident and on-demand modes.
 
 With all experts resident on gfx1201, [grouped MoE prefill](R9700_PROFILE.md#grouped-moe-prefill) starts automatically at 32 tokens per chunk. Chunks of 2 to 31 tokens and multi-token chunks with on-demand expert caches use the original expert projections.
 
@@ -73,11 +78,11 @@ When both expert matrices use IQ2_XXS, IQ2_XS or IQ3_XXS, the [adaptive schedule
 
 Dense [Q6_K prefill with WMMA](R9700_PROFILE.md#q6_k-prefill-with-wmma) activates automatically on gfx1201 for eligible chunks of at least eight tokens. It uses the existing quantization workspace and preserves the accumulation order of the four-element dots. At 384 tokens or more, [weight packing](R9700_PROFILE.md#packing-q6_k-weights-for-long-prefill) shares unpacked weights across token tiles when the matrix fits in the existing expert workspace. The packed kernel [groups token tiles](R9700_PROFILE.md#q6_k-reuse-across-wmma-blocks) to reduce the activation working set.
 
-With all experts resident on gfx1201, the engine automatically reuses [HIP graphs](R9700_PROFILE.md#hip-graphs-through-250-ki-positions) for single-token steps with 32 through 256,000 visible positions. The first step in each range includes graph creation. For a 250 Ki session use `--max-context 256000`. Larger sessions switch to direct launches above that position. Set `NEMO_HIP_GRAPHS=0` before starting the process to run the same fused kernels with direct launches throughout.
+With all experts resident on gfx1201 or gfx1151, the engine automatically reuses [HIP graphs](R9700_PROFILE.md#hip-graphs-through-250-ki-positions) for single-token steps and verification with 32 through 1,048,576 visible positions. The first step in each range includes graph creation. Windows crossing the dense-to-sparse boundary use direct launches. Set `NEMO_HIP_GRAPHS=0` before starting the process to run the same fused kernels with direct launches throughout.
 
 Single-token [Q6_K decode](R9700_PROFILE.md#grouping-projections-for-q6_k-decode) on gfx1201 groups the auxiliary Q8_0 projections with Q/K/V and pairs the shared FFN input projection with latent compression. The recurrent and expert outputs feed Q6_K directly from fused normalization and quantization. These paths work with direct launches and HIP graphs.
 
-For single-token [sparse attention](R9700_PROFILE.md#sparse-index-scoring-and-selection-in-decode) on gfx1201, eight lanes share each index key above 16,384 visible positions. From 32,769 through 256,000 positions the engine also distributes exact top-2,048 selection across GPU blocks, reusing existing VRAM.
+For single-token [sparse attention](R9700_PROFILE.md#sparse-index-scoring-and-selection-in-decode) on gfx1201, eight lanes share each index key above 16,384 visible positions. From 32,769 through 1,048,576 positions the engine also distributes exact top-2,048 selection across GPU blocks, reusing existing VRAM.
 
 Tested on 2026-12-19 with ROCm 10.0, HIP 7.15, a 32 GB R9700, Ryzen 9 9900X, 32 GB DDR5 and local NVMe. The DMix-Q2_K SHA-256 matched the table above. At 4,096 context and 512-token chunks the engine allocated 25,008 MiB of expert cache for 512 experts per routed layer. The engine preloads all 14,336 expert pairs before reporting READY when they fit.
 

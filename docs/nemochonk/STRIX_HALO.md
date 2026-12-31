@@ -1,0 +1,75 @@
+# Mistral 5 Nano on Radeon 8060S
+
+The [1 Mi preset](dmix-hip-1m.json) reserves 1,048,576 positions for the formatted input, reasoning and answer together. It uses one active sequence, low reasoning effort and greedy sampling. The settings below target Python generation and editing with resident weights on a 128 GB Ryzen AI Max+ 395 system running Linux.
+
+## Build and run
+
+Use the [DMix-Q2_K file](README.md) and the separate [Q8_0 MTP head](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/230bd63684ec5070de38c6feecec8ce2767de429/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf). The worker is an optional build target. Keep it beside the engine. Both processes run on the same GPU.
+
+```sh
+cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DTINTERO_ENABLE_HIP=ON \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1151 -DCMAKE_PREFIX_PATH=/opt/rocm -DTINTERO_BUILD_TESTS=ON
+cmake --build build-hip --target tintero nemo-mtp-hip
+GGUF="$PWD/models/NemoChonk-Nano-95B-A7B-Preview-30.7G-DMix-Q2_K.gguf"
+head="$PWD/models/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+printf '%s  %s\n' 634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce "$head" | sha256sum -c -
+unset NEMO_MTP_B50 NEMO_MTP_OVERLAP NEMO_MTP_POLICY
+export NEMO_MTP_HIP="$head" NEMO_MTP_STEPS=3 NEMO_MTP_HIP_ROWS=16384
+export NEMO_MTP_RECENT=2048 NEMO_MTP_MIN_GAP=1.8
+export TINTERO_NEMOCHONK_SPEC=1 TINTERO_NEMOCHONK_SUFFIX_MAX_DRAFT=3 TINTERO_NEMOCHONK_SUFFIX_MIN_MATCH=6
+python3 -m serve.server --engine tintero --config docs/nemochonk/dmix-hip-1m.json --model "$GGUF"
+```
+
+Check for `ctx=1048576`, `experts/layer=512` and `mode=resident` on startup. The target KV uses 10 GiB and the draft KV adds 1.25 GiB at this capacity. The 25,008 MiB expert cache, dense weights, draft weights, recurrent snapshots and scratch space are additional. For plain decode unset both `NEMO_MTP_HIP` and `TINTERO_NEMOCHONK_SPEC`. With only the latter enabled the engine can still propose tokens from the current text.
+
+## What changes the rate
+
+* Wave32 matrix instructions handle prefill on gfx1151. The input fragments are replicated in both half-waves and each half reads alternating output rows. Decode groups dense projections and replays HIP graphs sized for the visible prefix and verification width.
+* Each verification window shares Q6_K or Q8_0 weight reads across two to four rows. Wider windows use less loop unrolling. When two routes select the same IQ expert, both consume one unpacked weight. The reduction order and the destination of each route stay fixed.
+* The worker scores the first `NEMO_MTP_HIP_ROWS` output IDs (default 32768) and the last `NEMO_MTP_RECENT` IDs (default 0). Including recent tokens requires the full draft output matrix in memory. A positive `NEMO_MTP_MIN_GAP` ends a serial draft chain early if its top two **distinct** token logits differ by less than this value. The default 0 disables early exit.
+* With greedy sampling and serial HIP drafting, a matching text suffix can supply the draft while the worker updates its KV. Otherwise the head predicts up to `NEMO_MTP_STEPS` tokens. The full target vocabulary decides every emitted token. On rejection the engine restores the corresponding recurrent and convolution states. The MTP path caches the last prompt only and accepts text input.
+
+## Reproduce
+
+Run the following in the same shell after stopping the server. Keep one model active at a time. The harness excludes warmup and arithmetic, then divides the total number of decode steps by the sum of first-to-last token intervals. It stores prompts, generated IDs, timing and stop reasons. Review generated code in isolation.
+
+```sh
+bench=tools/nemochonk/bench_coding.py
+env -u NEMO_MTP_HIP -u TINTERO_NEMOCHONK_SPEC python3 "$bench" "$GGUF" \
+  --exe build-hip/tintero --out plain.jsonl
+python3 "$bench" "$GGUF" --exe build-hip/tintero --reference plain.jsonl --out draft.jsonl
+python3 tools/nemochonk/bench_mtp.py "$GGUF" --exe build-hip/tintero --worker hip \
+  --context 1048576 --head "$head" --steps 1 2 3 --out parity.jsonl
+cmake --build build-hip --target nemochonk_graphs_check nemochonk_capacity_check
+build-hip/nemochonk_graphs_check "$GGUF" --synthetic
+build-hip/nemochonk_capacity_check "$GGUF"
+```
+
+Use `--files file1.txt file2.txt` to replace the six additional problems with editing prompts. The first Python task stays in both suites. For the official Strata HIP Halo engine use `--strata --exe /path/to/strata-nemochonk` with a supported GGUF and optionally `--dmtp5 "$head"`. Compare prompt IDs before comparing speeds across engines. Different quantizations and kernels can change the answers and their lengths.
+
+The synthetic checks write deterministic KV rows directly. They exercise index selection, complete target logits, rollback and graph boundaries through 1,048,576 positions. They cannot establish retrieval quality, prefill time or sustained end-to-end throughput for an actual million-token request.
+
+## Measurements on the 8060S
+
+ROCm 7.2.1, Linux, gfx1151, 124 GiB reported system RAM. All runs used the full 1,048,576-position allocation, one active sequence, 512-token chunks and a 2,048-token generation limit. The editing suite contained five repository changes and the shared Python task `stable_unique`. The new-code suite included that same function and the six problems in `bench_coding.py`. The separate warmup and arithmetic requests are excluded. Both engines received identical token IDs per task. The two suites contained 10,073 and 488 prompt tokens respectively.
+
+| Engine and weights | Edit tok/s | Passed | New code tok/s | Passed |
+| --- | ---: | ---: | ---: | ---: |
+| Tintero `6dd057ab`, DMix | 30.0 | 6/6 | 34.0 | 7/7 |
+| Tintero fused decode, DMix, no drafts | 44.9 | 6/6 | 46.2 | 7/7 |
+| Tintero `06a93bc2`, DMix, MTP and suffixes | 76.0 | 6/6 | 76.2 | 7/7 |
+| Strata HIP Halo, GSQ IQ2_XXS, DMTP5 | 88.8 | 5/6 | 87.0 | 7/7 |
+| Tintero `06a93bc2`, shared values, MTP and suffixes | 65.6 | 6/6 | 65.6 | 7/7 |
+| Strata HIP Halo, shared values, DMTP5 | 68.3 | 5/6 | 62.4 | 6/7 |
+
+The final Tintero and Strata rates are medians of two runs. Earlier Tintero controls ran once per suite. The final DMix runs reproduced all 4,070 and 6,266 output IDs and stop reasons from the initial revision. Including time to the first token, those suites took 75.9 and 83.7 seconds, down from 206.0 and 187.7 seconds. Checks ran in isolated containers. The shared function appears twice, for 12 distinct tasks overall. These are small, workload-specific tests.
+
+The [official Strata v0.2.47 HIP Halo binary](https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-nemochonk-0.1.99-linux-x86_64-hip-halo.tar.gz) (engine 0.1.99) rejected the DMix Q6_K output tensor. The native Strata run used [GSQ IQ2_XXS](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/tree/e91443894077fb5c48c426c242fe05e277bf9137). For the second comparison we combined the AtomicChat IQ2_XXS trunk with the DMix routed experts. The only tensor representation difference between the two resulting files was lossless FP16 to FP32 widening of 72 small residual mixing matrices for Strata. The same Q8_0 head served both engines. Strata used `--dmtp5` and `NCX_W2_COLSKIP=0` to leave space for the head. With its default lookup drafting and no head, Strata achieved 66.3/60.8 tok/s on GSQ and 46.9/39.7 on the shared weights.
+
+Strata's GSQ output failed a history edit. With shared weights and DMTP5, Strata reached the cap on the notes edit and the indentation function. Their tokens and time are included. Different outputs and lengths affect throughput even with matching weight values.
+
+### Longer prompts
+
+Two additional edits included real source files before the requested change. Both used a 4,096-token output budget. At 32,768 input tokens the engine returned 3,106 tokens at 70.1 tok/s, compared with 43.9 without drafting. At 65,536 tokens it returned 916 at 73.2 tok/s, compared with 43.2. All output IDs matched the corresponding plain runs. Prompt processing took about 71 and 148 seconds with drafting.
+
+On synthetic KV rows with plain greedy decoding, the median of three timed passes after warmup was 36.0 tok/s at 524,288 positions and 30.1 at 1,048,576. The graph test compared complete logits, greedy IDs and rejected windows at 13 boundaries for both DMix and the shared weights. The 1 Mi capacity figure includes the output budget.
