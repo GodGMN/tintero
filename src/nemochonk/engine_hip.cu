@@ -409,12 +409,15 @@ struct Engine::Impl {
     // The model loader validates the four input sizes and width output rows.
     template<int Cols>
     void project_residual(const Weight& weight, const Residual& residual, int n) {
-        auto run = [&]<int N>() {
-            project_q6_residual<Cols,N><<<width/4,dim3(32,4),0,w.mv.stream>>>(weight.data, w.mv.q, w.mv.scales,
+        auto run = [&]<int N, int Type>() {
+            project_dense_residual<Cols,N,Type><<<width/4,dim3(32,4),0,w.mv.stream>>>(weight.data, w.mv.q, w.mv.scales,
                 w.streams, reinterpret_cast<const half*>(residual.mix.data), residual.write.f32(),
                 Cols == latent ? w.out : nullptr);
         };
-        dispatch_rows(n, run);
+        dispatch_rows(n, [&]<int N>() {
+            if (weight.type == 8) run.template operator()<N,8>();
+            else run.template operator()<N,14>();
+        });
     }
 #endif
 
@@ -449,7 +452,7 @@ struct Engine::Impl {
         recurrent<<<dim3(heads,16), dim3(32,4), 0, w.mv.stream>>>(s.recurrent, w.mixed, w.alpha, w.beta, b.dt.f32(),
                                                   b.decay.f32(), w.gate, w.out, n, snapshot, stride);
 #ifdef STRATA_USE_HIP
-        if (w.mv.decode_rows(n) && b.out.type == 14) {
+        if (w.mv.decode_rows(n)) {
             norm_heads<true><<<n*heads,64,0,w.mv.stream>>>(w.out, b.norm.f32(), w.mv.q, w.mv.scales);
             project_residual<1536>(b.out, b.attn, n);
             return;
@@ -641,7 +644,7 @@ struct Engine::Impl {
             down(b.down_exps, w.up, w.down, count, w.pointers+count);
         }
 #ifdef STRATA_USE_HIP
-        if (w.mv.decode_rows(n) && b.expand.type == 14) {
+        if (w.mv.decode_rows(n)) {
             combine_decode<<<n,256,0,w.mv.stream>>>(w.down, w.weights, b.routed_norm.f32(), w.mv.q, w.mv.scales);
             project_residual<latent>(b.expand, b.ffn, n);
             return;
@@ -748,7 +751,7 @@ struct Engine::Impl {
             } else {
                 mqa(b, s, n, visible, position, verify, grouped);
 #ifdef STRATA_USE_HIP
-                if (w.mv.decode_rows(n) && b.out.type == 14) {
+                if (w.mv.decode_rows(n)) {
                     quantize<<<n*hidden/256,256,0,w.mv.stream>>>(w.out, w.mv.q, w.mv.scales, n*hidden);
                     project_residual<hidden>(b.out, b.attn, n);
                 } else
@@ -760,7 +763,7 @@ struct Engine::Impl {
             }
             if (!b.ffn.read.data) continue;
 #ifdef STRATA_USE_HIP
-            if (w.mv.decode_rows(n) && !b.routed() && b.up.type == 14 && b.down.type == 14) {
+            if (w.mv.decode_rows(n) && !b.routed()) {
                 read_decode<true><<<dim3(1,n),256,0,w.mv.stream>>>(w.streams, b.ffn.read.f32(), b.ffn.norm.f32(),
                     nullptr, nullptr, nullptr, nullptr, w.mv.q, w.mv.scales);
                 w.mv.apply(b.up, w.ff, n, nullptr, 1);
@@ -805,7 +808,10 @@ struct Engine::Impl {
             auto* winner = reinterpret_cast<GreedyKey*>(w.logits);
             read_decode<true><<<1,256,0,w.mv.stream>>>(w.streams, model.read.f32(), model.norm.f32(),
                 nullptr, nullptr, nullptr, nullptr, w.mv.q, w.mv.scales, nullptr, nullptr, winner);
-            project_q6_greedy<<<vocab/4,dim3(32,4),0,w.mv.stream>>>(model.output.data, w.mv.q, w.mv.scales, winner);
+            if (model.output.type == 8)
+                project_dense_greedy<8><<<vocab/4,dim3(32,4),0,w.mv.stream>>>(model.output.data, w.mv.q, w.mv.scales, winner);
+            else
+                project_dense_greedy<14><<<vocab/4,dim3(32,4),0,w.mv.stream>>>(model.output.data, w.mv.q, w.mv.scales, winner);
         }
 #endif
         if (verify) {
@@ -923,7 +929,7 @@ std::vector<float> Engine::prefill_mtp(std::span<const int> tokens, std::span<fl
 int Engine::decode_greedy(int token, std::span<float> state) {
     const std::span<const int> input(&token, 1);
 #ifdef STRATA_USE_HIP
-    if (impl_->w.mv.fast_decode && impl_->model.output.type == 14) {
+    if (impl_->w.mv.fast_decode) {
         impl_->forward(input, false, state, Impl::Pass::greedy);
         GreedyKey winner;
         check(cudaMemcpy(&winner, impl_->w.logits, sizeof(winner), cudaMemcpyDeviceToHost));

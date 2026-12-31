@@ -204,7 +204,7 @@ void greedy_test() {
         check(cudaMemset(winner.data, 0xff, sizeof(nemo::GreedyKey)));
         nemo::read_decode<true><<<1,256>>>(streams.data, read.data, gains.data, nullptr,
             nullptr, nullptr, nullptr, q.data, scales.data, nullptr, nullptr, winner.data);
-        nemo::project_q6_greedy<<<rows/4,dim3(32,4)>>>(data.data, q.data, scales.data, winner.data);
+        nemo::project_dense_greedy<14><<<rows/4,dim3(32,4)>>>(data.data, q.data, scales.data, winner.data);
         check(cudaDeviceSynchronize());
         const auto best = std::max_element(scores.data, scores.data+rows);
         if (~unsigned(*winner.data) != unsigned(best-scores.data))
@@ -515,7 +515,7 @@ void shared_input_test(int cols) {
                 const float* shared = Cols == nemo::latent ? x.data+3 : nullptr;
                 nemo::write_streams<<<1,rows>>>(separate.data, mix.data, x.data,
                     shared ? shared : ref.data, shared ? ref.data : nullptr);
-                nemo::project_q6_residual<Cols><<<rows/4,dim3(32,4)>>>(
+                nemo::project_dense_residual<Cols,1,14><<<rows/4,dim3(32,4)>>>(
                     q6.data, q.data, scales.data, fused.data, mix.data, x.data, shared);
                 check(cudaDeviceSynchronize());
                 if (std::memcmp(separate.data, fused.data, rows*sizeof(float3)))

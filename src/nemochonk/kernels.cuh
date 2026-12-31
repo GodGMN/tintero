@@ -167,12 +167,12 @@ __global__ void write_streams(float3* streams, const half* mix, const float* wri
 #ifdef STRATA_USE_HIP
 // Each output row owns one stream triplet. Only the latent expansion
 // adds the shared FFN output, in the same order as write_streams.
-template<int Cols, int N = 1>
-__global__ void project_q6_residual(const uint8_t* w, const int8_t* x, const half* scales,
+template<int Cols, int N, int Type>
+__global__ void project_dense_residual(const uint8_t* w, const int8_t* x, const half* scales,
                                     float3* streams, const half* mix, const float* write, const float* shared) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     float values[N] = {};
-    q6_rows(w + row*(Cols/256*210), Cols, x, scales, values);
+    dense_rows<N,Type>(w, row, Cols, x, scales, values);
     #pragma unroll
     for (int t = 0; t < N; ++t) {
         if (!threadIdx.x) {
@@ -537,11 +537,13 @@ __device__ __forceinline__ GreedyKey greedy_key(float score, unsigned row) {
     return (GreedyKey(rank) << 32) | ~row;
 }
 
-__global__ void project_q6_greedy(const uint8_t* weights, const int8_t* x, const half* scales,
+template<int Type>
+__global__ void project_dense_greedy(const uint8_t* weights, const int8_t* x, const half* scales,
                                   GreedyKey* winner) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
-    const float score = q6_gemv(weights + row*(width/256*210), width, x, scales);
-    if (!threadIdx.x) atomicMax(winner, greedy_key(score, row));
+    float score[1] = {};
+    dense_rows<1,Type>(weights, row, width, x, scales, score);
+    if (!threadIdx.x) atomicMax(winner, greedy_key(score[0], row));
 }
 #endif
 
