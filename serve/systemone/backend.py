@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import Any
 
 from .errors import ModelNotLoaded
 from .types import ScoreRequest, SetScoreRequest
+
+
+def decision_protocol_supported(info: Mapping[str, Any]) -> bool:
+    """Whether an engine INFO map advertises SCORE v2 or SETSCORE v1."""
+    return info.get("score_v") == "2" or info.get("setscore_v") == "1"
 
 
 class DecisionBackend(ABC):

@@ -16,6 +16,7 @@ from serve.systemone.backend import DecisionBackend
 from serve.systemone.errors import ModelConfigError, UnsupportedCapability
 from serve.systemone.fake_backend import FakeBackend
 from serve.systemone.registry import ADAPTERS, MODEL_ADAPTERS, ModelRegistry
+from serve.systemone.server_transport import DecisionEngineManager
 from serve.systemone.types import (
     Answers,
     ParsedRequest,
@@ -333,6 +334,113 @@ class GenericDispatchTest(unittest.TestCase):
         )
         self.assertEqual(status, 503, payload)
         self.assertEqual(payload["error"]["code"], "model_config_error")
+
+
+class _AliveEngine:
+    def __init__(self):
+        self.ended = False
+        self._loaded = True
+        self.info = {}
+        self.restarts = 0
+
+    def alive(self):
+        return not self.ended and self._loaded
+
+    def restart(self):
+        self.restarts += 1
+        self.ended = False
+        self._loaded = True
+
+    def close(self):
+        pass
+
+
+class _ManagerTransport:
+    def __init__(self, info=None):
+        self.info = info or {"decision": "1", "score_v": "2"}
+
+    def engine_info(self):
+        return dict(self.info)
+
+    def set_failure_handler(self, handler):
+        self.handler = handler
+
+
+class ManagerSetScoreTest(unittest.TestCase):
+    def _request(self):
+        return SetScoreRequest(
+            prefix_ids=[1, 2],
+            sets=[
+                SetRow(
+                    suffix_ids=[3, 4],
+                    q_lens=[2],
+                    slots=[3],
+                    candidate_ids=[[5, 6]],
+                )
+            ],
+        )
+
+    def test_manager_facade_dispatches_set_request(self):
+        adapter = _SetStubAdapter(self._request())
+        registry = ModelRegistry().register("stub-set", lambda: adapter)
+        backend = _RecordingSetBackend({"set_limits": {"max_slots_per_set": 4}})
+        engine = _AliveEngine()
+        manager = DecisionEngineManager(
+            engine, _ManagerTransport(), lambda t: backend, start_timeout_s=2.0
+        )
+        status, payload = handle_systemone(
+            {"model": "stub-set", "state": "s", "questions": {"q": {"type": "noul", "instructions": "x"}}},
+            registry,
+            manager,
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(len(backend.calls), 1)
+        self.assertEqual(manager.describe()["set_limits"], {"max_slots_per_set": 4})
+
+    def test_manager_score_set_lifecycle_and_metadata(self):
+        class ConsumerBackend:
+            def __init__(self):
+                self.set_limits = {"max_slots_per_set": 4}
+                self.last_timings = {"sets_ms": 1.0}
+                self.calls = []
+                self.fail = False
+
+            def describe(self):
+                return {
+                    "name": "recording-set",
+                    "simulated": True,
+                    "max_context": 1000,
+                    "set_limits": self.set_limits,
+                }
+
+            def score(self, request):  # pragma: no cover
+                raise AssertionError("score() must not be called for readout='set'")
+
+            def score_set(self, request):
+                if self.fail:
+                    engine._loaded = False
+                    raise RuntimeError("boom")
+                self.calls.append(request)
+                return [[[0.5]]]
+
+        engine = _AliveEngine()
+        backend = ConsumerBackend()
+        manager = DecisionEngineManager(
+            engine, _ManagerTransport(), lambda t: backend, start_timeout_s=2.0
+        )
+        request = self._request()
+        self.assertEqual(manager.score_set(request), [[[0.5]]])
+        self.assertEqual(backend.calls, [request])
+        self.assertEqual(manager.last_timings, {"sets_ms": 1.0})
+        self.assertEqual(manager.set_limits, {"max_slots_per_set": 4})
+
+        backend.fail = True
+        with self.assertRaises(RuntimeError):
+            manager.score_set(request)
+        self.assertTrue(engine.ended)
+        backend.fail = False
+        self.assertEqual(manager.score_set(request), [[[0.5]]])
+        self.assertEqual(engine.restarts, 1)
 
 
 if __name__ == "__main__":

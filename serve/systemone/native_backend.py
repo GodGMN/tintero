@@ -21,7 +21,7 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
-from .backend import DecisionBackend
+from .backend import DecisionBackend, decision_protocol_supported
 from .errors import EngineError, InvalidRequest, ModelNotLoaded, StateTooLong
 from .limits import set_limits_from_info, set_limits_to_dict
 from .transport import ScoreTransport
@@ -80,7 +80,7 @@ class NativeBackend(DecisionBackend):
             )
         self.supports_score_v2 = info.get("score_v") == "2"
         self.supports_setscore = info.get("setscore_v") == "1"
-        if not (self.supports_score_v2 or self.supports_setscore):
+        if not decision_protocol_supported(info):
             raise EngineError(
                 f"engine protocol version score_v={info.get('score_v')!r} setscore_v="
                 f"{info.get('setscore_v')!r} is not supported (need score_v=2 or setscore_v=1)"

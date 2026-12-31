@@ -21,8 +21,8 @@ Transport duties from the frozen protocol:
 * engine death raises ``OSError`` or ``RuntimeError``.
 
 :class:`DecisionEngineManager` is the server-side backend facade: it restarts a dead
-decision engine on demand under a lock, re-checks ``decision=1``/``score_v=2`` and
-rebuilds the backend, reports an error status while down/restarting, and rate-limits
+decision engine on demand under a lock, re-checks ``decision=1`` with ``score_v=2`` or
+``setscore_v=1`` and rebuilds the backend, reports an error status while down/restarting, and rate-limits
 consecutive failed restarts with a backoff.
 """
 
@@ -36,6 +36,7 @@ import threading
 import time
 from typing import Callable, Iterator, Mapping
 
+from .backend import decision_protocol_supported
 from .errors import EngineError, ModelNotLoaded
 
 DEFAULT_SCORE_TIMEOUT_S = 600.0
@@ -362,7 +363,7 @@ class DecisionEngineManager:
     Implements the ``DecisionBackend`` surface (``score`` / ``describe``) used by
     ``handle_systemone`` and ``/v1/models``.  Restarts happen under one lock with a
     bounded startup deadline (``start_timeout_s``), re-check the fresh INFO line
-    (``decision=1`` / ``score_v=2``) and rebuild the backend.  Waiters take the lock
+    (``decision=1`` plus ``score_v=2`` or ``setscore_v=1``) and rebuild the backend.  Waiters take the lock
     with the remaining time and answer 503 ``model_not_loaded`` ("restarting") when it
     expires.  After ``max_restart_failures`` consecutive failed restarts, requests
     answer 503 ``model_not_loaded`` during an exponential backoff without respawning.
@@ -590,11 +591,12 @@ class DecisionEngineManager:
                     if not self.engine.alive():
                         raise EngineError("the restarted decision engine is not alive")
                     info = self.transport.engine_info()
-                    if info.get("decision") != "1" or info.get("score_v") != "2":
+                    if info.get("decision") != "1" or not decision_protocol_supported(info):
                         raise EngineError(
                             "decision engine INFO after restart is invalid "
-                            f"(decision={info.get('decision')!r}, score_v={info.get('score_v')!r}; "
-                            "need decision=1 score_v=2)"
+                            f"(decision={info.get('decision')!r}, score_v={info.get('score_v')!r}, "
+                            f"setscore_v={info.get('setscore_v')!r}; "
+                            "need decision=1 with score_v=2 or setscore_v=1)"
                         )
                     new_backend = self.backend_factory(self.transport)
                     self._backend = new_backend
@@ -635,14 +637,14 @@ class DecisionEngineManager:
         finally:
             self._lock.release()
 
-    def score(self, request):
+    def _score_call(self, name: str, request):
         backend = self._ensure_backend()
         try:
-            return backend.score(request)
+            return getattr(backend, name)(request)
         except Exception:
             if not self._lock.acquire(timeout=BOOKKEEPING_LOCK_TIMEOUT_S):
                 print(f"[tintero] System One: manager lock busy after {BOOKKEEPING_LOCK_TIMEOUT_S:g} s; "
-                      "skipping ended-mark bookkeeping after a failed score", flush=True)
+                      f"skipping ended-mark bookkeeping after a failed {name}", flush=True)
                 raise
             try:
                 with self._state_lock:
@@ -655,6 +657,17 @@ class DecisionEngineManager:
             finally:
                 self._lock.release()
             raise
+
+    def score(self, request):
+        return self._score_call("score", request)
+
+    def score_set(self, request):
+        return self._score_call("score_set", request)
+
+    @property
+    def set_limits(self):
+        """SETSCORE limits from the backend that will serve the next set request."""
+        return getattr(self._backend, "set_limits", None)
 
     @property
     def last_timings(self):

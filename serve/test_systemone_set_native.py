@@ -7,6 +7,7 @@ import unittest
 
 from serve.systemone.errors import EngineError, InvalidRequest, ModelNotLoaded, StateTooLong
 from serve.systemone.native_backend import NativeBackend, StdioTransport
+from serve.systemone.server_transport import DecisionEngineManager
 from serve.systemone.types import ScoreRequest, ScoreRow, SetRow, SetScoreRequest
 from serve.systemone.wire import format_logit
 from serve.systemone.wire_set import encode_set_score
@@ -221,6 +222,31 @@ class NativeSetBackendTest(unittest.TestCase):
             backend = NativeBackend(t)
             with self.subTest(failure=type(failure).__name__), self.assertRaises(EngineError):
                 backend.score_set(req)
+
+    def test_manager_restart_accepts_setscore_only_info(self):
+        class Engine:
+            def __init__(self):
+                self.ended = True
+                self.info = {}
+
+            def alive(self):
+                return not self.ended
+
+            def restart(self):
+                self.ended = False
+
+            def close(self):
+                pass
+
+        transport = FakeSetTransport()
+        engine = Engine()
+        manager = DecisionEngineManager(
+            engine, transport, lambda t: NativeBackend(t), start_timeout_s=1.0
+        )
+        desc = manager.describe()
+        self.assertEqual(desc["readout"], "set")
+        self.assertEqual(manager.score_set(_set_request())[0][0], [0.25, 1.25, 2.25])
+        self.assertFalse(engine.ended)
 
     def test_overflow_or_malformed_set_response_is_engine_error(self):
         def responses(rid, line):
