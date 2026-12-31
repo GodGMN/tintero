@@ -154,6 +154,14 @@ With the GSQ editing settings above, `39490417` reached 87.27 tok/s across the s
 
 An edit run with the same 32,768-row vocabulary and no shortlist reached 86.04 tok/s. A separate shortlist run reached 87.34 tok/s. The final run averaged 2.67 tokens per 30.59 ms cycle on edits. Strata DMTP5 averaged 2.74 per 30.66 ms. Summed time to first token was 22.54 seconds for Tintero and 15.37 seconds for Strata. The engines produced different continuations.
 
+### Batched verification on Halo
+
+With the same editing profile, `5f6c877c` saves each intermediate convolution history in the kernel that produces it. Extra waves in the same grid compute the BF16 decay and update projections. The shared IQ kernel specializes the 3,072-column input and processes two 256-column blocks per iteration. No new settings are required.
+
+Two runs of the six edits reached 92.88 and 92.90 tok/s (55.88 and 55.95 seconds). The average cycle still emitted 2.67 tokens, now in 28.74 ms. Strata DMTP5 reached 89.41 and 88.78 tok/s (52.65 and 52.90 seconds). Tintero spent about 22.6 seconds before first tokens across the six requests, compared with 15.4 for Strata. The seven new functions reached 97.68 tok/s in one run (36.84 seconds), compared with 87.48 for Strata (49.97 seconds).
+
+All 6,550 generated IDs and stop reasons matched Tintero's greedy control. Both engines passed all seven function checks. Tintero failed the notes and history edits and Strata failed history. Synthetic GSQ and DMix checks compared logits, greedy IDs and rollback up to 1,048,576 positions. These checks do not measure throughput at a full context.
+
 ### Longer prompts
 
 Two additional edits included real source files before the requested change. Both used a 4,096-token output budget. At 32,768 input tokens the engine returned 3,106 tokens at 70.1 tok/s, compared with 43.9 without drafting. At 65,536 tokens it returned 916 at 73.2 tok/s, compared with 43.2. All output IDs matched the corresponding plain runs. Prompt processing took about 71 and 148 seconds with drafting.
