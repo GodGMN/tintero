@@ -37,7 +37,13 @@ void projection(int type, int block, int scale, std::array<double, 6> expected) 
     }
     for (size_t j = 0; j < 2*stride; j += block) {
         auto* d = reinterpret_cast<half*>(data.data+j+scale);
-        d[0] = __float2half(1.f/1024);
+        if (type == 29) {
+            // IQ1_M stores the FP16 scale in four separate high nibbles.
+            for (int k = 0; k < 4; ++k) {
+                auto& byte = data.data[j+49+2*k];
+                byte = (byte & 15) | (((0x1400 >> (4*k)) & 15) << 4);
+            }
+        } else d[0] = __float2half(1.f/1024);
         if (type == 10) d[1] = __float2half(1.f/512);
     }
     for (int t = 0; t < 3; ++t)
@@ -45,7 +51,7 @@ void projection(int type, int block, int scale, std::array<double, 6> expected) 
             x.data[t*cols+i] = (i%32 == 0 ? 127 : (i*37+49*t)%255-127) * (.5f*(1<<t));
     nemo::Weight w{data.data, type, cols, 2, 1, 2*stride};
     nemo::Projections mv{q.data, scales.data};
-    for (int batch : {3, 1}) {
+    auto compare = [&](int batch) {
         mv(w, x.data, y.data, batch);
         check(cudaDeviceSynchronize());
         for (int i = 0; i < 2*batch; ++i)
@@ -53,7 +59,19 @@ void projection(int type, int block, int scale, std::array<double, 6> expected) 
                 std::cerr << "type " << type << " at " << i << " got " << y.data[i] << " expected " << expected[i] << '\n';
                 throw std::runtime_error("incorrect quantized projection");
             }
+    };
+    for (int batch : {3, 1}) compare(batch);
+#ifdef STRATA_USE_HIP
+    if (type == 18 || type == 21) {
+        Buffer<nemo::PackedIQ3> packed(4);
+        if (type == 18) nemo::repack_iq3<18><<<4,32>>>(data.data, packed.data);
+        else nemo::repack_iq3<21><<<4,32>>>(data.data, packed.data);
+        w = {reinterpret_cast<const uint8_t*>(packed.data), -type, cols, 2, 1, 4*sizeof(nemo::PackedIQ3)};
+        compare(3);
+        mv.fast_decode = mv.verifying = true;
+        for (int batch : {1, 2, 3}) compare(batch);
     }
+#endif
 }
 
 #ifdef STRATA_USE_HIP
@@ -102,7 +120,12 @@ void grouped_projection_test(int type, int block) {
     for (size_t j = 0; j < bins*stride; ++j) data.data[j] = rng();
     for (size_t j = 0; j < bins*stride; j += block) {
         auto* d = reinterpret_cast<half*>(data.data+j+(type == 10 ? 80 : 0));
-        d[0] = __float2half((1+rng()%1000)/31271.f);
+        if (type == 29) {
+            for (int k = 0; k < 4; ++k) {
+                auto& byte = data.data[j+49+2*k];
+                byte = (byte & 15) | (((0x1400 >> (4*k)) & 15) << 4);
+            }
+        } else d[0] = __float2half((1+rng()%1000)/31271.f);
         if (type == 10) d[1] = __float2half(1.f/512);
     }
     for (int i = 0; i < inputs; ++i) q.data[i] = int(rng()%255)-127;
@@ -1262,11 +1285,15 @@ int main() {
     for (int cols : {768, 1536, 3072, 4096, 12288}) shared_input_test(cols);
     index_test();
 #ifdef STRATA_USE_HIP
+    projection(19, 50, 0, {2.61407470703125, 1.06475830078125, -0.0943603515625, -21.2943115234375, -36.483154296875, -11.367431640625});
+    projection(21, 110, 0, {-53.27685546875, 107.47021484375, -90.7568359375, 401.0322265625, -265.466796875, 438.134765625});
+    projection(22, 82, 0, {37.26312255859375, -56.6763916015625, 150.3814697265625, -90.0985107421875, 22.34765625, -43.977783203125});
+    projection(29, 56, 0, {-9.06524658203125, 2.78656005859375, 11.8675537109375, -5.8397216796875, 43.140380859375, -39.983642578125});
     schedule_test<2>(32);
     schedule_test<4>(129);
     schedule_test<8>(512);
     schedule_test<16>(512);
-    for (auto [type, block] : {std::pair{10,84}, {16,66}, {17,74}, {18,98}}) {
+    for (auto [type, block] : {std::pair{10,84}, {16,66}, {17,74}, {18,98}, {19,50}, {21,110}, {22,82}, {29,56}}) {
         grouped_projection_test<nemo::latent>(type, block);
         grouped_projection_test<nemo::hidden>(type, block);
     }

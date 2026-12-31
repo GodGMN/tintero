@@ -224,6 +224,27 @@ __global__ void project_group(const int8_t* x, const half* scales,
     dense_store<N,Type>(target.weights, width, x, scales, target.output, target.rows, row);
 }
 
+template<int N>
+__device__ __forceinline__ void router_rows(int row, const float* routed_input, const float* router, float* logits) {
+    float sum[N] = {};
+    #pragma unroll 16
+    for (int k = threadIdx.x; k < width; k += 32) {
+        #pragma unroll
+        for (int t = 0; t < N; ++t)
+            sum[t] = fmaf(router[row*width+k], routed_input[t*width+k], sum[t]);
+    }
+    #pragma unroll
+    for (int t = 0; t < N; ++t) {
+        const float value = sum_warp(sum[t]);
+        if (!threadIdx.x) logits[t*experts+row] = value;
+    }
+}
+
+template<int N>
+__global__ void route_decode(const float* x, const float* w, float* logits) {
+    router_rows<N>(blockIdx.x*4+threadIdx.y, x, w, logits);
+}
+
 // Shared FFN and latent compression use different inputs of equal width.
 template<int N>
 __global__ void quantize_pair(const float* shared, const float* routed, int8_t* q, half* scales) {
@@ -239,18 +260,7 @@ __global__ void project_pair(const int8_t* x, const half* scales, DecodeTarget u
         // Start the longer FP32 dots first. Keep the 96 FMAs per lane
         // and the XOR reduction of route_logits, including the FP32 input.
         if (row < experts) {
-            float sum[N] = {};
-            #pragma unroll 16
-            for (int k = threadIdx.x; k < width; k += 32) {
-                #pragma unroll
-                for (int t = 0; t < N; ++t)
-                    sum[t] = fmaf(router[row*width+k], routed_input[t*width+k], sum[t]);
-            }
-            #pragma unroll
-            for (int t = 0; t < N; ++t) {
-                const float value = sum_warp(sum[t]);
-                if (!threadIdx.x) logits[t*experts+row] = value;
-            }
+            router_rows<N>(row, routed_input, router, logits);
             return;
         }
         row -= experts;
@@ -263,12 +273,53 @@ __global__ void project_pair(const int8_t* x, const half* scales, DecodeTarget u
 }
 #endif
 
+// Negative IDs are internal dense layouts, never GGUF tensor types.
+constexpr int packed_iq3_xxs = -18, packed_iq3_s = -21;
+struct PackedIQ3 {
+    uint32_t values[32];
+    float scale;
+    uint32_t subscales;
+};
+static_assert(sizeof(PackedIQ3) == 136);
+
 template<int Type>
-constexpr int expert_block = Type == 10 ? 84 : Type == 16 ? 66 : Type == 17 ? 74 : 98;
+constexpr int expert_block =
+    Type == packed_iq3_s || Type == packed_iq3_xxs ? sizeof(PackedIQ3) :
+    Type == 10 ? 84 : Type == 16 ? 66 : Type == 17 ? 74 : Type == 18 ? 98 :
+    Type == 19 ? 50 : Type == 21 ? 110 : Type == 22 ? 82 : Type == 29 ? 56 : 0;
+
+// IQ1 grid values are -1, 0 or 1. Fold the signed 1/8 offset into
+// each byte so both halves can use the same integer dot product as IQ2.
+__device__ __forceinline__ uint32_t iq1_bytes(uint32_t grid, bool negative) {
+    const unsigned biased = ((grid & 0x1f1f1f1fu) << 3) ^ 0x80808080u;
+    return (negative ? biased - 0x01010101u : biased + 0x01010101u) ^ 0x80808080u;
+}
 
 template<int Type, bool Permute = false>
 __device__ __forceinline__ void unpack_expert(const uint8_t* p, int lane, uint32_t& a, uint32_t& c,
                                                float& da, float& minus) {
+#ifdef STRATA_USE_HIP
+    if constexpr (Type == packed_iq3_xxs || Type == packed_iq3_s) {
+        const auto& block = *reinterpret_cast<const PackedIQ3*>(p);
+        const uint32_t v = block.values[lane];
+        if constexpr (Type == packed_iq3_xxs) {
+            // Eight negative and eight positive levels, from -62 to 62.
+            auto decode = [](uint32_t x) {
+                const uint32_t idx = x & 0x07070707u;
+                const uint32_t neg = __builtin_amdgcn_perm(0xfcf4ece4u, 0xdcd4ccc2u, idx);
+                const uint32_t pos = __builtin_amdgcn_perm(0x3e342c24u, 0x1c140c04u, idx);
+                return __builtin_amdgcn_perm(pos, neg, 0x03020100u | ((x >> 1) & 0x04040404u));
+            };
+            a = decode(v);
+            c = decode(v >> 4);
+        } else {
+            // Odd levels from -15 to 15.
+            a = ((v & 0x0f0f0f0fu) * 2 + 0x71717171u) ^ 0x80808080u;
+            c = (((v >> 4) & 0x0f0f0f0fu) * 2 + 0x71717171u) ^ 0x80808080u;
+        }
+        da = block.scale * (1 + 2*((block.subscales >> (lane & ~3)) & 15));
+    } else
+#endif
     if constexpr (Type == 10) {
         const auto* part = p + 16 + (lane >> 4) * 32 + (lane & 3) * 8;
         const int shift = 2 * ((lane >> 2) & 3);
@@ -277,6 +328,13 @@ __device__ __forceinline__ void unpack_expert(const uint8_t* p, int lane, uint32
         const int sc = p[lane >> 1];
         da = iq::ld_half_aligned2(p + 80) * (sc & 15);
         minus = iq::ld_half_aligned2(p + 82) * (sc >> 4);
+    } else if constexpr (Type == 19) {
+        const unsigned high = iq::ld_u16_aligned2(p + 34 + 2*(lane/4));
+        const int idx = p[2+lane] | (((high >> (3*(lane%4))) & 7) << 8);
+        const uint64_t grid = __ldg(iq::d_iq1s_grid + idx);
+        da = iq::ld_half_aligned2(p) * (2*((high >> 12) & 7)+1) * .125f;
+        a = iq1_bytes(uint32_t(grid), high & 0x8000);
+        c = iq1_bytes(uint32_t(grid >> 32), high & 0x8000);
     } else if constexpr (Type == 18) {
         const uint32_t aux = load4(p + 66 + (lane >> 2) * 4);
         const uint32_t signs = iq::signs8((aux >> ((lane & 3) * 7)) & 127);
@@ -287,12 +345,71 @@ __device__ __forceinline__ void unpack_expert(const uint8_t* p, int lane, uint32
         int32_t lo, hi;
         float delta;
         iq::decode8_i8<Type, Permute>(p, lane, da, lo, hi, delta);
-        a = lo;
-        c = hi;
+        if constexpr (Type == 29) {
+            da *= .125f;
+            a = iq1_bytes(lo, delta < 0);
+            c = iq1_bytes(hi, delta < 0);
+        } else {
+            a = lo;
+            c = hi;
+        }
     }
 }
 
 #ifdef STRATA_USE_HIP
+// Both IQ3 formats use 16 signed levels. Index them in ascending order
+// and retain each original four-bit scale and a shared block multiplier.
+template<int Type>
+__global__ void repack_iq3(const uint8_t* src, PackedIQ3* dst) {
+    const int lane = threadIdx.x;
+    uint32_t a, c;
+    float d, minus = 0;
+    unpack_expert<Type>(src+blockIdx.x*expert_block<Type>, lane, a, c, d, minus);
+    // Bias before adding to prevent carry between signed bytes.
+    auto nibble = [](uint32_t v) {
+        if constexpr (Type == 18) return (((v ^ 0x80808080u) - 0x40404040u) >> 3) & 0x0f0f0f0fu;
+        return (((v ^ 0x80808080u) - 0x71717171u) >> 1) & 0x0f0f0f0fu;
+    };
+    auto& block = dst[blockIdx.x];
+    block.values[lane] = nibble(a) | (nibble(c) << 4);
+    if (!lane) {
+        const auto* p = src + blockIdx.x*expert_block<Type>;
+        uint32_t sc = 0;
+        if constexpr (Type == 18) {
+            for (int k = 0; k < 8; ++k) sc |= (load4(p+66+4*k) >> 28) << (4*k);
+        } else sc = load4(p+106);
+        block.scale = iq::ld_half_aligned2(p) * (Type == 18 ? .25f : 1.f);
+        block.subscales = sc;
+    }
+}
+
+// Each wave unpacks one dense row once for the full verification window.
+template<int Type, int N>
+__global__ void project_iq_dense(const uint8_t* w, int cols, const int8_t* x, const half* scales,
+                                 float* y, int rows) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= rows) return;
+    auto* p = w + row * (cols/256 * expert_block<Type>);
+    float sums[N] = {};
+    #pragma unroll 2
+    for (int b = 0; b < cols; b += 256, p += expert_block<Type>) {
+        uint32_t a, c;
+        float d, minus = 0;
+        unpack_expert<Type, true>(p, threadIdx.x, a, c, d, minus);
+        #pragma unroll
+        for (int t = 0; t < N; ++t) {
+            const int i = t*cols + b + 8*threadIdx.x;
+            const float value = d * dot4(c, x+i+4, dot4(a, x+i));
+            sums[t] += __half2float(scales[i/32]) * value;
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < N; ++t) {
+        const float sum = sum_warp(sums[t]);
+        if (!threadIdx.x) y[t*rows + row] = sum;
+    }
+}
+
 // Share weights across two tokens routed to the same expert. Keep each
 // logical lane and each original route slot independent for exact rollback.
 template<int Type, int Cols, int Count>
@@ -554,6 +671,16 @@ __global__ void project(const uint8_t* w, int cols, int rows, size_t stride, con
     }
 }
 
+__global__ void project_float(const float* w, const float* x, float* y, int rows) {
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    if (row >= rows) return;
+    float sum = 0;
+    for (int i = threadIdx.x; i < width; i += 32)
+        sum = fmaf(w[row*width+i], x[blockIdx.y*width+i], sum);
+    sum = sum_warp(sum);
+    if (!threadIdx.x) y[blockIdx.y*rows+row] = sum;
+}
+
 __global__ void route_logits(const float* x, const float* w, float* result) {
     int r = blockIdx.x * 4 + threadIdx.y, t = blockIdx.y;
     float f = 0;
@@ -803,6 +930,7 @@ __global__ void project_bf16(const uint16_t* w, int cols, int rows, const float*
     const uint16_t* wr = w + static_cast<size_t>(row) * cols;
     const float* xt = x + static_cast<size_t>(t) * cols;
     float sum = 0.0f;
+    #pragma unroll 16
     for (int k = threadIdx.x; k < cols; k += 32) {
         const float wf = __uint_as_float(static_cast<uint32_t>(wr[k]) << 16);
         sum = fmaf(wf, xt[k], sum);
@@ -849,6 +977,10 @@ struct Projections {
         case 16: launch.template operator()<16>(); break;
         case 17: launch.template operator()<17>(); break;
         case 18: launch.template operator()<18>(); break;
+        case 19: launch.template operator()<19>(); break;
+        case 21: launch.template operator()<21>(); break;
+        case 22: launch.template operator()<22>(); break;
+        case 29: launch.template operator()<29>(); break;
         default: throw std::invalid_argument("unsupported Nano expert");
         }
     }
@@ -858,7 +990,7 @@ struct Projections {
     }
 
     bool can_group(const Layer& b, int tokens, bool sparse) const {
-        if (!decode_rows(tokens) || b.q.type != b.k.type || b.v.type != b.q.type) return false;
+        if (!decode_rows(tokens) || (b.q.type != 8 && b.q.type != 14) || b.q.type != b.k.type || b.v.type != b.q.type) return false;
         if (b.recurrent()) return b.gate.type == b.q.type && b.alpha.type == 8 && b.beta.type == 8;
         return b.index_k.type == 8 && (!sparse ||
             (b.index_proj.type == 8 && b.index_q.type == 8 && q_capacity >= 2*width*size_t(tokens)));
@@ -885,7 +1017,7 @@ struct Projections {
     }
 
     bool can_pair(const Layer& b, int tokens) const {
-        return decode_rows(tokens) && b.routed() && b.up.type == b.compress.type &&
+        return decode_rows(tokens) && b.routed() && (b.up.type == 8 || b.up.type == 14) && b.up.type == b.compress.type &&
                q_capacity >= 2*width*size_t(tokens);
     }
 
@@ -929,8 +1061,13 @@ struct Projections {
     auto prepare(const float* x, int cols, int tokens) const {
         const int n = tokens * cols;
         quantize<<<n / 256, 256, 0, stream>>>(x, q, scales, n);
-        return [this, cols, tokens, packed = false](const Weight& w, float* y) mutable {
+        return [this, x, cols, tokens, packed = false](const Weight& w, float* y) mutable {
             if (w.cols != cols) throw std::invalid_argument("mismatched shared projection width");
+            if (w.type == 30) return (*this)(w, x, y, tokens);
+            if (w.type == 0) {
+                project_float<<<dim3((w.rows+3)/4,tokens),dim3(32,4),0,stream>>>(w.f32(), x, y, w.rows);
+                return;
+            }
             apply(w, y, tokens, nullptr, 1, &packed);
         };
     }
@@ -940,7 +1077,7 @@ struct Projections {
                bool* packed = nullptr) const {
         auto launch = [&]<int Type, int Tile>() {
 #ifdef STRATA_USE_HIP
-            if constexpr (Type == 16 || Type == 17 || Type == 18) {
+            if constexpr (Type == 16 || Type == 17 || Type == 18 || Type == 19 || Type == 21 || Type == 22 || Type == 29) {
                 if (fast_decode && routes && (tokens == selected || (verifying && tokens <= 4*selected))) {
                     if (w.cols == latent && w.rows == hidden && fanout == selected) {
                         project_iq_decode<Type, latent><<<dim3(hidden/16,tokens),dim3(8,16),0,stream>>>(
@@ -957,6 +1094,24 @@ struct Projections {
 #endif
             project<Type, Tile><<<dim3((w.rows + 3) / 4, (tokens + Tile - 1) / Tile), dim3(32, 4), 0, stream>>>(
                 w.data, w.cols, w.rows, w.stride / w.rows, q, scales, y, tokens, routes, fanout);
+        };
+        auto iq_projection = [&]<int Type>() {
+#ifdef STRATA_USE_HIP
+            if (!routes && decode_rows(tokens)) {
+                dispatch_rows(tokens, [&]<int N>() {
+                    project_iq_dense<Type,N><<<(w.rows+3)/4,dim3(32,4),0,stream>>>(
+                        w.data, w.cols, q, scales, y, w.rows);
+                });
+                return;
+            }
+            if (!routes && tokens > 1) {
+                if (tokens == 2) launch.template operator()<Type, 2>();
+                else if (tokens <= 4) launch.template operator()<Type, 4>();
+                else launch.template operator()<Type, 8>();
+                return;
+            }
+#endif
+            launch.template operator()<Type, 1>();
         };
         switch (w.type) {
         case 8:
@@ -1023,9 +1178,17 @@ struct Projections {
             else launch.template operator()<14, 8>();
             break;
         case 10: launch.template operator()<10, 1>(); break;
-        case 16: launch.template operator()<16, 1>(); break;
-        case 17: launch.template operator()<17, 1>(); break;
-        case 18: launch.template operator()<18, 1>(); break;
+        case 16: iq_projection.template operator()<16>(); break;
+        case 17: iq_projection.template operator()<17>(); break;
+        case 18: iq_projection.template operator()<18>(); break;
+#ifdef STRATA_USE_HIP
+        case packed_iq3_xxs: iq_projection.template operator()<packed_iq3_xxs>(); break;
+        case packed_iq3_s: iq_projection.template operator()<packed_iq3_s>(); break;
+        case 19: iq_projection.template operator()<19>(); break;
+        case 21: iq_projection.template operator()<21>(); break;
+        case 22: iq_projection.template operator()<22>(); break;
+        case 29: iq_projection.template operator()<29>(); break;
+#endif
         case 39:
             if (routes || tokens == 1) launch.template operator()<39, 1>();
             else launch.template operator()<39, 8>();

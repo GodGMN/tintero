@@ -34,6 +34,8 @@ Run `python3 tools/nemochonk/smoke_vision.py` with Pillow and DejaVu Sans instal
 
 See the [Strix Halo coding profile](STRIX_HALO.md) for a single active sequence with
 1,048,576 positions, an optional same-device MTP worker and reproducible comparisons.
+Choose the [DMix preset](dmix-hip-1m.json) or the [GSQ-RCO IQ2_XXS preset](gsq-hip-1m.json).
+The GSQ preset requires the [ISTA-DASLab weights](STRIX_HALO.md#gsq-rco-on-hip).
 
 ### Radeon AI PRO R9700 (HIP)
 

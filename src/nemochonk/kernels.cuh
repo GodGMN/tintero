@@ -31,6 +31,14 @@ __global__ void embed(const uint8_t* rows, float3* streams) {
     }
 }
 
+__global__ void embed_bf16(const uint16_t* rows, float3* streams) {
+    for (int j = threadIdx.x; j < width; j += blockDim.x) {
+        const int i = blockIdx.x * width + j;
+        const float x = __uint_as_float(uint32_t(rows[i]) << 16);
+        streams[i] = make_float3(x, x, x);
+    }
+}
+
 __global__ void embed_image(const float* rows, float3* streams) {
     for (int j = threadIdx.x; j < width; j += blockDim.x) {
         const int i = blockIdx.x * width + j;
@@ -137,7 +145,6 @@ __device__ __forceinline__ float3 mix_streams(float3 v, const half* mix, const f
     return make_float3(y[0], y[1], y[2]);
 }
 
-#ifndef STRATA_USE_HIP
 __device__ __forceinline__ float load_mix(const uint8_t* p, int type, int idx) {
     if (type == 0) return reinterpret_cast<const float*>(p)[idx];
     if (type == 30) return __uint_as_float(static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(p)[idx]) << 16);
@@ -156,7 +163,6 @@ __global__ void write_streams(float3* streams, const uint8_t* mix, int mix_type,
                v.z * load_mix(mix, mix_type, 3*k+2) + u * write[k];
     streams[j] = make_float3(y[0], y[1], y[2]);
 }
-#endif
 
 __global__ void write_streams(float3* streams, const half* mix, const float* write, const float* x,
                               const float* add) {

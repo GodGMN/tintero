@@ -119,7 +119,7 @@ struct Workspace {
         Arena a{memory};
         auto rows = [&](size_t n) { return a.take<float>(batch*n); };
         streams = a.take<float3>(batch*width);
-        embeddings = a.take<uint8_t>(batch*width/32*34 + (steps+1)*sizeof(int));
+        embeddings = a.take<uint8_t>(batch*width*2 + (steps+1)*sizeof(int));
         x = rows(width); routed = rows(width);
         q = rows(4096); k = rows(9216); v = rows(4608);
         mixed = rows(channels); out = rows(4096); gate = rows(1536);
@@ -173,6 +173,32 @@ struct WeightLoader {
     ~WeightLoader() { if (staging) (void)cudaFreeHost(staging); }
 #endif
 
+    Device scratch;
+
+    static size_t dense_size(const Weight& w) {
+        if (w.type != 18 && w.type != 21) return w.bytes();
+        return size_t(w.cols/256)*w.rows*sizeof(PackedIQ3);
+    }
+
+    template<int Type>
+    void pack(Arena& arena, Weight& w) {
+        constexpr size_t batch = 65536;
+        constexpr int block = expert_block<Type>;
+        if (!scratch.ptr) scratch.allocate(batch*expert_block<21>);
+        const size_t blocks = w.bytes()/block;
+        auto* dst = arena.take<PackedIQ3>(blocks);
+        for (size_t first = 0; first < blocks; first += batch) {
+            const size_t count = std::min(blocks-first, batch);
+            check(cudaMemcpy(scratch.ptr, w.data+first*block, count*block, cudaMemcpyHostToDevice));
+            repack_iq3<Type><<<count,32>>>(scratch.as<uint8_t>(), dst+first);
+        }
+        check(cudaGetLastError());
+        file.release_pages(w.file_offset, w.bytes());
+        w.data = reinterpret_cast<const uint8_t*>(dst);
+        w.stride = blocks*sizeof(PackedIQ3);
+        w.type = Type == 21 ? packed_iq3_s : packed_iq3_xxs;
+    }
+
     void load(uint8_t* dst, const Weight& w) {
 #ifdef STRATA_USE_HIP
         if (!staging) check(cudaMallocHost(&staging, chunk));
@@ -208,7 +234,10 @@ void read(const float3* streams, Weight selector, Weight gain, float* dst, int n
 }
 
 void write(float3* streams, const Residual& r, float* x, float* add, int n, cudaStream_t stream) {
-    write_streams<<<n*width/256,256, 0, stream>>>(streams, reinterpret_cast<const half*>(r.mix.data), r.write.f32(), x, add);
+    if (r.mix.type == 1)
+        write_streams<<<n*width/256,256,0,stream>>>(streams, reinterpret_cast<const half*>(r.mix.data), r.write.f32(), x, add);
+    else
+        write_streams<<<n*width/256,256,0,stream>>>(streams, r.mix.data, r.mix.type, r.write.f32(), x, add);
 }
 
 #ifdef STRATA_USE_HIP
@@ -320,21 +349,36 @@ struct Engine::Impl {
 #endif
         batch = std::min(batch, ctx);
         if (limits.mtp_steps) prefill.init(batch);
-        embeddings.resize(batch * width/32 * 34);
+        embeddings.resize(batch * (model.input.stride/vocab));
         rows.resize(batch*selected);
         pointers.resize(rows.size()*2);
         const size_t kv_bytes = size_t(ctx)*kv_layers*kv_width*sizeof(half);
         const size_t work_bytes = w.layout(nullptr, batch, ctx, steps);
-        const size_t required = model.fixed_bytes + (2+steps)*recurrent_bytes + kv_bytes + work_bytes;
+        size_t required = model.fixed_bytes + (2+steps)*recurrent_bytes + kv_bytes + work_bytes;
         if (required > limits.vram) throw std::runtime_error("NemoChonk fixed weights and state exceed --vram-gb");
         host_rows = int(std::min<size_t>(experts, limits.ram / model.expert_set_bytes));
-        dense.allocate(model.fixed_bytes);
         WeightLoader loader{file};
+        size_t dense_bytes = model.fixed_bytes;
+        if (w.mv.fast_decode) {
+            Arena layout;
+            model.visit_dense([&](Weight& weight) {
+                layout.take<uint8_t>(WeightLoader::dense_size(weight));
+            });
+            if (layout.off - dense_bytes <= limits.vram - required) {
+                required += layout.off - dense_bytes;
+                dense_bytes = layout.off;
+            }
+        }
+        dense.allocate(dense_bytes);
         Arena a{dense.as<uint8_t>()};
         model.visit_dense([&](Weight& weight) {
-            uint8_t* dst = a.take<uint8_t>(weight.bytes());
-            loader.load(dst, weight);
-            weight.data = dst;
+            if (dense_bytes != model.fixed_bytes && weight.type == 21) loader.pack<21>(a, weight);
+            else if (dense_bytes != model.fixed_bytes && weight.type == 18) loader.pack<18>(a, weight);
+            else {
+                uint8_t* dst = a.take<uint8_t>(weight.bytes());
+                loader.load(dst, weight);
+                weight.data = dst;
+            }
         });
         rec.allocate(recurrent_bytes);
         checkpoint.allocate(recurrent_bytes);
@@ -452,7 +496,7 @@ struct Engine::Impl {
         recurrent<<<dim3(heads,16), dim3(32,4), 0, w.mv.stream>>>(s.recurrent, w.mixed, w.alpha, w.beta, b.dt.f32(),
                                                   b.decay.f32(), w.gate, w.out, n, snapshot, stride);
 #ifdef STRATA_USE_HIP
-        if (w.mv.decode_rows(n)) {
+        if (w.mv.decode_rows(n) && b.attn.mix.type == 1 && (b.out.type == 8 || b.out.type == 14)) {
             norm_heads<true><<<n*heads,64,0,w.mv.stream>>>(w.out, b.norm.f32(), w.mv.q, w.mv.scales);
             project_residual<1536>(b.out, b.attn, n);
             return;
@@ -536,7 +580,11 @@ struct Engine::Impl {
 
     void route(const Layer& b, const State& s, int n) {
 #ifdef STRATA_USE_HIP
-        if (w.mv.fast_decode && n >= 8)
+        if (w.mv.decode_rows(n)) {
+            dispatch_rows(n, [&]<int N>() {
+                route_decode<N><<<experts/4,dim3(32,4),0,w.mv.stream>>>(w.routed, b.router.f32(), w.scores);
+            });
+        } else if (w.mv.fast_decode && n >= 8)
             route_prefill(w.routed, b.router.f32(), w.scores, w.score_capacity, n, w.mv.stream);
         else
 #endif
@@ -644,7 +692,7 @@ struct Engine::Impl {
             down(b.down_exps, w.up, w.down, count, w.pointers+count);
         }
 #ifdef STRATA_USE_HIP
-        if (w.mv.decode_rows(n)) {
+        if (w.mv.decode_rows(n) && b.ffn.mix.type == 1 && (b.expand.type == 8 || b.expand.type == 14)) {
             combine_decode<<<n,256,0,w.mv.stream>>>(w.down, w.weights, b.routed_norm.f32(), w.mv.q, w.mv.scales);
             project_residual<latent>(b.expand, b.ffn, n);
             return;
@@ -692,7 +740,9 @@ struct Engine::Impl {
     // zero-based position from the upload, including after prefix restore.
     void compute(int n, int visible, const int* position, Pass pass, std::span<const ImageRows> images = {}) {
         const bool verify = pass == Pass::verify;
-        embed<<<n,256, 0, w.mv.stream>>>(w.embeddings, w.streams);
+        if (model.input.type == 30)
+            embed_bf16<<<n,256,0,w.mv.stream>>>(reinterpret_cast<const uint16_t*>(w.embeddings), w.streams);
+        else embed<<<n,256,0,w.mv.stream>>>(w.embeddings, w.streams);
         overlay_images(images, pos, n, w.x, w.streams, w.mv.stream);
         for (int l = 0; l < layers; ++l) {
             const Layer& b = model.block[l];
@@ -718,7 +768,7 @@ struct Engine::Impl {
             // On-demand layers still start transfers before attention.
             bool deferred = false;
 #ifdef STRATA_USE_HIP
-            deferred = resident && w.mv.can_pair(b, n);
+            deferred = resident && w.mv.can_pair(b, n) && (b.down.type == 8 || b.down.type == 14);
 #endif
             if (b.routed() && !deferred) route(b, s, n);
 #ifdef STRATA_USE_HIP
@@ -751,7 +801,7 @@ struct Engine::Impl {
             } else {
                 mqa(b, s, n, visible, position, verify, grouped);
 #ifdef STRATA_USE_HIP
-                if (w.mv.decode_rows(n)) {
+                if (w.mv.decode_rows(n) && b.attn.mix.type == 1 && (b.out.type == 8 || b.out.type == 14)) {
                     quantize<<<n*hidden/256,256,0,w.mv.stream>>>(w.out, w.mv.q, w.mv.scales, n*hidden);
                     project_residual<hidden>(b.out, b.attn, n);
                 } else
@@ -763,7 +813,7 @@ struct Engine::Impl {
             }
             if (!b.ffn.read.data) continue;
 #ifdef STRATA_USE_HIP
-            if (w.mv.decode_rows(n) && !b.routed()) {
+            if (w.mv.decode_rows(n) && !b.routed() && b.ffn.mix.type == 1 && (b.down.type == 8 || b.down.type == 14)) {
                 read_decode<true><<<dim3(1,n),256,0,w.mv.stream>>>(w.streams, b.ffn.read.f32(), b.ffn.norm.f32(),
                     nullptr, nullptr, nullptr, nullptr, w.mv.q, w.mv.scales);
                 w.mv.apply(b.up, w.ff, n, nullptr, 1);
@@ -802,7 +852,7 @@ struct Engine::Impl {
             else write(w.streams, b.ffn, w.out, nullptr, n, w.mv.stream);
         }
 #ifdef STRATA_USE_HIP
-        if (pass == Pass::greedy) {
+        if (pass == Pass::greedy && (model.output.type == 8 || model.output.type == 14)) {
             // After attention the aligned logits workspace is free. Reset
             // its first word on every replay, before any projection wave.
             auto* winner = reinterpret_cast<GreedyKey*>(w.logits);
@@ -812,9 +862,9 @@ struct Engine::Impl {
                 project_dense_greedy<8><<<vocab/4,dim3(32,4),0,w.mv.stream>>>(model.output.data, w.mv.q, w.mv.scales, winner);
             else
                 project_dense_greedy<14><<<vocab/4,dim3(32,4),0,w.mv.stream>>>(model.output.data, w.mv.q, w.mv.scales, winner);
-        }
+        } else
 #endif
-        if (verify) {
+        if (verify || pass == Pass::greedy) {
             read(w.streams, model.read, model.norm, w.x, n, w.mv.stream);
             w.mv(model.output, w.x, w.logits, n);
 #ifdef STRATA_USE_HIP
@@ -931,6 +981,12 @@ int Engine::decode_greedy(int token, std::span<float> state) {
 #ifdef STRATA_USE_HIP
     if (impl_->w.mv.fast_decode) {
         impl_->forward(input, false, state, Impl::Pass::greedy);
+        if (impl_->model.output.type != 8 && impl_->model.output.type != 14) {
+            int id;
+            check(cudaMemcpy(&id, impl_->w.ids, sizeof(id), cudaMemcpyDeviceToHost));
+            if (id < 0 || id >= vocab) throw std::runtime_error("invalid greedy prediction");
+            return id;
+        }
         GreedyKey winner;
         check(cudaMemcpy(&winner, impl_->w.logits, sizeof(winner), cudaMemcpyDeviceToHost));
         const unsigned id = ~unsigned(winner);

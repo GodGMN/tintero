@@ -22,6 +22,18 @@ python3 -m serve.server --engine tintero --config docs/nemochonk/dmix-hip-1m.jso
 
 Check for `ctx=1048576`, `experts/layer=512` and `mode=resident` on startup. The target KV uses 10 GiB and the draft KV adds 1.25 GiB at this capacity. The 25,008 MiB expert cache, dense weights, draft weights, recurrent snapshots and scratch space are additional. For plain decode unset both `NEMO_MTP_HIP` and `TINTERO_NEMOCHONK_SPEC`. With only the latter enabled the engine can still propose tokens from the current text.
 
+## GSQ-RCO on HIP
+
+The [GSQ preset](gsq-hip-1m.json) uses the original [ISTA-DASLab IQ2_XXS GGUF](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/tree/e91443894077fb5c48c426c242fe05e277bf9137). Use the same build, Q8_0 head and environment above. Replace the model and server command with the following.
+
+```sh
+GGUF="$PWD/models/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf"
+printf '%s  %s\n' b989bc6f1353aae89e4678e8c46031fb3d699c4a245674e8d875a4c1f46b7906 "$GGUF" | sha256sum -c -
+python3 -m serve.server --engine tintero --config docs/nemochonk/gsq-hip-1m.json --model "$GGUF"
+```
+
+This file mixes IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S across layers. The HIP loader also handles BF16 token embeddings and projections, FP32 residual mixing and the FP32 indexer projection. On gfx1151 and gfx1201, when the configured memory budget permits, it expands dense IQ3 codebook entries once at load time. Each 256-weight block uses 136 bytes with the original levels and scales. Routed experts retain their on-disk representation and require 23,076 MiB when fully resident. The file stays unchanged.
+
 ## What changes the rate
 
 * Wave32 matrix instructions handle prefill on gfx1151. The input fragments are replicated in both half-waves and each half reads alternating output rows. Decode groups dense projections and replays HIP graphs sized for the visible prefix and verification width.
