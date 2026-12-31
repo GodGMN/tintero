@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import array
 import collections
+import collections.abc
 import contextlib
 import copy
 import dataclasses
@@ -2654,88 +2655,78 @@ def engine_args(cfg: dict) -> list[str]:
     return args
 
 
-def decision_config(cfg: dict) -> dict | None:
-    """Validate and normalise the optional ``"decision"`` block for System One.
-
-    The decision model is configured separately from the generative model: the
-    ``--decision`` flag is only ever added to this block's own engine args, never to
-    the config's top-level ``args``.
-    """
-    raw = cfg.get("decision") if isinstance(cfg, dict) else None
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
-        raise ValueError('"decision" must be a JSON object')
+def _normalize_decision_entry(cfg: dict, raw: dict, label: str) -> dict:
+    """Validate one decision-model config entry; ``label`` names it in errors."""
     model = raw.get("model")
     if not isinstance(model, str) or not model:
-        raise ValueError('decision.model must be a non-empty string')
+        raise ValueError(f"{label}.model must be a non-empty string")
     adapter = raw.get("adapter")
     if not isinstance(adapter, str) or not adapter:
-        raise ValueError("decision.adapter must be a non-empty string naming a registered adapter")
+        raise ValueError(f"{label}.adapter must be a non-empty string naming a registered adapter")
     from serve.systemone.registry import ADAPTERS
     if adapter not in ADAPTERS:
         known = ", ".join(sorted(ADAPTERS)) or "(none)"
-        raise ValueError(f"decision.adapter {adapter!r} is not registered; registered adapters: {known}")
+        raise ValueError(f"{label}.adapter {adapter!r} is not registered; registered adapters: {known}")
     model_dir = raw.get("model_dir")
     if model_dir is not None and (not isinstance(model_dir, str) or not model_dir):
-        raise ValueError("decision.model_dir must be a non-empty string")
+        raise ValueError(f"{label}.model_dir must be a non-empty string")
     args = raw.get("args")
     if args is not None and (not isinstance(args, list) or not all(isinstance(a, str) for a in args)):
-        raise ValueError("decision.args must be a list of strings")
+        raise ValueError(f"{label}.args must be a list of strings")
     gguf = raw.get("gguf")
     if gguf is not None and (not isinstance(gguf, str) or not gguf):
-        raise ValueError("decision.gguf must be a non-empty string")
+        raise ValueError(f"{label}.gguf must be a non-empty string")
     out_args = list(args or [])
     if gguf and "--model" not in out_args:
         out_args.extend(["--model", gguf])
     if not out_args:
-        raise ValueError("decision needs args or gguf")
+        raise ValueError(f"{label} needs args or gguf")
     if "--decision" not in out_args:
         out_args.append("--decision")
     for key in ("exe", "cwd", "log"):
         value = raw.get(key)
         if value is not None and (not isinstance(value, str) or not value):
-            raise ValueError(f"decision.{key} must be a non-empty string")
+            raise ValueError(f"{label}.{key} must be a non-empty string")
     model_sha256 = raw.get("model_sha256")
     if model_sha256 is not None:
         if not isinstance(model_sha256, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", model_sha256):
-            raise ValueError("decision.model_sha256 must be 64 hexadecimal characters")
+            raise ValueError(f"{label}.model_sha256 must be 64 hexadecimal characters")
         model_sha256 = model_sha256.lower()
     env = raw.get("env")
     if env is not None and not isinstance(env, dict):
-        raise ValueError("decision.env must be an object")
+        raise ValueError(f"{label}.env must be an object")
     timeout_s = raw.get("timeout_s")
     if timeout_s is not None:
         if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or timeout_s <= 0:
-            raise ValueError("decision.timeout_s must be a finite number > 0")
+            raise ValueError(f"{label}.timeout_s must be a finite number > 0")
         timeout_s = float(timeout_s)
     max_requests = raw.get("max_requests", 16)
     if isinstance(max_requests, bool) or not isinstance(max_requests, int) or max_requests < 1:
-        raise ValueError("decision.max_requests must be a positive integer")
+        raise ValueError(f"{label}.max_requests must be a positive integer")
     restart_failures = raw.get("restart_failures", 3)
     if isinstance(restart_failures, bool) or not isinstance(restart_failures, int) or restart_failures < 1:
-        raise ValueError("decision.restart_failures must be a positive integer")
+        raise ValueError(f"{label}.restart_failures must be a positive integer")
     restart_backoff_s = raw.get("restart_backoff_s", 30.0)
     if isinstance(restart_backoff_s, bool) or not isinstance(restart_backoff_s, (int, float)) \
             or not math.isfinite(restart_backoff_s) or restart_backoff_s <= 0:
-        raise ValueError("decision.restart_backoff_s must be a finite number > 0")
+        raise ValueError(f"{label}.restart_backoff_s must be a finite number > 0")
     restart_backoff_s = float(restart_backoff_s)
     start_timeout_s = raw.get("start_timeout_s", 120.0)
     if isinstance(start_timeout_s, bool) or not isinstance(start_timeout_s, (int, float)) \
             or not math.isfinite(start_timeout_s) or start_timeout_s <= 0:
-        raise ValueError("decision.start_timeout_s must be a finite number > 0")
+        raise ValueError(f"{label}.start_timeout_s must be a finite number > 0")
     start_timeout_s = float(start_timeout_s)
     max_response_timeouts = raw.get("max_response_timeouts", 2)
     if isinstance(max_response_timeouts, bool) or not isinstance(max_response_timeouts, int) \
             or max_response_timeouts < 1:
-        raise ValueError("decision.max_response_timeouts must be a positive integer")
+        raise ValueError(f"{label}.max_response_timeouts must be a positive integer")
     limits = raw.get("limits")
     if limits is not None:
         from serve.systemone.limits import normalize_limits
         try:
             normalize_limits(limits)
         except ValueError as exc:
-            raise ValueError(f"decision.limits: {exc}") from None
+            raise ValueError(f"{label}.limits: {exc}") from None
     return {
         "model": model,
         "adapter": adapter,
@@ -2756,7 +2747,66 @@ def decision_config(cfg: dict) -> dict | None:
         "restart_backoff_s": restart_backoff_s,
         "start_timeout_s": start_timeout_s,
         "max_response_timeouts": max_response_timeouts,
+        "_label": label,
     }
+
+
+def decision_config(cfg: dict) -> dict | None:
+    """Validate and normalise the optional single ``"decision"`` block for System One.
+
+    The decision model is configured separately from the generative model: the
+    ``--decision`` flag is only ever added to this block's own engine args, never to
+    the config's top-level ``args``.  For several decision models use the new
+    ``"decisions"`` array instead (they are mutually exclusive).
+    """
+    raw = cfg.get("decision") if isinstance(cfg, dict) else None
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError('"decision" must be a JSON object')
+    return _normalize_decision_entry(cfg, raw, "decision")
+
+
+def decisions_config(cfg: dict) -> list[dict] | None:
+    """Validate and normalise the additive ``"decisions"`` array of decision models.
+
+    Each entry takes the same fields as ``decision`` (its own engine ``exe``,
+    ``args``, ``env``, ``cwd``, adapter, model id, ``model_dir``, limits,
+    ``start_timeout_s`` and ``max_requests``).  Model ids must be unique.  A
+    config may contain ``decision`` or ``decisions``, never both.
+    """
+    if not isinstance(cfg, dict) or cfg.get("decisions") is None:
+        return None
+    if cfg.get("decision") is not None:
+        raise ValueError('config must not contain both "decision" and "decisions"')
+    raw = cfg["decisions"]
+    if not isinstance(raw, list) or not raw:
+        raise ValueError('"decisions" must be a non-empty JSON array')
+    out: list[dict] = []
+    seen: set[str] = set()
+    for index, entry in enumerate(raw):
+        label = f"decisions[{index}]"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{label} must be a JSON object")
+        normalized = _normalize_decision_entry(cfg, entry, label)
+        model = normalized["model"]
+        if model in seen:
+            raise ValueError(f"{label}.model {model!r} is duplicated; model ids must be unique")
+        seen.add(model)
+        out.append(normalized)
+    return out
+
+
+def configured_decisions(cfg: dict) -> list[dict] | None:
+    """Normalised decision-model entries from ``decisions`` or the single ``decision`` block."""
+    if not isinstance(cfg, dict):
+        return None
+    if cfg.get("decisions") is not None:
+        return decisions_config(cfg)
+    decision = decision_config(cfg)
+    if decision is None:
+        return None
+    return [decision]
 
 
 def decision_engine_args(cfg: dict, decision: dict) -> list[str]:
@@ -2816,9 +2866,10 @@ def _verify_decision_model_sha256(cfg: dict, decision: dict) -> None:
     expected = decision.get("model_sha256")
     if expected is None:
         return
+    label = decision.get("_label") or "decision"
     path = _decision_model_path(cfg, decision)
     if path is None:
-        raise ValueError("decision.model_sha256 requires a --model path or decision.gguf")
+        raise ValueError(f"{label}.model_sha256 requires a --model path or {label}.gguf")
     digest = hashlib.sha256()
     started = time.monotonic()
     try:
@@ -2826,20 +2877,22 @@ def _verify_decision_model_sha256(cfg: dict, decision: dict) -> None:
             for chunk in iter(lambda: fh.read(1024 * 1024), b""):
                 digest.update(chunk)
     except OSError as exc:
-        raise ValueError(f"decision.model_sha256: cannot read model file {path}: {exc}") from None
+        raise ValueError(f"{label}.model_sha256: cannot read model file {path}: {exc}") from None
     elapsed = time.monotonic() - started
     print(f"[tintero] System One: hashed {path} in {elapsed:.2f} s", flush=True)
     got = digest.hexdigest()
     if got != expected:
-        raise ValueError(f"decision.model_sha256 mismatch for {path}: expected {expected}, got {got}")
+        raise ValueError(f"{label}.model_sha256 mismatch for {path}: expected {expected}, got {got}")
 
 
-def start_decision_stack(cfg: dict, decision: dict, *, engine_factory=None, native_backend_factory=None):
-    """Start the separate ``--decision`` engine and build the System One registry/backends.
+def _start_decisions(cfg: dict, decisions: list[dict], *, engine_factory=None, native_backend_factory=None):
+    """Start one resident decision engine + manager per decision-model entry.
 
-    Returns ``(engine, registry, backends, max_request_bytes)`` or ``None`` when the
-    native backend client (SO-M02b) is not installed: the server still starts and
-    ``/v1/systemone`` answers 503 ``model_not_loaded``.
+    Returns ``(engines, registry, backends, model_limits)`` where ``model_limits``
+    maps model id -> raw request body limit (from that entry's ``limits``), or
+    ``None`` when the native backend client is not installed.  Adapters and
+    ``model_sha256`` are validated before any engine spawns; if a later start
+    fails, every engine already started is closed.
     """
     from serve.systemone.limits import normalize_limits
     from serve.systemone.registry import ModelRegistry
@@ -2849,54 +2902,171 @@ def start_decision_stack(cfg: dict, decision: dict, *, engine_factory=None, nati
         load_native_backend_class,
     )
 
-    limits = normalize_limits(decision.get("limits"))
     backend_cls = native_backend_factory if native_backend_factory is not None else load_native_backend_class()
     if backend_cls is None:
         print("[tintero] System One: serve/systemone/native_backend.py is not available; "
               "/v1/systemone will answer 503 model_not_loaded", flush=True)
         return None
-    exe = decision.get("exe") if decision.get("exe") is not None else cfg.get("exe")
-    if not isinstance(exe, str) or not exe:
-        raise ValueError('decision needs "exe" or a top-level "exe"')
-    args = decision_engine_args(cfg, decision)
-    env = decision_engine_env(cfg, decision)
-    cwd = decision.get("cwd") if decision.get("cwd") is not None else cfg.get("cwd")
-    log = decision.get("log") if decision.get("log") is not None else cfg.get("log")
+    prepared: list[tuple[dict, str, object, str]] = []
+    for index, decision in enumerate(decisions):
+        label = decision.get("_label") or ("decision" if len(decisions) == 1 else f"decisions[{index}]")
+        exe = decision.get("exe") if decision.get("exe") is not None else cfg.get("exe")
+        if not isinstance(exe, str) or not exe:
+            raise ValueError(f'{label} needs "exe" or a top-level "exe"')
+        prepared.append((decision, exe, normalize_limits(decision.get("limits")), label))
     registry = ModelRegistry()
-    # Build the adapter before any engine is spawned (a bad model_dir fails here).
-    registry.register_adapter(decision["model"], decision["adapter"], decision.get("model_dir"), limits)
-    registry.get(decision["model"])
-    _verify_decision_model_sha256(cfg, decision)
+    # Build every adapter and verify every model hash before any engine is spawned
+    # (a bad model_dir or hash fails before the first process starts).
+    for decision, _exe, limits, label in prepared:
+        registry.register_adapter(decision["model"], decision["adapter"], decision.get("model_dir"), limits)
+        registry.get(decision["model"])
+        _verify_decision_model_sha256(cfg, decision)
     engine_cls = engine_factory or StrataEngine
-    engine = engine_cls(exe, args, cwd=cwd, log=log, env=env,
-                        start_timeout_s=decision["start_timeout_s"])
-    # Only the separate decision engine routes/consumes SCORE response lines.
-    engine.route_score_lines = True
-    model_sha256 = decision.get("model_sha256")
-
-    def backend_factory(transport):
-        return backend_cls(transport, model_sha256=model_sha256)
-
+    engines: list = []
+    managers: list = []
+    backends: dict = {}
+    model_limits: dict[str, int] = {}
     try:
-        manager = DecisionEngineManager(
-            engine,
-            ServerScoreTransport(
-                engine,
-                timeout_s=decision.get("timeout_s"),
-                max_response_timeouts=decision.get("max_response_timeouts", DEFAULT_MAX_RESPONSE_TIMEOUTS),
-            ),
-            backend_factory,
-            max_restart_failures=decision.get("restart_failures", DEFAULT_RESTART_FAILURES),
-            restart_backoff_s=decision.get("restart_backoff_s", DEFAULT_RESTART_BACKOFF_S),
-            start_timeout_s=decision.get("start_timeout_s", DEFAULT_START_TIMEOUT_S),
-        )
+        for decision, exe, limits, label in prepared:
+            args = decision_engine_args(cfg, decision)
+            env = decision_engine_env(cfg, decision)
+            cwd = decision.get("cwd") if decision.get("cwd") is not None else cfg.get("cwd")
+            log = decision.get("log") if decision.get("log") is not None else cfg.get("log")
+            engine = engine_cls(exe, args, cwd=cwd, log=log, env=env,
+                                start_timeout_s=decision["start_timeout_s"])
+            # Only the separate decision engine routes/consumes SCORE/SETSCORE response lines.
+            engine.route_score_lines = True
+            model_sha256 = decision.get("model_sha256")
+
+            def backend_factory(transport, _model_sha256=model_sha256):
+                return backend_cls(transport, model_sha256=_model_sha256)
+
+            try:
+                manager = DecisionEngineManager(
+                    engine,
+                    ServerScoreTransport(
+                        engine,
+                        timeout_s=decision.get("timeout_s"),
+                        max_response_timeouts=decision.get("max_response_timeouts", DEFAULT_MAX_RESPONSE_TIMEOUTS),
+                    ),
+                    backend_factory,
+                    max_restart_failures=decision.get("restart_failures", DEFAULT_RESTART_FAILURES),
+                    restart_backoff_s=decision.get("restart_backoff_s", DEFAULT_RESTART_BACKOFF_S),
+                    start_timeout_s=decision.get("start_timeout_s", DEFAULT_START_TIMEOUT_S),
+                )
+                caps = registry.get(decision["model"]).capabilities()
+                if not isinstance(caps, collections.abc.Mapping):
+                    raise ValueError(f"{label}: adapter capabilities() must return a mapping")
+                adapter_readout = caps.get("readout", "rows")
+                engine_desc = manager.describe()
+                if not isinstance(engine_desc, collections.abc.Mapping):
+                    raise ValueError(f"{label}: engine describe() must return a mapping")
+                engine_readout = engine_desc.get("readout", "rows")
+                if adapter_readout != engine_readout:
+                    raise ValueError(
+                        f"{label}: adapter readout {adapter_readout!r} does not match engine readout "
+                        f"{engine_readout!r} (adapter {decision['adapter']!r}, model {decision['model']!r})"
+                    )
+            except Exception:
+                try:
+                    engine.close()
+                except Exception:
+                    pass
+                raise
+            engines.append(engine)
+            managers.append(manager)
+            backends[decision["model"]] = manager
+            model_limits[decision["model"]] = limits.max_request_bytes
     except Exception:
+        close_decision_stack(engines, managers)
+        raise
+    return engines, registry, backends, model_limits
+
+
+def start_decision_stack(cfg: dict, decision: dict, *, engine_factory=None, native_backend_factory=None):
+    """Start the separate ``--decision`` engine and build the System One registry/backends.
+
+    Single-model compatibility wrapper: returns ``(engine, registry, backends,
+    max_request_bytes)`` or ``None`` when the native backend client (SO-M02b) is
+    not installed: the server still starts and ``/v1/systemone`` answers 503
+    ``model_not_loaded``.
+    """
+    result = _start_decisions(cfg, [decision], engine_factory=engine_factory,
+                              native_backend_factory=native_backend_factory)
+    if result is None:
+        return None
+    engines, registry, backends, model_limits = result
+    return engines[0], registry, backends, model_limits[decision["model"]]
+
+
+def start_decision_stacks(cfg: dict, decisions: list[dict], *, engine_factory=None,
+                          native_backend_factory=None):
+    """Multi-model variant: returns ``(engines, registry, backends, model_limits)`` or ``None``."""
+    return _start_decisions(cfg, decisions, engine_factory=engine_factory,
+                            native_backend_factory=native_backend_factory)
+
+
+def close_decision_stack(engines, managers) -> None:
+    """Shutdown helper: stop every decision model (best effort).
+
+    ``engines`` and ``managers`` are parallel lists. A model with a manager is
+    stopped through ``manager.close()``, which ends its engine; the engine is
+    closed directly only when it has no manager (same as the single-model path).
+    """
+    engines = list(engines or ())
+    managers = list(managers or ())
+    for index in range(max(len(engines), len(managers))):
+        manager = managers[index] if index < len(managers) else None
+        engine = engines[index] if index < len(engines) else None
+        target = manager if manager is not None else engine
+        if target is None:
+            continue
         try:
-            engine.close()
+            close = getattr(target, "close", None)
+            if callable(close):
+                close()
         except Exception:
             pass
-        raise
-    return engine, registry, {decision["model"]: manager}, limits.max_request_bytes
+
+
+def wire_decision_stack(svc, cfg: dict, decisions: list[dict], stack) -> tuple[list, list]:
+    """Attach a started decision-model stack to ``svc``; returns ``(engines, managers)``.
+
+    Legacy single ``"decision"`` configs keep the old global admission/body-limit
+    fields and leave the per-model maps empty (so unknown/non-string model requests
+    still go through the shared admission semaphore).  ``"decisions"`` configs get
+    per-model limits, admission semaphores, max_requests and config labels.
+    """
+    decision_engines, systemone_registry, systemone_backends, systemone_model_limits = stack
+    decision_managers = [systemone_backends[d["model"]] for d in decisions]
+    svc.systemone_registry = systemone_registry
+    svc.systemone_backends = systemone_backends
+    legacy_single = len(decisions) == 1 and isinstance(cfg, dict) and cfg.get("decision") is not None
+    if legacy_single:
+        single = decisions[0]
+        max_bytes = systemone_model_limits[single["model"]]
+        svc.systemone_model_limits = {}
+        svc.systemone_model_admissions = {}
+        svc.systemone_model_max_requests = {}
+        svc.systemone_model_labels = {}
+        svc.systemone_max_request_bytes = max_bytes
+        svc.systemone_max_requests = single["max_requests"]
+        svc.systemone_admission = threading.BoundedSemaphore(single["max_requests"])
+    else:
+        svc.systemone_model_limits = dict(systemone_model_limits)
+        svc.systemone_model_admissions = {
+            d["model"]: threading.BoundedSemaphore(d["max_requests"]) for d in decisions
+        }
+        svc.systemone_model_max_requests = {d["model"]: d["max_requests"] for d in decisions}
+        svc.systemone_model_labels = {
+            d["model"]: d.get("_label") or f"decisions[{index}]" for index, d in enumerate(decisions)
+        }
+        svc.systemone_max_request_bytes = max(systemone_model_limits.values())
+        # Not used for admission in multi-model mode: http.py admits each request
+        # through its model's own semaphore. Set only so the shared fields exist.
+        svc.systemone_max_requests = 16
+        svc.systemone_admission = threading.BoundedSemaphore(16)
+    return decision_engines, decision_managers
 
 
 QWEN4_BUNDLED_ABLATE_REL = Path("tools") / "qwen4_ablate" / "directions" / "r2_perlayer_mean2k_pc3.f32"
@@ -3460,6 +3630,10 @@ class Service:
         self.systemone_max_request_bytes: int | None = None
         self.systemone_max_requests = 16                 # in-flight + queued admission limit
         self.systemone_admission = threading.BoundedSemaphore(16)
+        self.systemone_model_limits: dict = {}           # model id -> raw body limit (multi-model)
+        self.systemone_model_admissions: dict = {}       # model id -> per-model semaphore
+        self.systemone_model_max_requests: dict = {}     # model id -> per-model admission limit
+        self.systemone_model_labels: dict = {}           # model id -> decisions[i] config label
         self._config_lock = threading.Lock()             # serialize context and thinking budget writes
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
         self.weights = None                              # the model file: name, quantization, size (model_weights)
@@ -6389,7 +6563,14 @@ def make_handler(svc: Service):
         def _systemone(self):
             from serve.systemone.http import (DEFAULT_MAX_REQUESTS, DEFAULT_MAX_REQUEST_BYTES,
                                               handle_systemone_http)
-            max_body = getattr(svc, "systemone_max_request_bytes", None) or DEFAULT_MAX_REQUEST_BYTES
+            model_limits = getattr(svc, "systemone_model_limits", None) or {}
+            if model_limits:
+                max_body = max(model_limits.values())
+            else:
+                max_body = getattr(svc, "systemone_max_request_bytes", None) or DEFAULT_MAX_REQUEST_BYTES
+            model_admissions = getattr(svc, "systemone_model_admissions", None) or None
+            model_max_requests = getattr(svc, "systemone_model_max_requests", None) or None
+            model_labels = getattr(svc, "systemone_model_labels", None) or None
             handle_systemone_http(
                 self,
                 getattr(svc, "systemone_registry", None),
@@ -6397,6 +6578,10 @@ def make_handler(svc: Service):
                 limit=min(body_limit(), max_body),
                 admission=getattr(svc, "systemone_admission", None),
                 max_requests=getattr(svc, "systemone_max_requests", DEFAULT_MAX_REQUESTS),
+                model_limits=model_limits or None,
+                model_admissions=model_admissions,
+                model_max_requests=model_max_requests,
+                model_labels=model_labels,
             )
 
         def _llamacpp_model(self, op: str):
@@ -7904,14 +8089,14 @@ def main(argv=None) -> int:
             ap.error("TINTERO_WORKER_DOMAIN requires the native server and one api_key in the server config")
     if a.api_key is None:
         a.api_key = os.environ.get("MAYA_API_KEY", "")
-    decision = None
-    if cfg.get("decision") is not None:
+    decisions = None
+    if cfg.get("decision") is not None or cfg.get("decisions") is not None:
         try:
-            decision = decision_config(cfg)
+            decisions = configured_decisions(cfg)
         except ValueError as exc:
             ap.error(str(exc))
-    decision_engine = None
-    decision_manager = None
+    decision_engines: list = []
+    decision_managers: list = []
     if a.port is None:
         a.port = cfg.get("port", DEFAULT_PORT)
     start_unloaded = bool(a.start_unloaded) or cfg.get("start_unloaded") is True
@@ -8175,9 +8360,9 @@ def main(argv=None) -> int:
         gguf = Path(cfg.get("cwd") or ".") / args[args.index("--model") + 1]
         svc.weights = model_weights(gguf)
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(gguf)), daemon=True).start()
-    if decision is not None:
+    if decisions is not None:
         try:
-            stack = start_decision_stack(cfg, decision)
+            stack = start_decision_stacks(cfg, decisions)
         except Exception as exc:  # noqa: BLE001 - a bad decision setup stops the server before it listens
             if hasattr(engine, "close"):
                 try:
@@ -8191,15 +8376,13 @@ def main(argv=None) -> int:
                     pass
             ap.error(f"decision engine: {exc}")
         if stack is not None:
-            decision_engine, systemone_registry, systemone_backends, max_request_bytes = stack
-            decision_manager = systemone_backends.get(decision["model"])
-            svc.systemone_registry = systemone_registry
-            svc.systemone_backends = systemone_backends
-            svc.systemone_max_request_bytes = max_request_bytes
-            svc.systemone_max_requests = decision["max_requests"]
-            svc.systemone_admission = threading.BoundedSemaphore(decision["max_requests"])
-            print(f"[tintero] System One decision model {decision['model']} ready "
-                  f"(adapter {decision['adapter']}, max_request_bytes {max_request_bytes})", flush=True)
+            decision_engines, decision_managers = wire_decision_stack(svc, cfg, decisions, stack)
+            systemone_model_limits = stack[3]
+            for decision_entry in decisions:
+                model_id = decision_entry["model"]
+                print(f"[tintero] System One decision model {model_id} ready "
+                      f"(adapter {decision_entry['adapter']}, max_request_bytes "
+                      f"{systemone_model_limits[model_id]})", flush=True)
     if hub is not None:
         import atexit
         svc.mcp = hub
@@ -8250,10 +8433,7 @@ def main(argv=None) -> int:
         wrap_up(svc, engine)
         if hasattr(engine, "close"):
             engine.close()
-        if decision_manager is not None:
-            decision_manager.close()
-        elif decision_engine is not None:
-            decision_engine.close()
+        close_decision_stack(decision_engines, decision_managers)
         if svc.live_lora:
             svc.live_lora.close()
         if vision:
