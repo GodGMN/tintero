@@ -1,6 +1,7 @@
-// Compare the single-row and four-row HIP graphs with uncaptured two-row
-// verification on the same live KV cache. Read 250 Ki token IDs from stdin.
-#include "../../src/nemochonk/engine.hpp"
+// Check hidden states, complete logits and rollback across graph buckets.
+// Supply 250 Ki real token IDs on stdin or use --synthetic for the 1 Mi probe.
+#include "synthetic_kv.hpp"
+#include <string_view>
 #include "../../src/nemochonk/model.hpp"
 
 #include <algorithm>
@@ -10,15 +11,27 @@
 
 int main(int argc, char** argv) {
     using namespace nemo;
-    constexpr int context = 256000;
+    const bool synthetic = argc == 3 && std::string_view(argv[2]) == "--synthetic";
+    if (!synthetic && argc != 2) return 2;
+    const int context = synthetic ? 1048576 : 256000;
     std::vector<int> ids;
-    for (int id; std::cin >> id;) ids.push_back(id);
-    if (argc != 2 || !std::cin.eof() || ids.size() != context) return 2;
+    if (synthetic) {
+        ids.resize(context);
+        for (int i = 0; i < context; ++i) ids[i] = 1000 + i % 512;
+    } else {
+        for (int id; std::cin >> id;) ids.push_back(id);
+        if (!std::cin.eof() || ids.size() != size_t(context)) return 2;
+    }
     std::span<const int> input(ids);
     Engine gpu(argv[1], context, {.batch = 512, .mtp_steps = 3});
+    if (synthetic) fill_synthetic_kv(gpu);
     std::vector<float> states(4*width);
-    for (int end : {4100, 8196, 16388, 32772, 65540, context}) {
+    std::vector<int> ends{4100, 8196, 16388, 32772, 65540, context};
+    if (synthetic)
+        ends = {36, 260, 2052, 4100, 8196, 16388, 32772, 65540, 131076, 262148, 524292, 786436, context};
+    for (int end : ends) {
         const int start = end-8;
+        if (synthetic) gpu.write_state(std::vector<uint8_t>(gpu.state_bytes()), start);
         while (gpu.position() < start) {
             int n = std::min(16384, start-gpu.position());
             gpu.forward(input.subspan(gpu.position(), n), false);
@@ -67,6 +80,13 @@ int main(int argc, char** argv) {
         }
         gpu.restore_prefix();
         for (int i = 0; i < 8; i += 4) check(i, 4, gpu.verify(window.subspan(i, 4), states));
+
+        for (int accepted = 0; accepted < 2; ++accepted) {
+            gpu.restore_prefix();
+            gpu.verify(window.first(3), std::span(states).first(3*width));
+            gpu.reject_draft(accepted);
+            check(accepted+1, 3, gpu.verify(window.subspan(accepted+1, 3), std::span(states).first(3*width)));
+        }
 
         gpu.restore_prefix();
         std::array<int, 4> draft;
