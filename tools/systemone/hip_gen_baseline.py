@@ -51,7 +51,9 @@ def sha256_file(path: Path) -> str:
 
 def replay_env(dump: Path) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("TINTERO_")}
-    env["ROCR_VISIBLE_DEVICES"] = os.environ.get("ROCR_VISIBLE_DEVICES", "GPU-2efd8f23eda6409f")
+    selected = os.environ.get("TINTERO_HIP_DEVICE") or os.environ.get("ROCR_VISIBLE_DEVICES")
+    if selected:
+        env["ROCR_VISIBLE_DEVICES"] = selected
     env["TINTERO_QWEN4_MTP"] = "0"
     env["TINTERO_QWEN4_DUMP_LOGITS"] = str(dump)
     return env
@@ -88,6 +90,8 @@ def main() -> int:
     ap.add_argument("--context", type=int, default=128)
     ap.add_argument("--timeout", type=float, default=600.0)
     args = ap.parse_args()
+    if not (os.environ.get("TINTERO_HIP_DEVICE") or os.environ.get("ROCR_VISIBLE_DEVICES")):
+        ap.error("set TINTERO_HIP_DEVICE or ROCR_VISIBLE_DEVICES to select the HIP device")
     engine = args.engine.resolve()
     model = args.model.resolve()
     if not engine.is_file():

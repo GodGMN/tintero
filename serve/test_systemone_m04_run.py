@@ -288,7 +288,8 @@ class StaleRenameTest(unittest.TestCase):
 
 
 class MeasureWiringTest(unittest.TestCase):
-    def _runner(self, tmp: Path) -> m04_run.Runner:
+    def _runner(self, tmp: Path, *, hip_device="GPU-abcdef0123456789",
+                hip_pci="0000:03:00.0") -> m04_run.Runner:
         ref = tmp / "ref"
         decider = tmp / "decider"
         command = tmp / "engine"
@@ -299,9 +300,9 @@ class MeasureWiringTest(unittest.TestCase):
             out=tmp / "out", device="hip", dry_run=False, bench_only=False, dry_run_limit=0,
             hip_engine=str(command), sycl_engine=str(tmp / "sycl"), main_binary=str(tmp / "main"),
             ref_dir=str(ref), decider_dir=str(decider), prod_config=str(tmp / "prod.json"),
-            hip_baseline=None, python=str(sys.executable))
+            hip_baseline=None, python=str(sys.executable), hip_device=hip_device)
         with mock.patch.object(m04_run, "detect_hip_device", return_value="AMD Radeon AI PRO R9700"), \
-                mock.patch.object(m04_run, "detect_hip_pci", return_value="0000:03:00.0"):
+                mock.patch.object(m04_run, "detect_hip_pci", return_value=hip_pci):
             return m04_run.Runner(args)
 
     def test_measure_cmd_passes_compute_pci_and_keeps_env_selection(self):
@@ -315,12 +316,13 @@ class MeasureWiringTest(unittest.TestCase):
                 seen["env"] = dict(kwargs.get("env") or {})
                 return 0
 
-            with mock.patch.object(m04_run, "run_py", side_effect=fake_run_py):
+            with mock.patch.dict(os.environ, {"ROCR_VISIBLE_DEVICES": "GPU-abcdef0123456789"}), \
+                    mock.patch.object(m04_run, "run_py", side_effect=fake_run_py):
                 runner.measure_cmd("q8_0", "snapshot-on", tmp / "out.json", tmp / "log")
             cmd = seen["cmd"]
             self.assertIn("--compute-pci", cmd)
             self.assertEqual(cmd[cmd.index("--compute-pci") + 1], "0000:03:00.0")
-            self.assertTrue(seen["env"].get("ROCR_VISIBLE_DEVICES"))
+            self.assertEqual(seen["env"].get("ROCR_VISIBLE_DEVICES"), "GPU-abcdef0123456789")
 
     def test_concurrency_cmd_passes_compute_pci(self):
         with tempfile.TemporaryDirectory() as td:
@@ -354,13 +356,89 @@ class MeasureWiringTest(unittest.TestCase):
                 }), encoding="utf-8")
                 return 0
 
-            with mock.patch.object(m04_run, "ServerHandle", FakeServer), \
+            with mock.patch.dict(os.environ, {"ROCR_VISIBLE_DEVICES": "GPU-abcdef0123456789"}), \
+                    mock.patch.object(m04_run, "ServerHandle", FakeServer), \
                     mock.patch.object(m04_run, "run_py", side_effect=fake_run_py):
                 runner.step_bench_concurrency("q8_0")
             cmd = seen["cmd"]
             self.assertIn("--compute-pci", cmd)
             self.assertEqual(cmd[cmd.index("--compute-pci") + 1], "0000:03:00.0")
-            self.assertTrue(seen["env"].get("ROCR_VISIBLE_DEVICES"))
+            self.assertEqual(seen["env"].get("ROCR_VISIBLE_DEVICES"), "GPU-abcdef0123456789")
+
+    def test_numeric_hip_device_omits_compute_pci_but_keeps_selection(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            runner = self._runner(tmp, hip_device="1", hip_pci=None)
+            self.assertEqual(runner._compute_pci_args(), [])
+            seen = {}
+
+            def fake_run_py(script, cmd_args, log_path, **kwargs):
+                seen["cmd"] = list(cmd_args)
+                seen["env"] = dict(kwargs.get("env") or {})
+                return 0
+
+            with mock.patch.dict(os.environ, {"ROCR_VISIBLE_DEVICES": "1"}), \
+                    mock.patch.object(m04_run, "run_py", side_effect=fake_run_py):
+                runner.measure_cmd("q8_0", "snapshot-on", tmp / "out.json", tmp / "log")
+            self.assertNotIn("--compute-pci", seen["cmd"])
+            self.assertEqual(seen["env"].get("ROCR_VISIBLE_DEVICES"), "1")
+
+
+class HipPciDetectionTest(unittest.TestCase):
+    def _fake_card(self, root: Path, card: str, pci: str, unique_id: str) -> None:
+        dev = root / "devices" / "pci0000:00" / pci
+        dev.mkdir(parents=True, exist_ok=True)
+        (dev / "unique_id").write_text(unique_id + "\n", encoding="utf-8")
+        card_dir = root / "class" / "drm" / card
+        card_dir.mkdir(parents=True, exist_ok=True)
+        (card_dir / "device").symlink_to(dev, target_is_directory=True)
+
+    def test_gpu_uuid_resolves_case_insensitively_to_the_right_pci(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._fake_card(root, "card0", "0000:03:00.0", "aaaaaaaaaaaaaaaa")
+            self._fake_card(root, "card1", "0000:7f:00.0", "bbbbbbbbbbbbbbbb")
+            self.assertEqual(
+                m04_run.detect_hip_pci("GPU-BBBBBBBBBBBBBBBB", sysfs=root),
+                "0000:7f:00.0")
+            self.assertEqual(
+                m04_run.detect_hip_pci("gpu-AaAaAaAaAaAaAaAa", sysfs=root),
+                "0000:03:00.0")
+
+    def test_numeric_index_list_or_unknown_uuid_returns_none(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._fake_card(root, "card0", "0000:03:00.0", "aaaaaaaaaaaaaaaa")
+            for selection in ("0", "1", "0,1", "GPU-deadbeefdeadbeef", None, ""):
+                with self.subTest(selection=selection):
+                    self.assertIsNone(m04_run.detect_hip_pci(selection, sysfs=root))
+
+    def test_ambiguous_uuid_match_returns_none(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._fake_card(root, "card0", "0000:03:00.0", "aaaaaaaaaaaaaaaa")
+            self._fake_card(root, "card1", "0000:7f:00.0", "aaaaaaaaaaaaaaaa")
+            self.assertIsNone(m04_run.detect_hip_pci("GPU-aaaaaaaaaaaaaaaa", sysfs=root))
+
+
+class CleanEngineEnvTest(unittest.TestCase):
+    def test_no_implicit_hip_uuid_when_nothing_is_selected(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ROCR_VISIBLE_DEVICES", None)
+            os.environ.pop("TINTERO_HIP_DEVICE", None)
+            env = m04_run.clean_engine_env(None, keep_hip=True)
+        self.assertNotIn("ROCR_VISIBLE_DEVICES", env)
+        self.assertEqual(env.get("TINTERO_QWEN4_MTP"), "0")
+
+    def test_hip_device_selection_is_explicit_or_inherited(self):
+        with mock.patch.dict(os.environ, {"ROCR_VISIBLE_DEVICES": "GPU-old"}, clear=False):
+            os.environ.pop("TINTERO_HIP_DEVICE", None)
+            self.assertEqual(m04_run.clean_engine_env(None, keep_hip=True)["ROCR_VISIBLE_DEVICES"],
+                             "GPU-old")
+        with mock.patch.dict(os.environ, {"TINTERO_HIP_DEVICE": "GPU-new",
+                                          "ROCR_VISIBLE_DEVICES": "GPU-old"}, clear=False):
+            self.assertEqual(m04_run.clean_engine_env(None, keep_hip=True)["ROCR_VISIBLE_DEVICES"],
+                             "GPU-new")
 
 
 class CliRequirementsTest(unittest.TestCase):
@@ -386,6 +464,19 @@ class CliRequirementsTest(unittest.TestCase):
                              "--decider-dir", td])
             self.assertIn("--prod-config", msg)
             self.assertIn("TINTERO_PROD_CONFIG", msg)
+
+    def test_real_hip_run_requires_explicit_hip_device(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = str(Path(td) / "out")
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ROCR_VISIBLE_DEVICES", None)
+                os.environ.pop("TINTERO_HIP_DEVICE", None)
+                msg = self._run([
+                    "--out", out, "--device", "hip", "--ref-dir", td, "--decider-dir", td,
+                    "--prod-config", str(Path(td) / "prod.json"),
+                ])
+            self.assertIn("--hip-device", msg)
+            self.assertIn("TINTERO_HIP_DEVICE", msg)
 
 
 if __name__ == "__main__":

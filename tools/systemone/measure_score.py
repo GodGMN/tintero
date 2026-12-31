@@ -331,7 +331,7 @@ def _parse_duration_ns(value: str) -> int:
 
 def _proc_drm_pcis(pids, driver: str, *, proc_root: Path,
                    sysfs_root: Path) -> dict[str, tuple[int, int]]:
-    """PCI -> (engine time ns, VRAM bytes) of DRM fds opened by the given processes."""
+    """PCI -> (engine time ns, device-resident bytes) of DRM fds opened by the given processes."""
     out: dict[str, list[int]] = {}
     for pid in pids or ():
         if pid is None:
@@ -369,11 +369,13 @@ def _proc_drm_pcis(pids, driver: str, *, proc_root: Path,
                 continue
             engine_ns = sum(_parse_duration_ns(v) for k, v in info.items()
                             if k.startswith("drm-engine-"))
-            vram = sum(_parse_kib(v) or 0 for k, v in info.items()
-                       if k.startswith("drm-memory-vram"))
+            memory = sum(
+                _parse_kib(v) or 0 for k, v in info.items()
+                if (k.startswith("drm-memory-vram") or k.startswith("drm-memory-gtt")
+                    or k.startswith("drm-total-")))
             activity = out.setdefault(pci, [0, 0])
             activity[0] += engine_ns
-            activity[1] += vram
+            activity[1] += memory
     return {pci: (vals[0], vals[1]) for pci, vals in out.items()}
 
 
@@ -406,14 +408,36 @@ def _select_hwmon_dirs(backend: str, override: str | None, *, sysfs: Path, proc:
     wanted = {"sycl": "xe", "hip": "amdgpu"}.get(backend)
     activity: dict[str, tuple[int, int]] = {}
     pcis: set[str] = set()
+    if compute_pids and wanted is not None:
+        activity = _proc_drm_pcis(compute_pids, wanted, proc_root=proc, sysfs_root=sysfs)
+
+    def activity_winner() -> str | None:
+        if not activity:
+            return None
+        if len(activity) == 1:
+            return next(iter(activity))
+        best = max(activity.values())
+        winners = [pci for pci, score in activity.items() if score == best]
+        if best != (0, 0) and len(winners) == 1:
+            return winners[0]
+        return None
+
     if compute_pci:
         pci = str(compute_pci).strip().lower()
         if not _BDF_RE.match(pci):
             raise RuntimeError(f"invalid compute GPU PCI identity {compute_pci!r}")
+        fdinfo_winner = activity_winner()
+        if fdinfo_winner is not None and fdinfo_winner != pci:
+            raise RuntimeError(
+                f"--compute-pci {pci} disagrees with fdinfo winner {fdinfo_winner}; "
+                "refusing to guess the energy sensor (pass --energy-hwmon to override)")
         pcis.add(pci)
-    elif compute_pids and wanted is not None:
-        activity = _proc_drm_pcis(compute_pids, wanted, proc_root=proc, sysfs_root=sysfs)
-        pcis = set(activity)
+    else:
+        winner = activity_winner()
+        if winner is not None:
+            pcis.add(winner)
+        elif activity:
+            pcis = set(activity)
     if pcis:
         matched = [hw for hw in candidates if _hwmon_pci(hw) in pcis]
         if len(matched) == 1:

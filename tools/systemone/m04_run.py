@@ -2,9 +2,10 @@
 """SO-M04 R9700 window runner: all exclusive-GPU System One work in one resumable pass.
 
 Real window (device hip) acquires ``flock /tmp/tintero-r9700.lock``, refuses to start if
-any process holds the R9700 (rocm-smi --showpids / KFD), sets
-``ROCR_VISIBLE_DEVICES=GPU-2efd8f23eda6409f`` and ``TINTERO_QWEN4_MTP=0``, and never
-starts, stops or restarts systemd units (stop ``tintero-qwen4.service`` yourself first).
+any process holds the R9700 (rocm-smi --showpids / KFD), sets ``ROCR_VISIBLE_DEVICES``
+from ``--hip-device`` / ``TINTERO_HIP_DEVICE`` (or an existing value) plus
+``TINTERO_QWEN4_MTP=0``, and never starts, stops or restarts systemd units (stop
+``tintero-qwen4.service`` yourself first).
 
 Dry-run mode exercises the same pipeline with tiny limits on the B50 (device sycl); run it
 under the B50 lock after sourcing oneAPI::
@@ -17,11 +18,12 @@ under the B50 lock after sourcing oneAPI::
 Real window::
 
     python tools/systemone/m04_run.py --ref-dir <ref-dir> --decider-dir <model-dir> \\
-      --prod-config <qwen4-config> --device hip --out <out-dir>
+      --prod-config <qwen4-config> --hip-device <GPU-hex> --device hip --out <out-dir>
 
 ``--ref-dir`` (or ``TINTERO_SYSTEMONE_REF_DIR``) and ``--decider-dir`` (or
 ``TINTERO_DECIDER_DIR``) are required; ``--prod-config`` (or ``TINTERO_PROD_CONFIG``)
-is required for the real HIP production-parity steps.
+is required for the real HIP production-parity steps, and a real HIP run requires
+``--hip-device`` (or ``TINTERO_HIP_DEVICE`` / ``ROCR_VISIBLE_DEVICES``).
 
 Steps (each checkpointed under OUT/steps and resumable by re-running the same command):
   a. differential records via the real HTTP endpoint (/v1/systemone), Q8_0 and Q4_K_M
@@ -40,6 +42,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shlex
 import signal
 import socket
@@ -174,7 +177,9 @@ def http_get_json(url: str, timeout: float = 5.0):
 def clean_engine_env(extra: dict | None = None, *, keep_hip: bool = False) -> dict:
     env = {k: v for k, v in os.environ.items() if not k.startswith("TINTERO_")}
     if keep_hip:
-        env["ROCR_VISIBLE_DEVICES"] = os.environ.get("ROCR_VISIBLE_DEVICES", "GPU-2efd8f23eda6409f")
+        selected = os.environ.get("TINTERO_HIP_DEVICE") or os.environ.get("ROCR_VISIBLE_DEVICES")
+        if selected:
+            env["ROCR_VISIBLE_DEVICES"] = selected
         env["TINTERO_QWEN4_MTP"] = "0"
     if extra:
         env.update({str(k): str(v) for k, v in extra.items()})
@@ -477,25 +482,48 @@ def detect_hip_device() -> str:
     return "AMD Radeon AI PRO R9700"
 
 
-def detect_hip_pci() -> str | None:
-    """PCI address (``0000:bb:dd.f``) of the HIP card chosen by ``detect_hip_device``."""
-    try:
-        ids = json.loads(subprocess.check_output(
-            ["rocm-smi", "--showid", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=20))
-        buses = json.loads(subprocess.check_output(
-            ["rocm-smi", "--showbus", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=20))
-        for key in sorted(ids):
-            if not str(key).startswith("card"):
-                continue
-            name = (ids[key] or {}).get("Device Name")
-            bus = (buses.get(key) or {}).get("PCI Bus")
-            if isinstance(name, str) and name and isinstance(bus, str) and bus:
-                pci = bus.strip().lower()
-                if len(pci) == 12 and pci[4] == ":" and pci[7] == ":" and pci[10] == ".":
-                    return pci
-    except Exception:
-        pass
+_BDF_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
+
+
+def _pci_from_path(path) -> str | None:
+    for part in reversed(Path(os.path.realpath(str(path))).parts):
+        if _BDF_RE.match(part.lower()):
+            return part.lower()
     return None
+
+
+def detect_hip_pci(selection: str | None = None, sysfs: Path | str | None = None) -> str | None:
+    """Resolve an exact ``GPU-<hex>`` selection to its PCI address via sysfs ``unique_id``.
+
+    Numeric indices, lists, missing matches or ambiguous matches return None so run cmds
+    can omit ``--compute-pci`` and let measure_score fall back to fdinfo evidence.
+    """
+    if not selection:
+        return None
+    text = str(selection).strip()
+    if not text.lower().startswith("gpu-"):
+        return None
+    wanted = text[4:].strip().lower()
+    if not wanted or any(ch not in "0123456789abcdef-" for ch in wanted):
+        return None
+    root = Path(sysfs) if sysfs is not None else Path("/sys")
+    matches = []
+    for card in sorted((root / "class" / "drm").glob("card*")):
+        if not re.fullmatch(r"card\d+", card.name):
+            continue
+        dev = card / "device"
+        try:
+            unique_id = (dev / "unique_id").read_text().strip().lower()
+        except OSError:
+            continue
+        if unique_id.startswith("gpu-"):
+            unique_id = unique_id[4:]
+        if unique_id != wanted:
+            continue
+        pci = _pci_from_path(dev)
+        if pci:
+            matches.append(pci)
+    return matches[0] if len(matches) == 1 else None
 
 
 def check_r9700_idle(log_path: Path) -> None:
@@ -672,7 +700,9 @@ class Runner:
             self.engine = self.sycl_engine
         self.main_binary = Path(args.main_binary or ROOT / "build-hip-main-a7cc972d" / "tintero")
         self.device_label = detect_hip_device() if self.device == "hip" else "Intel(R) Arc(TM) Pro B50 Graphics"
-        self.hip_pci = detect_hip_pci() if self.device == "hip" else None
+        self.hip_device = (getattr(args, "hip_device", None) or os.environ.get("TINTERO_HIP_DEVICE")
+                           or os.environ.get("ROCR_VISIBLE_DEVICES"))
+        self.hip_pci = detect_hip_pci(self.hip_device) if self.device == "hip" else None
         self.engine_label = "tintero-hip" if self.device == "hip" else "tintero-qwen4-sycl"
         self.record_prefix = "hip" if self.device == "hip" else f"dryrun-{self.device}"
         self.ref_dir = Path(args.ref_dir)
@@ -1426,7 +1456,6 @@ class Runner:
                 env[str(k)] = str(v)
             env["TINTERO_QWEN4_MTP"] = "0"   # window constraint, same for both binaries
             env["TINTERO_QWEN4_BATCH"] = "1"  # single-session GEN protocol for the parity replay
-            env["ROCR_VISIBLE_DEVICES"] = os.environ.get("ROCR_VISIBLE_DEVICES", "GPU-2efd8f23eda6409f")
             # Tokenize fixed text prompts with the model's own tokenizer.
             prompts_text = [
                 "The capital of France is",
@@ -1595,7 +1624,6 @@ class Runner:
                 raise RuntimeError(f"production model missing: {model}")
             env = clean_engine_env(None, keep_hip=True)
             env.update({str(k): str(v) for k, v in (orig.get("env") or {}).items()})
-            env["ROCR_VISIBLE_DEVICES"] = os.environ.get("ROCR_VISIBLE_DEVICES", "GPU-2efd8f23eda6409f")
             prompts_text = [
                 "The capital of France is",
                 "What is 17 + 17?",
@@ -1822,6 +1850,10 @@ class Runner:
             os.environ.setdefault("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu")
         lock = None
         if self.device == "hip":
+            if not self.dry and not self.hip_device:
+                raise RuntimeError(
+                    "a real HIP run requires --hip-device or TINTERO_HIP_DEVICE "
+                    "(or ROCR_VISIBLE_DEVICES); refusing to guess a GPU")
             lock = acquire_lock(Path("/tmp/tintero-r9700.lock"))
             try:
                 check_r9700_idle(self.logs / "occupancy-check.log")
@@ -1830,7 +1862,8 @@ class Runner:
                 lock.close()
                 lock = None
                 raise
-            os.environ["ROCR_VISIBLE_DEVICES"] = "GPU-2efd8f23eda6409f"
+            if self.hip_device:
+                os.environ["ROCR_VISIBLE_DEVICES"] = self.hip_device
             os.environ["TINTERO_QWEN4_MTP"] = "0"
         try:
             if not self.dry and self.device != "hip":
@@ -1905,6 +1938,8 @@ def main() -> int:
     ap.add_argument("--hip-engine", default=None)
     ap.add_argument("--sycl-engine", default=None)
     ap.add_argument("--main-binary", default=None)
+    ap.add_argument("--hip-device", default=os.environ.get("TINTERO_HIP_DEVICE"),
+                    help="HIP device selection (e.g. a ROCr GPU-<hex> UUID) exported as ROCR_VISIBLE_DEVICES")
     ap.add_argument("--ref-dir", type=Path, default=os.environ.get("TINTERO_SYSTEMONE_REF_DIR"))
     ap.add_argument("--decider-dir", type=Path, default=os.environ.get("TINTERO_DECIDER_DIR"))
     ap.add_argument("--prod-config", type=Path, default=os.environ.get("TINTERO_PROD_CONFIG"))
@@ -1917,6 +1952,9 @@ def main() -> int:
         ap.error("--decider-dir (or TINTERO_DECIDER_DIR) is required")
     if args.device == "hip" and not args.dry_run and not args.bench_only and not args.prod_config:
         ap.error("--prod-config (or TINTERO_PROD_CONFIG) is required for HIP production parity")
+    if (args.device == "hip" and not args.dry_run
+            and not (args.hip_device or os.environ.get("ROCR_VISIBLE_DEVICES"))):
+        ap.error("--hip-device (or TINTERO_HIP_DEVICE / ROCR_VISIBLE_DEVICES) is required for a real HIP run")
     if args.device != "hip" and not args.dry_run:
         ap.error("--device sycl requires --dry-run; the real window is --device hip")
     try:
