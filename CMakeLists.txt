@@ -435,7 +435,7 @@ if(STRATA_BUILD_TESTS)
   if(STRATA_ENABLE_HIP)
     target_link_libraries(${nemo_test} PRIVATE ik2_kernels)
     # These checks require real model weights and forced continuations.
-    foreach(check IN ITEMS mtp graphs)
+    foreach(check IN ITEMS mtp graphs capacity)
       add_executable(nemochonk_${check}_check EXCLUDE_FROM_ALL tools/nemochonk/check_${check}.cpp
         src/nemochonk/engine_hip.cu src/nemochonk/model.cpp)
       target_link_libraries(nemochonk_${check}_check PRIVATE ik2_kernels)
