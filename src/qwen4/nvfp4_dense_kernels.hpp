@@ -74,8 +74,10 @@ void launch_shexp_gate_up_nvfp4_mma_small(const uint8_t* g_slab, const uint8_t* 
                                           float* out, int M, int K, int ff_dim, cudaStream_t s);
 
 // M=2..8 fused NVFP4 Shared-Expert Down (quantizes d_shexp_g[M, 512] in SMEM + m16n8k64 -> zero quant launch!).
+// If shexp_logit != nullptr, scales each token's output by sigmoid(shexp_logit[m]) directly into y.
 void launch_shexp_down_nvfp4_mma_small(const uint8_t* w_slab, const float* x_f32, float* y,
-                                       int M, int width, cudaStream_t s);
+                                       int M, int width, cudaStream_t s,
+                                       const float* shexp_logit = nullptr);
 
 // Prefill (M > 8) fused NVFP4 HC Up + Stream Reduction (eliminates d_gate 64 MiB DRAM roundtrip!).
 void launch_hc_up_reduce_nvfp4_mma_prefill(const uint8_t* w_slab,
@@ -104,5 +106,10 @@ void launch_bf16_mma_small_aux(const uint8_t* w_bf16, size_t row_bytes,
                                const uint8_t* w_aux_bf16,
                                const float* x, float* y, float* y_aux,
                                int M, int K, int N, cudaStream_t s);
+
+// On-GPU conversion from resident QUANT_Q8_0 [N, K] (row_bytes = (K/32)*34) to planar QUANT_NVFP4 slab.
+// Requires K % 64 == 0 and slab_out allocated with at least nvfp4::expert_bytes(N, K) bytes.
+void launch_quantize_q8_0_to_nvfp4(const uint8_t* q8_src, size_t q8_row_bytes,
+                                   uint8_t* nvfp4_slab, int N, int K, cudaStream_t s);
 
 } // namespace qwen4::nvfp4_dense

@@ -4,6 +4,7 @@
 #include "../src/qwen4/nvfp4_dense_kernels.hpp"
 #include "../src/qwen4/nvfp4_moe_kernels.cuh"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #define CHECK_CUDA(expr) do { \
@@ -663,9 +665,71 @@ int main() {
     test_bf16_case(8, 2048, 2048, false);
     test_bf16_case(5, 256, 2048, true);
 
+    // On-GPU Q8_0 -> NVFP4 converter accuracy test (used by DFlash2 NVFP4 layers & draft head).
+    {
+        constexpr int M = 7, N = 2048, K = 2048;
+        const size_t q8_rb = size_t(K >> 5) * 34;
+        std::vector<float> wf(size_t(N) * K), xf(size_t(M) * K);
+        for (size_t i = 0; i < wf.size(); ++i) wf[i] = det_val(i + 701) * 0.5f;
+        for (size_t i = 0; i < xf.size(); ++i) xf[i] = det_val(i + 702) * 1.2f;
+        std::vector<uint8_t> q8_host(size_t(N) * q8_rb, 0);
+        for (int n = 0; n < N; ++n) {
+            for (int b = 0; b < (K >> 5); ++b) {
+                const float* src = wf.data() + size_t(n) * K + size_t(b) * 32;
+                float amax = 0.0f;
+                for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(src[i]));
+                const float d = amax / 127.0f;
+                const __half dh = __float2half_rn(d);
+                uint16_t dbits = 0;
+                std::memcpy(&dbits, &dh, 2);
+                uint8_t* dst = q8_host.data() + size_t(n) * q8_rb + size_t(b) * 34;
+                dst[0] = static_cast<uint8_t>(dbits & 0xFFu);
+                dst[1] = static_cast<uint8_t>(dbits >> 8);
+                const float inv = (d > 0.0f) ? (1.0f / __half2float(dh)) : 0.0f;
+                for (int i = 0; i < 32; ++i) {
+                    int q = static_cast<int>(std::lrintf(src[i] * inv));
+                    q = std::max(-127, std::min(127, q));
+                    dst[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(q));
+                }
+            }
+        }
+        uint8_t *d_q8 = nullptr, *d_slab = nullptr, *d_xf = nullptr, *d_xs = nullptr;
+        float *d_x = nullptr, *d_xo = nullptr, *d_y = nullptr;
+        const size_t sb = qwen4::nvfp4::expert_bytes(N, K);
+        CHECK_CUDA(cudaMalloc(&d_q8, q8_host.size()));
+        CHECK_CUDA(cudaMalloc(&d_slab, sb));
+        CHECK_CUDA(cudaMalloc(&d_x, xf.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_xf, size_t(M) * (K >> 1)));
+        CHECK_CUDA(cudaMalloc(&d_xs, size_t(M) * (K >> 4)));
+        CHECK_CUDA(cudaMalloc(&d_xo, size_t(M) * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_y, size_t(M) * N * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_q8, q8_host.data(), q8_host.size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_x, xf.data(), xf.size() * sizeof(float), cudaMemcpyHostToDevice));
+        qwen4::nvfp4_dense::launch_quantize_q8_0_to_nvfp4(d_q8, q8_rb, d_slab, N, K, nullptr);
+        qwen4::nvfp4_k::launch_quantize_rows_nvfp4(d_x, d_xf, d_xs, d_xo, M, K, nullptr);
+        qwen4::nvfp4_dense::launch_nvfp4_mma_small(d_slab, d_xf, d_xs, d_xo, d_y, M, K, N, nullptr);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<float> y_gpu(size_t(M) * N), y_ref(size_t(M) * N);
+        CHECK_CUDA(cudaMemcpy(y_gpu.data(), d_y, y_gpu.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k) acc += double(wf[size_t(n) * K + k]) * double(xf[size_t(m) * K + k]);
+                y_ref[size_t(m) * N + n] = static_cast<float>(acc);
+            }
+        }
+        const double eq = rel_l2(y_gpu, y_ref);
+        std::printf("Q8_0->NVFP4 GPU quant + MMA small (%d x %d x %d): rel_L2=%.4f\n", M, N, K, eq);
+        if (eq > 0.18) { std::fprintf(stderr, "FAIL Q8_0->NVFP4 GPU quant\n"); std::exit(1); }
+        CHECK_CUDA(cudaFree(d_q8)); CHECK_CUDA(cudaFree(d_slab)); CHECK_CUDA(cudaFree(d_x));
+        CHECK_CUDA(cudaFree(d_xf)); CHECK_CUDA(cudaFree(d_xs)); CHECK_CUDA(cudaFree(d_xo)); CHECK_CUDA(cudaFree(d_y));
+    }
+
     test_dense_case(1, 12288, 2048, true);
     test_dense_case(1, 2048, 4096, true);
+    test_dense_case(8, 6144, 2048, true);
     test_dense_case(8, 12288, 2048, true);
+    test_dense_case(7, 32768, 2048, true);
     test_dense_case(8, 2048, 4096, true);
     test_dense_case(8, 2048, 512, true);
     test_dense_case(8, 260, 8192, true);

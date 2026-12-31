@@ -1,5 +1,6 @@
 #pragma once
 
+#include "nvfp4.cuh"
 #include "top20.cuh"
 #include "weights.hpp"
 #include "../q4k.cuh"
@@ -9,6 +10,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace qwen4 {
 namespace dflash2_k {
@@ -348,6 +350,228 @@ __global__ void swiglu_packed_q8_1_kernel(const float* __restrict__ gu,
     const float val = d_silu(__ldg(row + i)) * __ldg(row + ff_dim + i);
     const int global_blk = t * n_blks_row + blk_in_row;
     tintero::q4k::store_q8_1_value(val, global_blk, q_out, ds_out);
+}
+
+// Fused pre-block DFlash2 causal dynamic grouped conv -> direct NVFP4 quantization.
+// Grid: B, Block: 512 (requires dim % 16 == 0, dim <= 8192).
+__global__ void dflash2_conv_nvfp4_kernel(const float* __restrict__ h,
+                                          const float* __restrict__ dyn,
+                                          const float* __restrict__ base,
+                                          uint8_t* __restrict__ x_fp4,
+                                          uint8_t* __restrict__ x_sf,
+                                          float* __restrict__ x_outer,
+                                          int B, int dim, int kernel_size, int group_size) {
+    const int t = blockIdx.x;
+    if (t >= B) return;
+    const int tid = threadIdx.x; // 0..511
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n4 = dim >> 2;
+    const int n_groups = dim / group_size;
+
+    float4 vals[4];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int i4 = u * 512 + tid;
+        if (i4 < n4) {
+            const int c0 = i4 << 2;
+            const int g = c0 / group_size; // group_size >= 4
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (int tap = 0; tap < kernel_size; ++tap) {
+                if (t >= tap) {
+                    const float4 wb = __ldg(reinterpret_cast<const float4*>(base + size_t(tap) * dim + c0));
+                    const float4 hv = __ldg(reinterpret_cast<const float4*>(h + size_t(t - tap) * dim + c0));
+                    const float wd = __ldg(dyn + ((size_t(t) * 2) * kernel_size + tap) * n_groups + g);
+                    s0 = fmaf(wb.x + wd, hv.x, s0);
+                    s1 = fmaf(wb.y + wd, hv.y, s1);
+                    s2 = fmaf(wb.z + wd, hv.z, s2);
+                    s3 = fmaf(wb.w + wd, hv.w, s3);
+                }
+            }
+            vals[u] = make_float4(s0, s1, s2, s3);
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(s0), fabsf(s1)), fmaxf(fabsf(s2), fabsf(s3))));
+        } else {
+            vals[u] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    __shared__ float s_wmax[16];
+    if (lane == 0) s_wmax[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < 16) ? s_wmax[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+        if (lane == 0) {
+            const float outer = (m > 0.0f) ? (m / (6.0f * 448.0f)) : 0.0f;
+            s_wmax[0] = outer;
+            x_outer[t] = outer;
+        }
+    }
+    __syncthreads();
+
+    const float outer = s_wmax[0];
+    const float inv_6_outer = (outer > 0.0f) ? (1.0f / (6.0f * outer)) : 0.0f;
+    uint16_t* fp4_u16 = reinterpret_cast<uint16_t*>(x_fp4 + size_t(t) * (dim >> 1));
+    uint8_t* sf_row = x_sf + size_t(t) * (dim >> 4);
+
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int i4 = u * 512 + tid;
+        const bool active = (i4 < n4);
+        const float4 v = vals[u];
+        float bm = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 2));
+        bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 1));
+        if (active) {
+            uint8_t sf_byte = 0;
+            if (outer > 0.0f && bm > 0.0f) {
+                const float sc = bm * inv_6_outer;
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+                uint16_t enc = 0;
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;" : "=h"(enc) : "f"(sc));
+                sf_byte = static_cast<uint8_t>(enc & 0x7Fu);
+#else
+                sf_byte = nvfp4::f32_to_f8_e4m3_rn(sc);
+#endif
+            }
+            if ((tid & 3) == 0) sf_row[i4 >> 2] = sf_byte;
+            float sf_f32 = 0.0f;
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+            {
+                uint32_t h2_bits = 0;
+                const uint16_t pair = static_cast<uint16_t>(sf_byte);
+                asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_bits) : "h"(pair));
+                sf_f32 = __low2float(*reinterpret_cast<const __half2*>(&h2_bits));
+            }
+#else
+            sf_f32 = nvfp4::f8_e4m3_to_f32(sf_byte);
+#endif
+            const float inv = (sf_f32 > 0.0f && outer > 0.0f) ? (1.0f / (sf_f32 * outer)) : 0.0f;
+            uint16_t packed2 = 0;
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+            uint16_t p0 = 0, p1 = 0;
+            asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; mov.b16 %0, {q, 0}; }"
+                : "=h"(p0) : "f"(v.x * inv), "f"(v.y * inv));
+            asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; mov.b16 %0, {q, 0}; }"
+                : "=h"(p1) : "f"(v.z * inv), "f"(v.w * inv));
+            packed2 = static_cast<uint16_t>((p0 & 0xFFu) | ((p1 & 0xFFu) << 8));
+#else
+            const uint8_t b0 = static_cast<uint8_t>(nvfp4::encode_e2m1_rn(v.x * inv) | (nvfp4::encode_e2m1_rn(v.y * inv) << 4));
+            const uint8_t b1 = static_cast<uint8_t>(nvfp4::encode_e2m1_rn(v.z * inv) | (nvfp4::encode_e2m1_rn(v.w * inv) << 4));
+            packed2 = static_cast<uint16_t>(b0 | (uint16_t(b1) << 8));
+#endif
+            fp4_u16[i4] = packed2;
+        }
+    }
+}
+
+// Fused packed SwiGLU [B, 2 * ff_dim] -> direct NVFP4 quantization.
+// Grid: B, Block: 512 (requires ff_dim % 16 == 0, ff_dim <= 8192).
+__global__ void swiglu_packed_nvfp4_kernel(const float* __restrict__ gu,
+                                           uint8_t* __restrict__ x_fp4,
+                                           uint8_t* __restrict__ x_sf,
+                                           float* __restrict__ x_outer,
+                                           int B, int ff_dim) {
+    const int t = blockIdx.x;
+    if (t >= B) return;
+    const int tid = threadIdx.x; // 0..511
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n4 = ff_dim >> 2;
+    const float4* g4 = reinterpret_cast<const float4*>(gu + size_t(t) * size_t(2 * ff_dim));
+    const float4* u4 = reinterpret_cast<const float4*>(gu + size_t(t) * size_t(2 * ff_dim) + ff_dim);
+
+    float4 vals[4];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int i4 = u * 512 + tid;
+        if (i4 < n4) {
+            const float4 gv = __ldg(g4 + i4);
+            const float4 uv = __ldg(u4 + i4);
+            const float4 r = make_float4(
+                d_silu(gv.x) * uv.x, d_silu(gv.y) * uv.y,
+                d_silu(gv.z) * uv.z, d_silu(gv.w) * uv.w);
+            vals[u] = r;
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w))));
+        } else {
+            vals[u] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    __shared__ float s_wmax[16];
+    if (lane == 0) s_wmax[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < 16) ? s_wmax[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+        if (lane == 0) {
+            const float outer = (m > 0.0f) ? (m / (6.0f * 448.0f)) : 0.0f;
+            s_wmax[0] = outer;
+            x_outer[t] = outer;
+        }
+    }
+    __syncthreads();
+
+    const float outer = s_wmax[0];
+    const float inv_6_outer = (outer > 0.0f) ? (1.0f / (6.0f * outer)) : 0.0f;
+    uint16_t* fp4_u16 = reinterpret_cast<uint16_t*>(x_fp4 + size_t(t) * (ff_dim >> 1));
+    uint8_t* sf_row = x_sf + size_t(t) * (ff_dim >> 4);
+
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int i4 = u * 512 + tid;
+        const bool active = (i4 < n4);
+        const float4 v = vals[u];
+        float bm = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 2));
+        bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 1));
+        if (active) {
+            uint8_t sf_byte = 0;
+            if (outer > 0.0f && bm > 0.0f) {
+                const float sc = bm * inv_6_outer;
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+                uint16_t enc = 0;
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;" : "=h"(enc) : "f"(sc));
+                sf_byte = static_cast<uint8_t>(enc & 0x7Fu);
+#else
+                sf_byte = nvfp4::f32_to_f8_e4m3_rn(sc);
+#endif
+            }
+            if ((tid & 3) == 0) sf_row[i4 >> 2] = sf_byte;
+            float sf_f32 = 0.0f;
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+            {
+                uint32_t h2_bits = 0;
+                const uint16_t pair = static_cast<uint16_t>(sf_byte);
+                asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_bits) : "h"(pair));
+                sf_f32 = __low2float(*reinterpret_cast<const __half2*>(&h2_bits));
+            }
+#else
+            sf_f32 = nvfp4::f8_e4m3_to_f32(sf_byte);
+#endif
+            const float inv = (sf_f32 > 0.0f && outer > 0.0f) ? (1.0f / (sf_f32 * outer)) : 0.0f;
+            uint16_t packed2 = 0;
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+            uint16_t p0 = 0, p1 = 0;
+            asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; mov.b16 %0, {q, 0}; }"
+                : "=h"(p0) : "f"(v.x * inv), "f"(v.y * inv));
+            asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; mov.b16 %0, {q, 0}; }"
+                : "=h"(p1) : "f"(v.z * inv), "f"(v.w * inv));
+            packed2 = static_cast<uint16_t>((p0 & 0xFFu) | ((p1 & 0xFFu) << 8));
+#else
+            const uint8_t b0 = static_cast<uint8_t>(nvfp4::encode_e2m1_rn(v.x * inv) | (nvfp4::encode_e2m1_rn(v.y * inv) << 4));
+            const uint8_t b1 = static_cast<uint8_t>(nvfp4::encode_e2m1_rn(v.z * inv) | (nvfp4::encode_e2m1_rn(v.w * inv) << 4));
+            packed2 = static_cast<uint16_t>(b0 | (uint16_t(b1) << 8));
+#endif
+            fp4_u16[i4] = packed2;
+        }
+    }
 }
 
 // SwiGLU over row-interleaved packed [gate, up] of shape [B, 2 * ff_dim] -> [B, ff_dim].
@@ -766,6 +990,8 @@ struct SelectorStepOut {
 
 // DFlash2 conditional lattice walk over top-K (<=16) candidates for rows 0..n_draft-1.
 // Launches 1 block of 16 warps (512 threads): warp k scores candidate k against `prev` and `gate[r]`.
+// Preloads p_row * gate[r] once into SMEM, unpacks Q8_0 per-block, and parallelizes FP64/FP32 softmax
+// across warp 0 (eliminating the 16x serial FP64 exp() stall on consumer GPUs).
 template <Quant Q>
 __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows, int top20_stride,
                                      const float* __restrict__ gates,
@@ -777,31 +1003,59 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
                                      bool confidence, SelectorStepOut* __restrict__ out,
                                      const int* __restrict__ anchor_token_ptr = nullptr,
                                      const double* __restrict__ temperature_ptr = nullptr) {
-    const int k = threadIdx.x >> 5;   // 0..15
-    const int lane = threadIdx.x & 31;
+    const int tid = threadIdx.x;
+    const int k = tid >> 5;   // 0..15
+    const int lane = tid & 31;
 
     __shared__ int s_prev;
     __shared__ int s_ids[16];
     __shared__ float s_scores[16];
+    __shared__ double s_probs[16];
+    __shared__ float s_pg[512];
 
-    if (threadIdx.x == 0) s_prev = anchor_token_ptr ? *anchor_token_ptr : anchor_token;
+    if (tid == 0) s_prev = anchor_token_ptr ? *anchor_token_ptr : anchor_token;
     __syncthreads();
 
+    const bool use_smem_pg = (rank <= 512);
     for (int r = 0; r < n_draft; ++r) {
+        const int prev = s_prev;
+        const uint8_t* p_row = pred_w + size_t(prev) * pred_rb;
+        const float* g_row = gates + size_t(r) * rank;
+        if (use_smem_pg && tid < rank) {
+            s_pg[tid] = unpack_elem<Q>(p_row, tid) * g_row[tid];
+        }
+        if (use_smem_pg) __syncthreads();
+
         const RankedLogit cand = (k < top_k) ? top20_rows[r * top20_stride + k] : RankedLogit{-1, -INFINITY};
         if (k < top_k && lane == 0) s_ids[k] = cand.id;
 
         float score = -INFINITY;
         if (k < top_k && cand.id >= 0) {
-            const int prev = s_prev;
-            const uint8_t* p_row = pred_w + size_t(prev) * pred_rb;
             const uint8_t* s_row = succ_w + size_t(cand.id) * succ_rb;
-            const float* g_row = gates + size_t(r) * rank;
             float edge = 0.0f;
-            for (int j = lane; j < rank; j += 32) {
-                const float pv = unpack_elem<Q>(p_row, j);
-                const float sv = unpack_elem<Q>(s_row, j);
-                edge = fmaf(pv * g_row[j], sv, edge);
+            if constexpr (Q == QUANT_Q8_0) {
+                if ((rank & 31) == 0) {
+                    const int nblk = rank >> 5;
+                    for (int b = 0; b < nblk; ++b) {
+                        const uint8_t* sblk = s_row + size_t(b) * 34;
+                        float ds = 0.0f;
+                        if (lane == 0) ds = load_f16_u8(sblk);
+                        ds = __shfl_sync(0xffffffffu, ds, 0);
+                        const int j = (b << 5) + lane;
+                        const float pg = use_smem_pg ? s_pg[j] : (unpack_elem<Q>(p_row, j) * g_row[j]);
+                        edge = fmaf(pg * ds, static_cast<float>(static_cast<int8_t>(sblk[2 + lane])), edge);
+                    }
+                } else {
+                    for (int j = lane; j < rank; j += 32) {
+                        const float pg = use_smem_pg ? s_pg[j] : (unpack_elem<Q>(p_row, j) * g_row[j]);
+                        edge = fmaf(pg, unpack_elem<Q>(s_row, j), edge);
+                    }
+                }
+            } else {
+                for (int j = lane; j < rank; j += 32) {
+                    const float pg = use_smem_pg ? s_pg[j] : (unpack_elem<Q>(p_row, j) * g_row[j]);
+                    edge = fmaf(pg, unpack_elem<Q>(s_row, j), edge);
+                }
             }
             edge = warp_sum(edge);
             float unary = cand.score * logit_scale;
@@ -812,79 +1066,101 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
         if (k < top_k && lane == 0) s_scores[k] = score;
         __syncthreads();
 
-        if (threadIdx.x == 0) {
-            int best = 0;
-            for (int i = 1; i < top_k; ++i) {
-                if (s_scores[i] > s_scores[best] || (s_scores[i] == s_scores[best] && s_ids[i] < s_ids[best])) {
-                    best = i;
+        // Warp 0 computes best index + parallel softmax probabilities across lanes 0..15.
+        if (k == 0) {
+            float my_sc = (lane < top_k) ? s_scores[lane] : -INFINITY;
+            int my_id = (lane < top_k) ? s_ids[lane] : 0x7fffffff;
+            int my_idx = lane;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                const float osc = __shfl_xor_sync(0xffffffffu, my_sc, off);
+                const int oid = __shfl_xor_sync(0xffffffffu, my_id, off);
+                const int oidx = __shfl_xor_sync(0xffffffffu, my_idx, off);
+                if (osc > my_sc || (osc == my_sc && oid < my_id)) {
+                    my_sc = osc;
+                    my_id = oid;
+                    my_idx = oidx;
                 }
             }
-            SelectorStepOut res{};
+            const int best = __shfl_sync(0xffffffffu, my_idx, 0);
+            const float smax_f = __shfl_sync(0xffffffffu, my_sc, 0);
             const double cur_temp = temperature_ptr ? *temperature_ptr : temperature;
-            if (cur_temp > 0.0 && uniforms != nullptr) {
-                double probs[16];
-                double sum = 0.0;
-                const double smax = double(s_scores[best]);
-                for (int i = 0; i < top_k; ++i) {
-                    probs[i] = exp((double(s_scores[i]) - smax) / cur_temp);
-                    sum += probs[i];
-                }
-                for (int i = 0; i < top_k; ++i) probs[i] /= sum;
 
-                // Sort indices by token id for seed stability (matching llama.cpp DFlash2).
-                int order[16];
-                for (int i = 0; i < top_k; ++i) order[i] = i;
-                for (int i = 1; i < top_k; ++i) {
-                    int key = order[i];
-                    int j = i - 1;
-                    while (j >= 0 && s_ids[order[j]] > s_ids[key]) {
-                        order[j + 1] = order[j];
-                        --j;
+            if (cur_temp > 0.0 && uniforms != nullptr) {
+                double p = (lane < top_k) ? exp((double(s_scores[lane]) - double(smax_f)) / cur_temp) : 0.0;
+                double sum = p;
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    uint64_t bits;
+                    memcpy(&bits, &sum, sizeof(bits));
+                    const uint32_t lo = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(bits), off);
+                    const uint32_t hi = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(bits >> 32), off);
+                    const uint64_t obits = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+                    double other;
+                    memcpy(&other, &obits, sizeof(other));
+                    sum += other;
+                }
+                {
+                    uint64_t bits;
+                    memcpy(&bits, &sum, sizeof(bits));
+                    const uint32_t lo = __shfl_sync(0xffffffffu, static_cast<uint32_t>(bits), 0);
+                    const uint32_t hi = __shfl_sync(0xffffffffu, static_cast<uint32_t>(bits >> 32), 0);
+                    const uint64_t obits = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+                    memcpy(&sum, &obits, sizeof(sum));
+                }
+                p = (lane < top_k && sum > 0.0) ? (p / sum) : 0.0;
+                if (lane < 16) s_probs[lane] = p;
+                __syncwarp();
+
+                if (lane == 0) {
+                    // Sort indices by token id for seed stability (matching llama.cpp DFlash2).
+                    int order[16];
+                    for (int i = 0; i < top_k; ++i) order[i] = i;
+                    for (int i = 1; i < top_k; ++i) {
+                        int key = order[i];
+                        int j = i - 1;
+                        while (j >= 0 && s_ids[order[j]] > s_ids[key]) {
+                            order[j + 1] = order[j];
+                            --j;
+                        }
+                        order[j + 1] = key;
                     }
-                    order[j + 1] = key;
-                }
-                double u = uniforms[r];
-                int picked = best;
-                for (int idx = 0; idx < top_k; ++idx) {
-                    const int i = order[idx];
-                    u -= probs[i];
-                    if (u < 0.0) {
-                        picked = i;
-                        break;
+                    double u = uniforms[r];
+                    int picked = best;
+                    for (int idx = 0; idx < top_k; ++idx) {
+                        const int i = order[idx];
+                        u -= s_probs[i];
+                        if (u < 0.0) {
+                            picked = i;
+                            break;
+                        }
                     }
+                    out[r].token = s_ids[picked];
+                    out[r].confidence = static_cast<float>(s_probs[best]);
+                    s_prev = s_ids[picked];
                 }
-                res.token = s_ids[picked];
-                // Max conditional probability BEFORE drawing u: valid stopping signal for exact rejection sampling.
-                res.confidence = static_cast<float>(probs[best]);
-                for (int i = 0; i < top_k; ++i) {
-                    res.cand_ids[i] = s_ids[i];
-                    res.cand_probs[i] = probs[i];
-                }
-                for (int i = top_k; i < 16; ++i) {
-                    res.cand_ids[i] = -1;
-                    res.cand_probs[i] = 0.0;
+                if (lane < 16) {
+                    out[r].cand_ids[lane] = (lane < top_k) ? s_ids[lane] : -1;
+                    out[r].cand_probs[lane] = (lane < top_k) ? s_probs[lane] : 0.0;
                 }
             } else {
-                res.token = s_ids[best];
-                float sum = 0.0f;
-                float exps[16];
-                for (int i = 0; i < top_k; ++i) {
-                    exps[i] = expf(s_scores[i] - s_scores[best]);
-                    sum += exps[i];
+                const float ex = (lane < top_k) ? expf(s_scores[lane] - smax_f) : 0.0f;
+                float sum = ex;
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    sum += __shfl_xor_sync(0xffffffffu, sum, off);
                 }
                 const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-                res.confidence = confidence ? inv_sum : 1.0f;
-                for (int i = 0; i < top_k; ++i) {
-                    res.cand_ids[i] = s_ids[i];
-                    res.cand_probs[i] = double(exps[i] * inv_sum);
+                if (lane == 0) {
+                    out[r].token = s_ids[best];
+                    out[r].confidence = confidence ? inv_sum : 1.0f;
+                    s_prev = s_ids[best];
                 }
-                for (int i = top_k; i < 16; ++i) {
-                    res.cand_ids[i] = -1;
-                    res.cand_probs[i] = 0.0;
+                if (lane < 16) {
+                    out[r].cand_ids[lane] = (lane < top_k) ? s_ids[lane] : -1;
+                    out[r].cand_probs[lane] = (lane < top_k) ? double(ex * inv_sum) : 0.0;
                 }
             }
-            out[r] = res;
-            s_prev = res.token;
         }
         __syncthreads();
     }

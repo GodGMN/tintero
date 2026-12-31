@@ -285,6 +285,35 @@ int main() {
             std::printf("sm_120a cp.async verify MoE vs direct: max_abs=%.3e  %.2f us (vs %.2f us direct)\n",
                         max_abs, ms_async * 1000.0f / G_ITERS, ms_mma * 1000.0f / G_ITERS);
             check(max_abs < 1e-5f, "cp.async verify MoE is bit-exact to direct m16n8k64");
+
+            // 2b2. Verify direct weighted atomicAdd down_accum against mma_slot + host weighted sum!
+            std::vector<float> h_bw(pairs), h_seed(size_t(M) * K);
+            for (int p = 0; p < pairs; ++p) h_bw[p] = 0.05f + 0.02f * float(p % 7);
+            for (size_t i = 0; i < h_seed.size(); ++i) h_seed[i] = 0.1f * float((int(i) % 13) - 6);
+            float *d_bw = nullptr, *d_acc = nullptr;
+            ck(cudaMalloc(&d_bw, h_bw.size() * sizeof(float)), "bw");
+            ck(cudaMalloc(&d_acc, h_seed.size() * sizeof(float)), "acc");
+            ck(cudaMemcpy(d_bw, h_bw.data(), h_bw.size() * sizeof(float), cudaMemcpyHostToDevice), "cp bw");
+            ck(cudaMemcpy(d_acc, h_seed.data(), h_seed.size() * sizeof(float), cudaMemcpyHostToDevice), "cp seed");
+            nvfp4_k::launch_quantize_rows_nvfp4(d_hid_m, d_xfp4, d_xsf, d_xouter, M, K);
+            nvfp4_k::moe_nvfp4_mma_gate_up_kernel<<<dim3((FF + 31) / 32, h_nact), dim3(32, 4)>>>(
+                d_gate, g_eb, d_up, g_eb, d_xfp4, d_xsf, d_xouter, d_off, d_btok, d_mid_m, K, FF, nullptr, d_act, d_nact);
+            nvfp4_k::launch_quantize_rows_nvfp4(d_mid_m, d_xfp4, d_xsf, d_xouter, pairs, FF);
+            nvfp4_k::moe_nvfp4_mma_down_accum_kernel<<<dim3((K + 63) / 64, h_nact), dim3(32, 4)>>>(
+                d_down, d_eb, d_xfp4, d_xsf, d_xouter, d_off, d_btok, d_bw, d_acc, FF, K, nullptr, d_act, d_nact);
+            ck(cudaDeviceSynchronize(), "sync down accum");
+            std::vector<float> got_acc(h_seed.size()), ref_acc = h_seed;
+            ck(cudaMemcpy(got_acc.data(), d_acc, got_acc.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h acc");
+            for (int p = 0; p < pairs; ++p) {
+                const int tok = h_btok[p];
+                const float w = h_bw[p];
+                for (int r = 0; r < K; ++r) ref_acc[size_t(tok) * K + r] += mma_slot[size_t(p) * K + r] * w;
+            }
+            float max_acc_err = 0.0f;
+            for (size_t i = 0; i < got_acc.size(); ++i) max_acc_err = std::max(max_acc_err, std::fabs(got_acc[i] - ref_acc[i]));
+            std::printf("sm_120a verify MoE down_accum (atomicAdd) vs slot+sum: max_abs=%.3e\n", max_acc_err);
+            check(max_acc_err < 1e-3f, "verify MoE down_accum matches slot+sum");
+            cudaFree(d_bw); cudaFree(d_acc);
         }
 
         // 2c. Test TN=4/2/1 prefill tiling (expert 0 = 45 tokens -> TN=4 + TN=2; expert 1 = 19 tokens -> TN=4).
@@ -456,6 +485,30 @@ int main() {
             const double qrl2 = std::sqrt(qerr / std::max(qref, 1e-12));
             std::printf("sm_120a load-balanced prefill MoE (144 pairs, hot=95) vs W4A32 rel L2: %.4f\n", qrl2);
             check(qrl2 < 0.20, "load-balanced prefill MoE matches W4A32");
+
+            // 2e2. Verify prefill MoE direct weighted atomicAdd against p2_got + host weighted sum!
+            std::vector<float> h_pbw2(pp2), h_pseed2(size_t(PM2) * K, 0.25f);
+            for (int p = 0; p < pp2; ++p) h_pbw2[p] = 0.05f + 0.01f * float(p % 9);
+            float *d_pbw2 = nullptr, *d_pacc2 = nullptr;
+            ck(cudaMalloc(&d_pbw2, h_pbw2.size() * sizeof(float)), "pbw2");
+            ck(cudaMalloc(&d_pacc2, h_pseed2.size() * sizeof(float)), "pacc2");
+            ck(cudaMemcpy(d_pbw2, h_pbw2.data(), h_pbw2.size() * sizeof(float), cudaMemcpyHostToDevice), "cp pbw2");
+            ck(cudaMemcpy(d_pacc2, h_pseed2.data(), h_pseed2.size() * sizeof(float), cudaMemcpyHostToDevice), "cp pseed2");
+            nvfp4_k::moe_nvfp4_prefill_down_k64_kernel<<<dim3((K + 127) / 128, max_tiles), dim3(32, 8)>>>(
+                d_down, d_eb, d_mf2, d_ms2, d_mk2, d_wt2, d_nt2, d_pacc2, FF, K, nullptr, d_pb2, d_pbw2);
+            ck(cudaDeviceSynchronize(), "sync p2 atomic");
+            std::vector<float> p2_acc_got(h_pseed2.size()), p2_acc_ref = h_pseed2;
+            ck(cudaMemcpy(p2_acc_got.data(), d_pacc2, p2_acc_got.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h p2 atomic");
+            for (int p = 0; p < pp2; ++p) {
+                const int tok = h_pbtok2[p];
+                const float w = h_pbw2[p];
+                for (int r = 0; r < K; ++r) p2_acc_ref[size_t(tok) * K + r] += p2_got[size_t(p) * K + r] * w;
+            }
+            float p2_acc_err = 0.0f;
+            for (size_t i = 0; i < p2_acc_got.size(); ++i) p2_acc_err = std::max(p2_acc_err, std::fabs(p2_acc_got[i] - p2_acc_ref[i]));
+            std::printf("sm_120a prefill MoE down_k64 (atomicAdd) vs slot+sum: max_abs=%.3e\n", p2_acc_err);
+            check(p2_acc_err < 1e-3f, "prefill MoE down_k64 atomicAdd matches slot+sum");
+            cudaFree(d_pbw2); cudaFree(d_pacc2);
             cudaFree(d_ph2); cudaFree(d_pm2); cudaFree(d_ps2);
             cudaFree(d_xf2); cudaFree(d_xs2); cudaFree(d_xo2);
             cudaFree(d_pxf2); cudaFree(d_pxs2); cudaFree(d_pxo2);

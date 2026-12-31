@@ -679,6 +679,27 @@ __device__ __forceinline__ void mma_m16n8k64_acc_direct(
           "r"(w_scales), "r"(x_scales), "h"(zero));
 }
 
+// Coalesced 128-bit (uint4) load of 64 contiguous FP4 bytes (2 consecutive k64 tiles) per 4-lane quad,
+// transposed in-warp (4 shuffles) into exact m16n8k64 (q0_e, q2_e, q0_o, q2_o) layout.
+__device__ __forceinline__ void moe_load_2k64_u4(const uint8_t* __restrict__ row_ptr,
+                                                 size_t off64, int tid,
+                                                 uint32_t& q0_e, uint32_t& q2_e,
+                                                 uint32_t& q0_o, uint32_t& q2_o) {
+    const uint4 v = __ldg(reinterpret_cast<const uint4*>(row_ptr + off64) + tid);
+    const uint32_t u0_s = __shfl_xor_sync(0xffffffffu, (tid & 1) ? v.x : v.y, 1);
+    const uint32_t u1_s = __shfl_xor_sync(0xffffffffu, (tid & 1) ? v.z : v.w, 1);
+    const uint32_t p0 = (tid & 1) ? u0_s : v.x;
+    const uint32_t p1 = (tid & 1) ? v.y  : u0_s;
+    const uint32_t p2 = (tid & 1) ? u1_s : v.z;
+    const uint32_t p3 = (tid & 1) ? v.w  : u1_s;
+    const uint32_t w0_s = __shfl_xor_sync(0xffffffffu, (tid & 2) ? p0 : p2, 2);
+    const uint32_t w1_s = __shfl_xor_sync(0xffffffffu, (tid & 2) ? p1 : p3, 2);
+    q0_e = (tid & 2) ? w0_s : p0;
+    q2_e = (tid & 2) ? w1_s : p1;
+    q0_o = (tid & 2) ? p2   : w0_s;
+    q2_o = (tid & 2) ? p3   : w1_s;
+}
+
 template <int TN>
 __device__ __forceinline__ void moe_nvfp4_mma_gate_up_tile(
     const uint8_t* g_fp4_row, const uint8_t* g_sf_row, float g_s2,
@@ -696,26 +717,51 @@ __device__ __forceinline__ void moe_nvfp4_mma_gate_up_tile(
         cnts[tg] = cnt;
         const int tok_slot = (r_in_warp < cnt) ? (base_t + r_in_warp) : min(base_t, end - 1);
         const int tid = bucket_tok[tok_slot];
-        xf_rows[tg] = x_fp4 + size_t(tid) * fp4_rb + 4 * t_sub;
+        xf_rows[tg] = x_fp4 + size_t(tid) * fp4_rb;
         xs_rows[tg] = x_sf + size_t(tid) * sf_rb;
     }
     float acc[TN][4] = {};
-    #pragma unroll 4
-    for (int k64 = 0; k64 < n64; ++k64) {
-        const size_t off32 = size_t(k64) * 32;
-        const size_t off4  = size_t(k64) * 4;
-        const uint32_t q0 = __ldg(reinterpret_cast<const uint32_t*>(g_fp4_row + off32 + 4 * t_sub));
-        const uint32_t q1 = __ldg(reinterpret_cast<const uint32_t*>(u_fp4_row + off32 + 4 * t_sub));
-        const uint32_t q2 = __ldg(reinterpret_cast<const uint32_t*>(g_fp4_row + off32 + 16 + 4 * t_sub));
-        const uint32_t q3 = __ldg(reinterpret_cast<const uint32_t*>(u_fp4_row + off32 + 16 + 4 * t_sub));
-        const uint32_t raw_sf = __ldg(reinterpret_cast<const uint32_t*>(((t_sub & 1) ? u_sf_row : g_sf_row) + off4));
-        const uint32_t w_scales = (raw_sf & 0x7f7f7f7fu) & ~__vcmpeq4(raw_sf, 0x7f7f7f7fu);
-        #pragma unroll
-        for (int tg = 0; tg < TN; ++tg) {
-            const uint32_t xq0 = __ldg(reinterpret_cast<const uint32_t*>(xf_rows[tg] + off32));
-            const uint32_t xq1 = __ldg(reinterpret_cast<const uint32_t*>(xf_rows[tg] + off32 + 16));
-            const uint32_t x_scales = __ldg(reinterpret_cast<const uint32_t*>(xs_rows[tg] + off4));
-            mma_m16n8k64_acc_direct(acc[tg], q0, q1, q2, q3, w_scales, xq0, xq1, x_scales);
+    if ((n64 & 1) == 0) {
+        const int n128 = n64 >> 1;
+        const uint8_t* w_sf_ptr = (t_sub & 1) ? u_sf_row : g_sf_row;
+        #pragma unroll 2
+        for (int k128 = 0; k128 < n128; ++k128) {
+            const size_t off64 = size_t(k128) * 64;
+            const size_t off8  = size_t(k128) * 8;
+            uint32_t g0_e, g2_e, g0_o, g2_o;
+            uint32_t u0_e, u2_e, u0_o, u2_o;
+            moe_load_2k64_u4(g_fp4_row, off64, t_sub, g0_e, g2_e, g0_o, g2_o);
+            moe_load_2k64_u4(u_fp4_row, off64, t_sub, u0_e, u2_e, u0_o, u2_o);
+            const uint2 raw_sf2 = __ldg(reinterpret_cast<const uint2*>(w_sf_ptr + off8));
+            const uint32_t ws_e = (raw_sf2.x & 0x7f7f7f7fu) & ~__vcmpeq4(raw_sf2.x, 0x7f7f7f7fu);
+            const uint32_t ws_o = (raw_sf2.y & 0x7f7f7f7fu) & ~__vcmpeq4(raw_sf2.y, 0x7f7f7f7fu);
+            #pragma unroll
+            for (int tg = 0; tg < TN; ++tg) {
+                uint32_t x0_e, x1_e, x0_o, x1_o;
+                moe_load_2k64_u4(xf_rows[tg], off64, t_sub, x0_e, x1_e, x0_o, x1_o);
+                const uint2 xs2 = __ldg(reinterpret_cast<const uint2*>(xs_rows[tg] + off8));
+                mma_m16n8k64_acc_direct(acc[tg], g0_e, u0_e, g2_e, u2_e, ws_e, x0_e, x1_e, xs2.x);
+                mma_m16n8k64_acc_direct(acc[tg], g0_o, u0_o, g2_o, u2_o, ws_o, x0_o, x1_o, xs2.y);
+            }
+        }
+    } else {
+        #pragma unroll 4
+        for (int k64 = 0; k64 < n64; ++k64) {
+            const size_t off32 = size_t(k64) * 32;
+            const size_t off4  = size_t(k64) * 4;
+            const uint32_t q0 = __ldg(reinterpret_cast<const uint32_t*>(g_fp4_row + off32 + 4 * t_sub));
+            const uint32_t q1 = __ldg(reinterpret_cast<const uint32_t*>(u_fp4_row + off32 + 4 * t_sub));
+            const uint32_t q2 = __ldg(reinterpret_cast<const uint32_t*>(g_fp4_row + off32 + 16 + 4 * t_sub));
+            const uint32_t q3 = __ldg(reinterpret_cast<const uint32_t*>(u_fp4_row + off32 + 16 + 4 * t_sub));
+            const uint32_t raw_sf = __ldg(reinterpret_cast<const uint32_t*>(((t_sub & 1) ? u_sf_row : g_sf_row) + off4));
+            const uint32_t w_scales = (raw_sf & 0x7f7f7f7fu) & ~__vcmpeq4(raw_sf, 0x7f7f7f7fu);
+            #pragma unroll
+            for (int tg = 0; tg < TN; ++tg) {
+                const uint32_t xq0 = __ldg(reinterpret_cast<const uint32_t*>(xf_rows[tg] + off32 + 4 * t_sub));
+                const uint32_t xq1 = __ldg(reinterpret_cast<const uint32_t*>(xf_rows[tg] + off32 + 16 + 4 * t_sub));
+                const uint32_t x_scales = __ldg(reinterpret_cast<const uint32_t*>(xs_rows[tg] + off4));
+                mma_m16n8k64_acc_direct(acc[tg], q0, q1, q2, q3, w_scales, xq0, xq1, x_scales);
+            }
         }
     }
     if (row < ff_dim) {
@@ -738,12 +784,12 @@ __device__ __forceinline__ void moe_nvfp4_mma_gate_up_tile(
     }
 }
 
-template <int TN>
+template <int TN, bool AtomicAccum = false>
 __device__ __forceinline__ void moe_nvfp4_mma_down_tile(
     const uint8_t* a_fp4_row, const uint8_t* a_sf_row,
     const uint8_t* b_fp4_row, const uint8_t* b_sf_row, float d_s2,
     const uint8_t* x_fp4, const uint8_t* x_sf, const float* x_outer,
-    float* slot_out,
+    float* dst_out, const int* bucket_tok, const float* bucket_w,
     int t0, int end, int row0, int row1, int width, int n64, size_t fp4_rb, size_t sf_rb, int r_in_warp, int t_sub) {
     const uint8_t* xf_rows[TN];
     const uint8_t* xs_rows[TN];
@@ -754,26 +800,51 @@ __device__ __forceinline__ void moe_nvfp4_mma_down_tile(
         const int cnt = max(0, min(8, end - base_t));
         cnts[tg] = cnt;
         const int tok_slot = (r_in_warp < cnt) ? (base_t + r_in_warp) : min(base_t, end - 1);
-        xf_rows[tg] = x_fp4 + size_t(tok_slot) * fp4_rb + 4 * t_sub;
+        xf_rows[tg] = x_fp4 + size_t(tok_slot) * fp4_rb;
         xs_rows[tg] = x_sf + size_t(tok_slot) * sf_rb;
     }
     float acc[TN][4] = {};
-    #pragma unroll 4
-    for (int k64 = 0; k64 < n64; ++k64) {
-        const size_t off32 = size_t(k64) * 32;
-        const size_t off4  = size_t(k64) * 4;
-        const uint32_t q0 = __ldg(reinterpret_cast<const uint32_t*>(a_fp4_row + off32 + 4 * t_sub));
-        const uint32_t q1 = __ldg(reinterpret_cast<const uint32_t*>(b_fp4_row + off32 + 4 * t_sub));
-        const uint32_t q2 = __ldg(reinterpret_cast<const uint32_t*>(a_fp4_row + off32 + 16 + 4 * t_sub));
-        const uint32_t q3 = __ldg(reinterpret_cast<const uint32_t*>(b_fp4_row + off32 + 16 + 4 * t_sub));
-        const uint32_t raw_sf = __ldg(reinterpret_cast<const uint32_t*>(((t_sub & 1) ? b_sf_row : a_sf_row) + off4));
-        const uint32_t w_scales = (raw_sf & 0x7f7f7f7fu) & ~__vcmpeq4(raw_sf, 0x7f7f7f7fu);
-        #pragma unroll
-        for (int tg = 0; tg < TN; ++tg) {
-            const uint32_t xq0 = __ldg(reinterpret_cast<const uint32_t*>(xf_rows[tg] + off32));
-            const uint32_t xq1 = __ldg(reinterpret_cast<const uint32_t*>(xf_rows[tg] + off32 + 16));
-            const uint32_t x_scales = __ldg(reinterpret_cast<const uint32_t*>(xs_rows[tg] + off4));
-            mma_m16n8k64_acc_direct(acc[tg], q0, q1, q2, q3, w_scales, xq0, xq1, x_scales);
+    if ((n64 & 1) == 0) {
+        const int n128 = n64 >> 1;
+        const uint8_t* w_sf_ptr = (t_sub & 1) ? b_sf_row : a_sf_row;
+        #pragma unroll 2
+        for (int k128 = 0; k128 < n128; ++k128) {
+            const size_t off64 = size_t(k128) * 64;
+            const size_t off8  = size_t(k128) * 8;
+            uint32_t a0_e, a2_e, a0_o, a2_o;
+            uint32_t b0_e, b2_e, b0_o, b2_o;
+            moe_load_2k64_u4(a_fp4_row, off64, t_sub, a0_e, a2_e, a0_o, a2_o);
+            moe_load_2k64_u4(b_fp4_row, off64, t_sub, b0_e, b2_e, b0_o, b2_o);
+            const uint2 raw_sf2 = __ldg(reinterpret_cast<const uint2*>(w_sf_ptr + off8));
+            const uint32_t ws_e = (raw_sf2.x & 0x7f7f7f7fu) & ~__vcmpeq4(raw_sf2.x, 0x7f7f7f7fu);
+            const uint32_t ws_o = (raw_sf2.y & 0x7f7f7f7fu) & ~__vcmpeq4(raw_sf2.y, 0x7f7f7f7fu);
+            #pragma unroll
+            for (int tg = 0; tg < TN; ++tg) {
+                uint32_t x0_e, x1_e, x0_o, x1_o;
+                moe_load_2k64_u4(xf_rows[tg], off64, t_sub, x0_e, x1_e, x0_o, x1_o);
+                const uint2 xs2 = __ldg(reinterpret_cast<const uint2*>(xs_rows[tg] + off8));
+                mma_m16n8k64_acc_direct(acc[tg], a0_e, b0_e, a2_e, b2_e, ws_e, x0_e, x1_e, xs2.x);
+                mma_m16n8k64_acc_direct(acc[tg], a0_o, b0_o, a2_o, b2_o, ws_o, x0_o, x1_o, xs2.y);
+            }
+        }
+    } else {
+        #pragma unroll 4
+        for (int k64 = 0; k64 < n64; ++k64) {
+            const size_t off32 = size_t(k64) * 32;
+            const size_t off4  = size_t(k64) * 4;
+            const uint32_t q0 = __ldg(reinterpret_cast<const uint32_t*>(a_fp4_row + off32 + 4 * t_sub));
+            const uint32_t q1 = __ldg(reinterpret_cast<const uint32_t*>(b_fp4_row + off32 + 4 * t_sub));
+            const uint32_t q2 = __ldg(reinterpret_cast<const uint32_t*>(a_fp4_row + off32 + 16 + 4 * t_sub));
+            const uint32_t q3 = __ldg(reinterpret_cast<const uint32_t*>(b_fp4_row + off32 + 16 + 4 * t_sub));
+            const uint32_t raw_sf = __ldg(reinterpret_cast<const uint32_t*>(((t_sub & 1) ? b_sf_row : a_sf_row) + off4));
+            const uint32_t w_scales = (raw_sf & 0x7f7f7f7fu) & ~__vcmpeq4(raw_sf, 0x7f7f7f7fu);
+            #pragma unroll
+            for (int tg = 0; tg < TN; ++tg) {
+                const uint32_t xq0 = __ldg(reinterpret_cast<const uint32_t*>(xf_rows[tg] + off32 + 4 * t_sub));
+                const uint32_t xq1 = __ldg(reinterpret_cast<const uint32_t*>(xf_rows[tg] + off32 + 16 + 4 * t_sub));
+                const uint32_t x_scales = __ldg(reinterpret_cast<const uint32_t*>(xs_rows[tg] + off4));
+                mma_m16n8k64_acc_direct(acc[tg], q0, q1, q2, q3, w_scales, xq0, xq1, x_scales);
+            }
         }
     }
     #pragma unroll
@@ -784,9 +855,17 @@ __device__ __forceinline__ void moe_nvfp4_mma_down_tile(
         for (int j = 0; j < 2; ++j) {
             const int local_t = t_sub * 2 + j;
             if (local_t < cnt) {
-                const float sc = d_s2 * __ldg(x_outer + base_t + local_t);
-                if (row0 < width) slot_out[size_t(base_t + local_t) * width + row0] = (j ? acc[tg][1] : acc[tg][0]) * sc;
-                if (row1 < width) slot_out[size_t(base_t + local_t) * width + row1] = (j ? acc[tg][3] : acc[tg][2]) * sc;
+                const int slot_idx = base_t + local_t;
+                if constexpr (AtomicAccum) {
+                    const float sc = d_s2 * __ldg(x_outer + slot_idx) * __ldg(bucket_w + slot_idx);
+                    const int tok = __ldg(bucket_tok + slot_idx);
+                    if (row0 < width) atomicAdd(&dst_out[size_t(tok) * width + row0], (j ? acc[tg][1] : acc[tg][0]) * sc);
+                    if (row1 < width) atomicAdd(&dst_out[size_t(tok) * width + row1], (j ? acc[tg][3] : acc[tg][2]) * sc);
+                } else {
+                    const float sc = d_s2 * __ldg(x_outer + slot_idx);
+                    if (row0 < width) dst_out[size_t(slot_idx) * width + row0] = (j ? acc[tg][1] : acc[tg][0]) * sc;
+                    if (row1 < width) dst_out[size_t(slot_idx) * width + row1] = (j ? acc[tg][3] : acc[tg][2]) * sc;
+                }
             }
         }
     }
@@ -1106,30 +1185,90 @@ __global__ void moe_nvfp4_mma_down_slot_kernel(const uint8_t* __restrict__ down_
     for (int t0 = start; t0 < end; ) {
         const int rem = end - t0;
         if (rem > 32) {
-            moe_nvfp4_mma_down_tile<8>(a_fp4_row, a_sf_row, b_fp4_row, b_sf_row, d_s2,
-                                       x_fp4, x_sf, x_outer, slot_out,
-                                       t0, end, row0, row1, width, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
+            moe_nvfp4_mma_down_tile<8, false>(a_fp4_row, a_sf_row, b_fp4_row, b_sf_row, d_s2,
+                                              x_fp4, x_sf, x_outer, slot_out, nullptr, nullptr,
+                                              t0, end, row0, row1, width, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
             t0 += 64;
         } else if (rem > 16) {
-            moe_nvfp4_mma_down_tile<4>(a_fp4_row, a_sf_row, b_fp4_row, b_sf_row, d_s2,
-                                       x_fp4, x_sf, x_outer, slot_out,
-                                       t0, end, row0, row1, width, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
+            moe_nvfp4_mma_down_tile<4, false>(a_fp4_row, a_sf_row, b_fp4_row, b_sf_row, d_s2,
+                                              x_fp4, x_sf, x_outer, slot_out, nullptr, nullptr,
+                                              t0, end, row0, row1, width, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
             t0 += 32;
         } else if (rem > 8) {
-            moe_nvfp4_mma_down_tile<2>(a_fp4_row, a_sf_row, b_fp4_row, b_sf_row, d_s2,
-                                       x_fp4, x_sf, x_outer, slot_out,
-                                       t0, end, row0, row1, width, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
+            moe_nvfp4_mma_down_tile<2, false>(a_fp4_row, a_sf_row, b_fp4_row, b_sf_row, d_s2,
+                                              x_fp4, x_sf, x_outer, slot_out, nullptr, nullptr,
+                                              t0, end, row0, row1, width, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
             t0 += 16;
         } else {
-            moe_nvfp4_mma_down_tile<1>(a_fp4_row, a_sf_row, b_fp4_row, b_sf_row, d_s2,
-                                       x_fp4, x_sf, x_outer, slot_out,
-                                       t0, end, row0, row1, width, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
+            moe_nvfp4_mma_down_tile<1, false>(a_fp4_row, a_sf_row, b_fp4_row, b_sf_row, d_s2,
+                                              x_fp4, x_sf, x_outer, slot_out, nullptr, nullptr,
+                                              t0, end, row0, row1, width, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
             t0 += 8;
         }
     }
 #else
     (void)down_exps; (void)d_eb; (void)x_fp4; (void)x_sf; (void)x_outer;
     (void)exp_offsets; (void)slot_out;
+    (void)ff_dim; (void)width; (void)slot_of; (void)active_experts; (void)n_active;
+#endif
+}
+
+// Blackwell sm_120a FP4 Tensor Core Down Projection -> direct weighted atomicAdd into out[tok, width].
+// Eliminates slot_out GMEM roundtrip and moe_sum_slots_kernel launch (out pre-seeded with gated shexp).
+// Grid: ((width + 63) / 64, grid_y), Block: (32, 4).
+__global__ void moe_nvfp4_mma_down_accum_kernel(const uint8_t* __restrict__ down_exps, size_t d_eb,
+                                                const uint8_t* __restrict__ x_fp4,
+                                                const uint8_t* __restrict__ x_sf,
+                                                const float* __restrict__ x_outer,
+                                                const int* __restrict__ exp_offsets,
+                                                const int* __restrict__ bucket_tok,
+                                                const float* __restrict__ bucket_w,
+                                                float* __restrict__ out,
+                                                int ff_dim, int width,
+                                                const int* __restrict__ slot_of,
+                                                const int* __restrict__ active_experts,
+                                                const int* __restrict__ n_active) {
+#ifdef QWEN4_HAS_SM120A_FP4
+    const int exp = active_experts ? ((blockIdx.y < *n_active) ? active_experts[blockIdx.y] : -1)
+                                   : static_cast<int>(blockIdx.y);
+    if (exp < 0) return;
+    const int start = exp_offsets[exp];
+    const int end = exp_offsets[exp + 1];
+    if (start == end) return;
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int row_base = (blockIdx.x * blockDim.y + warp) * 16;
+    const int r_in_warp = lane >> 2;
+    const int row0 = row_base + r_in_warp;
+    const int row1 = row0 + 8;
+    if (row_base >= width) return;
+    const int safe_r0 = (row0 < width) ? row0 : (width - 1);
+    const int safe_r1 = (row1 < width) ? row1 : (width - 1);
+
+    const size_t e_idx = size_t(slot_of ? slot_of[exp] : exp);
+    const uint8_t* d_slab = down_exps + e_idx * d_eb;
+    const size_t fp4_rb = nvfp4::fp4_row_bytes(ff_dim);
+    const size_t sf_off = nvfp4::sf_offset(width, ff_dim);
+    const size_t sf_rb = nvfp4::sf_row_bytes(ff_dim);
+    const size_t meta_off = nvfp4::meta_offset(width, ff_dim);
+
+    const uint8_t* a_fp4_row = d_slab + size_t(safe_r0) * fp4_rb;
+    const uint8_t* a_sf_row  = d_slab + sf_off + size_t(safe_r0) * sf_rb;
+    const uint8_t* b_fp4_row = d_slab + size_t(safe_r1) * fp4_rb;
+    const uint8_t* b_sf_row  = d_slab + sf_off + size_t(safe_r1) * sf_rb;
+    const float d_s2 = *reinterpret_cast<const float*>(d_slab + meta_off);
+
+    const int t_sub = lane & 3;
+    const int n64 = ff_dim >> 6;
+    for (int t0 = start; t0 < end; t0 += 8) {
+        moe_nvfp4_mma_down_tile<1, true>(a_fp4_row, a_sf_row, b_fp4_row, b_sf_row, d_s2,
+                                         x_fp4, x_sf, x_outer, out, bucket_tok, bucket_w,
+                                         t0, end, row0, row1, width, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
+    }
+#else
+    (void)down_exps; (void)d_eb; (void)x_fp4; (void)x_sf; (void)x_outer;
+    (void)exp_offsets; (void)bucket_tok; (void)bucket_w; (void)out;
     (void)ff_dim; (void)width; (void)slot_of; (void)active_experts; (void)n_active;
 #endif
 }
@@ -1953,7 +2092,9 @@ __global__ void moe_nvfp4_prefill_down_k64_kernel(const uint8_t* __restrict__ do
                                                   const int* __restrict__ n_tiles,
                                                   float* __restrict__ slot_out,
                                                   int ff_dim, int width,
-                                                  const int* __restrict__ slot_of) {
+                                                  const int* __restrict__ slot_of,
+                                                  const int* __restrict__ bucket_tok = nullptr,
+                                                  const float* __restrict__ bucket_w = nullptr) {
 #ifdef QWEN4_HAS_SM120A_FP4
     const int tile_idx = blockIdx.y;
     if (tile_idx >= *n_tiles) return;
@@ -2089,27 +2230,55 @@ __global__ void moe_nvfp4_prefill_down_k64_kernel(const uint8_t* __restrict__ do
     #undef MOE_DN_LOAD
     #undef MOE_DN_STORE
 
-    #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-        const int lt0 = wn * 32 + nt * 8 + 2 * tid;
-        const int lt1 = lt0 + 1;
+    if (bucket_tok != nullptr && bucket_w != nullptr) {
         #pragma unroll
-        for (int mt = 0; mt < 2; ++mt) {
-            const int r0 = row_cta + wm * 32 + mt * 16 + group;
-            const int r1 = r0 + 8;
-            if (r0 < width) {
-                if (lt0 < t_count) slot_out[size_t(t_start + lt0) * width + r0] = acc[mt][nt][0] * d_s2;
-                if (lt1 < t_count) slot_out[size_t(t_start + lt1) * width + r0] = acc[mt][nt][1] * d_s2;
+        for (int nt = 0; nt < 4; ++nt) {
+            const int lt0 = wn * 32 + nt * 8 + 2 * tid;
+            const int lt1 = lt0 + 1;
+            const bool ok0 = (lt0 < t_count);
+            const bool ok1 = (lt1 < t_count);
+            const int tok0 = ok0 ? __ldg(bucket_tok + t_start + lt0) : 0;
+            const int tok1 = ok1 ? __ldg(bucket_tok + t_start + lt1) : 0;
+            const float sc0 = ok0 ? (__ldg(bucket_w + t_start + lt0) * d_s2) : 0.0f;
+            const float sc1 = ok1 ? (__ldg(bucket_w + t_start + lt1) * d_s2) : 0.0f;
+            #pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const int r0 = row_cta + wm * 32 + mt * 16 + group;
+                const int r1 = r0 + 8;
+                if (r0 < width) {
+                    if (ok0) atomicAdd(&slot_out[size_t(tok0) * width + r0], acc[mt][nt][0] * sc0);
+                    if (ok1) atomicAdd(&slot_out[size_t(tok1) * width + r0], acc[mt][nt][1] * sc1);
+                }
+                if (r1 < width) {
+                    if (ok0) atomicAdd(&slot_out[size_t(tok0) * width + r1], acc[mt][nt][2] * sc0);
+                    if (ok1) atomicAdd(&slot_out[size_t(tok1) * width + r1], acc[mt][nt][3] * sc1);
+                }
             }
-            if (r1 < width) {
-                if (lt0 < t_count) slot_out[size_t(t_start + lt0) * width + r1] = acc[mt][nt][2] * d_s2;
-                if (lt1 < t_count) slot_out[size_t(t_start + lt1) * width + r1] = acc[mt][nt][3] * d_s2;
+        }
+    } else {
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int lt0 = wn * 32 + nt * 8 + 2 * tid;
+            const int lt1 = lt0 + 1;
+            #pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const int r0 = row_cta + wm * 32 + mt * 16 + group;
+                const int r1 = r0 + 8;
+                if (r0 < width) {
+                    if (lt0 < t_count) slot_out[size_t(t_start + lt0) * width + r0] = acc[mt][nt][0] * d_s2;
+                    if (lt1 < t_count) slot_out[size_t(t_start + lt1) * width + r0] = acc[mt][nt][1] * d_s2;
+                }
+                if (r1 < width) {
+                    if (lt0 < t_count) slot_out[size_t(t_start + lt0) * width + r1] = acc[mt][nt][2] * d_s2;
+                    if (lt1 < t_count) slot_out[size_t(t_start + lt1) * width + r1] = acc[mt][nt][3] * d_s2;
+                }
             }
         }
     }
 #else
     (void)down_exps; (void)d_eb; (void)mid_fp4; (void)mid_sf; (void)mid_outer_k64;
     (void)work_tiles; (void)n_tiles; (void)slot_out; (void)ff_dim; (void)width; (void)slot_of;
+    (void)bucket_tok; (void)bucket_w;
 #endif
 }
 
