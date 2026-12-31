@@ -443,7 +443,7 @@ void shared_input_test(int cols) {
     nemo::Weight q6{data.data, 14, cols, rows, 1, q6_bytes};
     nemo::Weight q8{data.data + q6_bytes, 8, cols, rows, 1, q8_bytes};
     nemo::Projections mv{q.data, scales.data};
-    for (int n : {1, 2, 7, 8, 9, 15, 16, 17, 32, 33
+    for (int n : {1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 32, 33
 #ifdef STRATA_USE_HIP
                   , 383, 384, 385, 401, 495, 511, batch
 #endif
@@ -456,7 +456,7 @@ void shared_input_test(int cols) {
         mv(q8, x.data, ref.data + n*rows, n);
 #ifdef STRATA_USE_HIP
         mv.fast_decode = true;
-        mv.verifying = n == 2;
+        mv.verifying = n >= 2 && n <= 4;
 #endif
         auto input = mv.prepare(x.data, cols, n);
         input(q6, result.data);

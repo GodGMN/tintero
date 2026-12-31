@@ -623,7 +623,9 @@ struct Engine::Impl {
     void moe(const Layer& b, State& s, int n, bool compressed) {
         if (!compressed) w.mv(b.compress, w.routed, w.x, n);
 #ifdef STRATA_USE_HIP
-        if (w.mv.fast_decode && resident && n >= 32) {
+        if (w.mv.fast_decode && resident && w.mv.verifying && n <= 4) {
+            grouped_moe<2>(b, n);
+        } else if (w.mv.fast_decode && resident && n >= 32) {
             // IQ projections adapt to each expert's live routes inside
             // the 16-slot schedule. Q2_K layers retain fixed-size tiles.
             if (b.up_exps.type != 10 && b.down_exps.type != 10) grouped_moe<16>(b, n);
@@ -659,9 +661,9 @@ struct Engine::Impl {
 #ifdef STRATA_USE_HIP
         const bool verify = pass == Pass::verify;
         w.mv.verifying = verify;
-        // Transfer per-row positions alongside the embeddings. Only capture
-        // the configured window width, avoiding extra graphs for short tails.
-        const bool graph = images.empty() && graphs.enabled && (n == 1 || (verify && n == steps+1));
+        // Transfer per-row positions alongside the embeddings. The suffix and
+        // the neural predictor can use different verification widths.
+        const bool graph = images.empty() && graphs.enabled && (n == 1 || verify);
         if (graph) {
             for (int i = 0; i < n; ++i) {
                 int position = pos+i;

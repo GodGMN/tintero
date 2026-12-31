@@ -99,7 +99,9 @@ template<int N>
 __device__ __forceinline__ void q6_rows(const uint8_t* p, int cols, const int8_t* x, const half* scales,
                                          float (&sum)[N]) {
     const int lane = threadIdx.x, offset = q6_offset(lane);
-    #pragma unroll 4
+    // Wider windows need more live accumulators per unpacked weight.
+    constexpr int q6_unroll = N > 2 ? 2 : 4;
+    #pragma unroll q6_unroll
     for (int b = 0; b < cols; b += 256, p += 210) {
         uint32_t a, c;
         float da, dc;
@@ -131,7 +133,8 @@ __device__ __forceinline__ void dense_rows(const uint8_t* w, int row, int cols, 
         static_assert(Type == 8);
         const int lane = threadIdx.x;
         const uint8_t* p = w + row*(cols/32*34) + (lane>>2)*34;
-        #pragma unroll 4
+        constexpr int q8_unroll = N > 2 ? 2 : 4;
+        #pragma unroll q8_unroll
         for (int i = lane*8; i < cols; i += 256, p += 272) {
             const uint8_t* bytes = p + 2 + (lane&3)*8;
             const auto a = load4(bytes), c = load4(bytes+4);
@@ -290,17 +293,19 @@ __device__ __forceinline__ void unpack_expert(const uint8_t* p, int lane, uint32
 }
 
 #ifdef STRATA_USE_HIP
-// One grid slice per (token, selected expert). Each physical lane
-// accumulates adjacent logical lanes from project<Type, 1> independently.
-template<int Type, int Cols>
-__global__ void project_iq_decode(const uint8_t* const* routes, const int8_t* x, const half* scales, float* y) {
+// Share weights across two tokens routed to the same expert. Keep each
+// logical lane and each original route slot independent for exact rollback.
+template<int Type, int Cols, int Count>
+__device__ __forceinline__ void iq_slots(int slot, int second, const uint8_t* const* routes, const int8_t* x, const half* scales, float* y) {
+    static_assert(Count == 1 || Count == 2);
     constexpr int rows = Cols == latent ? hidden : latent;
-    constexpr int parts = Cols == latent ? 2 : 4;
+    constexpr int parts = 4;
     constexpr int blocks_per_iteration = Cols == latent ? 3 : 2;
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
-    const int slot = blockIdx.y, start = Cols == latent ? (slot/selected)*Cols : slot*Cols;
+    const int start = Cols == latent ? (slot/selected)*Cols : slot*Cols;
+    const int next = Cols == latent ? (second/selected)*Cols : second*Cols;
     const auto* p = routes[slot] + row * (Cols/256 * expert_block<Type>);
-    float sum[parts] = {};
+    float sums[Count][parts] = {};
     #pragma unroll blocks_per_iteration
     for (int b = 0; b < Cols; b += 256, p += expert_block<Type>) {
         #pragma unroll
@@ -311,23 +316,45 @@ __global__ void project_iq_decode(const uint8_t* const* routes, const int8_t* x,
             unpack_expert<Type, true>(p, g, a, c, d, minus);
             const int i = start + b + 8*g;
             const float value = d * dot4(c, x+i+4, dot4(a, x+i));
-            sum[j] += __half2float(scales[i/32]) * value;
+            sums[0][j] += __half2float(scales[i/32]) * value;
+            if constexpr (Count == 2) {
+                const int k = next + b + 8*g;
+                const float v = d * dot4(c, x+k+4, dot4(a, x+k));
+                sums[1][j] += __half2float(scales[k/32]) * v;
+            }
         }
     }
-    // Keep the 16, 8, 4, 2, 1 XOR tree. The low bits of the original
-    // lane number are now register indices, so the final adds are local.
     #pragma unroll
-    for (int dist = 16/parts; dist; dist /= 2) {
+    for (int k = 0; k < Count; ++k) {
+        auto& sum = sums[k];
+        // Keep the 16, 8, 4, 2, 1 XOR tree. The low bits of the original
+        // lane number are now register indices, so the final adds are local.
         #pragma unroll
-        for (int j = 0; j < parts; ++j)
-            sum[j] += __shfl_xor_sync(0xffffffff, sum[j], dist);
-    }
-    #pragma unroll
-    for (int dist = parts/2; dist; dist /= 2) {
+        for (int dist = 16/parts; dist; dist /= 2) {
+            #pragma unroll
+            for (int j = 0; j < parts; ++j)
+                sum[j] += __shfl_xor_sync(0xffffffff, sum[j], dist);
+        }
         #pragma unroll
-        for (int j = 0; j < dist; ++j) sum[j] += sum[j+dist];
+        for (int dist = parts/2; dist; dist /= 2) {
+            #pragma unroll
+            for (int j = 0; j < dist; ++j) sum[j] += sum[j+dist];
+        }
+        if (!threadIdx.x) y[(k ? second : slot)*rows + row] = sum[0];
     }
-    if (!threadIdx.x) y[slot*rows + row] = sum[0];
+}
+
+template<int Type, int Cols>
+__global__ void project_iq_decode(const uint8_t* const* routes, const int8_t* x, const half* scales, float* y) {
+    iq_slots<Type,Cols,1>(blockIdx.y, 0, routes, x, scales, y);
+}
+
+template<int Type, int Cols>
+__global__ void project_iq_pairs(const int* groups, const uint8_t* const* routes, const int8_t* x, const half* scales, float* y) {
+    if (blockIdx.y >= groups[0]) return;
+    const int slot = groups[1+2*blockIdx.y], second = groups[2+2*blockIdx.y];
+    if (second < 0) iq_slots<Type,Cols,1>(slot, 0, routes, x, scales, y);
+    else iq_slots<Type,Cols,2>(slot, second, routes, x, scales, y);
 }
 
 template<int Type, int Tile, int Cols>
@@ -802,6 +829,13 @@ struct Projections {
         constexpr int rows = Cols == latent ? hidden : latent;
         const int tiles = std::min(count, (count + experts*(Tile-1))/Tile);
         auto launch = [&]<int Type>() {
+            if constexpr (Tile == 2 && Type != 10) {
+                if (verifying) {
+                    project_iq_pairs<Type, Cols><<<dim3(rows/16,tiles),dim3(8,16),0,stream>>>(
+                        groups, routes, q, scales, y);
+                    return;
+                }
+            }
             if constexpr (Tile == 16 && Type != 10) {
                 project_iq_wmma<Type, Cols><<<dim3(rows/16,tiles),dim3(32,4),0,stream>>>(
                     groups, routes, q, scales, y);
@@ -841,10 +875,10 @@ struct Projections {
                          (second ? z.rows : 0) + (index ? b.index_q.rows : 0);
         auto launch = [&]<int Type>() {
             project_group<N,Type><<<rows/4, dim3(32,4), 0, stream>>>(q, scales, DecodeTarget{b.q.data, query, b.q.rows},
-            DecodeTarget{b.k.data, key, b.k.rows}, DecodeTarget{b.v.data, value, b.v.rows},
-            DecodeTarget{b.gate.data, gate, b.gate.rows}, DecodeTarget{a.data, aux, a.rows},
-            DecodeTarget{z.data, second, second ? z.rows : 0},
-            DecodeTarget{b.index_q.data, index, index ? b.index_q.rows : 0});
+                DecodeTarget{b.k.data, key, b.k.rows}, DecodeTarget{b.v.data, value, b.v.rows},
+                DecodeTarget{b.gate.data, gate, b.gate.rows}, DecodeTarget{a.data, aux, a.rows},
+                DecodeTarget{z.data, second, second ? z.rows : 0},
+                DecodeTarget{b.index_q.data, index, index ? b.index_q.rows : 0});
         };
         if (b.q.type == 8) launch.template operator()<8>();
         else launch.template operator()<14>();
@@ -909,7 +943,7 @@ struct Projections {
             if constexpr (Type == 16 || Type == 17 || Type == 18) {
                 if (fast_decode && routes && (tokens == selected || (verifying && tokens <= 4*selected))) {
                     if (w.cols == latent && w.rows == hidden && fanout == selected) {
-                        project_iq_decode<Type, latent><<<dim3(hidden/8,tokens),dim3(16,8),0,stream>>>(
+                        project_iq_decode<Type, latent><<<dim3(hidden/16,tokens),dim3(8,16),0,stream>>>(
                             routes, q, scales, y);
                         return;
                     }
