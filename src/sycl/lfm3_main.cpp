@@ -27,8 +27,8 @@ struct Session {
 
     Session(const std::string& path, int requested_context, bool decision_enabled)
         : engine(path), context(0), decision(decision_enabled) {
-        // Measured B50 ceiling (docs/systemone/P2-M04.md): memory and latency were
-        // measured up to 16384 tokens; attention cost grows with T^2 and there is
+        // Context ceiling: memory and latency have been validated on an Intel Arc
+        // Pro B50 up to 16384 tokens; attention cost grows with T^2 and there is
         // no cancellation, so larger contexts are refused until measured.
         constexpr int kMaxMeasuredContext = 16384;
         const int limit = std::min(engine.context(), kMaxMeasuredContext);
