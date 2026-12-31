@@ -1,5 +1,6 @@
-"""Compare the B50 draft path with a plain HIP target under identical sampling."""
+"""Compare the HIP or B50 draft path with a plain HIP target under identical sampling."""
 import argparse
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -42,17 +43,20 @@ def throughput_cases(model, extended=False):
             yield f"{name}-{iteration}", ids, cap, "temperature=0", 0
 
 
-def run(exe, model, cases, head=None, depth=0, graphs=True, overlap=False, policy=None):
+def run_engine(exe, model, cases, head=None, depth=0, graphs=True, overlap=False, policy=None, *, worker, context):
     env = os.environ.copy()
     env.pop("NEMO_MTP_B50", None)
+    env.pop("NEMO_MTP_HIP", None)
+    if not head:
+        env.pop("TINTERO_NEMOCHONK_SPEC", None)
     env["NEMO_HIP_GRAPHS"] = str(int(graphs))
     env["NEMO_MTP_OVERLAP"] = "auto" if overlap == "auto" else str(int(overlap))
     if head:
         if policy:
             env["NEMO_MTP_POLICY"] = policy
         env["NEMO_MTP_STEPS"] = str(depth)
-        env["NEMO_MTP_B50"] = str(head.resolve())
-    cmd = [exe.resolve(), "--model", model, "--serve", "--max-context", "8192", "--chunk", "512"]
+        env["NEMO_MTP_HIP" if worker == "hip" else "NEMO_MTP_B50"] = str(head.resolve())
+    cmd = [exe.resolve(), "--model", model, "--serve", "--max-context", str(context), "--chunk", "512"]
     print("depth", depth, "graphs", int(graphs), "overlap", env["NEMO_MTP_OVERLAP"],
           "policy", env.get("NEMO_MTP_POLICY", "always"), flush=True)
     results = {}
@@ -106,17 +110,21 @@ if __name__ == "__main__":
     parser.add_argument("model", type=Path)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--worker", choices=("hip", "b50"), default="b50")
+    parser.add_argument("--context", type=int, default=8192)
     parser.add_argument("--head", type=Path, required=True)
-    parser.add_argument("--steps", type=int, nargs="+", choices=(1, 2, 3), default=[1])
+    parser.add_argument("--steps", type=int, nargs="+", choices=range(1, 8), default=[1])
     parser.add_argument("--throughput", action="store_true", help="include greedy cases and sparse boundaries")
     parser.add_argument("--compare-graphs", action="store_true", help="also measure direct launches on greedy cases")
-    parser.add_argument("--compare-overlap", action="store_true", help="also run with B50 lookahead during verification")
+    parser.add_argument("--compare-overlap", action="store_true", help="also run with worker lookahead during verification")
     parser.add_argument("--adaptive", action="store_true", help="run adaptive overlap instead of serial")
     parser.add_argument("--check-policy", action="store_true",
                         help="compare always-on and acceptance-based drafting, including low-acceptance replays")
     parser.add_argument("--extended", action="store_true", help="include the 4096 crossing and longer code prompts")
     parser.add_argument("--out", type=Path, help="write one JSON line per run")
     args = parser.parse_args()
+    if max(args.steps) > 3 and (args.worker != "hip" or args.compare_overlap or args.adaptive):
+        parser.error("more than three MTP steps require serial HIP")
     if args.extended and not args.throughput:
         parser.error("--extended requires --throughput")
     if args.compare_graphs and not args.throughput:
@@ -125,6 +133,7 @@ if __name__ == "__main__":
         args.out.touch(exist_ok=False)
     greedy = list(throughput_cases(args.model, args.extended)) if args.throughput else []
     cases = greedy + list(requests(args.model, args.check_policy))
+    run = partial(run_engine, worker=args.worker, context=args.context)
     ref = run(args.baseline or args.exe, args.model, cases)
 
     selected = "auto" if args.check_policy else os.getenv("NEMO_MTP_POLICY", "always")
@@ -137,7 +146,12 @@ if __name__ == "__main__":
             with args.out.open("a") as out:
                 print(json.dumps(dict(depth=depth, graphs=graphs, overlap=overlap,
                                       policy=policy if depth else None,
-                                      vocab=os.getenv("NEMO_MTP_VOCAB", "shortlist") if depth else None,
+                                      worker=args.worker, context=args.context,
+                                      vocab=(os.getenv("NEMO_MTP_HIP_ROWS", "32768") if args.worker == "hip"
+                                             else os.getenv("NEMO_MTP_VOCAB", "shortlist")) if depth else None,
+                                      shortlist=os.getenv("NEMO_MTP_SHORTLIST", "0") if depth and args.worker == "hip" else None,
+                                      recent=int(os.getenv("NEMO_MTP_RECENT", "0")) if depth and args.worker == "hip" else None,
+                                      min_gap=os.getenv("NEMO_MTP_MIN_GAP") if depth and args.worker == "hip" else None,
                                       results=rows)), file=out)
         print("Matched output tokens", sum(len(row["output"]) for row in rows.values()), flush=True)
 

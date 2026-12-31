@@ -8,6 +8,15 @@ namespace {
     throw std::runtime_error("NemoChonk Nano: unsupported or missing " + field);
 }
 
+bool iq_weight(int type) {
+    if (type == 16 || type == 17 || type == 18) return true;
+#ifdef STRATA_USE_HIP
+    return type == 19 || type == 21 || type == 22 || type == 29;
+#else
+    return false;
+#endif
+}
+
 struct Layout {
     const strata::GgufFile& file;
     std::string prefix;
@@ -56,20 +65,17 @@ struct Layout {
     }
     Weight dense(std::string key, int cols, int rows) {
         Weight w = get(key, cols, rows);
+#ifdef STRATA_USE_HIP
+        if (iq_weight(w.type) || (w.type == 0 && key == "indexer.proj")) return w;
+#endif
         if (w.type != 8 && w.type != 14 && w.type != 30)
             invalid(prefix + key + " (expected Q8_0, Q6_K or BF16)");
-#ifdef STRATA_USE_HIP
-        if (w.type == 30) invalid(prefix + key + " (BF16 on HIP)");
-#endif
         return w;
     }
     Residual residual(const std::string& part) {
         auto base = "hc_" + part;
         auto mix = get(base + "_mix", 3, 3);
         if (mix.type != 1 && mix.type != 30 && mix.type != 0) invalid(prefix + base + "_mix");
-#ifdef STRATA_USE_HIP
-        if (mix.type != 1) invalid(prefix + base + "_mix (expected FP16 on HIP)");
-#endif
         return {fp(base + "_read", 3), mix, fp(base + "_write", 3), fp(part + "_norm", width)};
     }
 };
@@ -104,7 +110,11 @@ Model::Model(const strata::GgufFile& file) {
     if (!ctx || ctx > 1048576) invalid("context length");
     max_context = int(ctx);
     input = l.get("token_embd", width, vocab);
+#ifdef STRATA_USE_HIP
+    if (input.type != 8 && input.type != 30) invalid("input embeddings");
+#else
     if (input.type != 8) invalid("input embeddings");
+#endif
     output = l.dense("output", width, vocab);
     norm = l.fp("output_norm", width);
     read = l.fp("hc_head_read", 3);
@@ -146,11 +156,13 @@ Model::Model(const strata::GgufFile& file) {
         b.ffn = l.residual("ffn");
         b.up = l.get(moe ? "ffn_up_shexp" : "ffn_up", width, moe ? hidden : ff);
         b.down = l.get(moe ? "ffn_down_shexp" : "ffn_down", moe ? hidden : ff, width);
-        for (int type : {b.up.type, b.down.type})
-            if (type != 8 && type != 14 && type != 39) invalid(l.prefix + "ffn type");
+        for (int type : {b.up.type, b.down.type}) {
 #ifdef STRATA_USE_HIP
-        if (b.up.type == 39 || b.down.type == 39) invalid(l.prefix + "MXFP4 FFN on HIP");
+            if (type != 8 && type != 14 && !iq_weight(type)) invalid(l.prefix + "ffn type");
+#else
+            if (type != 8 && type != 14 && type != 39) invalid(l.prefix + "ffn type");
 #endif
+        }
         if (!moe) continue;
         ++routed;
         b.read = l.fp("hc_moe_read", 3);
@@ -163,7 +175,7 @@ Model::Model(const strata::GgufFile& file) {
         b.up_exps = l.get("ffn_up_exps", latent, hidden, experts);
         b.down_exps = l.get("ffn_down_exps", hidden, latent, experts);
         for (int type : {b.up_exps.type, b.down_exps.type})
-            if (type != 16 && type != 17 && type != 18 && type != 10 && type != 39)
+            if (!iq_weight(type) && type != 10 && type != 39)
                 invalid(l.prefix + "expert type");
 #ifdef STRATA_USE_HIP
         if (b.up_exps.type == 39 || b.down_exps.type == 39) invalid(l.prefix + "MXFP4 experts on HIP");

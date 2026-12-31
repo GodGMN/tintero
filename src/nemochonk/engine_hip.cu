@@ -119,7 +119,7 @@ struct Workspace {
         Arena a{memory};
         auto rows = [&](size_t n) { return a.take<float>(batch*n); };
         streams = a.take<float3>(batch*width);
-        embeddings = a.take<uint8_t>(batch*width/32*34 + (steps+1)*sizeof(int));
+        embeddings = a.take<uint8_t>(batch*width*2 + (steps+1)*sizeof(int));
         x = rows(width); routed = rows(width);
         q = rows(4096); k = rows(9216); v = rows(4608);
         mixed = rows(channels); out = rows(4096); gate = rows(1536);
@@ -132,7 +132,8 @@ struct Workspace {
         scores = up = a.take<float>(score_capacity);
         down = rows(latent * selected);
         weights = rows(selected);
-        logits = a.take<float>((steps+1)*vocab);
+        const size_t row_space = std::max<size_t>(vocab, sizeof(IndexScratch)/sizeof(float));
+        logits = a.take<float>((steps+1)*row_space);
         ids = a.take<int>(batch*selected);
         indices = a.take<int>(batch*index_limit);
         pointers = a.take<const uint8_t*>(batch*selected*2);
@@ -172,6 +173,54 @@ struct WeightLoader {
     ~WeightLoader() { if (staging) (void)cudaFreeHost(staging); }
 #endif
 
+    Device scratch;
+
+    static size_t dense_size(const Weight& w) {
+        if (w.type != 18 && w.type != 21) return w.bytes();
+        return size_t(w.cols/256)*w.rows*sizeof(PackedIQ3);
+    }
+
+    template<int Type>
+    void pack(Arena& arena, Weight& w) {
+        constexpr size_t batch = 65536;
+        constexpr int block = expert_block<Type>;
+        if (!scratch.ptr) scratch.allocate(batch*expert_block<21>);
+        const size_t blocks = w.bytes()/block;
+        auto* dst = arena.take<PackedIQ3>(blocks);
+        for (size_t first = 0; first < blocks; first += batch) {
+            const size_t count = std::min(blocks-first, batch);
+            check(cudaMemcpy(scratch.ptr, w.data+first*block, count*block, cudaMemcpyHostToDevice));
+            repack_iq3<Type><<<count,32>>>(scratch.as<uint8_t>(), dst+first);
+        }
+        check(cudaGetLastError());
+        file.release_pages(w.file_offset, w.bytes());
+        w.data = reinterpret_cast<const uint8_t*>(dst);
+        w.stride = blocks*sizeof(PackedIQ3);
+        w.type = Type == 21 ? packed_iq3_s : packed_iq3_xxs;
+    }
+
+    // Some GGUF routers are BF16 values widened to FP32. Keep the original
+    // arena budget and narrow only if every input bit is recoverable.
+    bool compact_router(uint8_t* dst, Weight& w, const Model& model) {
+        if (w.type != 0 || w.cols != width || w.rows != experts || w.count != 1) return false;
+        for (const auto& b : model.block) {
+            if (&w != &b.router || b.compress.type != 8 || b.up.type == 8) continue;
+            std::vector<uint16_t> compact(width*experts);
+            for (size_t j = 0; j < compact.size(); ++j) {
+                uint32_t bits;
+                std::memcpy(&bits, w.data+j*sizeof(bits), sizeof(bits));
+                if (bits & 0xffffu) return false;
+                compact[j] = bits >> 16;
+            }
+            check(cudaMemcpy(dst, compact.data(), w.bytes()/2, cudaMemcpyHostToDevice));
+            file.release_pages(w.file_offset, w.bytes());
+            w.type = 30;
+            w.stride /= 2;
+            return true;
+        }
+        return false;
+    }
+
     void load(uint8_t* dst, const Weight& w) {
 #ifdef STRATA_USE_HIP
         if (!staging) check(cudaMallocHost(&staging, chunk));
@@ -207,7 +256,10 @@ void read(const float3* streams, Weight selector, Weight gain, float* dst, int n
 }
 
 void write(float3* streams, const Residual& r, float* x, float* add, int n, cudaStream_t stream) {
-    write_streams<<<n*width/256,256, 0, stream>>>(streams, reinterpret_cast<const half*>(r.mix.data), r.write.f32(), x, add);
+    if (r.mix.type == 1)
+        write_streams<<<n*width/256,256,0,stream>>>(streams, reinterpret_cast<const half*>(r.mix.data), r.write.f32(), x, add);
+    else
+        write_streams<<<n*width/256,256,0,stream>>>(streams, r.mix.data, r.mix.type, r.write.f32(), x, add);
 }
 
 #ifdef STRATA_USE_HIP
@@ -217,10 +269,10 @@ struct DecodeGraphs {
     // Keep distinct graphs for each index selector, including the switch
     // to parallel selection above 32 Ki visible positions.
     static constexpr std::array limits{256, index_limit, 4096, 8192, 16384,
-                                       IndexScratch::threshold, IndexScratch::limit};
+                                       IndexScratch::threshold, 65536, 131072, 262144, 524288, 786432, IndexScratch::limit};
     // Single-token greedy replay includes the head. Full-logit calls
-    // and verification windows of one to four rows keep their own graphs.
-    cudaGraphExec_t exec[5][limits.size()]{};
+    // and verification windows of up to hip_verify_rows keep their own graphs.
+    cudaGraphExec_t exec[hip_verify_rows+1][limits.size()]{};
     cudaStream_t stream = nullptr;
     bool enabled = false;
 
@@ -237,7 +289,7 @@ struct DecodeGraphs {
         if (visible > index_limit && visible-rows < index_limit) return false;
         int slot = 0;
         while (visible > limits[slot]) ++slot;
-        auto& executable = exec[greedy ? 4 : rows-1][slot];
+        auto& executable = exec[greedy ? hip_verify_rows : rows-1][slot];
         if (!executable) {
             cudaGraph_t graph = nullptr;
             auto status = stream ? cudaSuccess : cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
@@ -283,6 +335,8 @@ struct Engine::Impl {
     Model model;
     int context, batch, pos = 0, saved = -1;
     Device dense, workspace, rec, checkpoint, kv, slots, scratch, anchor;
+    Device prompt_weights;
+    std::array<Layer, layers> prompt_blocks;
     int steps, pending = 0;
     Workspace w;
     std::array<State, layers> states;
@@ -301,11 +355,45 @@ struct Engine::Impl {
     DecodeGraphs graphs;
 #endif
 
+    // Keep decode in native IQ3. Prompt tiles reuse the expanded view
+    // across token groups, but must never displace resident experts.
+    void cache_prompt_weights(size_t budget) {
+        Model packed = model;
+        auto each = [&](auto visit) {
+            packed.visit_dense([&](Weight& weight) {
+                if (&weight != &packed.output && (weight.type == 18 || weight.type == 21)) visit(weight);
+            });
+        };
+        Arena size;
+        each([&](Weight& weight) { size.take<uint8_t>(WeightLoader::dense_size(weight)); });
+        if (!size.off || size.off > budget) return;
+        auto status = cudaMalloc(&prompt_weights.ptr, size.off);
+        if (status == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            prompt_weights.ptr = nullptr;
+            return;
+        }
+        check(status);
+        Arena layout{prompt_weights.as<uint8_t>()};
+        each([&](Weight& weight) {
+            const size_t blocks = size_t(weight.cols/256)*weight.rows;
+            auto* dst = layout.take<PackedIQ3>(blocks);
+            if (weight.type == 18) repack_iq3<18><<<blocks,32>>>(weight.data, dst);
+            else repack_iq3<21><<<blocks,32>>>(weight.data, dst);
+            weight.type = weight.type == 18 ? packed_iq3_xxs : packed_iq3_s;
+            weight.data = reinterpret_cast<const uint8_t*>(dst);
+            weight.stride = blocks*sizeof(PackedIQ3);
+        });
+        check(cudaGetLastError());
+        prompt_blocks = packed.block;
+        std::fprintf(stderr, "Nano: cached %.1f MiB IQ3 for prefill\n", double(size.off)/MiB);
+    }
+
     Impl(const std::string& path, int ctx, Limits limits)
-        : file(path), model(file), context(ctx), batch(limits.batch), steps(limits.mtp_steps) {
+        : file(path), model(file), context(ctx), batch(limits.batch), steps(std::max(limits.mtp_steps, limits.suffix_steps)) {
         if (ctx <= 0 || ctx > model.max_context || batch < 1 || batch > 512)
             throw std::invalid_argument("invalid NemoChonk context or batch");
-        if (steps < 0 || steps > 3 || steps >= std::min(ctx, batch))
+        if (steps < 0 || steps >= hip_verify_rows || steps >= std::min(ctx, batch))
             throw std::invalid_argument("invalid NemoChonk MTP depth for context or batch");
 #ifdef STRATA_USE_HIP
         int device = 0;
@@ -313,26 +401,44 @@ struct Engine::Impl {
         check(cudaGetDevice(&device));
         check(cudaGetDeviceProperties(&props, device));
         const std::string arch(props.gcnArchName);
-        w.mv.gfx1201 = arch.substr(0, arch.find(':')) == "gfx1201";
-        if (steps && !w.mv.gfx1201) throw std::invalid_argument("B50 MTP requires a gfx1201 target");
+        const auto target = arch.substr(0, arch.find(':'));
+        w.mv.shared_iq = target == "gfx1151";
+        w.mv.fast_decode = target == "gfx1201" || target == "gfx1151";
+        if (limits.mtp_steps && !w.mv.fast_decode) throw std::invalid_argument("MTP requires gfx1201 or gfx1151");
 #endif
         batch = std::min(batch, ctx);
-        if (steps) prefill.init(batch);
-        embeddings.resize(batch * width/32 * 34);
+        if (limits.mtp_steps) prefill.init(batch);
+        embeddings.resize(batch * (model.input.stride/vocab));
         rows.resize(batch*selected);
         pointers.resize(rows.size()*2);
         const size_t kv_bytes = size_t(ctx)*kv_layers*kv_width*sizeof(half);
         const size_t work_bytes = w.layout(nullptr, batch, ctx, steps);
-        const size_t required = model.fixed_bytes + (2+steps)*recurrent_bytes + kv_bytes + work_bytes;
+        size_t required = model.fixed_bytes + (2+steps)*recurrent_bytes + kv_bytes + work_bytes;
         if (required > limits.vram) throw std::runtime_error("NemoChonk fixed weights and state exceed --vram-gb");
         host_rows = int(std::min<size_t>(experts, limits.ram / model.expert_set_bytes));
-        dense.allocate(model.fixed_bytes);
         WeightLoader loader{file};
+        size_t dense_bytes = model.fixed_bytes;
+        if (w.mv.fast_decode && !w.mv.shared_iq) {
+            Arena layout;
+            model.visit_dense([&](Weight& weight) {
+                layout.take<uint8_t>(WeightLoader::dense_size(weight));
+            });
+            if (layout.off - dense_bytes <= limits.vram - required) {
+                required += layout.off - dense_bytes;
+                dense_bytes = layout.off;
+            }
+        }
+        dense.allocate(dense_bytes);
         Arena a{dense.as<uint8_t>()};
         model.visit_dense([&](Weight& weight) {
-            uint8_t* dst = a.take<uint8_t>(weight.bytes());
-            loader.load(dst, weight);
-            weight.data = dst;
+            if (dense_bytes != model.fixed_bytes && weight.type == 21) loader.pack<21>(a, weight);
+            else if (dense_bytes != model.fixed_bytes && weight.type == 18) loader.pack<18>(a, weight);
+            else {
+                uint8_t* dst = a.take<uint8_t>(weight.bytes());
+                if (!w.mv.shared_iq || !loader.compact_router(dst, weight, model))
+                    loader.load(dst, weight);
+                weight.data = dst;
+            }
         });
         rec.allocate(recurrent_bytes);
         checkpoint.allocate(recurrent_bytes);
@@ -355,12 +461,14 @@ struct Engine::Impl {
         resident = capacity == experts;
 #ifdef STRATA_USE_HIP
         const char* setting = std::getenv("NEMO_HIP_GRAPHS");
-        graphs.enabled = resident && w.mv.gfx1201 && (!setting || std::strcmp(setting, "0") != 0);
+        graphs.enabled = resident && w.mv.fast_decode && (!setting || std::strcmp(setting, "0") != 0);
         if (graphs.enabled) embeddings.resize(embeddings.size() + (steps+1)*sizeof(int));
 #endif
         if (!resident) copy.init(batch*selected);
         slots.allocate(slot_bytes);
         scratch.allocate(std::max(0, max_unique-capacity)*max_pair);
+        if (resident && w.mv.shared_iq && batch >= 128)
+            cache_prompt_weights(free-slot_bytes-reserve);
         auto* current = slots.as<uint8_t>();
         auto* r = rec.as<float>();
         auto* keys = kv.as<half>();
@@ -407,32 +515,30 @@ struct Engine::Impl {
     // The model loader validates the four input sizes and width output rows.
     template<int Cols>
     void project_residual(const Weight& weight, const Residual& residual, int n) {
-        auto run = [&]<int N>() {
-            project_q6_residual<Cols,N><<<width/4,dim3(32,4),0,w.mv.stream>>>(weight.data, w.mv.q, w.mv.scales,
-                w.streams, reinterpret_cast<const half*>(residual.mix.data), residual.write.f32(),
+        auto run = [&]<int N, int Type>() {
+            project_dense_residual<Cols,N,Type><<<width/4,dim3(32,4),0,w.mv.stream>>>(weight.data, w.mv.q, w.mv.scales,
+                w.streams, residual.mix.data, residual.mix.type, residual.write.f32(),
                 Cols == latent ? w.out : nullptr);
         };
-        if (n == 2) run.template operator()<2>();
-        else run.template operator()<1>();
+        dispatch_rows(n, [&]<int N>() {
+            if (weight.type == 8) run.template operator()<N,8>();
+            else run.template operator()<N,14>();
+        });
     }
 #endif
 
-    void gdp(const Layer& b, State& s, int n, bool verify) {
+    void gdp(const Layer& b, State& s, int n, bool verify, bool fuse_gates) {
         float* snapshot = verify ? anchor.as<float>() + (s.recurrent - rec.as<float>()) : nullptr;
-        // A batched convolution can contract later samples differently.
         // Match single-token decode and retain each possible rollback point.
         constexpr int stride = recurrent_bytes / sizeof(float);
 #ifdef STRATA_USE_HIP
-        if (w.mv.decode_rows(n)) {
-            // Keep each convolution identical to single-token decode.
-            // Save the anchor before the draft can overwrite its history.
-            for (int i = 0; i < n; ++i) {
-                convolution<true><<<channels/128,128,0,w.mv.stream>>>(s.history, b.conv.f32(), w.q+i*width,
-                    w.k+i*9216, w.v+i*4608, w.mixed+i*channels, 1);
-                if (i+1 < n)
-                    check(cudaMemcpyAsync(snapshot+state_size, s.history, channels*3*sizeof(float),
-                                          cudaMemcpyDeviceToDevice, w.mv.stream));
-            }
+        if (w.mv.fast_decode && (n == 1 || verify)) {
+            // The samples for each rollback point are still in registers.
+            RecurrentGates gates{reinterpret_cast<const uint16_t*>(b.alpha.data),
+                reinterpret_cast<const uint16_t*>(b.beta.data), w.x, w.alpha, w.beta};
+            const int blocks = channels/128 + (fuse_gates ? n*heads : 0);
+            convolution<true><<<blocks,128,0,w.mv.stream>>>(s.history, b.conv.f32(), w.q, w.k, w.v,
+                w.mixed, n, snapshot ? snapshot+state_size : nullptr, stride, gates);
         } else
 #endif
         {
@@ -448,7 +554,7 @@ struct Engine::Impl {
         recurrent<<<dim3(heads,16), dim3(32,4), 0, w.mv.stream>>>(s.recurrent, w.mixed, w.alpha, w.beta, b.dt.f32(),
                                                   b.decay.f32(), w.gate, w.out, n, snapshot, stride);
 #ifdef STRATA_USE_HIP
-        if (w.mv.decode_rows(n) && b.out.type == 14) {
+        if (w.mv.decode_rows(n) && (b.out.type == 8 || b.out.type == 14)) {
             norm_heads<true><<<n*heads,64,0,w.mv.stream>>>(w.out, b.norm.f32(), w.mv.q, w.mv.scales);
             project_residual<1536>(b.out, b.attn, n);
             return;
@@ -485,7 +591,7 @@ struct Engine::Impl {
                 const float* weights = w.alpha + first*4;
                 const int* start = position ? position+first : nullptr;
 #ifdef STRATA_USE_HIP
-                if (w.mv.decode_rows(n) && count == n && visible > 16384) {
+                if (w.mv.fast_decode && (n == 1 || verify) && count == n && visible > 16384) {
                     index_scores_decode<<<dim3(512,n),256,0,w.mv.stream>>>(q, weights, s.kv, w.scores, visible, start);
                     if (visible > IndexScratch::threshold && visible <= IndexScratch::limit) {
                         select_decode(w.scores, indices, reinterpret_cast<IndexScratch*>(w.logits),
@@ -495,13 +601,13 @@ struct Engine::Impl {
                     }
                     continue;
                 }
-                if (w.mv.gfx1201 && count >= index_query_tile) {
+                if (w.mv.fast_decode && !verify && count >= index_query_tile) {
                     score_index_tile(q, weights, s.kv, w.scores, pos+first, visible, count, w.mv.stream);
                 } else
 #endif
                     score_index_rows(q, weights, s.kv, w.scores, pos+first, visible, count, w.mv.stream, start);
 #ifdef STRATA_USE_HIP
-                if (w.mv.gfx1201) select_keys(w.scores, indices, pos+first, visible, count, w.mv.stream, start);
+                if (w.mv.fast_decode) select_keys(w.scores, indices, pos+first, visible, count, w.mv.stream, start);
                 else
 #endif
                     index_keys<<<count,256, 0, w.mv.stream>>>(w.scores, indices, pos+first, visible);
@@ -510,11 +616,11 @@ struct Engine::Impl {
 #ifdef STRATA_USE_HIP
         // All rows must have a complete sparse list. Mixed batches at the
         // dense boundary still use the per-row attention path below.
-        if (w.mv.gfx1201 && !verify && n >= 8 && pos >= index_limit) {
+        if (w.mv.fast_decode && !verify && n >= 8 && pos >= index_limit) {
             sparse_prefill(w.q, s.kv, w.indices, n, w.scores, w.out, w.mv.stream);
             return;
         }
-        if (w.mv.gfx1201 && (n == 1 || verify) && visible >= 32) {
+        if (w.mv.fast_decode && (n == 1 || verify) && visible >= 32) {
             // Neither the expert expansion nor the final logits are live here.
             static_assert(hidden * selected >= 16 * index_limit);
             static_assert(vocab * sizeof(float) >= index_limit * 256 * sizeof(half));
@@ -532,7 +638,16 @@ struct Engine::Impl {
 
     void route(const Layer& b, const State& s, int n) {
 #ifdef STRATA_USE_HIP
-        if (w.mv.gfx1201 && n >= 8)
+        if (b.router.type == 30) {
+            if (n >= 8 && !w.mv.verifying)
+                route_prefill(w.routed, reinterpret_cast<const uint16_t*>(b.router.data), w.scores,
+                              w.score_capacity, n, w.mv.stream);
+            else w.mv(b.router, w.routed, w.scores, n);
+        } else if (w.mv.decode_rows(n)) {
+            dispatch_rows(n, [&]<int N>() {
+                route_decode<N><<<experts/4,dim3(32,4),0,w.mv.stream>>>(w.routed, b.router.f32(), w.scores);
+            });
+        } else if (w.mv.fast_decode && !w.mv.verifying && n >= 8)
             route_prefill(w.routed, b.router.f32(), w.scores, w.score_capacity, n, w.mv.stream);
         else
 #endif
@@ -594,7 +709,7 @@ struct Engine::Impl {
               const uint8_t* const* routes = nullptr) {
         const int blocks = tokens*weight.cols/256;
 #ifdef STRATA_USE_HIP
-        if (w.mv.gfx1201) {
+        if (w.mv.fast_decode) {
             relu_quantize<<<blocks,256,0,w.mv.stream>>>(input, w.mv.q, w.mv.scales);
             w.mv.apply(weight, output, tokens, routes, 1);
             return;
@@ -622,7 +737,9 @@ struct Engine::Impl {
     void moe(const Layer& b, State& s, int n, bool compressed) {
         if (!compressed) w.mv(b.compress, w.routed, w.x, n);
 #ifdef STRATA_USE_HIP
-        if (w.mv.gfx1201 && resident && n >= 32) {
+        if (w.mv.fast_decode && resident && w.mv.verifying) {
+            grouped_moe<2>(b, n);
+        } else if (w.mv.fast_decode && resident && n >= 32) {
             // IQ projections adapt to each expert's live routes inside
             // the 16-slot schedule. Q2_K layers retain fixed-size tiles.
             if (b.up_exps.type != 10 && b.down_exps.type != 10) grouped_moe<16>(b, n);
@@ -638,7 +755,7 @@ struct Engine::Impl {
             down(b.down_exps, w.up, w.down, count, w.pointers+count);
         }
 #ifdef STRATA_USE_HIP
-        if (w.mv.decode_rows(n) && b.expand.type == 14) {
+        if (w.mv.decode_rows(n) && (b.expand.type == 8 || b.expand.type == 14)) {
             combine_decode<<<n,256,0,w.mv.stream>>>(w.down, w.weights, b.routed_norm.f32(), w.mv.q, w.mv.scales);
             project_residual<latent>(b.expand, b.ffn, n);
             return;
@@ -658,9 +775,9 @@ struct Engine::Impl {
 #ifdef STRATA_USE_HIP
         const bool verify = pass == Pass::verify;
         w.mv.verifying = verify;
-        // Transfer per-row positions alongside the embeddings. Only capture
-        // the configured window width, avoiding extra graphs for short tails.
-        const bool graph = images.empty() && graphs.enabled && (n == 1 || (verify && n == steps+1));
+        // Transfer per-row positions alongside the embeddings. The suffix and
+        // the neural predictor can use different verification widths.
+        const bool graph = images.empty() && graphs.enabled && (n == 1 || verify);
         if (graph) {
             for (int i = 0; i < n; ++i) {
                 int position = pos+i;
@@ -686,15 +803,20 @@ struct Engine::Impl {
     // zero-based position from the upload, including after prefix restore.
     void compute(int n, int visible, const int* position, Pass pass, std::span<const ImageRows> images = {}) {
         const bool verify = pass == Pass::verify;
-        embed<<<n,256, 0, w.mv.stream>>>(w.embeddings, w.streams);
+        if (model.input.type == 30)
+            embed_bf16<<<n,256,0,w.mv.stream>>>(reinterpret_cast<const uint16_t*>(w.embeddings), w.streams);
+        else embed<<<n,256,0,w.mv.stream>>>(w.embeddings, w.streams);
         overlay_images(images, pos, n, w.x, w.streams, w.mv.stream);
+        const auto& blocks = prompt_weights.ptr && !verify && n >= 128 ? prompt_blocks : model.block;
         for (int l = 0; l < layers; ++l) {
-            const Layer& b = model.block[l];
+            const Layer& b = blocks[l];
             State& s = states[l];
-            bool grouped = false;
+            bool grouped = false, fuse_gates = false;
 #ifdef STRATA_USE_HIP
             const bool sparse = !b.recurrent() && visible > index_limit;
             grouped = w.mv.can_group(b, n, sparse);
+            fuse_gates = !grouped && b.recurrent() && w.mv.fast_decode && (n == 1 || verify) &&
+                         b.alpha.type == 30 && b.beta.type == 30;
             if (grouped) {
                 read_decode<true><<<dim3(b.routed() ? 2 : 1,n),256,0,w.mv.stream>>>(w.streams, b.attn.read.f32(),
                     b.attn.norm.f32(), nullptr, b.read.f32(), b.pre_norm.f32(), w.routed, w.mv.q, w.mv.scales,
@@ -712,9 +834,10 @@ struct Engine::Impl {
             // On-demand layers still start transfers before attention.
             bool deferred = false;
 #ifdef STRATA_USE_HIP
-            deferred = resident && w.mv.can_pair(b, n) && b.down.type == 14;
+            deferred = resident && w.mv.can_pair(b, n) && (b.down.type == 8 || b.down.type == 14);
 #endif
-            if (b.routed() && !deferred) route(b, s, n);
+            const bool late_router = resident && b.router.type == 30 && w.mv.decode_rows(n);
+            if (b.routed() && !deferred && !late_router) route(b, s, n);
 #ifdef STRATA_USE_HIP
             if (grouped) {
                 // Keep index K in the idle FFN workspace so index Q can
@@ -723,8 +846,7 @@ struct Engine::Impl {
                     w.mv.grouped_decode<N>(b, w.q, w.k, w.v, w.gate, b.recurrent() ? w.alpha : w.extra,
                                            b.recurrent() ? w.beta : (sparse ? w.alpha : nullptr), sparse ? w.mixed : nullptr);
                 };
-                if (n == 2) project.template operator()<2>();
-                else project.template operator()<1>();
+                dispatch_rows(n, project);
             } else
 #endif
             {
@@ -734,19 +856,21 @@ struct Engine::Impl {
                 input(b.v, w.v);
                 if (b.recurrent()) {
                     input(b.gate, w.gate);
-                    input(b.alpha, w.alpha);
-                    input(b.beta, w.beta);
+                    if (!fuse_gates) {
+                        input(b.alpha, w.alpha);
+                        input(b.beta, w.beta);
+                    }
                 } else {
                     input(b.index_k, w.mixed);
                     if (visible > index_limit) input(b.index_proj, w.alpha);
                 }
             }
             if (b.recurrent()) {
-                gdp(b, s, n, verify);
+                gdp(b, s, n, verify, fuse_gates);
             } else {
                 mqa(b, s, n, visible, position, verify, grouped);
 #ifdef STRATA_USE_HIP
-                if (w.mv.decode_rows(n) && b.out.type == 14) {
+                if (w.mv.decode_rows(n) && (b.out.type == 8 || b.out.type == 14)) {
                     quantize<<<n*hidden/256,256,0,w.mv.stream>>>(w.out, w.mv.q, w.mv.scales, n*hidden);
                     project_residual<hidden>(b.out, b.attn, n);
                 } else
@@ -758,7 +882,7 @@ struct Engine::Impl {
             }
             if (!b.ffn.read.data) continue;
 #ifdef STRATA_USE_HIP
-            if (w.mv.decode_rows(n) && !b.routed() && b.up.type == 14 && b.down.type == 14) {
+            if (w.mv.decode_rows(n) && !b.routed() && (b.down.type == 8 || b.down.type == 14)) {
                 read_decode<true><<<dim3(1,n),256,0,w.mv.stream>>>(w.streams, b.ffn.read.f32(), b.ffn.norm.f32(),
                     nullptr, nullptr, nullptr, nullptr, w.mv.q, w.mv.scales);
                 w.mv.apply(b.up, w.ff, n, nullptr, 1);
@@ -782,29 +906,46 @@ struct Engine::Impl {
                 relu_quantize<<<n*hidden/256,256,0,w.mv.stream>>>(w.ff, w.mv.q, w.mv.scales);
                 DecodeRoutes routes{w.scores, b.bias.f32(), model.route_scale, w.ids, w.weights,
                                     w.pointers, s.slots, b.up_exps.stride, b.down_exps.stride};
-                auto down_router = [&]<int N>() {
-                    project_router_down<N><<<N+width/4,dim3(32,4),0,w.mv.stream>>>(
+                auto down_router = [&]<int N, int Type>() {
+                    project_router_down<N,Type><<<N+width/4,dim3(32,4),0,w.mv.stream>>>(
                         b.down.data, w.mv.q, w.mv.scales, w.out, routes);
                 };
-                if (n == 2) down_router.template operator()<2>();
-                else down_router.template operator()<1>();
+                dispatch_rows(n, [&]<int N>() {
+                    if (b.down.type == 8) down_router.template operator()<N,8>();
+                    else down_router.template operator()<N,14>();
+                });
             } else
 #endif
                 down(b.down, w.ff, w.out, n);
+            if (late_router) {
+                quantize<<<n*width/256,256,0,w.mv.stream>>>(w.routed, w.mv.q, w.mv.scales, n*width);
+                dispatch_rows(n, [&]<int N>() {
+                    router_compress<N><<<(experts+latent)/4,dim3(32,4),0,w.mv.stream>>>(
+                        reinterpret_cast<const uint16_t*>(b.router.data), w.routed, w.scores,
+                        b.compress.data, w.mv.q, w.mv.scales, w.x);
+                    DecodeRoutes routes{w.scores, b.bias.f32(), model.route_scale, w.ids, w.weights,
+                                        w.pointers, s.slots, b.up_exps.stride, b.down_exps.stride};
+                    select_routes<N><<<N,dim3(32,4),0,w.mv.stream>>>(routes);
+                });
+                compressed = true;
+            }
             if (b.routed()) moe(b, s, n, compressed);
             else write(w.streams, b.ffn, w.out, nullptr, n, w.mv.stream);
         }
 #ifdef STRATA_USE_HIP
-        if (pass == Pass::greedy) {
+        if (pass == Pass::greedy && (model.output.type == 8 || model.output.type == 14)) {
             // After attention the aligned logits workspace is free. Reset
             // its first word on every replay, before any projection wave.
             auto* winner = reinterpret_cast<GreedyKey*>(w.logits);
             read_decode<true><<<1,256,0,w.mv.stream>>>(w.streams, model.read.f32(), model.norm.f32(),
                 nullptr, nullptr, nullptr, nullptr, w.mv.q, w.mv.scales, nullptr, nullptr, winner);
-            project_q6_greedy<<<vocab/4,dim3(32,4),0,w.mv.stream>>>(model.output.data, w.mv.q, w.mv.scales, winner);
-        }
+            if (model.output.type == 8)
+                project_dense_greedy<8><<<vocab/4,dim3(32,4),0,w.mv.stream>>>(model.output.data, w.mv.q, w.mv.scales, winner);
+            else
+                project_dense_greedy<14><<<vocab/4,dim3(32,4),0,w.mv.stream>>>(model.output.data, w.mv.q, w.mv.scales, winner);
+        } else
 #endif
-        if (verify) {
+        if (verify || pass == Pass::greedy) {
             read(w.streams, model.read, model.norm, w.x, n, w.mv.stream);
             w.mv(model.output, w.x, w.logits, n);
 #ifdef STRATA_USE_HIP
@@ -919,8 +1060,14 @@ std::vector<float> Engine::prefill_mtp(std::span<const int> tokens, std::span<fl
 int Engine::decode_greedy(int token, std::span<float> state) {
     const std::span<const int> input(&token, 1);
 #ifdef STRATA_USE_HIP
-    if (impl_->w.mv.gfx1201 && impl_->model.output.type == 14) {
+    if (impl_->w.mv.fast_decode) {
         impl_->forward(input, false, state, Impl::Pass::greedy);
+        if (impl_->model.output.type != 8 && impl_->model.output.type != 14) {
+            int id;
+            check(cudaMemcpy(&id, impl_->w.ids, sizeof(id), cudaMemcpyDeviceToHost));
+            if (id < 0 || id >= vocab) throw std::runtime_error("invalid greedy prediction");
+            return id;
+        }
         GreedyKey winner;
         check(cudaMemcpy(&winner, impl_->w.logits, sizeof(winner), cudaMemcpyDeviceToHost));
         const unsigned id = ~unsigned(winner);

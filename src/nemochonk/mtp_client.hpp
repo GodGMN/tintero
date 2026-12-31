@@ -16,10 +16,12 @@
 
 namespace nemo {
 
-// Keep the SYCL runtime out of the HIP process. One private full-duplex
+// The draft runs separately on the same HIP device or on a SYCL device.
+// One private full-duplex
 // socket carries [position, count, depth], token IDs, FP32 states and
 // one reply (-1 for KV-only, otherwise one ID per step). A negative depth
 // requests a second reply containing a predicted anchor and its drafts.
+// In serial HIP mode the worker may pad a short chain with trailing -1s.
 class MtpClient {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     int fd = -1;
@@ -49,6 +51,7 @@ class MtpClient {
     }
 #endif
 public:
+    bool local_gpu = false;
     OverlapMode overlap = OverlapMode::off;
     DraftPolicy policy = DraftPolicy::always;
     MtpClient() = default;
@@ -66,7 +69,7 @@ public:
     void start(const char* model, int context, int steps) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         auto dir = std::filesystem::read_symlink("/proc/self/exe").parent_path();
-        auto path = (dir / "nemo-mtp-b50").string();
+        auto path = (dir / (local_gpu ? "nemo-mtp-hip" : "nemo-mtp-b50")).string();
         std::string file = model, size = std::to_string(context);
         char* args[] = {path.data(), file.data(), size.data(), nullptr};
         int pair[2];
@@ -86,10 +89,12 @@ public:
         // The original one-step worker sends -1 and would otherwise leave
         // the client waiting indefinitely for a second token.
         int ready = receive();
-        if (ready != -4 && (overlap != OverlapMode::off || (ready != -3 && !(ready == -1 && steps == 1))))
-            throw std::runtime_error("incompatible MTP worker, rebuild nemo-mtp-b50");
+        // Protocol -5 also supports serial HIP chains of up to seven drafts.
+        if (ready == -5 || (ready == -4 && steps <= 3)) return;
+        if (overlap == OverlapMode::off && ((ready == -3 && steps <= 3) || (ready == -1 && steps == 1))) return;
+        throw std::runtime_error("incompatible MTP worker, rebuild the draft executable");
 #else
-        throw std::runtime_error("B50 MTP requires a Linux HIP build");
+        throw std::runtime_error("MTP requires a Linux HIP build");
 #endif
     }
 
@@ -116,12 +121,20 @@ public:
 #endif
     }
 
-    void read_drafts(std::span<int> drafts) {
+    int read_drafts(std::span<int> drafts) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
+        int count = 0;
+        bool padded = false;
         for (int& token : drafts) {
             token = receive();
-            if (token < 0 || token >= vocab) throw std::runtime_error("invalid MTP response");
+            if (token == -1 && local_gpu && overlap == OverlapMode::off && count > 0) {
+                padded = true;
+                continue;
+            }
+            if (padded || token < 0 || token >= vocab) throw std::runtime_error("invalid MTP response");
+            ++count;
         }
+        return count;
 #else
         throw std::logic_error("MTP not available");
 #endif

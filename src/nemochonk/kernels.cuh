@@ -31,6 +31,14 @@ __global__ void embed(const uint8_t* rows, float3* streams) {
     }
 }
 
+__global__ void embed_bf16(const uint16_t* rows, float3* streams) {
+    for (int j = threadIdx.x; j < width; j += blockDim.x) {
+        const int i = blockIdx.x * width + j;
+        const float x = __uint_as_float(uint32_t(rows[i]) << 16);
+        streams[i] = make_float3(x, x, x);
+    }
+}
+
 __global__ void embed_image(const float* rows, float3* streams) {
     for (int j = threadIdx.x; j < width; j += blockDim.x) {
         const int i = blockIdx.x * width + j;
@@ -137,11 +145,19 @@ __device__ __forceinline__ float3 mix_streams(float3 v, const half* mix, const f
     return make_float3(y[0], y[1], y[2]);
 }
 
-#ifndef STRATA_USE_HIP
 __device__ __forceinline__ float load_mix(const uint8_t* p, int type, int idx) {
     if (type == 0) return reinterpret_cast<const float*>(p)[idx];
     if (type == 30) return __uint_as_float(static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(p)[idx]) << 16);
     return __half2float(reinterpret_cast<const half*>(p)[idx]);
+}
+
+__device__ __forceinline__ float3 mix_streams(float3 v, const uint8_t* mix, int mix_type, const float* write, float u) {
+    float y[3];
+    #pragma unroll
+    for (int k = 0; k < 3; ++k)
+        y[k] = v.x * load_mix(mix, mix_type, 3*k) + v.y * load_mix(mix, mix_type, 3*k+1) +
+               v.z * load_mix(mix, mix_type, 3*k+2) + u * write[k];
+    return make_float3(y[0], y[1], y[2]);
 }
 
 __global__ void write_streams(float3* streams, const uint8_t* mix, int mix_type, const float* write,
@@ -149,14 +165,8 @@ __global__ void write_streams(float3* streams, const uint8_t* mix, int mix_type,
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     const float u = x[j] + (add ? add[j] : 0.0f);
     const float3 v = streams[j];
-    float y[3];
-    #pragma unroll
-    for (int k = 0; k < 3; ++k)
-        y[k] = v.x * load_mix(mix, mix_type, 3*k) + v.y * load_mix(mix, mix_type, 3*k+1) +
-               v.z * load_mix(mix, mix_type, 3*k+2) + u * write[k];
-    streams[j] = make_float3(y[0], y[1], y[2]);
+    streams[j] = mix_streams(v, mix, mix_type, write, u);
 }
-#endif
 
 __global__ void write_streams(float3* streams, const half* mix, const float* write, const float* x,
                               const float* add) {
@@ -167,18 +177,18 @@ __global__ void write_streams(float3* streams, const half* mix, const float* wri
 #ifdef STRATA_USE_HIP
 // Each output row owns one stream triplet. Only the latent expansion
 // adds the shared FFN output, in the same order as write_streams.
-template<int Cols, int N = 1>
-__global__ void project_q6_residual(const uint8_t* w, const int8_t* x, const half* scales,
-                                    float3* streams, const half* mix, const float* write, const float* shared) {
+template<int Cols, int N, int Type>
+__global__ void project_dense_residual(const uint8_t* w, const int8_t* x, const half* scales,
+                                    float3* streams, const uint8_t* mix, int mix_type, const float* write, const float* shared) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     float values[N] = {};
-    q6_rows(w + row*(Cols/256*210), Cols, x, scales, values);
+    dense_rows<N,Type>(w, row, Cols, x, scales, values);
     #pragma unroll
     for (int t = 0; t < N; ++t) {
         if (!threadIdx.x) {
             const int j = t*width + row;
             const float u = Cols == latent ? shared[j] + values[t] : values[t] + 0.0f;
-            streams[j] = mix_streams(streams[j], mix, write, u);
+            streams[j] = mix_streams(streams[j], mix, mix_type, write, u);
         }
     }
 }
@@ -264,6 +274,11 @@ struct DecodeRoutes {
 // lane and slot order without a serial search over all 512 experts.
 template<int N>
 __device__ void choose_decode(DecodeRoutes routes) {
+    // Up pointers for all tokens precede all down pointers.
+    routes.logits += blockIdx.x*experts;
+    routes.ids += blockIdx.x*selected;
+    routes.weights += blockIdx.x*selected;
+    routes.pointers += blockIdx.x*selected;
     static_assert(experts == 4*32*4);
     const int wave = threadIdx.y, lane = threadIdx.x, tid = wave*32+lane;
     __shared__ float peaks[4], wg[selected];
@@ -309,22 +324,35 @@ __device__ void choose_decode(DecodeRoutes routes) {
     }
 }
 
+// Once the shared FFN is done, its input scratch can hold the compressed
+// routed activations. Schedule the longer router dots in the same grid.
+template<int N>
+__global__ void router_compress(const uint16_t* router, const float* routed, float* scores,
+                                const uint8_t* w, const int8_t* q, const half* scales, float* compressed) {
+    const int row = blockIdx.x*4 + threadIdx.y;
+    if (row >= experts) {
+        dense_store<N,8>(w, width, q, scales, compressed, latent, row-experts);
+        return;
+    }
+    router_rows<N>(row, routed, router, scores);
+}
+
+template<int N>
+__global__ void select_routes(DecodeRoutes routes) {
+    choose_decode<N>(routes);
+}
+
 // The shared FFN is independent of the router. Its down projection can
 // run alongside selection, before the next dispatch reads expert pointers.
-template<int N = 1>
+template<int N = 1, int Type = 14>
 __global__ void project_router_down(const uint8_t* w, const int8_t* x, const half* scales,
                                     float* output, DecodeRoutes routes) {
     if (blockIdx.x < N) {
-        // Up pointers for all tokens precede all down pointers.
-        routes.logits += blockIdx.x*experts;
-        routes.ids += blockIdx.x*selected;
-        routes.weights += blockIdx.x*selected;
-        routes.pointers += blockIdx.x*selected;
         choose_decode<N>(routes);
         return;
     }
     const int row = (blockIdx.x-N)*4 + threadIdx.y;
-    q6_store<N>(w, hidden, x, scales, output, width, row);
+    dense_store<N,Type>(w, hidden, x, scales, output, width, row);
 }
 #endif
 
@@ -372,13 +400,44 @@ __global__ void combine_decode(const float* x, const float* weights, const float
 }
 #endif
 
+struct RecurrentGates {
+    const uint16_t *alpha, *beta;
+    const float* input;
+    float *a, *b;
+};
+
 // Three previous unfiltered samples per channel persist between chunks.
 template<bool Normalize = false>
 __global__ void convolution(float* history, const float* filter, const float* q, const float* k,
-                            const float* v, float* mixed, int tokens) {
+                            const float* v, float* mixed, int tokens, float* snapshots = nullptr, int stride = 0,
+                            RecurrentGates gates = {}) {
+    // BF16 decay and update projections consume the same input as Q/K/V.
+    // Schedule them alongside the history update, one wave per scalar.
+    if constexpr (Normalize) {
+        if (blockIdx.x >= channels/128) {
+            const int wave = (blockIdx.x - channels/128)*4 + threadIdx.x/32;
+            const int t = wave/(4*heads), row = wave%(4*heads);
+            const int lane = threadIdx.x%32;
+            const auto* w = row < heads ? gates.alpha + row*width : gates.beta + (row-heads)*width;
+            float dot = 0;
+            #pragma unroll 16
+            for (int i = lane; i < width; i += 32)
+                dot = fmaf(__uint_as_float(uint32_t(w[i]) << 16), gates.input[t*width+i], dot);
+            dot = sum_warp(dot);
+            if (!lane) {
+                if (row < heads) gates.a[t*heads+row] = dot;
+                else gates.b[t*3*heads+row-heads] = dot;
+            }
+            return;
+        }
+    }
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     float a = history[c], b = history[channels+c], d = history[2*channels+c];
     const float4 w = reinterpret_cast<const float4*>(filter)[c];
+#ifdef STRATA_USE_HIP
+    // Keep the contraction order identical at every rollback point.
+    #pragma unroll 1
+#endif
     for (int t = 0; t < tokens; ++t) {
         float f = c < width ? q[t*width+c] :
                   c < 4*width ? k[t*9216+c-width] : v[t*4608+c-4*width];
@@ -390,6 +449,14 @@ __global__ void convolution(float* history, const float* filter, const float* q,
         }
         mixed[t*channels+c] = value;
         a = b; b = d; d = f;
+        if constexpr (Normalize) {
+            if (snapshots && t+1 < tokens) {
+                auto* saved = snapshots + t*stride;
+                saved[c] = a;
+                saved[channels+c] = b;
+                saved[2*channels+c] = d;
+            }
+        }
     }
     history[c] = a; history[channels+c] = b; history[2*channels+c] = d;
 }
@@ -537,11 +604,13 @@ __device__ __forceinline__ GreedyKey greedy_key(float score, unsigned row) {
     return (GreedyKey(rank) << 32) | ~row;
 }
 
-__global__ void project_q6_greedy(const uint8_t* weights, const int8_t* x, const half* scales,
+template<int Type>
+__global__ void project_dense_greedy(const uint8_t* weights, const int8_t* x, const half* scales,
                                   GreedyKey* winner) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
-    const float score = q6_gemv(weights + row*(width/256*210), width, x, scales);
-    if (!threadIdx.x) atomicMax(winner, greedy_key(score, row));
+    float score[1] = {};
+    dense_rows<1,Type>(weights, row, width, x, scales, score);
+    if (!threadIdx.x) atomicMax(winner, greedy_key(score[0], row));
 }
 #endif
 
@@ -764,13 +833,13 @@ __global__ void index_scores_decode(const float* __restrict__ q, const float* __
 // One histogram per 4096 positions. Reuse the idle vocabulary buffer
 // until split-KV starts, including when a graph replays a shorter prefix.
 struct IndexScratch {
-    static constexpr int threshold = 32768, limit = 256000;
+    static constexpr int threshold = 32768, limit = 1048576;
     int bins[(limit+4095)/4096][2048];
     unsigned prefix;
     int rank;
     int greater[(limit+1023)/1024], equal[(limit+1023)/1024];
 };
-static_assert(sizeof(IndexScratch) <= vocab*sizeof(float));
+static_assert(sizeof(IndexScratch) % sizeof(float) == 0);
 
 template<int Shift>
 __global__ void index_histogram(const float* scores, IndexScratch* scratch, int n, const int* position) {
