@@ -54,6 +54,19 @@ Windows HIP uses fixed KV allocations by default. On an RX 7900 XTX with ROCm 7.
 
 To serve over HTTP, copy a preset such as `docs/qwen4/native-q4-k-m.json` and set `"backend": "hip"` and `"exe": "build-hip/tintero"`, so the server reads the AMD card's memory from sysfs instead of NVML.
 
+## RX 7900 XTX fused MTP verification
+
+On gfx1100, single-slot, single-GPU Qwen4 with width 2,048 and strict MTP
+verification can combine routing and expert bucketing for 2–16 tokens
+with resident experts. For 2–8 tokens the recurrent path uses 32 waves
+per value head to combine the DeltaNet update, snapshot, RMS normalization
+and output gate. Set `TINTERO_QWEN4_RDNA3_VERIFY_FUSION=0` to disable both.
+
+The HIP tests `qwen4_moe_route_test` and `qwen4_recurrent_test` compare
+the fused kernels with separate operations. Routing checks include tied
+logits and bucket positions. The recurrent test compares the saved state,
+updated state and gated output, including the guard after the output.
+
 ## RX 7900 XT verification
 
 These measurements use the default FP16 IQ expert tiles on RDNA 3 (`iq_i8_tiles_ported() == false`)

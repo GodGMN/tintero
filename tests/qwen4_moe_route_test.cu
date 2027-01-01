@@ -101,7 +101,7 @@ static std::vector<T> download(const T* p, int n) {
     return v;
 }
 
-static void test_case(int tokens, bool tied = false, bool with_jobs = false) {
+static void test_case(int tokens, bool tied = false, bool with_jobs = false, bool fused = false) {
     const int pairs = tokens * 8;
     const auto require = [&](bool ok, const char* message) {
         if (!ok) {
@@ -156,6 +156,11 @@ static void test_case(int tokens, bool tied = false, bool with_jobs = false) {
     check(cudaMemset(w, 0xff, size_t(pairs + guard) * sizeof(float)));
 
     baseline_route_topk_batch_kernel<<<tokens, 256>>>(x, 256, 8, ref_ids, ref_w);
+#ifdef STRATA_USE_HIP
+    if (fused) {
+        qwen4::moe_route_bucket8_kernel<<<1, qwen4::route_bucket_threads(tokens)>>>(x, ids, w, tokens, off, tok, bucket_w, pos, experts, count);
+    } else
+#endif
     qwen4::launch_moe_route8(x, ids, w, tokens, nullptr);
     check(cudaGetLastError());
 
@@ -176,7 +181,7 @@ static void test_case(int tokens, bool tied = false, bool with_jobs = false) {
         check(cudaMalloc(&jobs, size_t(capacity + 1) * sizeof(int4)));
         check(cudaMemset(jobs, 0xff, size_t(capacity + 1) * sizeof(int4)));
     }
-    qwen4::launch_moe_bucket8(ids, w, tokens, off, tok, bucket_w, pos, experts, count, nullptr, jobs);
+    if (!fused) qwen4::launch_moe_bucket8(ids, w, tokens, off, tok, bucket_w, pos, experts, count, nullptr, jobs);
     check(cudaGetLastError());
 
     require(download(off, 257) == offsets, "expert offsets");
@@ -287,6 +292,10 @@ int main(int argc, char** argv) {
     for (int n : {1, 2, 3, 4, 5, 8, 16, 17, 31, 32, 33, 64, 127, 128, 129, 159, 160, 161, 511, 512, 1023, 1024, 1025, 2047, 2048})
         test_case(n, false, n >= 160);
     for (int n : {1, 4, 16, 32, 33, 2048}) test_case(n, true, false);
+#ifdef STRATA_USE_HIP
+    for (int n = 1; n <= 16; ++n)
+        for (bool tied : {false, true}) test_case(n, tied, false, true);
+#endif
     std::puts("qwen4 wave router and packed expert bucketing parity passed");
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) benchmark();
     return 0;
