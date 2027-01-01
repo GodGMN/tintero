@@ -1,9 +1,11 @@
 #include "qwen4/vision_encoder.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <thread>
 
 int main(int argc, char** argv) {
     std::string mmproj, image, out;

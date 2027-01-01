@@ -292,6 +292,78 @@ __global__ void rope_vision_ggml_kernel(float* qk, const int* pos_y, const int* 
     row[pair + n_dims] = x0 * s + x1 * c;
 }
 
+__global__ void extract_head_kernel(const float* src, float* dst, int tokens, int heads, int dim, int head) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tokens * dim) return;
+    const int tok = i / dim;
+    const int c = i % dim;
+    dst[i] = src[(size_t(tok) * heads + head) * dim + c];
+}
+
+__global__ void scatter_head_kernel(const float* src, float* dst, int tokens, int heads, int dim, int head) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tokens * dim) return;
+    const int tok = i / dim;
+    const int c = i % dim;
+    dst[(size_t(tok) * heads + head) * dim + c] = src[i];
+}
+
+__global__ void softmax_rows_kernel(float* scores, int n, float scale) {
+    const int row = blockIdx.x;
+    if (row >= n) return;
+    float* r = scores + size_t(row) * n;
+    float m = -1e30f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) m = fmaxf(m, r[i] * scale);
+    for (int offset = 16; offset > 0; offset >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffff, m, offset));
+    __shared__ float buf[32];
+    if ((threadIdx.x & 31) == 0) buf[threadIdx.x >> 5] = m;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        m = threadIdx.x < (blockDim.x + 31) / 32 ? buf[threadIdx.x] : -1e30f;
+        for (int offset = 16; offset > 0; offset >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffff, m, offset));
+    }
+    __shared__ float s_max, s_sum;
+    if (threadIdx.x == 0) s_max = m;
+    __syncthreads();
+    float sum = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float e = expf(r[i] * scale - s_max);
+        r[i] = e;
+        sum += e;
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xffffffff, sum, offset);
+    if ((threadIdx.x & 31) == 0) buf[threadIdx.x >> 5] = sum;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        sum = threadIdx.x < (blockDim.x + 31) / 32 ? buf[threadIdx.x] : 0.f;
+        for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(0xffffffff, sum, offset);
+    }
+    if (threadIdx.x == 0) s_sum = sum;
+    __syncthreads();
+    const float inv = s_sum > 0.f ? 1.f / s_sum : 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) r[i] *= inv;
+}
+
+void attention_heads(cublasHandle_t cublas, const float* q, const float* k, const float* v, float* out,
+                     int tokens, int heads, int dim, float scale, float* qh, float* kh, float* vh,
+                     float* scores, float* oh) {
+    const int hd = tokens * dim;
+    const float alpha = 1.f, beta = 0.f;
+    for (int head = 0; head < heads; ++head) {
+        extract_head_kernel<<<(hd + 255) / 256, 256>>>(q, qh, tokens, heads, dim, head);
+        extract_head_kernel<<<(hd + 255) / 256, 256>>>(k, kh, tokens, heads, dim, head);
+        extract_head_kernel<<<(hd + 255) / 256, 256>>>(v, vh, tokens, heads, dim, head);
+        check_cublas(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, tokens, tokens, dim, &alpha, kh, dim, qh, dim,
+                                 &beta, scores, tokens),
+                     "vision attn qk");
+        softmax_rows_kernel<<<tokens, 256>>>(scores, tokens, scale);
+        check_cublas(cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, dim, tokens, tokens, &alpha, vh, dim, scores,
+                                 tokens, &beta, oh, dim),
+                     "vision attn ov");
+        scatter_head_kernel<<<(hd + 255) / 256, 256>>>(oh, out, tokens, heads, dim, head);
+    }
+}
+
 __global__ void flash_attn_kernel(const float* q, const float* k, const float* v, float* out,
                                   int tokens, int heads, int dim, float scale) {
     const int tok = blockIdx.x;
@@ -369,6 +441,7 @@ struct VisionEncoder::Impl {
     std::vector<Layer> layers;
     cublasHandle_t cublas = nullptr;
     DeviceBuf img, col, hidden, norm, qkv, attn, ff, merged, pos_interp, pos_merge;
+    DeviceBuf attn_q, attn_k, attn_v, attn_scores, attn_out;
     DeviceBuf pos_y, pos_x;
 
     ~Impl() {
@@ -563,6 +636,11 @@ VisionEncodeResult VisionEncoder::encode_file(const std::string& path) {
     m.qkv.alloc(size_t(patches) * dim * 3 * 4);
     m.attn.alloc(size_t(patches) * dim * 4);
     m.ff.alloc(size_t(patches) * m.n_ff * 4);
+    m.attn_q.alloc(size_t(patches) * d_head * 4);
+    m.attn_k.alloc(size_t(patches) * d_head * 4);
+    m.attn_v.alloc(size_t(patches) * d_head * 4);
+    m.attn_out.alloc(size_t(patches) * d_head * 4);
+    m.attn_scores.alloc(size_t(patches) * patches * 4);
     for (int il = 0; il < m.n_layer; ++il) {
         auto& L = m.layers[il];
         layer_norm_kernel<<<patches, 256>>>(m.hidden.as<float>(), L.ln1_w.as<float>(), L.ln1_b.as<float>(),
@@ -590,10 +668,9 @@ VisionEncodeResult VisionEncoder::encode_file(const std::string& path) {
             qplane.as<float>(), m.pos_y.as<int>(), m.pos_x.as<int>(), patches, heads, d_head);
         rope_vision_ggml_kernel<<<(patches * heads * (d_head / 2) + 255) / 256, 256>>>(
             kplane.as<float>(), m.pos_y.as<int>(), m.pos_x.as<int>(), patches, heads, d_head);
-        dim3 grid(patches, heads);
-        flash_attn_kernel<<<grid, 128, d_head * sizeof(float)>>>(qplane.as<float>(), kplane.as<float>(),
-                                                                vplane.as<float>(), m.attn.as<float>(), patches, heads,
-                                                                d_head, 1.f / std::sqrt(float(d_head)));
+        attention_heads(m.cublas, qplane.as<float>(), kplane.as<float>(), vplane.as<float>(), m.attn.as<float>(),
+                        patches, heads, d_head, 1.f / std::sqrt(float(d_head)), m.attn_q.as<float>(),
+                        m.attn_k.as<float>(), m.attn_v.as<float>(), m.attn_scores.as<float>(), m.attn_out.as<float>());
         gemm_f32(m.cublas, dim, patches, dim, L.o_w.as<float>(), m.attn.as<float>(), m.norm.as<float>());
         add_bias_f32<<<(patches * dim + 255) / 256, 256>>>(m.norm.as<float>(), L.o_b.as<float>(), patches, dim);
         add_f32<<<(size_t(patches) * dim + 255) / 256, 256>>>(m.hidden.as<float>(), m.norm.as<float>(),
@@ -639,7 +716,8 @@ VisionEncodeResult VisionEncoder::encode_file(const std::string& path) {
     result.rows.resize(size_t(tokens) * m.proj);
     check_cuda(cudaMemcpy(result.rows.data(), out.ptr, result.rows.size() * 4, cudaMemcpyDeviceToHost), "download rows");
     result.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    m.work = m.img.bytes + m.col.bytes + m.hidden.bytes + m.norm.bytes + m.qkv.bytes + m.attn.bytes + m.ff.bytes;
+    m.work = m.img.bytes + m.col.bytes + m.hidden.bytes + m.norm.bytes + m.qkv.bytes + m.attn.bytes + m.ff.bytes +
+             m.attn_scores.bytes;
     return result;
 }
 
