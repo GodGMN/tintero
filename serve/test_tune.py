@@ -670,6 +670,40 @@ class TuneSelectionOrchestratorTests(unittest.TestCase):
                 self.assertNotIn("PrivateModelDir", blob)
                 self.assertNotIn("sk-secret-tune-token-123456", blob)
 
+    def test_trailing_baseline_control_rejects_cold_page_cache_false_positive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, _, _ = _write_preset_and_files(root)
+            hw = _fake_hardware()
+
+            def runner(trial_id: str, overrides: dict[str, str]):
+                # Reproduces the real RTX 4070 Ti cold-baseline observation:
+                # first launch runs cold (182.65 tok/s), later runs execute warm (~230 tok/s).
+                if trial_id == "baseline":
+                    return _make_trial(trial_id, overrides, decode_tok_s=182.65, prefill_tok_s=1930.22)
+                if trial_id == "baseline_after":
+                    return _make_trial(trial_id, overrides, decode_tok_s=230.00, prefill_tok_s=2420.00)
+                return _make_trial(trial_id, overrides, decode_tok_s=230.29, prefill_tok_s=2427.48)
+
+            rep = TU.run_tune(
+                config_path=cfg,
+                root=root,
+                save_cache=False,
+                hardware_override=hw,
+                trial_runner=runner,
+                requested_knobs=["TINTERO_QWEN4_MTP_MIN_P"],
+                min_gain_pct=4.0,
+            )
+            self.assertEqual(rep["recommendation"]["action"], "keep_baseline")
+            self.assertEqual(rep["recommendation"]["reason"], "gains_eliminated_by_trailing_baseline_control")
+            self.assertIsNotNone(rep["baseline"]["after"])
+            self.assertGreater(rep["baseline"]["after"]["control_drift"]["gain_pct"], 20.0)
+            for c in rep["candidates"]:
+                self.assertEqual(c["verdict"], "rejected_control_drift")
+                self.assertLess(c["gain"]["gain_pct"], 1.0)
+            md = TU.render_tune_markdown(rep)
+            self.assertIn("baseline_after", md)
+
 
 class TunePresetSafetyTests(unittest.TestCase):
     def test_apply_requires_explicit_confirmation_and_write_preset_keeps_original_intact(self):

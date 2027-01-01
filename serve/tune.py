@@ -1879,6 +1879,65 @@ def run_tune(
             )
             candidate_results.append(comb_eval)
 
+        # Trailing control re-check (`baseline_after`): catches cold-page-cache / cold-clock
+        # baseline bias (where the first launch runs cold and later launches run warm).
+        # Every initially accepted candidate must beat max(baseline_before, baseline_after)
+        # by at least min_gain_pct.
+        baseline_after_summary: dict[str, Any] | None = None
+        control_drift: dict[str, Any] | None = None
+        effective_control_speeds = dict(baseline_trial.get("speeds") or {})
+        initially_accepted = [c for c in candidate_results if c["verdict"] == "accepted"]
+        if initially_accepted:
+            log("[tune] running trailing baseline control (baseline_after) ...")
+            after_trial = _run_one("baseline_after", {})
+            if after_trial.get("status") == "ok":
+                after_parity = compare_token_parity(
+                    baseline_trial.get("token_sequences") or {},
+                    after_trial.get("token_sequences") or {},
+                )
+                after_speeds = after_trial.get("speeds") or {}
+                control_drift = compute_gain(
+                    baseline_trial.get("speeds") or {},
+                    after_speeds,
+                    metric=metric,
+                    max_regression_pct=max_regression_pct,
+                )
+                for key in ("decode_tok_s", "prefill_tok_s"):
+                    v_before = effective_control_speeds.get(key)
+                    v_after = after_speeds.get(key)
+                    if isinstance(v_before, (int, float)) and isinstance(v_after, (int, float)):
+                        effective_control_speeds[key] = max(v_before, v_after)
+                    elif isinstance(v_after, (int, float)):
+                        effective_control_speeds[key] = v_after
+                baseline_after_summary = {
+                    "wall_s": after_trial.get("wall_s"),
+                    "speeds": after_speeds,
+                    "parity": after_parity,
+                    "control_drift": control_drift,
+                    "effective_control_speeds": effective_control_speeds,
+                }
+                for cand_res in initially_accepted:
+                    bracketed_gain = compute_gain(
+                        effective_control_speeds,
+                        cand_res.get("speeds") or {},
+                        metric=metric,
+                        max_regression_pct=max_regression_pct,
+                    )
+                    cand_res["gain_vs_initial_baseline"] = cand_res["gain"]
+                    cand_res["gain"] = bracketed_gain
+                    if after_parity["status"] != "pass":
+                        cand_res["verdict"] = "rejected_control_drift"
+                        cand_res["reason"] = f"baseline_after_parity_{after_parity['status']}"
+                    elif bracketed_gain["gain_pct"] is None:
+                        cand_res["verdict"] = "rejected_no_metric"
+                        cand_res["reason"] = "throughput_unavailable"
+                    elif bracketed_gain["secondary_regression"]:
+                        cand_res["verdict"] = "rejected_regression"
+                        cand_res["reason"] = f"secondary_metric_regressed_beyond_{max_regression_pct:g}pct"
+                    elif bracketed_gain["gain_pct"] < min_gain_pct:
+                        cand_res["verdict"] = "rejected_control_drift"
+                        cand_res["reason"] = f"gain_below_threshold_vs_warm_control_{min_gain_pct:g}pct"
+
         accepted = [c for c in candidate_results if c["verdict"] == "accepted"]
         if accepted:
             winner = min(
@@ -1906,12 +1965,18 @@ def run_tune(
                 "gain_pct": 0.0,
                 "decode_gain_pct": 0.0,
                 "prefill_gain_pct": 0.0,
-                "reason": "no_candidate_exceeded_min_gain_with_parity_and_no_wddm_spill",
+                "reason": (
+                    "gains_eliminated_by_trailing_baseline_control"
+                    if initially_accepted
+                    else "no_candidate_exceeded_min_gain_with_parity_and_no_wddm_spill"
+                ),
             }
 
         baseline_summary = {
             "wall_s": baseline_trial.get("wall_s"),
             "speeds": baseline_trial.get("speeds"),
+            "after": baseline_after_summary,
+            "effective_control_speeds": effective_control_speeds,
             "math_mode": baseline_trial.get("math_mode"),
             "tokens_sha256": base_parity_self["baseline_tokens_sha256"],
             "tokens_compared": base_parity_self["tokens_compared"],
@@ -2085,6 +2150,16 @@ def render_tune_markdown(report: dict[str, Any]) -> str:
             "## Baseline",
             "",
             f"- Decode: `{_fmt_num(bsp.get('decode_tok_s'), ' tok/s', 2)}` | Prefill: `{_fmt_num(bsp.get('prefill_tok_s'), ' tok/s', 2)}` | Peak VRAM: `{_fmt_num(bsp.get('peak_vram_used_mib'), ' MiB', 1)}`",
+            *(
+                [
+                    f"- Trailing control (`baseline_after`): decode `{_fmt_num((base['after'].get('speeds') or {}).get('decode_tok_s'), ' tok/s', 2)}`, "
+                    f"prefill `{_fmt_num((base['after'].get('speeds') or {}).get('prefill_tok_s'), ' tok/s', 2)}`, "
+                    f"drift `{_fmt_num((base['after'].get('control_drift') or {}).get('gain_pct'), '%', 2)}` "
+                    f"(candidates evaluated against faster control)"
+                ]
+                if isinstance(base.get("after"), dict)
+                else []
+            ),
             f"- Exact token digest: `{base.get('tokens_sha256') or 'N/A'}` ({base.get('prompts_compared', 0)} prompts, {base.get('tokens_compared', 0)} tokens)",
         ]
 
