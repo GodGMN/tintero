@@ -351,11 +351,62 @@ bool test_gemv_and_prefill(std::mt19937& rng) {
         const auto st_pf = ref::compare_f32(got, ref_f16);
         const bool ok_pf = (st_pf.bad_nonfinite == 0 && st_pf.max_rel < 1e-3);
 
-        const bool ok = ok_f32 && ok_q8 && ok_pf;
+        bool ok_q8pf = true;
+        double q8pf_exact_rel = 0.0, q8pf_l2 = 0.0;
+#ifndef STRATA_USE_HIP
+        {
+            cudaDeviceProp prop{};
+            CHECK(cudaGetDeviceProperties(&prop, 0));
+            if (prop.major >= 8) {
+                int8_t* d_xq256 = nullptr;
+                float* d_xd256 = nullptr;
+                CHECK(cudaMalloc(&d_xq256, h_x.size() * sizeof(int8_t)));
+                CHECK(cudaMalloc(&d_xd256, size_t(c.M) * (c.K / 256) * sizeof(float)));
+                launch_quantize_q8_256(d_x, d_xq256, d_xd256, c.K, c.M);
+                CHECK(cudaGetLastError());
+
+                std::vector<int8_t> h_xq256(h_x.size());
+                std::vector<float> h_xd256(size_t(c.M) * (c.K / 256));
+                CHECK(cudaMemcpy(h_xq256.data(), d_xq256, h_xq256.size(), cudaMemcpyDeviceToHost));
+                CHECK(cudaMemcpy(h_xd256.data(), d_xd256, h_xd256.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+                std::vector<double> ref_q8_256(y_elems, 0.0);
+                for (int m = 0; m < c.M; ++m) {
+                    for (int n = 0; n < c.N; ++n) {
+                        double sum = 0.0;
+                        const float* wr = h_wf.data() + size_t(n) * c.K;
+                        const int8_t* xqr = h_xq256.data() + size_t(m) * c.K;
+                        const float* xdr = h_xd256.data() + size_t(m) * (c.K / 256);
+                        for (int b = 0; b < c.K / 256; ++b) {
+                            double bsum = 0.0;
+                            for (int j = 0; j < 256; ++j) bsum += double(wr[b * 256 + j]) * double(xqr[b * 256 + j]);
+                            sum += double(xdr[b]) * bsum;
+                        }
+                        ref_q8_256[size_t(m) * c.N + n] = sum;
+                    }
+                }
+
+                launch_prefill_q8_256(d_w, rb, d_xq256, d_xd256, d_y, c.K, c.N, c.M, d_split, split_elems);
+                CHECK(cudaGetLastError());
+                CHECK(cudaMemcpy(got.data(), d_y, y_elems * sizeof(float), cudaMemcpyDeviceToHost));
+                const auto st_exact = ref::compare_f32(got, ref_q8_256);
+                const auto st_f32_q256 = ref::compare_f32(got, ref_f32);
+                q8pf_exact_rel = st_exact.max_rel;
+                q8pf_l2 = st_f32_q256.l2_rel;
+                ok_q8pf &= (st_exact.bad_nonfinite == 0 && st_exact.max_rel < 2e-4 &&
+                            st_f32_q256.bad_nonfinite == 0 && st_f32_q256.l2_rel < 2e-2);
+
+                CHECK(cudaFree(d_xq256));
+                CHECK(cudaFree(d_xd256));
+            }
+        }
+#endif
+
+        const bool ok = ok_f32 && ok_q8 && ok_pf && ok_q8pf;
         all_ok &= ok;
-        std::printf("[%s] %-26s (%dx%d, M=%d): f32_rel=%.2e q8_exact_rel=%.2e q8_l2=%.2e prefill_rel=%.2e\n",
+        std::printf("[%s] %-26s (%dx%d, M=%d): f32=%.2e q8=%.2e pf16=%.2e pf8=%.2e(l2=%.2e)\n",
                     ok ? "PASS" : "FAIL", c.label, c.N, c.K, c.M,
-                    st_f32.max_rel, st_q8_exact.max_rel, st_q8_f32.l2_rel, st_pf.max_rel);
+                    st_f32.max_rel, st_q8_exact.max_rel, st_pf.max_rel, q8pf_exact_rel, q8pf_l2);
 
         CHECK(cudaFree(d_w));
         CHECK(cudaFree(d_x));
@@ -554,22 +605,25 @@ void run_benchmarks() {
         const size_t ring_bytes = size_t(n_bufs) * mat_bytes;
 
         uint8_t* d_ring = nullptr;
-        float *d_x = nullptr, *d_y = nullptr;
-        int8_t* d_xq = nullptr;
+        float *d_x = nullptr, *d_y = nullptr, *d_xd256 = nullptr;
+        int8_t *d_xq = nullptr, *d_xq256 = nullptr;
         __half2* d_xds = nullptr;
         __half *d_xh = nullptr, *d_wh = nullptr;
-        constexpr int kMaxM = 128;
+        constexpr int kMaxM = 1024;
         CHECK(cudaMalloc(&d_ring, ring_bytes));
         CHECK(cudaMalloc(&d_x, size_t(kMaxM) * s.K * sizeof(float)));
         CHECK(cudaMalloc(&d_y, size_t(kMaxM) * s.N * sizeof(float)));
         CHECK(cudaMalloc(&d_xq, size_t(8) * s.K * sizeof(int8_t)));
         CHECK(cudaMalloc(&d_xds, size_t(8) * (s.K / 32) * sizeof(__half2)));
+        CHECK(cudaMalloc(&d_xq256, size_t(kMaxM) * s.K * sizeof(int8_t)));
+        CHECK(cudaMalloc(&d_xd256, size_t(kMaxM) * (s.K / 256) * sizeof(float)));
         CHECK(cudaMalloc(&d_xh, size_t(kMaxM) * s.K * sizeof(__half)));
         CHECK(cudaMalloc(&d_wh, size_t(s.N) * s.K * sizeof(__half)));
         CHECK(cudaMemset(d_ring, 0x55, ring_bytes));
         CHECK(cudaMemset(d_x, 0x3C, size_t(kMaxM) * s.K * sizeof(float)));
         CHECK(cudaMemset(d_xh, 0x3C, size_t(kMaxM) * s.K * sizeof(__half)));
         launch_quantize_q8_1(d_x, d_xq, d_xds, s.K, 8);
+        launch_quantize_q8_256(d_x, d_xq256, d_xd256, s.K, kMaxM);
         // Stabilize boost clocks before timing this shape.
         for (int i = 0; i < 128; ++i) {
             launch_gemv_q8_1(d_ring + size_t(i % n_bufs) * mat_bytes, rb, d_xq, d_xds, d_y, s.K, s.N, 1);
@@ -614,13 +668,25 @@ void run_benchmarks() {
         std::printf("  Dequant->FP16: %6.1f us (%6.1f GB/s R+W, %4.1f%% peak)\n",
                     us_dq, dq_bytes / (us_dq * 1e3), 100.0 * (dq_bytes / (us_dq * 1e3)) / peak_gbs);
 
-        // Fused tiled prefill M=64, 128
-        for (int M : {64, 128}) {
-            const double us_pf = bench_median_us(start, stop, 4, 16, kTrials, [&](int i) {
+        // Fused tiled prefill M=64, 128, 1024
+        for (int M : {64, 128, 1024}) {
+            const int it = (M >= 1024) ? 8 : 16;
+            const double us_pf = bench_median_us(start, stop, 4, it, kTrials, [&](int i) {
                 launch_prefill(d_ring + size_t(i % n_bufs) * mat_bytes, rb, d_xh, d_y, s.K, s.N, M);
             });
             const double tflops = (2.0 * double(M) * double(s.N) * double(s.K)) / (us_pf * 1e6);
-            std::printf("  Prefill fused tile M=%3d: %6.1f us (%5.2f TFLOP/s)\n", M, us_pf, tflops);
+#ifndef STRATA_USE_HIP
+            if (prop.major >= 8) {
+                const double us_q8d = bench_median_us(start, stop, 4, it, kTrials, [&](int i) {
+                    launch_prefill_q8_256(d_ring + size_t(i % n_bufs) * mat_bytes, rb, d_xq256, d_xd256, d_y, s.K, s.N, M);
+                });
+                const double tflops_q8d = (2.0 * double(M) * double(s.N) * double(s.K)) / (us_q8d * 1e6);
+                std::printf("  Prefill M=%4d | FP16: %7.1f us (%5.2f TF/s) | Q8_256 MMA: %7.1f us (%6.2f TF/s)\n",
+                            M, us_pf, tflops, us_q8d, tflops_q8d);
+                continue;
+            }
+#endif
+            std::printf("  Prefill fused tile M=%4d: %7.1f us (%5.2f TFLOP/s)\n", M, us_pf, tflops);
         }
 
         CHECK(cudaFree(d_ring));
@@ -628,6 +694,8 @@ void run_benchmarks() {
         CHECK(cudaFree(d_y));
         CHECK(cudaFree(d_xq));
         CHECK(cudaFree(d_xds));
+        CHECK(cudaFree(d_xq256));
+        CHECK(cudaFree(d_xd256));
         CHECK(cudaFree(d_xh));
         CHECK(cudaFree(d_wh));
     }

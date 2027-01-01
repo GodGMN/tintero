@@ -176,6 +176,127 @@ void check_kernels(const std::string& sign_mode, int rows) {
         expect(max_error(plain.host(), normed) < 2e-5, label + ": RMSNorm unrotated output");
         hadamard_rmsnorm(t, xs.data, gamma_dev.data, eps, xs.data, nullptr, rows, nullptr);
         expect(xs.host() == rms, label + ": RMSNorm in place");
+
+        // Verify fused Q8_256 Hadamard kernels against host reference + exact Q8_256 dequant.
+        auto dequant_q8_256 = [](const std::vector<int8_t>& q, const std::vector<float>& d, int r, int w) {
+            std::vector<float> out(size_t(r) * w);
+            const int nb = w / 256;
+            for (int row = 0; row < r; ++row) {
+                for (int b = 0; b < nb; ++b) {
+                    const float sc = d[size_t(row) * nb + b];
+                    for (int j = 0; j < 256; ++j)
+                        out[size_t(row) * w + b * 256 + j] = float(q[size_t(row) * w + b * 256 + j]) * sc;
+                }
+            }
+            return out;
+        };
+        auto check_q8_close = [&](const std::vector<int8_t>& q, const std::vector<float>& d,
+                                  const std::vector<float>& ref, const std::string& tag) {
+            const std::vector<float> dq = dequant_q8_256(q, d, rows, t.width);
+            double err_sq = 0, ref_sq = 0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double diff = double(dq[i]) - double(ref[i]);
+                err_sq += diff * diff;
+                ref_sq += double(ref[i]) * double(ref[i]);
+            }
+            const double rel_l2 = ref_sq > 0 ? std::sqrt(err_sq / ref_sq) : std::sqrt(err_sq);
+            expect(rel_l2 < 1.5e-2, label + ": " + tag + " Q8_256 rel_l2");
+        };
+
+        const size_t n_d = size_t(rows) * (t.width / 256);
+        Device<int8_t> q_dev(n);
+        Device<float> d_dev(n_d);
+
+        // 1. hadamard_apply_q8_256
+        {
+            std::vector<float> want_apply(n);
+            plan.apply(host_t, x.data(), want_apply.data(), rows);
+            Device<float> src_a(x);
+            hadamard_apply_q8_256(t, src_a.data, q_dev.data, d_dev.data, rows, nullptr);
+            check_q8_close(q_dev.host(), d_dev.host(), want_apply, "apply");
+        }
+
+        // 2. hadamard_swiglu_q8_256
+        {
+            std::vector<float> want_sw(n);
+            plan.apply(host_t, act.data(), want_sw.data(), rows);
+            Device<float> gate_a(x), up_a(up);
+            hadamard_swiglu_q8_256(t, gate_a.data, up_a.data, q_dev.data, d_dev.data, rows, nullptr);
+            check_q8_close(q_dev.host(), d_dev.host(), want_sw, "swiglu");
+        }
+
+        // 3. hadamard_rmsnorm_q8_256 with fused residual add + plain output
+        {
+            const std::vector<float> res_add = random_vector(n, uint32_t(t.width + rows + 7));
+            std::vector<float> sum_x(n), normed_sum(n), want_rms(n);
+            for (size_t i = 0; i < n; ++i) sum_x[i] = x[i] + res_add[i];
+            for (int row = 0; row < rows; ++row) {
+                double sq = 0;
+                for (int i = 0; i < t.width; ++i) sq += double(sum_x[size_t(row) * t.width + i]) * sum_x[size_t(row) * t.width + i];
+                const double sc = 1.0 / std::sqrt(sq / t.width + eps);
+                for (int i = 0; i < t.width; ++i)
+                    normed_sum[size_t(row) * t.width + i] = float(sum_x[size_t(row) * t.width + i] * sc * gamma[i]);
+            }
+            plan.apply(host_t, normed_sum.data(), want_rms.data(), rows);
+            Device<float> x_rw(x), add_dev(res_add), plain_out(n), f32_out(n);
+            hadamard_rmsnorm_q8_256(t, x_rw.data, add_dev.data, gamma_dev.data, eps,
+                                    plain_out.data, f32_out.data, q_dev.data, d_dev.data, rows, nullptr);
+            expect(max_error(x_rw.host(), sum_x) < 1e-5, label + ": RMSNorm Q8_256 fused residual add");
+            expect(max_error(plain_out.host(), normed_sum) < 2e-5, label + ": RMSNorm Q8_256 plain");
+            expect(max_error(f32_out.host(), want_rms) < 2e-5, label + ": RMSNorm Q8_256 f32");
+            check_q8_close(q_dev.host(), d_dev.host(), want_rms, "rmsnorm+add");
+        }
+    }
+
+    // 4. hadamard_gdn_rmsnorm_gate_q8_256 (permuted GDN heads, dim=128, SiLU and sigmoid gates)
+    if (const HadamardInput* ssm_t = gpu.find("blk.0.ssm_out.weight")) {
+        const HadamardTransform& host_t = *plan.find("blk.0.ssm_out.weight");
+        const int w = ssm_t->width;
+        const size_t n = size_t(rows) * w;
+        const std::vector<float> ssm_in = random_vector(n, 313 + rows);
+        const std::vector<float> z_vec = random_vector(n, 419 + rows);
+        const std::vector<float> norm_w = random_vector(128, 521);
+        const float eps = 1e-6f;
+        for (bool silu : {true, false}) {
+            std::vector<float> gated(n), want(n);
+            const int n_heads = w / 128;
+            for (int row = 0; row < rows; ++row) {
+                for (int h = 0; h < n_heads; ++h) {
+                    const size_t off = size_t(row) * w + size_t(h) * 128;
+                    double sq = 0;
+                    for (int j = 0; j < 128; ++j) sq += double(ssm_in[off + j]) * ssm_in[off + j];
+                    const double inv = 1.0 / std::sqrt(sq / 128.0 + eps);
+                    for (int j = 0; j < 128; ++j) {
+                        const double zv = z_vec[off + j];
+                        const double g = silu ? (zv / (1.0 + std::exp(-zv))) : (1.0 / (1.0 + std::exp(-zv)));
+                        gated[off + j] = float(ssm_in[off + j] * inv * norm_w[j] * g);
+                    }
+                }
+            }
+            plan.apply(host_t, gated.data(), want.data(), rows);
+            Device<float> in_dev(ssm_in), z_dev(z_vec), nw_dev(norm_w);
+            Device<int8_t> q_dev(n);
+            Device<float> d_dev(size_t(rows) * (w / 256));
+            hadamard_gdn_rmsnorm_gate_q8_256(*ssm_t, in_dev.data, z_dev.data, size_t(w), nw_dev.data,
+                                             eps, silu, q_dev.data, d_dev.data, rows, nullptr);
+            const auto hq = q_dev.host();
+            const auto hd = d_dev.host();
+            double err_sq = 0, ref_sq = 0;
+            const int nb = w / 256;
+            for (int row = 0; row < rows; ++row) {
+                for (int b = 0; b < nb; ++b) {
+                    const float sc = hd[size_t(row) * nb + b];
+                    for (int j = 0; j < 256; ++j) {
+                        const size_t idx = size_t(row) * w + b * 256 + j;
+                        const double diff = double(hq[idx]) * sc - double(want[idx]);
+                        err_sq += diff * diff;
+                        ref_sq += double(want[idx]) * double(want[idx]);
+                    }
+                }
+            }
+            const double rel_l2 = ref_sq > 0 ? std::sqrt(err_sq / ref_sq) : std::sqrt(err_sq);
+            expect(rel_l2 < 1.5e-2, sign_mode + " GDN rmsnorm+gate+hadamard Q8_256 " + (silu ? "silu" : "sigmoid"));
+        }
     }
 }
 

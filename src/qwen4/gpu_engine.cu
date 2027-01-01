@@ -12865,6 +12865,261 @@ __global__ void QWEN4_FLASH_BOUNDS attn_flash_dense_mma_kernel(const __half* __r
     }
 }
 
+#ifndef STRATA_USE_HIP
+__device__ __forceinline__ int fa2_swizzle_col16(int row, int col16) {
+    return col16 ^ (row & 7);
+}
+
+// FlashAttention-2 style dense causal attention for head_dim=256 (sm_80+, Q8 or F16 KV):
+// Grid: dim3(heads, (M + 63) / 64), Block: 128 threads (4 warps, 16 query tokens/warp x 256 D).
+// Uses XOR-swizzled ldmatrix.x4 / ldmatrix.x4.trans and register-resident online softmax (48 KB SMEM,
+// 2 CTAs/SM with 100 KB carveout on sm_89).
+template <bool IsQ8>
+__global__ void __launch_bounds__(128, 2) attn_fa2_dense_d256_kernel(
+    const __half* __restrict__ qg_half,
+    const float* __restrict__ qg_f32,
+    const void* __restrict__ k_cache_v,
+    const void* __restrict__ v_cache_v,
+    const __half* __restrict__ k_scales,
+    const __half* __restrict__ v_scales,
+    const int* __restrict__ visible,
+    float* __restrict__ out,
+    int M, int heads, int kv_heads) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int D = 256;
+    const int h = blockIdx.x;
+    const int m0 = blockIdx.y * 64;
+    const int per_kv = heads / kv_heads;
+    const int kv_h = h / per_kv;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;
+    const int tig = lane & 3;
+    const int m_idx = lane >> 3;
+    const int r_in_m = lane & 7;
+
+    const int max_m = min(M - 1, m0 + 63);
+    const int max_count = visible[max_m];
+    const int warp_m0 = m0 + warp * 16;
+    const int my_r0 = warp_m0 + group;
+    const int my_r1 = my_r0 + 8;
+    const int vis0 = (my_r0 < M) ? visible[my_r0] : 0;
+    const int vis1 = (my_r1 < M) ? visible[my_r1] : 0;
+    const int min_warp_vis = (warp_m0 < M) ? visible[warp_m0] : 0;
+    const int max_warp_vis = (min(M - 1, warp_m0 + 15) >= warp_m0) ? visible[min(M - 1, warp_m0 + 15)] : 0;
+
+    __shared__ __align__(16) __half s_q[64][D];
+    __shared__ __align__(16) __half s_kv[32][D];
+
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int idx = i * 128 + tid;
+        const int qr = idx >> 5;
+        const int c16 = idx & 31;
+        const int mq = m0 + qr;
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (mq < M) {
+            const __half* qp = qg_half + (size_t(mq) * heads + h) * (2 * D) + c16 * 8;
+            v = *reinterpret_cast<const uint4*>(qp);
+        }
+        *reinterpret_cast<uint4*>(&s_q[qr][fa2_swizzle_col16(qr, c16) * 8]) = v;
+    }
+    __syncthreads();
+
+    const size_t kv_stride = size_t(kv_heads) * D;
+    const size_t sc_stride = size_t(kv_heads) * (D / 32);
+    const int8_t* k_i8 = IsQ8 ? (static_cast<const int8_t*>(k_cache_v) + size_t(kv_h) * D) : nullptr;
+    const int8_t* v_i8 = IsQ8 ? (static_cast<const int8_t*>(v_cache_v) + size_t(kv_h) * D) : nullptr;
+    const __half* k_f16 = IsQ8 ? nullptr : (static_cast<const __half*>(k_cache_v) + size_t(kv_h) * D);
+    const __half* v_f16 = IsQ8 ? nullptr : (static_cast<const __half*>(v_cache_v) + size_t(kv_h) * D);
+    const __half* ks_base = IsQ8 ? (k_scales + size_t(kv_h) * (D / 32)) : nullptr;
+    const __half* vs_base = IsQ8 ? (v_scales + size_t(kv_h) * (D / 32)) : nullptr;
+
+    auto stage_kv = [&](int j0, bool is_v) {
+        const int8_t* src_i8 = is_v ? v_i8 : k_i8;
+        const __half* src_f16 = is_v ? v_f16 : k_f16;
+        const __half* sc_base = is_v ? vs_base : ks_base;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int idx = i * 128 + tid;
+            const int kr = idx >> 5;
+            const int c16 = idx & 31;
+            const int j = j0 + kr;
+            uint4 out_v = make_uint4(0u, 0u, 0u, 0u);
+            if (j < max_count) {
+                if constexpr (IsQ8) {
+                    const uint2 q8 = *reinterpret_cast<const uint2*>(src_i8 + size_t(j) * kv_stride + c16 * 8);
+                    const float sc = __half2float(sc_base[size_t(j) * sc_stride + (c16 >> 2)]);
+                    const int8_t* qb = reinterpret_cast<const int8_t*>(&q8);
+                    const __half2 h0 = __floats2half2_rn(float(qb[0]) * sc, float(qb[1]) * sc);
+                    const __half2 h1 = __floats2half2_rn(float(qb[2]) * sc, float(qb[3]) * sc);
+                    const __half2 h2 = __floats2half2_rn(float(qb[4]) * sc, float(qb[5]) * sc);
+                    const __half2 h3 = __floats2half2_rn(float(qb[6]) * sc, float(qb[7]) * sc);
+                    memcpy(&out_v.x, &h0, 4);
+                    memcpy(&out_v.y, &h1, 4);
+                    memcpy(&out_v.z, &h2, 4);
+                    memcpy(&out_v.w, &h3, 4);
+                } else {
+                    out_v = *reinterpret_cast<const uint4*>(src_f16 + size_t(j) * kv_stride + c16 * 8);
+                }
+            }
+            *reinterpret_cast<uint4*>(&s_kv[kr][fa2_swizzle_col16(kr, c16) * 8]) = out_v;
+        }
+    };
+
+    const float scale = rsqrtf(float(D));
+    float m_row0 = -INFINITY, m_row1 = -INFINITY;
+    float l_row0 = 0.0f, l_row1 = 0.0f;
+    float o_acc[32][4] = {};
+
+    const int q_ld_r = warp * 16 + ((m_idx & 1) * 8) + r_in_m;
+    const int k_ld_r_base = ((m_idx >> 1) * 8) + r_in_m;
+
+    for (int j0 = 0; j0 < max_count; j0 += 32) {
+        stage_kv(j0, false);
+        __syncthreads();
+
+        float S[4][4] = {};
+        if (j0 < max_warp_vis) {
+            #pragma unroll
+            for (int k = 0; k < D; k += 16) {
+                const int q_c16 = (k >> 3) + (m_idx >> 1);
+                uint32_t qa[4];
+                ik2::k::ldsm_x4(qa[0], qa[1], qa[2], qa[3], &s_q[q_ld_r][fa2_swizzle_col16(q_ld_r, q_c16) * 8]);
+
+                const int k_c16 = (k >> 3) + (m_idx & 1);
+                uint32_t kb0, kb1, kb2, kb3;
+                ik2::k::ldsm_x4(kb0, kb1, kb2, kb3, &s_kv[k_ld_r_base][fa2_swizzle_col16(k_ld_r_base, k_c16) * 8]);
+                ik2::k::mma16816(S[0], qa, kb0, kb1);
+                ik2::k::mma16816(S[1], qa, kb2, kb3);
+
+                ik2::k::ldsm_x4(kb0, kb1, kb2, kb3, &s_kv[16 + k_ld_r_base][fa2_swizzle_col16(16 + k_ld_r_base, k_c16) * 8]);
+                ik2::k::mma16816(S[2], qa, kb0, kb1);
+                ik2::k::mma16816(S[3], qa, kb2, kb3);
+            }
+        }
+        __syncthreads();
+
+        stage_kv(j0, true);
+
+        uint32_t Pa[4] = {}, Pb[4] = {};
+        if (j0 < max_warp_vis) {
+            const bool need_mask = (j0 + 32 > min_warp_vis);
+            float rmax0 = -INFINITY, rmax1 = -INFINITY;
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int c0 = j0 + nt * 8 + 2 * tig;
+                const int c1 = c0 + 1;
+                if (need_mask) {
+                    S[nt][0] = (c0 < vis0) ? (S[nt][0] * scale) : -INFINITY;
+                    S[nt][1] = (c1 < vis0) ? (S[nt][1] * scale) : -INFINITY;
+                    S[nt][2] = (c0 < vis1) ? (S[nt][2] * scale) : -INFINITY;
+                    S[nt][3] = (c1 < vis1) ? (S[nt][3] * scale) : -INFINITY;
+                } else {
+                    S[nt][0] *= scale; S[nt][1] *= scale;
+                    S[nt][2] *= scale; S[nt][3] *= scale;
+                }
+                rmax0 = fmaxf(rmax0, fmaxf(S[nt][0], S[nt][1]));
+                rmax1 = fmaxf(rmax1, fmaxf(S[nt][2], S[nt][3]));
+            }
+            rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 1));
+            rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 2));
+            rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 1));
+            rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 2));
+
+            const float m_new0 = fmaxf(m_row0, rmax0);
+            const float m_new1 = fmaxf(m_row1, rmax1);
+            const float alpha0 = (m_row0 == -INFINITY) ? 0.0f : ((m_new0 == m_row0) ? 1.0f : __expf(m_row0 - m_new0));
+            const float alpha1 = (m_row1 == -INFINITY) ? 0.0f : ((m_new1 == m_row1) ? 1.0f : __expf(m_row1 - m_new1));
+
+            float psum0 = 0.0f, psum1 = 0.0f;
+            float P[4][4];
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                P[nt][0] = (S[nt][0] == -INFINITY) ? 0.0f : __expf(S[nt][0] - m_new0);
+                P[nt][1] = (S[nt][1] == -INFINITY) ? 0.0f : __expf(S[nt][1] - m_new0);
+                P[nt][2] = (S[nt][2] == -INFINITY) ? 0.0f : __expf(S[nt][2] - m_new1);
+                P[nt][3] = (S[nt][3] == -INFINITY) ? 0.0f : __expf(S[nt][3] - m_new1);
+                psum0 += P[nt][0] + P[nt][1];
+                psum1 += P[nt][2] + P[nt][3];
+            }
+            psum0 += __shfl_xor_sync(0xffffffffu, psum0, 1);
+            psum0 += __shfl_xor_sync(0xffffffffu, psum0, 2);
+            psum1 += __shfl_xor_sync(0xffffffffu, psum1, 1);
+            psum1 += __shfl_xor_sync(0xffffffffu, psum1, 2);
+
+            m_row0 = m_new0; m_row1 = m_new1;
+            l_row0 = l_row0 * alpha0 + psum0;
+            l_row1 = l_row1 * alpha1 + psum1;
+
+            if (alpha0 != 1.0f) {
+                #pragma unroll
+                for (int dt = 0; dt < 32; ++dt) { o_acc[dt][0] *= alpha0; o_acc[dt][1] *= alpha0; }
+            }
+            if (alpha1 != 1.0f) {
+                #pragma unroll
+                for (int dt = 0; dt < 32; ++dt) { o_acc[dt][2] *= alpha1; o_acc[dt][3] *= alpha1; }
+            }
+
+            auto pack_h2 = [](float a, float b) -> uint32_t {
+                const __half2 h2 = __floats2half2_rn(a, b);
+                uint32_t u;
+                memcpy(&u, &h2, 4);
+                return u;
+            };
+            Pa[0] = pack_h2(P[0][0], P[0][1]); Pa[1] = pack_h2(P[0][2], P[0][3]);
+            Pa[2] = pack_h2(P[1][0], P[1][1]); Pa[3] = pack_h2(P[1][2], P[1][3]);
+            Pb[0] = pack_h2(P[2][0], P[2][1]); Pb[1] = pack_h2(P[2][2], P[2][3]);
+            Pb[2] = pack_h2(P[3][0], P[3][1]); Pb[3] = pack_h2(P[3][2], P[3][3]);
+        }
+        __syncthreads();
+
+        if (j0 < max_warp_vis) {
+            const int v_r_lo = ((m_idx & 1) * 8) + r_in_m;
+            const int v_r_hi = 16 + v_r_lo;
+            #pragma unroll
+            for (int dt2 = 0; dt2 < 16; ++dt2) {
+                const int v_c16 = dt2 * 2 + (m_idx >> 1);
+                uint32_t va0, va1, va2, va3;
+                ik2::k::ldsm_x4_t(va0, va1, va2, va3, &s_kv[v_r_lo][fa2_swizzle_col16(v_r_lo, v_c16) * 8]);
+                ik2::k::mma16816(o_acc[dt2 * 2 + 0], Pa, va0, va1);
+                ik2::k::mma16816(o_acc[dt2 * 2 + 1], Pa, va2, va3);
+
+                uint32_t vb0, vb1, vb2, vb3;
+                ik2::k::ldsm_x4_t(vb0, vb1, vb2, vb3, &s_kv[v_r_hi][fa2_swizzle_col16(v_r_hi, v_c16) * 8]);
+                ik2::k::mma16816(o_acc[dt2 * 2 + 0], Pb, vb0, vb1);
+                ik2::k::mma16816(o_acc[dt2 * 2 + 1], Pb, vb2, vb3);
+            }
+        }
+        __syncthreads();
+    }
+
+    const float inv0 = (l_row0 > 0.0f) ? (1.0f / l_row0) : 0.0f;
+    const float inv1 = (l_row1 > 0.0f) ? (1.0f / l_row1) : 0.0f;
+    const float* g0_ptr = (my_r0 < M) ? (qg_f32 + (size_t(my_r0) * heads + h) * (2 * D) + D) : nullptr;
+    const float* g1_ptr = (my_r1 < M) ? (qg_f32 + (size_t(my_r1) * heads + h) * (2 * D) + D) : nullptr;
+    float* out0 = (my_r0 < M) ? (out + (size_t(my_r0) * heads + h) * D) : nullptr;
+    float* out1 = (my_r1 < M) ? (out + (size_t(my_r1) * heads + h) * D) : nullptr;
+
+    #pragma unroll
+    for (int dt = 0; dt < 32; ++dt) {
+        const int c0 = dt * 8 + 2 * tig;
+        const int c1 = c0 + 1;
+        if (out0) {
+            out0[c0] = o_acc[dt][0] * inv0 * d_sigmoid(g0_ptr[c0]);
+            out0[c1] = o_acc[dt][1] * inv0 * d_sigmoid(g0_ptr[c1]);
+        }
+        if (out1) {
+            out1[c0] = o_acc[dt][2] * inv1 * d_sigmoid(g1_ptr[c0]);
+            out1[c1] = o_acc[dt][3] * inv1 * d_sigmoid(g1_ptr[c1]);
+        }
+    }
+#endif
+}
+#endif
+
 #if defined(STRATA_USE_HIP) && defined(QWEN4_MMA_RDNA3_WMMA)
 // Four queries share a 32-key slab. Each pair of waves covers two queries
 // (16 grouped query heads), splitting keys for QK and channels for PV.
@@ -15780,6 +16035,23 @@ struct GpuModel::Impl {
         if (rotations_bound != w.hadamard().size())
             throw std::runtime_error("Qwen4 GPU: prism.hadamard folds a weight this engine reads unrotated");
 
+        if (!arch.moe && all_gpu && !layers.empty() && !head_mixer.rotate) {
+            all_dense_tq1_hidden = true;
+            for (int i = 0; i < n_layers; ++i) {
+                const GpuLayer& L = layers[i];
+                if (L.pool_size > 0) all_dense_tq1_hidden = false;
+                if (L.is_recurrent) {
+                    if (L.qkv_merged) all_dense_tq1_hidden &= (L.attn_qkv_gate.type == QUANT_TQ1_0);
+                    else all_dense_tq1_hidden &= (L.attn_qkv.type == QUANT_TQ1_0 && L.attn_gate.type == QUANT_TQ1_0);
+                } else {
+                    all_dense_tq1_hidden &= (L.attn_q.type == QUANT_TQ1_0 &&
+                                             L.attn_k.type == QUANT_TQ1_0 &&
+                                             L.attn_v.type == QUANT_TQ1_0);
+                }
+                all_dense_tq1_hidden &= (L.gate_shexp.type == QUANT_TQ1_0 && L.up_shexp.type == QUANT_TQ1_0);
+            }
+        }
+
         if (has_mtp) {
             mtp_eh_proj = w.view(mtp_prefix + "nextn.eh_proj.weight");
             d_mtp_enorm = w.device_f32(mtp_prefix + "nextn.enorm.weight");
@@ -16862,6 +17134,9 @@ struct GpuModel::Impl {
                 d_moe_mid_ds.alloc(size_t(kMaxVerifyTokens) * k_used * (ff_dim >> 5) * sizeof(__half2));
             }
             d_linear_half.free();
+            d_hidden_q8_256_d.free();
+            d_linear_q8.free();
+            d_linear_q8_d.free();
             d_hidden_f16.free();
             d_hidden_bf16.free();
             d_ple_norm_buf.free();
@@ -17947,8 +18222,11 @@ struct GpuModel::Impl {
 
     // Tensor-core scratch for mid-sized tiled GEMM and large-chunk FP16/BF16 cuBLAS.
     GpuBuf d_linear_half;
+    GpuBuf d_hidden_q8_256_d, d_linear_q8, d_linear_q8_d;
     GpuBuf d_hidden_f16, d_hidden_bf16;
-    int hidden_f16_rows = 0, hidden_bf16_rows = 0, hidden_q8_rows = 0;
+    int hidden_f16_rows = 0, hidden_bf16_rows = 0, hidden_q8_rows = 0, hidden_q8_256_rows = 0;
+    bool all_dense_tq1_hidden = false;
+    bool fa2_carveout_set = false;
     GpuBuf* tile_ws(int M) { return tensor_cores ? &d_linear_half : nullptr; }
     // FP16 output of the cached prompt-chunk cuBLAS products on RDNA 2 (gemm_f16_f32), or nullptr for FP32 output.
     bool half_gemm_out = false;
@@ -17963,6 +18241,7 @@ struct GpuModel::Impl {
         hidden_f16_rows = 0;
         hidden_bf16_rows = 0;
         hidden_q8_rows = 0;
+        hidden_q8_256_rows = 0;
     }
 
     void ensure_hidden_q8(int M) {
@@ -18042,6 +18321,19 @@ struct GpuModel::Impl {
 
     bool use_dense_q8(int k) const { return allow_adapter_q8() && dense_k_q8_enabled(k); }
 
+    bool use_tq1_prefill_q8(const TensorView& tv, int M) const {
+#ifndef STRATA_USE_HIP
+        static const bool force_fp16 = env_flag("TINTERO_QWEN4_TQ1_FP16");
+        return !force_fp16 && tensor_cores && cc_major >= 8 && !exact_rows &&
+               M > kGemvMaxTokens && allow_adapter_q8() && use_dense_q8(tv.width) &&
+               tv.type == QUANT_TQ1_0 && (tv.width % 256 == 0);
+#else
+        (void)tv;
+        (void)M;
+        return false;
+#endif
+    }
+
     // TQ1_0 has kernels of its own (ternary.cuh) in place of the per-format templates of this file:
     // a GEMV whose rows do not depend on how many are computed together, and tiles for a prompt chunk.
     void ternary_linear(const TensorView& tv, const float* d_x, float* d_y, int M) {
@@ -18065,6 +18357,33 @@ struct GpuModel::Impl {
             tq1_0::launch_gemv(w, tv.row_bytes, d_x, d_y, tv.width, tv.rows, M, stream);
             return;
         }
+#ifndef STRATA_USE_HIP
+        if (use_tq1_prefill_q8(tv, M)) {
+            const int8_t* xq = nullptr;
+            const float* xd = nullptr;
+            if (d_x == d_hidden.as<float>() && tv.width == width && hidden_q8_256_rows >= M) {
+                xq = d_hidden_q8.as<int8_t>();
+                xd = d_hidden_q8_256_d.as<float>();
+            } else {
+                d_linear_q8.alloc(size_t(M) * tv.width * sizeof(int8_t));
+                d_linear_q8_d.alloc(size_t(M) * (tv.width >> 8) * sizeof(float));
+                tq1_0::launch_quantize_q8_256(d_x, d_linear_q8.as<int8_t>(), d_linear_q8_d.as<float>(), tv.width, M, stream);
+                xq = d_linear_q8.as<int8_t>();
+                xd = d_linear_q8_d.as<float>();
+            }
+            float* split_ws = nullptr;
+            size_t split_elems = 0;
+            if (tv.rows <= 2048) {
+                const size_t need = size_t(M) * tv.rows * 2;
+                d_linear_half.alloc(need * sizeof(float));
+                split_ws = d_linear_half.as<float>();
+                split_elems = need;
+            }
+            tq1_0::launch_prefill_q8_256(w, tv.row_bytes, xq, xd, d_y, tv.width, tv.rows, M,
+                                         split_ws, split_elems, stream);
+            return;
+        }
+#endif
         d_linear_half.alloc(size_t(M) * tv.width * sizeof(__half));
         tq1_0::launch_prefill_f32(w, tv.row_bytes, d_x, d_linear_half.as<__half>(), d_y, tv.width, tv.rows, M,
                                   nullptr, 0, stream);
@@ -18239,6 +18558,24 @@ struct GpuModel::Impl {
     void run_mixer_read(const GpuMixer& mx, int M, bool sum_slots = false) {
         invalidate_hidden_cache();
         if (mx.plain && mx.rotate) {
+#ifndef STRATA_USE_HIP
+            static const bool force_fp16 = env_flag("TINTERO_QWEN4_TQ1_FP16");
+            if (!force_fp16 && tensor_cores && cc_major >= 8 && !exact_rows && M > kGemvMaxTokens &&
+                !arch.moe && allow_adapter_q8() && use_dense_q8(width) && !has_dflash &&
+                (width % hadamard_block == 0)) {
+                d_hidden_q8.alloc(size_t(M) * width * sizeof(int8_t));
+                d_hidden_q8_256_d.alloc(size_t(M) * (width >> 8) * sizeof(float));
+                hadamard_rmsnorm_q8_256(*mx.rotate, d_residual.as<float>(),
+                                        combine_pending ? d_block_out.as<float>() : nullptr,
+                                        mx.d_gamma, eps,
+                                        mx.keep_plain ? d_norm.as<float>() : nullptr,
+                                        all_dense_tq1_hidden ? nullptr : d_hidden.as<float>(),
+                                        d_hidden_q8.as<int8_t>(), d_hidden_q8_256_d.as<float>(), M, stream);
+                combine_pending = false;
+                hidden_q8_256_rows = M;
+                return;
+            }
+#endif
             flush_combine(M);
             hadamard_rmsnorm(*mx.rotate, d_residual.as<float>(), mx.d_gamma, eps, d_hidden.as<float>(),
                              mx.keep_plain ? d_norm.as<float>() : nullptr, M, stream);
@@ -19113,6 +19450,15 @@ struct GpuModel::Impl {
                     d_qkv_gate.as<float>(), qkv_stride, L.d_conv_state.as<float>(), ssm_ch, ssm_taps, start_pos_host, M);
                 qkv_base = d_qkv.as<float>();
                 qkv_stride = size_t(ssm_ch);
+            } else if (!L.qkv_merged && !do_snap && M > kMaxVerifyTokens &&
+                       d_shexp_g.bytes >= size_t(M) * size_t(ssm_ch) * sizeof(float)) {
+                recurrent_conv_silu_parallel_kernel<<<dim3((ssm_ch + 255) / 256, M), 256, 0, stream>>>(
+                    qkv_base, qkv_stride, d_shexp_g.as<float>(), size_t(ssm_ch),
+                    L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, ssm_taps, start_pos_host, M);
+                recurrent_conv_commit_state_kernel<<<(ssm_ch + 255) / 256, 256, 0, stream>>>(
+                    qkv_base, qkv_stride, L.d_conv_state.as<float>(), ssm_ch, ssm_taps, start_pos_host, M);
+                qkv_base = d_shexp_g.as<float>();
+                qkv_stride = size_t(ssm_ch);
             } else {
                 recurrent_conv_silu_chunk_kernel<<<(ssm_ch + 255) / 256, 256, 0, stream>>>(
                     qkv_base, qkv_stride, L.d_conv_state.as<float>(), L.d_ssm_conv, ssm_ch, ssm_taps, d_pos.as<int>(), M,
@@ -19220,6 +19566,24 @@ struct GpuModel::Impl {
                 d_small_q8.alloc(size_t(M) * L.ssm_out.width * sizeof(int8_t));
                 d_small_ds.alloc(size_t(s_blks) * sizeof(__half2));
             }
+#ifndef STRATA_USE_HIP
+            if (!fused_delta && L.rotate_out && !L.ssm_out.lora && L.ssm_out.on_gpu &&
+                use_tq1_prefill_q8(L.ssm_out, M) && ssm_dim == 128 &&
+                L.ssm_out.width == ssm_val_heads * ssm_dim &&
+                (L.rotate_out->width % hadamard_block == 0) &&
+                (!L.rotate_out->permuted() || L.rotate_out->perm_hd == 128)) {
+                d_linear_q8.alloc(size_t(M) * L.ssm_out.width * sizeof(int8_t));
+                d_linear_q8_d.alloc(size_t(M) * (L.ssm_out.width >> 8) * sizeof(float));
+                hadamard_gdn_rmsnorm_gate_q8_256(*L.rotate_out, d_ssm_in.as<float>(), z_base, z_stride,
+                                                 L.d_ssm_norm, eps, arch.silu_recurrent_gate,
+                                                 d_linear_q8.as<int8_t>(), d_linear_q8_d.as<float>(), M, stream);
+                tq1_0::launch_prefill_q8_256(L.ssm_out.data, L.ssm_out.row_bytes,
+                                             d_linear_q8.as<int8_t>(), d_linear_q8_d.as<float>(),
+                                             d_block_out.as<float>(), L.ssm_out.width, L.ssm_out.rows, M,
+                                             nullptr, 0, stream);
+                return;
+            }
+#endif
             if (!fused_delta) recurrent_rmsnorm_gate_chunk_kernel<<<dim3(ssm_val_heads, M), 128, 0, stream>>>(
                 d_ssm_in.as<float>(), z_base, z_stride, L.d_ssm_norm, ssm_dim, ssm_val_heads, eps, arch.silu_recurrent_gate,
                 fuse_ssm_out_q8 ? d_small_q8.as<int8_t>() : nullptr,
@@ -19777,6 +20141,24 @@ struct GpuModel::Impl {
                 }
 #endif
                 if (dense) {
+#ifndef STRATA_USE_HIP
+                    if constexpr (KV == KvMode::Q8 || KV == KvMode::F16) {
+                        if (cc_major >= 8 && attn_head_dim == 256 && M >= 16) {
+                            if (!fa2_carveout_set) {
+                                cudaFuncSetAttribute(attn_fa2_dense_d256_kernel<true>,
+                                                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                                cudaFuncSetAttribute(attn_fa2_dense_d256_kernel<false>,
+                                                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                                fa2_carveout_set = true;
+                            }
+                            attn_fa2_dense_d256_kernel<KV == KvMode::Q8><<<dim3(attn_heads, (M + 63) / 64), 128, 0, stream>>>(
+                                d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
+                                L.d_k_scales.as<__half>(), L.d_v_scales.as<__half>(),
+                                d_chunk_visible.as<int>(), d_attn_in.as<float>(), M, attn_heads, attn_kv_heads);
+                            return;
+                        }
+                    }
+#endif
                     attn_flash_dense_mma_kernel<KV><<<dim3((M + 3) / 4, attn_kv_heads), 128, 0, stream>>>(
                         d_qg_half.as<__half>(), d_qg.as<float>(), L.d_k_cache.ptr, L.d_v_cache.ptr,
                         L.d_k_scales.ptr, L.d_v_scales.ptr, d_chunk_visible.as<int>(), d_attn_in.as<float>(),
@@ -20079,7 +20461,20 @@ struct GpuModel::Impl {
             launch_gemv_q8_0_q8_1_multi(L.attn_o, L.attn_o.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
                                         d_block_out.as<float>(), M, stream, is_sm89_plus(), decode_grid());
             add_lora(L.attn_o, d_attn_in.as<float>(), d_block_out.as<float>(), L.attn_o.rows, M);
-        } else {
+        } else
+#ifndef STRATA_USE_HIP
+        if (L.rotate_out && !L.attn_o.lora && L.attn_o.on_gpu && use_tq1_prefill_q8(L.attn_o, M)) {
+            d_linear_q8.alloc(size_t(M) * L.attn_o.width * sizeof(int8_t));
+            d_linear_q8_d.alloc(size_t(M) * (L.attn_o.width >> 8) * sizeof(float));
+            hadamard_apply_q8_256(*L.rotate_out, d_attn_in.as<float>(),
+                                  d_linear_q8.as<int8_t>(), d_linear_q8_d.as<float>(), M, stream);
+            tq1_0::launch_prefill_q8_256(L.attn_o.data, L.attn_o.row_bytes,
+                                         d_linear_q8.as<int8_t>(), d_linear_q8_d.as<float>(),
+                                         d_block_out.as<float>(), L.attn_o.width, L.attn_o.rows, M,
+                                         nullptr, 0, stream);
+        } else
+#endif
+        {
             dense_linear(L.attn_o, attn_output_input(L, M), d_block_out.as<float>(), M);
         }
     }
@@ -20267,6 +20662,19 @@ struct GpuModel::Impl {
             project_rows(L.up_shexp, d_hidden.as<float>(), d_shexp_u.as<float>(), M, batch_decode, batch_verify);
             const int n_sh = M * sh_ff_dim;
             fuse_swiglu_q8 = verify_shexp_q8;
+#ifndef STRATA_USE_HIP
+            if (rotate_product && !batch_decode && !batch_verify && !L.down_shexp.lora && L.down_shexp.on_gpu &&
+                use_tq1_prefill_q8(L.down_shexp, M)) {
+                d_linear_q8.alloc(size_t(M) * sh_ff_dim * sizeof(int8_t));
+                d_linear_q8_d.alloc(size_t(M) * (sh_ff_dim >> 8) * sizeof(float));
+                hadamard_swiglu_q8_256(*L.rotate_down, d_shexp_g.as<float>(), d_shexp_u.as<float>(),
+                                       d_linear_q8.as<int8_t>(), d_linear_q8_d.as<float>(), M, stream);
+                tq1_0::launch_prefill_q8_256(L.down_shexp.data, L.down_shexp.row_bytes,
+                                             d_linear_q8.as<int8_t>(), d_linear_q8_d.as<float>(),
+                                             out, sh_ff_dim, width, M, nullptr, 0, stream);
+                return;
+            }
+#endif
             if (rotate_product) {
                 hadamard_swiglu(*L.rotate_down, d_shexp_g.as<float>(), d_shexp_u.as<float>(), d_shexp_g.as<float>(), M, stream);
                 rotate_product = false;
