@@ -1382,6 +1382,428 @@ int main() {
         CHECK_CUDA(cudaFree(d_hid0)); CHECK_CUDA(cudaFree(d_hid1));
     }
 
+    // 13. Phase B2: Zero-Quant HC Chain (Cluster4 hc_down_fp4 + hc_up_fp4 inline hid_fp4) in CUDA Graph!
+    {
+        constexpr int M = 8, streams = 4, width = 2048, K = streams * width, rank = 256, down_rows = 260;
+        std::vector<float> res(size_t(M) * K), gam(K), bo(size_t(M) * width), sc_in(size_t(M) * streams);
+        std::vector<float> wd(size_t(down_rows) * K), wu(size_t(K) * rank);
+        for (size_t i = 0; i < res.size(); ++i) res[i] = det_val(i + 3501);
+        for (size_t i = 0; i < gam.size(); ++i) gam[i] = 0.8f + 0.4f * det_val(i + 3502);
+        for (size_t i = 0; i < bo.size(); ++i) bo[i] = det_val(i + 3503);
+        for (size_t i = 0; i < sc_in.size(); ++i) sc_in[i] = 0.5f + 0.25f * det_val(i + 3504);
+        for (size_t i = 0; i < wd.size(); ++i) wd[i] = det_val(i + 3505) * 0.5f;
+        for (size_t i = 0; i < wu.size(); ++i) wu[i] = det_val(i + 3506) * 0.5f;
+
+        std::vector<uint8_t> sd(qwen4::nvfp4::expert_bytes(down_rows, K), 0);
+        std::vector<uint8_t> su(qwen4::nvfp4::expert_bytes(K, rank), 0);
+        qwen4::nvfp4::quantize_f32_to_nvfp4_expert(wd.data(), down_rows, K, sd.data());
+        qwen4::nvfp4::quantize_f32_to_nvfp4_expert(wu.data(), K, rank, su.data());
+
+        float *d_res0 = nullptr, *d_res1 = nullptr, *d_gam = nullptr, *d_bo = nullptr, *d_sci = nullptr;
+        float *d_xo0 = nullptr, *d_xo1 = nullptr, *d_tmp = nullptr, *d_sc0 = nullptr, *d_sc1 = nullptr;
+        float *d_lo0 = nullptr, *d_lo1 = nullptr, *d_hid0 = nullptr, *d_hid1 = nullptr;
+        float *d_ho0 = nullptr, *d_ho1 = nullptr;
+        __half2 *d_nh0 = nullptr, *d_nh1 = nullptr;
+        uint8_t *d_wd = nullptr, *d_wu = nullptr, *d_xf0 = nullptr, *d_xs0 = nullptr, *d_xf1 = nullptr, *d_xs1 = nullptr;
+        uint8_t *d_lf0 = nullptr, *d_ls0 = nullptr, *d_lf1 = nullptr, *d_ls1 = nullptr;
+        uint8_t *d_hf0 = nullptr, *d_hs0 = nullptr, *d_hf1 = nullptr, *d_hs1 = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_res0, res.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_res1, res.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_gam, gam.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_bo, bo.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_sci, sc_in.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_nh0, size_t(M) * K * sizeof(__half)));
+        CHECK_CUDA(cudaMalloc(&d_nh1, size_t(M) * K * sizeof(__half)));
+        CHECK_CUDA(cudaMalloc(&d_xf0, size_t(M) * (K >> 1)));
+        CHECK_CUDA(cudaMalloc(&d_xs0, size_t(M) * (K >> 4)));
+        CHECK_CUDA(cudaMalloc(&d_xo0, size_t(M) * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_xf1, size_t(M) * (K >> 1)));
+        CHECK_CUDA(cudaMalloc(&d_xs1, size_t(M) * (K >> 4)));
+        CHECK_CUDA(cudaMalloc(&d_xo1, size_t(M) * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_wd, sd.size()));
+        CHECK_CUDA(cudaMalloc(&d_wu, su.size()));
+        CHECK_CUDA(cudaMalloc(&d_tmp, size_t(8) * M * down_rows * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_sc0, size_t(M) * streams * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_sc1, size_t(M) * streams * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_lf0, size_t(M) * (rank >> 1)));
+        CHECK_CUDA(cudaMalloc(&d_ls0, size_t(M) * (rank >> 4)));
+        CHECK_CUDA(cudaMalloc(&d_lo0, size_t(M) * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_lf1, size_t(M) * (rank >> 1)));
+        CHECK_CUDA(cudaMalloc(&d_ls1, size_t(M) * (rank >> 4)));
+        CHECK_CUDA(cudaMalloc(&d_lo1, size_t(M) * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_hid0, size_t(M) * width * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_hid1, size_t(M) * width * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_hf0, size_t(M) * (width >> 1)));
+        CHECK_CUDA(cudaMalloc(&d_hs0, size_t(M) * (width >> 4)));
+        CHECK_CUDA(cudaMalloc(&d_ho0, size_t(M) * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_hf1, size_t(M) * (width >> 1)));
+        CHECK_CUDA(cudaMalloc(&d_hs1, size_t(M) * (width >> 4)));
+        CHECK_CUDA(cudaMalloc(&d_ho1, size_t(M) * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_res0, res.data(), res.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_res1, res.data(), res.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_gam, gam.data(), gam.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_bo, bo.data(), bo.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_sci, sc_in.data(), sc_in.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_wd, sd.data(), sd.size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_wu, su.data(), su.size(), cudaMemcpyHostToDevice));
+
+        cudaStream_t st = nullptr;
+        CHECK_CUDA(cudaStreamCreate(&st));
+
+        // Reference 5-kernel chain (including quantize_rows_nvfp4 on hidden)
+        CHECK_CUDA(qwen4::nvfp4_dense::launch_hc_rmsnorm_nvfp4_cluster(d_res0, d_gam, d_bo, d_sci, d_nh0, d_xf0, d_xs0, d_xo0, M, 1e-6f, st, true));
+        qwen4::nvfp4_dense::launch_hc_down_nvfp4_mma_quant(d_wd, d_xf0, d_xs0, d_xo0, d_tmp, d_lf0, d_ls0, d_lo0, d_sc0, M, K, rank, streams, down_rows, st, nullptr, true);
+        qwen4::nvfp4_dense::launch_hc_up_reduce_nvfp4_mma_small_fp4(d_wu, d_lf0, d_ls0, d_lo0, reinterpret_cast<const __half*>(d_nh0), d_hid0, M, width, st, true);
+        qwen4::nvfp4_k::launch_quantize_rows_nvfp4(d_hid0, d_hf0, d_hs0, d_ho0, M, width, st, true);
+
+        // Phase B2 3-kernel zero-quant chain in CUDA Graph!
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+        CHECK_CUDA(qwen4::nvfp4_dense::launch_hc_rmsnorm_nvfp4_cluster(d_res1, d_gam, d_bo, d_sci, d_nh1, d_xf1, d_xs1, d_xo1, M, 1e-6f, st, true));
+        CHECK_CUDA(qwen4::nvfp4_dense::launch_hc_down_nvfp4_cluster4_fp4(d_wd, d_xf1, d_xs1, d_xo1, d_lf1, d_ls1, d_lo1, d_sc1, M, K, rank, streams, down_rows, st, true));
+        qwen4::nvfp4_dense::launch_hc_up_reduce_nvfp4_mma_small_fp4(d_wu, d_lf1, d_ls1, d_lo1, reinterpret_cast<const __half*>(d_nh1), d_hid1, M, width, st, true, d_hf1, d_hs1, d_ho1);
+        CHECK_CUDA(cudaStreamEndCapture(st, &graph));
+        CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        CHECK_CUDA(cudaGraphLaunch(exec, st));
+        CHECK_CUDA(cudaStreamSynchronize(st));
+
+        std::vector<float> sc0(size_t(M) * streams), sc1(size_t(M) * streams);
+        std::vector<float> hid0(size_t(M) * width), hid1(size_t(M) * width);
+        std::vector<uint8_t> hf1(size_t(M) * (width >> 1)), hs1(size_t(M) * (width >> 4));
+        std::vector<float> ho1(M);
+        CHECK_CUDA(cudaMemcpy(sc0.data(), d_sc0, sc0.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(sc1.data(), d_sc1, sc1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hid0.data(), d_hid0, hid0.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hid1.data(), d_hid1, hid1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hf1.data(), d_hf1, hf1.size(), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hs1.data(), d_hs1, hs1.size(), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(ho1.data(), d_ho1, ho1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        // Dequantize inline-emitted hid_fp4/sf/outer and verify fidelity against FP32 hid1!
+        std::vector<float> hid1_deq(size_t(M) * width, 0.0f);
+        for (int m = 0; m < M; ++m) {
+            const float outer = ho1[m];
+            for (int b = 0; b < (width >> 4); ++b) {
+                const uint8_t sfb = hs1[size_t(m) * (width >> 4) + b];
+                const float sc = (((sfb & 0x7Fu) == 0x7Fu) ? 0.0f : qwen4::nvfp4::f8_e4m3_to_f32(sfb & 0x7Fu)) * outer;
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t byte = hf1[size_t(m) * (width >> 1) + b * 8 + j];
+                    hid1_deq[size_t(m) * width + b * 16 + 2 * j + 0] = qwen4::nvfp4::e2m1_to_f32(byte & 0xFu) * sc;
+                    hid1_deq[size_t(m) * width + b * 16 + 2 * j + 1] = qwen4::nvfp4::e2m1_to_f32(byte >> 4) * sc;
+                }
+            }
+        }
+        const double e_sc = rel_l2(sc1, sc0);
+        const double e_hid = rel_l2(hid1, hid0);
+        const double e_deq = rel_l2(hid1_deq, hid1);
+        if (e_sc > 1e-4 || e_hid > 0.02 || e_deq > 0.14) {
+            std::fprintf(stderr, "FAIL Phase B2 HC Cluster4+ZeroQuant: sc=%.2e hid=%.4f deq=%.4f\n", e_sc, e_hid, e_deq);
+            std::exit(1);
+        }
+
+        auto bench_b2 = [&](bool use_b2) -> float {
+            cudaGraph_t g = nullptr; cudaGraphExec_t ex = nullptr;
+            CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+            for (int rep = 0; rep < 81; ++rep) {
+                if (!use_b2) {
+                    CHECK_CUDA(qwen4::nvfp4_dense::launch_hc_rmsnorm_nvfp4_cluster(d_res0, d_gam, nullptr, d_sci, d_nh0, d_xf0, d_xs0, d_xo0, M, 1e-6f, st, true));
+                    qwen4::nvfp4_dense::launch_hc_down_nvfp4_mma_quant(d_wd, d_xf0, d_xs0, d_xo0, d_tmp, d_lf0, d_ls0, d_lo0, d_sc0, M, K, rank, streams, down_rows, st, nullptr, true);
+                    qwen4::nvfp4_dense::launch_hc_up_reduce_nvfp4_mma_small_fp4(d_wu, d_lf0, d_ls0, d_lo0, reinterpret_cast<const __half*>(d_nh0), d_hid0, M, width, st, true);
+                    qwen4::nvfp4_k::launch_quantize_rows_nvfp4(d_hid0, d_hf0, d_hs0, d_ho0, M, width, st, true);
+                } else {
+                    CHECK_CUDA(qwen4::nvfp4_dense::launch_hc_rmsnorm_nvfp4_cluster(d_res1, d_gam, nullptr, d_sci, d_nh1, d_xf1, d_xs1, d_xo1, M, 1e-6f, st, true));
+                    CHECK_CUDA(qwen4::nvfp4_dense::launch_hc_down_nvfp4_cluster4_fp4(d_wd, d_xf1, d_xs1, d_xo1, d_lf1, d_ls1, d_lo1, d_sc1, M, K, rank, streams, down_rows, st, true));
+                    qwen4::nvfp4_dense::launch_hc_up_reduce_nvfp4_mma_small_fp4(d_wu, d_lf1, d_ls1, d_lo1, reinterpret_cast<const __half*>(d_nh1), d_hid1, M, width, st, true, d_hf1, d_hs1, d_ho1);
+                }
+            }
+            CHECK_CUDA(cudaStreamEndCapture(st, &g));
+            CHECK_CUDA(cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0));
+            for (int w = 0; w < 5; ++w) CHECK_CUDA(cudaGraphLaunch(ex, st));
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            cudaEvent_t t0, t1; CHECK_CUDA(cudaEventCreate(&t0)); CHECK_CUDA(cudaEventCreate(&t1));
+            constexpr int IT = 30;
+            CHECK_CUDA(cudaEventRecord(t0, st));
+            for (int it = 0; it < IT; ++it) CHECK_CUDA(cudaGraphLaunch(ex, st));
+            CHECK_CUDA(cudaEventRecord(t1, st));
+            CHECK_CUDA(cudaEventSynchronize(t1));
+            float ms = 0.0f; CHECK_CUDA(cudaEventElapsedTime(&ms, t0, t1));
+            CHECK_CUDA(cudaEventDestroy(t0)); CHECK_CUDA(cudaEventDestroy(t1));
+            CHECK_CUDA(cudaGraphExecDestroy(ex)); CHECK_CUDA(cudaGraphDestroy(g));
+            return (ms * 1000.0f) / IT;
+        };
+        const float us_5k = bench_b2(false);
+        const float us_b2 = bench_b2(true);
+        std::printf("Phase B2 81x HC+Quant Graph (M=8): 5-kern+PDL=%.1f us vs B2_Cluster4_ZeroQuant=%.1f us (sc=%.2e hid=%.4f deq=%.4f)\n",
+                    us_5k, us_b2, e_sc, e_hid, e_deq);
+
+        CHECK_CUDA(cudaGraphExecDestroy(exec)); CHECK_CUDA(cudaGraphDestroy(graph));
+        CHECK_CUDA(cudaStreamDestroy(st));
+        CHECK_CUDA(cudaFree(d_res0)); CHECK_CUDA(cudaFree(d_res1)); CHECK_CUDA(cudaFree(d_gam));
+        CHECK_CUDA(cudaFree(d_bo)); CHECK_CUDA(cudaFree(d_sci));
+        CHECK_CUDA(cudaFree(d_nh0)); CHECK_CUDA(cudaFree(d_nh1));
+        CHECK_CUDA(cudaFree(d_xf0)); CHECK_CUDA(cudaFree(d_xs0)); CHECK_CUDA(cudaFree(d_xo0));
+        CHECK_CUDA(cudaFree(d_xf1)); CHECK_CUDA(cudaFree(d_xs1)); CHECK_CUDA(cudaFree(d_xo1));
+        CHECK_CUDA(cudaFree(d_wd)); CHECK_CUDA(cudaFree(d_wu)); CHECK_CUDA(cudaFree(d_tmp));
+        CHECK_CUDA(cudaFree(d_sc0)); CHECK_CUDA(cudaFree(d_sc1));
+        CHECK_CUDA(cudaFree(d_lf0)); CHECK_CUDA(cudaFree(d_ls0)); CHECK_CUDA(cudaFree(d_lo0));
+        CHECK_CUDA(cudaFree(d_lf1)); CHECK_CUDA(cudaFree(d_ls1)); CHECK_CUDA(cudaFree(d_lo1));
+        CHECK_CUDA(cudaFree(d_hid0)); CHECK_CUDA(cudaFree(d_hid1));
+        CHECK_CUDA(cudaFree(d_hf0)); CHECK_CUDA(cudaFree(d_hs0)); CHECK_CUDA(cudaFree(d_ho0));
+        CHECK_CUDA(cudaFree(d_hf1)); CHECK_CUDA(cudaFree(d_hs1)); CHECK_CUDA(cudaFree(d_ho1));
+    }
+
+    // 14. Phase B1: Mega-Fused Cluster 1x4x1 GDN Verify + Per-Head Scaled ssm_out (in CUDA Graph!)
+    {
+        constexpr int M = 8, key_heads = 16, val_heads = 32, dim = 128;
+        constexpr int key_w = key_heads * dim, val_w = val_heads * dim, ch = 2 * key_w + val_w;
+        constexpr int qkv_stride = ch + val_w, z_stride = qkv_stride, ba_stride = 2 * val_heads, N_out = 2048;
+        const float eps = 1e-6f;
+        const int pos0 = 5;
+
+        std::vector<float> qkv_gate(size_t(M) * qkv_stride), ba(size_t(M) * ba_stride);
+        std::vector<float> conv_in(4 * size_t(ch)), conv_w(4 * size_t(ch));
+        std::vector<float> dt(val_heads), ssm_a(val_heads), ssm_norm(dim);
+        std::vector<float> state_in(size_t(val_heads) * dim * dim);
+        std::vector<float> w_ssm_out(size_t(N_out) * val_w);
+
+        for (size_t i = 0; i < qkv_gate.size(); ++i) qkv_gate[i] = det_val(i + 4101);
+        for (size_t i = 0; i < ba.size(); ++i) ba[i] = det_val(i + 4102);
+        for (size_t i = 0; i < conv_in.size(); ++i) conv_in[i] = det_val(i + 4103);
+        for (size_t i = 0; i < conv_w.size(); ++i) conv_w[i] = det_val(i + 4104);
+        for (int h = 0; h < val_heads; ++h) {
+            dt[h] = det_val(h + 4105);
+            ssm_a[h] = -std::fabs(det_val(h + 4106)) - 0.1f;
+        }
+        for (int j = 0; j < dim; ++j) ssm_norm[j] = 0.8f + 0.3f * det_val(j + 4107);
+        for (size_t i = 0; i < state_in.size(); ++i) state_in[i] = det_val(i + 4108) * 0.25f;
+        for (size_t i = 0; i < w_ssm_out.size(); ++i) w_ssm_out[i] = det_val(i + 4109) * 0.5f;
+
+        std::vector<uint8_t> s_out_slab(qwen4::nvfp4::expert_bytes(N_out, val_w), 0);
+        qwen4::nvfp4::quantize_f32_to_nvfp4_expert(w_ssm_out.data(), N_out, val_w, s_out_slab.data());
+
+        // Exact CPU reference
+        std::vector<float> ref_conv = conv_in;
+        std::vector<float> ref_snaps(size_t(M - 1) * 4 * ch, 0.0f);
+        std::vector<float> ref_dst_qkv(size_t(M - 1) * ch, 0.0f);
+        std::vector<float> ref_dst_ba(size_t(M - 1) * 2 * val_heads, 0.0f);
+        std::vector<float> post_qkv(size_t(M) * ch, 0.0f);
+        int cur = pos0 & 3;
+        for (int m = 0; m < M; ++m) {
+            const int next = (cur + 1) & 3;
+            for (int c = 0; c < ch; ++c) {
+                ref_conv[size_t(cur) * ch + c] = qkv_gate[size_t(m) * qkv_stride + c];
+                float s = 0.0f;
+                int sl = next;
+                for (int t = 0; t < 4; ++t) {
+                    s += ref_conv[size_t(sl) * ch + c] * conv_w[size_t(c) * 4 + t];
+                    sl = (sl + 1) & 3;
+                }
+                post_qkv[size_t(m) * ch + c] = s * host_sig(s);
+                if (m + 1 < M) {
+                    for (int t = 0; t < 4; ++t) ref_snaps[(size_t(m) * 4 + t) * ch + c] = ref_conv[size_t(t) * ch + c];
+                }
+            }
+            for (int h = 0; h < 2 * key_heads; ++h) {
+                double sq = 0.0;
+                for (int d = 0; d < dim; ++d) {
+                    double v = post_qkv[size_t(m) * ch + h * dim + d];
+                    sq += v * v;
+                }
+                const float sc = 1.0f / std::sqrt(float(sq) + eps);
+                for (int d = 0; d < dim; ++d) post_qkv[size_t(m) * ch + h * dim + d] *= sc;
+            }
+            if (m + 1 < M) {
+                std::memcpy(ref_dst_qkv.data() + size_t(m) * ch, post_qkv.data() + size_t(m) * ch, size_t(ch) * sizeof(float));
+                for (int h = 0; h < val_heads; ++h) {
+                    ref_dst_ba[size_t(m) * 2 * val_heads + h] = ba[size_t(m) * ba_stride + h];
+                    ref_dst_ba[size_t(m) * 2 * val_heads + val_heads + h] = ba[size_t(m) * ba_stride + val_heads + h];
+                }
+            }
+            cur = next;
+        }
+        std::vector<float> ref_state = state_in;
+        std::vector<float> ref_gated(size_t(M) * val_w, 0.0f);
+        const float q_scale = 1.0f / std::sqrt(float(dim));
+        for (int h = 0; h < val_heads; ++h) {
+            const int kh = h % key_heads;
+            for (int m = 0; m < M; ++m) {
+                const float bt = ba[size_t(m) * ba_stride + h];
+                const float al = ba[size_t(m) * ba_stride + val_heads + h];
+                const float sp = std::max(al + dt[h], 0.0f) + std::log1p(std::exp(-std::fabs(al + dt[h])));
+                const float decay = std::exp(ssm_a[h] * sp);
+                const float upd = host_sig(bt);
+                const float* q = post_qkv.data() + size_t(m) * ch + kh * dim;
+                const float* k = post_qkv.data() + size_t(m) * ch + key_w + kh * dim;
+                const float* v = post_qkv.data() + size_t(m) * ch + 2 * key_w + h * dim;
+                float out_h[dim];
+                double sq = 0.0;
+                for (int j = 0; j < dim; ++j) {
+                    float* row = ref_state.data() + (size_t(h) * dim + j) * dim;
+                    double pred = 0.0;
+                    for (int i = 0; i < dim; ++i) { row[i] *= decay; pred += double(row[i]) * double(k[i]); }
+                    const float delta = (v[j] - float(pred)) * upd;
+                    double val = 0.0;
+                    for (int i = 0; i < dim; ++i) { row[i] += delta * k[i]; val += double(row[i]) * double(q[i]); }
+                    out_h[j] = float(val) * q_scale;
+                    sq += double(out_h[j]) * double(out_h[j]);
+                }
+                const float inv_rms = 1.0f / std::sqrt(float(sq) / float(dim) + eps);
+                const float* zm = qkv_gate.data() + size_t(m) * z_stride + ch + h * dim;
+                for (int j = 0; j < dim; ++j) {
+                    const float gate = zm[j] * host_sig(zm[j]);
+                    ref_gated[size_t(m) * val_w + h * dim + j] = out_h[j] * inv_rms * ssm_norm[j] * gate;
+                }
+            }
+        }
+
+        float *d_qg = nullptr, *d_ba = nullptr, *d_cin = nullptr, *d_cout = nullptr, *d_cw = nullptr;
+        float *d_dt = nullptr, *d_sa = nullptr, *d_sn = nullptr, *d_sin = nullptr, *d_sout = nullptr;
+        float *d_snaps = nullptr, *d_dqkv = nullptr, *d_dba = nullptr, *d_xo_h = nullptr, *d_y = nullptr;
+        uint8_t *d_xf = nullptr, *d_xs = nullptr, *d_wout = nullptr;
+        int* d_pos_g = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_qg, qkv_gate.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_ba, ba.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_cin, conv_in.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_cout, conv_in.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_cw, conv_w.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_dt, dt.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_sa, ssm_a.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_sn, ssm_norm.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_sin, state_in.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_sout, state_in.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_snaps, ref_snaps.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_dqkv, ref_dst_qkv.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_dba, ref_dst_ba.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_xf, size_t(M) * (val_w >> 1)));
+        CHECK_CUDA(cudaMalloc(&d_xs, size_t(M) * (val_w >> 4)));
+        CHECK_CUDA(cudaMalloc(&d_xo_h, size_t(M) * val_heads * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_wout, s_out_slab.size()));
+        CHECK_CUDA(cudaMalloc(&d_y, size_t(M) * N_out * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_pos_g, sizeof(int)));
+        CHECK_CUDA(cudaMemcpy(d_qg, qkv_gate.data(), qkv_gate.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_ba, ba.data(), ba.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_cin, conv_in.data(), conv_in.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_cw, conv_w.data(), conv_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_dt, dt.data(), dt.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_sa, ssm_a.data(), ssm_a.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_sn, ssm_norm.data(), ssm_norm.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_sin, state_in.data(), state_in.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_wout, s_out_slab.data(), s_out_slab.size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_pos_g, &pos0, sizeof(int), cudaMemcpyHostToDevice));
+
+        cudaStream_t st = nullptr;
+        CHECK_CUDA(cudaStreamCreate(&st));
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+        CHECK_CUDA(qwen4::nvfp4_dense::launch_recurrent_verify_gdn_mega_nvfp4(
+            d_qg, qkv_stride, d_ba, ba_stride, d_ba + val_heads, ba_stride, d_qg + ch, z_stride,
+            d_cin, d_cout, d_cw, d_pos_g, d_dt, d_sa, d_sn, d_sin, d_sout,
+            d_snaps, d_dqkv, d_dba, d_xf, d_xs, d_xo_h,
+            ch, key_heads, val_heads, M, eps, true, st, true));
+        qwen4::nvfp4_dense::launch_nvfp4_mma_small_k128scale(
+            d_wout, d_xf, d_xs, d_xo_h, d_y, M, val_w, N_out, st, true);
+        CHECK_CUDA(cudaStreamEndCapture(st, &graph));
+        CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        CHECK_CUDA(cudaGraphLaunch(exec, st));
+        CHECK_CUDA(cudaStreamSynchronize(st));
+
+        std::vector<float> got_conv(conv_in.size()), got_snaps(ref_snaps.size());
+        std::vector<float> got_dqkv(ref_dst_qkv.size()), got_dba(ref_dst_ba.size()), got_state(state_in.size());
+        std::vector<uint8_t> got_xf(size_t(M) * (val_w >> 1)), got_xs(size_t(M) * (val_w >> 4));
+        std::vector<float> got_xo_h(size_t(M) * val_heads), got_y(size_t(M) * N_out);
+        CHECK_CUDA(cudaMemcpy(got_conv.data(), d_cout, got_conv.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(got_snaps.data(), d_snaps, got_snaps.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(got_dqkv.data(), d_dqkv, got_dqkv.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(got_dba.data(), d_dba, got_dba.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(got_state.data(), d_sout, got_state.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(got_xf.data(), d_xf, got_xf.size(), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(got_xs.data(), d_xs, got_xs.size(), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(got_xo_h.data(), d_xo_h, got_xo_h.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(got_y.data(), d_y, got_y.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        // Dequantize per-head NVFP4 output & compute exact W4A4 CPU ref for ssm_out_k128scale!
+        std::vector<float> deq_gated(size_t(M) * val_w, 0.0f);
+        for (int m = 0; m < M; ++m) {
+            for (int h = 0; h < val_heads; ++h) {
+                const float outer = got_xo_h[size_t(m) * val_heads + h];
+                for (int b = 0; b < 8; ++b) {
+                    const int gb = h * 8 + b;
+                    const uint8_t sfb = got_xs[size_t(m) * (val_w >> 4) + gb];
+                    const float sc = (((sfb & 0x7Fu) == 0x7Fu) ? 0.0f : qwen4::nvfp4::f8_e4m3_to_f32(sfb & 0x7Fu)) * outer;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t byte = got_xf[size_t(m) * (val_w >> 1) + gb * 8 + j];
+                        deq_gated[size_t(m) * val_w + gb * 16 + 2 * j + 0] = qwen4::nvfp4::e2m1_to_f32(byte & 0xFu) * sc;
+                        deq_gated[size_t(m) * val_w + gb * 16 + 2 * j + 1] = qwen4::nvfp4::e2m1_to_f32(byte >> 4) * sc;
+                    }
+                }
+            }
+        }
+        std::vector<float> ref_y(size_t(M) * N_out, 0.0f);
+        const float w_s2_out = *reinterpret_cast<const float*>(s_out_slab.data() + qwen4::nvfp4::meta_offset(N_out, val_w));
+        const size_t out_fp4_rb = qwen4::nvfp4::fp4_row_bytes(val_w);
+        const size_t out_sf_off = qwen4::nvfp4::sf_offset(N_out, val_w);
+        const size_t out_sf_rb  = qwen4::nvfp4::sf_row_bytes(val_w);
+        for (int row = 0; row < N_out; ++row) {
+            const uint8_t* wfp4 = s_out_slab.data() + size_t(row) * out_fp4_rb;
+            const uint8_t* wsf  = s_out_slab.data() + out_sf_off + size_t(row) * out_sf_rb;
+            for (int m = 0; m < M; ++m) {
+                double acc = 0.0;
+                for (int b = 0; b < (val_w >> 4); ++b) {
+                    const uint8_t wsb = wsf[b];
+                    const float ws = ((wsb & 0x7Fu) == 0x7Fu) ? 0.0f : qwen4::nvfp4::f8_e4m3_to_f32(wsb & 0x7Fu);
+                    const uint8_t xsb = got_xs[size_t(m) * (val_w >> 4) + b];
+                    const float xs = ((xsb & 0x7Fu) == 0x7Fu) ? 0.0f : qwen4::nvfp4::f8_e4m3_to_f32(xsb & 0x7Fu);
+                    const float ho = got_xo_h[size_t(m) * val_heads + (b >> 3)];
+                    double bd = 0.0;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t wb = wfp4[b * 8 + j];
+                        const uint8_t xb = got_xf[size_t(m) * (val_w >> 1) + b * 8 + j];
+                        bd += double(qwen4::nvfp4::e2m1_to_f32(wb & 0xFu)) * double(qwen4::nvfp4::e2m1_to_f32(xb & 0xFu));
+                        bd += double(qwen4::nvfp4::e2m1_to_f32(wb >> 4)) * double(qwen4::nvfp4::e2m1_to_f32(xb >> 4));
+                    }
+                    acc += bd * double(ws) * double(xs) * double(ho);
+                }
+                ref_y[size_t(m) * N_out + row] = static_cast<float>(acc * double(w_s2_out));
+            }
+        }
+
+        const double e_conv  = rel_l2(got_conv, ref_conv);
+        const double e_snaps = rel_l2(got_snaps, ref_snaps);
+        const double e_dqkv  = rel_l2(got_dqkv, ref_dst_qkv);
+        const double e_dba   = rel_l2(got_dba, ref_dst_ba);
+        const double e_state = rel_l2(got_state, ref_state);
+        const double e_deq   = rel_l2(deq_gated, ref_gated);
+        const double e_y     = rel_l2(got_y, ref_y);
+        if (e_conv > 1e-5 || e_snaps > 1e-5 || e_dqkv > 1e-5 || e_dba > 1e-6 || e_state > 1e-4 || e_deq > 0.14 || e_y > 1e-3) {
+            std::fprintf(stderr, "FAIL Phase B1 Mega-GDN: conv=%.2e snaps=%.2e qkv=%.2e ba=%.2e state=%.2e deq=%.4f y=%.2e\n",
+                         e_conv, e_snaps, e_dqkv, e_dba, e_state, e_deq, e_y);
+            std::exit(1);
+        }
+
+        // Benchmark single Mega-GDN + ssm_out_k128scale graph
+        for (int w = 0; w < 5; ++w) CHECK_CUDA(cudaGraphLaunch(exec, st));
+        CHECK_CUDA(cudaStreamSynchronize(st));
+        cudaEvent_t t0, t1; CHECK_CUDA(cudaEventCreate(&t0)); CHECK_CUDA(cudaEventCreate(&t1));
+        constexpr int IT = 100;
+        CHECK_CUDA(cudaEventRecord(t0, st));
+        for (int it = 0; it < IT; ++it) CHECK_CUDA(cudaGraphLaunch(exec, st));
+        CHECK_CUDA(cudaEventRecord(t1, st));
+        CHECK_CUDA(cudaEventSynchronize(t1));
+        float ms = 0.0f; CHECK_CUDA(cudaEventElapsedTime(&ms, t0, t1));
+        std::printf("Phase B1 Mega-GDN+ssm_out_k128scale Graph (M=8): %.2f us/layer (state=%.2e y=%.2e deq=%.4f)\n",
+                    (ms * 1000.0f) / IT, e_state, e_y, e_deq);
+        CHECK_CUDA(cudaEventDestroy(t0)); CHECK_CUDA(cudaEventDestroy(t1));
+        CHECK_CUDA(cudaGraphExecDestroy(exec)); CHECK_CUDA(cudaGraphDestroy(graph));
+        CHECK_CUDA(cudaStreamDestroy(st));
+        CHECK_CUDA(cudaFree(d_qg)); CHECK_CUDA(cudaFree(d_ba)); CHECK_CUDA(cudaFree(d_cin)); CHECK_CUDA(cudaFree(d_cout));
+        CHECK_CUDA(cudaFree(d_cw)); CHECK_CUDA(cudaFree(d_dt)); CHECK_CUDA(cudaFree(d_sa)); CHECK_CUDA(cudaFree(d_sn));
+        CHECK_CUDA(cudaFree(d_sin)); CHECK_CUDA(cudaFree(d_sout)); CHECK_CUDA(cudaFree(d_snaps));
+        CHECK_CUDA(cudaFree(d_dqkv)); CHECK_CUDA(cudaFree(d_dba)); CHECK_CUDA(cudaFree(d_xf)); CHECK_CUDA(cudaFree(d_xs));
+        CHECK_CUDA(cudaFree(d_xo_h)); CHECK_CUDA(cudaFree(d_wout)); CHECK_CUDA(cudaFree(d_y)); CHECK_CUDA(cudaFree(d_pos_g));
+    }
+
     std::printf("qwen4_nvfp4_dense_gpu_test: OK\n");
     return 0;
 }

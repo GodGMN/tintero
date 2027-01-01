@@ -14560,6 +14560,7 @@ struct GpuLayer {
     const float* d_ssm_norm = nullptr;
     const float* d_ssm_conv = nullptr;
     GpuBuf d_conv_state;
+    GpuBuf d_conv_state_alt;    // ping-pong conv_state destination for Mega-Fused Cluster GDN
     GpuBuf d_conv_state_snaps;  // after each token 0..M-2 of a verified block (DFlash2 / MTP)
     GpuBuf d_ssm_state;
     GpuBuf d_ssm_state_first;   // pre-verify state S_0 (single snapshot; rollback replays 0..kept-1)
@@ -14642,6 +14643,9 @@ struct GpuModel::Impl {
     int gdn_parity = 0;
     bool gdn_pingpong_active = false;
     bool gdn_pingpong_pending = false;
+    int gdn_conv_parity = 0;
+    bool gdn_conv_pingpong_active = false;
+    bool gdn_conv_pingpong_pending = false;
     cudaGraphExec_t doorbell_verify_graph[3][kMaxVerifyTokens + 1] = {};
     cudaGraphExec_t slab_decode_graph[3] = {};
     cudaGraphExec_t slab_verify_graph[3][kMaxVerifyTokens + 1] = {};
@@ -15230,7 +15234,12 @@ struct GpuModel::Impl {
     bool cuda_nvfp4_pdl = false;
     bool cuda_hc_rmsnorm_cluster = false;
     bool cuda_hc_down_cluster = false;
+    bool cuda_hc_down_cluster4 = false;
+    bool cuda_hc_zero_quant = false;
     bool cuda_gdn_pingpong = false;
+    bool cuda_gdn_mega = false;
+    bool cuda_moe_zero_quant = false;
+    bool cuda_shexp_overlap = false;
     bool cuda_dflash_fuse = false;
     bool cuda_iq_down_dp4a = false;
     bool cuda_sm120a_fp4_mma = false;
@@ -15608,7 +15617,12 @@ struct GpuModel::Impl {
         cuda_nvfp4_pdl = cuda_pdl && cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_NVFP4_PDL");
         cuda_hc_rmsnorm_cluster = cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_HC_RMSNORM_CLUSTER");
         cuda_hc_down_cluster = cuda_sm120a_fp4_mma && env_flag("TINTERO_QWEN4_HC_DOWN_CLUSTER");
+        cuda_hc_down_cluster4 = cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_HC_DOWN_CLUSTER4");
+        cuda_hc_zero_quant = cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_HC_ZERO_QUANT");
         cuda_gdn_pingpong = (cc_major >= 12) && env_flag_default_on("TINTERO_QWEN4_GDN_PINGPONG");
+        cuda_gdn_mega = cuda_sm120a_fp4_mma && cuda_gdn_pingpong && env_flag_default_on("TINTERO_QWEN4_GDN_MEGA");
+        cuda_moe_zero_quant = cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_MOE_ZERO_QUANT");
+        cuda_shexp_overlap = cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_SHEXP_OVERLAP");
         cuda_dflash_fuse = cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_DFLASH_FUSE");
         rdna4_top20 = (cc_major >= 12) && env_flag_default_on("TINTERO_QWEN4_FAST_TOP20");
         if (const char* v = std::getenv("TINTERO_QWEN4_NVFP4_MMA_MIN_M"); v && *v) {
@@ -16992,6 +17006,7 @@ struct GpuModel::Impl {
                     L.d_ssm_verify_qkv.alloc(size_t(verify_snap_slots) * size_t(ssm_ch_alloc) * sizeof(float));
                     L.d_ssm_verify_ba.alloc(size_t(verify_snap_slots) * size_t(2 * ssm_val_heads) * sizeof(float));
                     L.d_conv_state_snaps.alloc(size_t(verify_snap_slots) * L.d_conv_state.bytes);
+                    L.d_conv_state_alt.alloc(L.d_conv_state.bytes);
                 }
                 if (L.pool_size > 0 && L.id < n_layers) L.d_pool_sum_first.alloc(size_t(verify_snap_slots) * L.d_pool_sum.bytes);
                 if (L.has_ple) L.d_ple_hist_snaps.alloc(size_t(verify_snap_slots) * L.d_ple_hist.bytes);
@@ -17135,7 +17150,8 @@ struct GpuModel::Impl {
         if (cuda_sm120a_fp4_mma && (width % 64 == 0) && (ff_dim % 64 == 0)) {
             const size_t max_nv_elems = std::max({q8_rows * size_t(streams) * size_t(width),
                                                   q8_rows * size_t(k_used) * size_t(ff_dim)});
-            const size_t max_nv_rows = std::max(q8_rows, q8_rows * size_t(k_used));
+            const size_t max_nv_rows = std::max({q8_rows, q8_rows * size_t(k_used),
+                                                 size_t(kMaxVerifyTokens) * size_t(std::max(1, ssm_val_heads))});
             d_nvfp4_x_fp4.alloc(max_nv_elems >> 1);
             d_nvfp4_x_sf.alloc(max_nv_elems >> 4);
             d_nvfp4_x_outer.alloc(max_nv_rows * sizeof(float));
@@ -18121,6 +18137,7 @@ struct GpuModel::Impl {
     template<class Visit>
     static void sequence_buffers(GpuLayer& live, GpuLayer& slot, Visit visit) {
         visit(live.d_conv_state, slot.d_conv_state);
+        visit(live.d_conv_state_alt, slot.d_conv_state_alt);
         visit(live.d_conv_state_snaps, slot.d_conv_state_snaps);
         visit(live.d_ssm_state, slot.d_ssm_state);
         visit(live.d_ssm_state_first, slot.d_ssm_state_first);
@@ -18675,6 +18692,14 @@ struct GpuModel::Impl {
             }
             gdn_parity = 0;
         }
+        gdn_conv_pingpong_active = false;
+        gdn_conv_pingpong_pending = false;
+        if (gdn_conv_parity != 0) {
+            for (auto& L : layers) {
+                if (L.is_recurrent && L.d_conv_state_alt.ptr) std::swap(L.d_conv_state, L.d_conv_state_alt);
+            }
+            gdn_conv_parity = 0;
+        }
         invalidate_hidden_cache();
         if (has_mtp) d_mtp_h.zero(stream);
         df_ctx_len = 0;
@@ -19186,17 +19211,31 @@ struct GpuModel::Impl {
                         mx.up.data, d_low.as<float>(), d_norm_h2.as<__half>(), d_hidden.as<float>(),
                         M, width, stream, cuda_nvfp4_pdl);
                 } else {
-                    nvfp4_dense::launch_hc_down_nvfp4_mma_quant(
-                        mx.down.data, d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
-                        d_nvfp4_x_outer.as<float>(), d_hc_down_part.as<float>(),
-                        d_low_fp4.as<uint8_t>(), d_low_sf.as<uint8_t>(), d_low_outer.as<float>(),
-                        d_scatter.as<float>(), M, mx.down.width, rank, streams, down_rows, stream,
-                        (d_hc_done_cnt.ptr && env_flag("TINTERO_QWEN4_HC_DOWN_FUSED"))
-                            ? d_hc_done_cnt.as<int>() : nullptr,
-                        cuda_nvfp4_pdl);
+                    if (cuda_hc_down_cluster4) {
+                        check_cuda(nvfp4_dense::launch_hc_down_nvfp4_cluster4_fp4(
+                            mx.down.data, d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
+                            d_nvfp4_x_outer.as<float>(), d_low_fp4.as<uint8_t>(), d_low_sf.as<uint8_t>(),
+                            d_low_outer.as<float>(), d_scatter.as<float>(),
+                            M, mx.down.width, rank, streams, down_rows, stream, cuda_nvfp4_pdl),
+                            "launch hc_down_nvfp4_cluster4_fp4");
+                    } else {
+                        nvfp4_dense::launch_hc_down_nvfp4_mma_quant(
+                            mx.down.data, d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
+                            d_nvfp4_x_outer.as<float>(), d_hc_down_part.as<float>(),
+                            d_low_fp4.as<uint8_t>(), d_low_sf.as<uint8_t>(), d_low_outer.as<float>(),
+                            d_scatter.as<float>(), M, mx.down.width, rank, streams, down_rows, stream,
+                            (d_hc_done_cnt.ptr && env_flag("TINTERO_QWEN4_HC_DOWN_FUSED"))
+                                ? d_hc_done_cnt.as<int>() : nullptr,
+                            cuda_nvfp4_pdl);
+                    }
+                    const bool emit_hid_fp4 = cuda_hc_zero_quant && (d_hidden_nvfp4_fp4.ptr != nullptr);
                     nvfp4_dense::launch_hc_up_reduce_nvfp4_mma_small_fp4(
                         mx.up.data, d_low_fp4.as<uint8_t>(), d_low_sf.as<uint8_t>(), d_low_outer.as<float>(),
-                        d_norm_h2.as<__half>(), d_hidden.as<float>(), M, width, stream, cuda_nvfp4_pdl);
+                        d_norm_h2.as<__half>(), d_hidden.as<float>(), M, width, stream, cuda_nvfp4_pdl,
+                        emit_hid_fp4 ? d_hidden_nvfp4_fp4.as<uint8_t>() : nullptr,
+                        emit_hid_fp4 ? d_hidden_nvfp4_sf.as<uint8_t>() : nullptr,
+                        emit_hid_fp4 ? d_hidden_nvfp4_outer.as<float>() : nullptr);
+                    if (emit_hid_fp4) hidden_nvfp4_rows = M;
                 }
             } else {
                 const int ch = streams * width;
@@ -20255,16 +20294,44 @@ struct GpuModel::Impl {
                                                ssm_taps == 4 && ssm_dim == 128 && (ssm_ch % 128 == 0);
             const bool sm120_verify_conv_l2 = (cc_major >= 12) && M <= kMaxVerifyTokens &&
                                               ssm_taps == 4 && ssm_dim == 128 && (ssm_ch % 128 == 0);
-            const bool sm120_verify_gdn_fused = sm120_verify_conv_l2 &&
+            const bool sm120_verify_gdn_mega =
+                cuda_gdn_mega && do_snap && gdn_pingpong_active && gdn_conv_pingpong_active &&
+                !L.rotate_out && !exact_rows && !active_lora_generation &&
+                L.ssm_out.on_gpu && L.ssm_out.type == QUANT_NVFP4 && L.ssm_out.width == 4096 &&
+                L.d_ssm_state_first.ptr != nullptr && L.d_conv_state_alt.ptr != nullptr &&
+                M >= 2 && M <= kMaxVerifyTokens && ssm_taps == 4 && ssm_dim == 128 &&
+                ssm_val_heads == 32 && ssm_key_heads > 0 && (ssm_val_heads % ssm_key_heads == 0);
+            const bool sm120_verify_gdn_fused = !sm120_verify_gdn_mega && sm120_verify_conv_l2 &&
                                                 (ssm_key_heads > 0) && (ssm_val_heads % ssm_key_heads == 0) &&
                                                 d_gdn_conv_cnt.ptr != nullptr &&
                                                 env_flag("TINTERO_QWEN4_VERIFY_GDN_FUSED");
 #else
             const bool sm120_prefill_conv_l2 = false;
             const bool sm120_verify_conv_l2 = false;
+            const bool sm120_verify_gdn_mega = false;
             const bool sm120_verify_gdn_fused = false;
 #endif
 #ifndef STRATA_USE_HIP
+            if (sm120_verify_gdn_mega) {
+                if (gdn_side_ba) {
+                    check_cuda(cudaStreamWaitEvent(stream, qsa_join_ev, 0), "wait gdn ba join");
+                }
+                check_cuda(nvfp4_dense::launch_recurrent_verify_gdn_mega_nvfp4(
+                    qkv_base, qkv_stride, b_base, b_stride, a_base, a_stride, z_base, z_stride,
+                    L.d_conv_state.as<float>(), L.d_conv_state_alt.as<float>(),
+                    L.d_ssm_conv, d_pos.as<int>(), L.d_ssm_dt, L.d_ssm_a, L.d_ssm_norm,
+                    L.d_ssm_state.as<float>(), L.d_ssm_state_first.as<float>(),
+                    L.d_conv_state_snaps.as<float>(), L.d_ssm_verify_qkv.as<float>(),
+                    L.d_ssm_verify_ba.as<float>(),
+                    d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(),
+                    ssm_ch, ssm_key_heads, ssm_val_heads, M, eps, arch.silu_recurrent_gate,
+                    stream, cuda_nvfp4_pdl), "launch recurrent_verify_gdn_mega_nvfp4");
+                nvfp4_dense::launch_nvfp4_mma_small_k128scale(
+                    L.ssm_out.data, d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(),
+                    d_nvfp4_x_outer.as<float>(), d_block_out.as<float>(), M, 4096, L.ssm_out.rows,
+                    stream, cuda_nvfp4_pdl);
+                return;
+            }
             if (sm120_verify_gdn_fused) {
                 if (gdn_side_ba) {
                     check_cuda(cudaStreamWaitEvent(stream, qsa_join_ev, 0), "wait gdn ba join");
@@ -21635,7 +21702,7 @@ struct GpuModel::Impl {
                                        !batch_decode && !batch_verify && M >= 2 && M <= 8 && !reading_prompt &&
                                        env_flag_default_on("TINTERO_QWEN4_FUSE_ROUTE_BUCKET");
         const bool nvfp4_verify_direct_accum =
-            !cached && !L.remote && !batch_decode && !batch_verify &&
+            !cached && !L.remote && !per_tensor_experts && !batch_decode && !batch_verify &&
             cuda_sm120a_fp4_mma && !exact_rows &&
             M >= std::max(2, cuda_nvfp4_mma_min_m) && M <= std::min(kMaxVerifyTokens, kGemvMaxTokens) &&
             !L.moe_fused &&
@@ -21647,6 +21714,29 @@ struct GpuModel::Impl {
             !env_flag("TINTERO_QWEN4_VERIFY_MOE_FUSED_FP4") &&
             !env_flag("TINTERO_QWEN4_VERIFY_MOE_ASYNC") &&
             env_flag_default_on("TINTERO_QWEN4_MOE_DOWN_ATOMIC");
+        const bool overlap_shexp =
+            nvfp4_verify_direct_accum && cuda_shexp_overlap &&
+            !parallel_route && !reading_prompt && qsa_stream &&
+            fuse_router_shexp && !L.rotate_down &&
+            L.gate_shexp.on_gpu && L.up_shexp.on_gpu &&
+            L.gate_shexp.type == QUANT_NVFP4 && L.up_shexp.type == QUANT_NVFP4 &&
+            !L.gate_shexp.lora && !L.up_shexp.lora && (width % 256 == 0);
+        if (overlap_shexp) {
+            // Fork shared expert (gate+up+down into d_block_out) onto qsa_stream concurrently with
+            // moe_route_bucket8_small + moe_nvfp4_mma_gate_up on main stream!
+            ensure_hidden_nvfp4(M);
+            check_cuda(cudaEventRecord(qsa_fork_ev, stream), "record shexp fork");
+            check_cuda(cudaStreamWaitEvent(qsa_stream, qsa_fork_ev, 0), "wait shexp fork");
+            nvfp4_dense::launch_shexp_gate_up_nvfp4_mma_small(
+                L.gate_shexp.data, L.up_shexp.data,
+                d_hidden_nvfp4_fp4.as<uint8_t>(), d_hidden_nvfp4_sf.as<uint8_t>(),
+                d_hidden_nvfp4_outer.as<float>(), d_shexp_g.as<float>(), M, width, sh_ff_dim, qsa_stream,
+                cuda_nvfp4_pdl);
+            nvfp4_dense::launch_shexp_down_nvfp4_mma_small(
+                L.down_shexp.data, d_shexp_g.as<float>(), d_block_out.as<float>(),
+                M, L.down_shexp.rows, qsa_stream, d_shexp_logit.as<float>(), cuda_nvfp4_pdl);
+            check_cuda(cudaEventRecord(qsa_join_ev, qsa_stream), "record shexp join");
+        }
         if (parallel_route) {
             check_cuda(cudaEventRecord(qsa_fork_ev, stream), "record router fork");
             check_cuda(cudaStreamWaitEvent(qsa_stream, qsa_fork_ev, 0), "wait router fork");
@@ -21662,6 +21752,7 @@ struct GpuModel::Impl {
 #else
         const bool fuse_route_bucket = false;
         const bool nvfp4_verify_direct_accum = false;
+        const bool overlap_shexp = false;
 #endif
         route_experts(M, d_exp_ids.as<int>(), d_exp_w.as<float>());
 
@@ -21929,7 +22020,7 @@ struct GpuModel::Impl {
             check_cuda(cudaEventRecord(route_d2h_ev, copy_stream), "record route_d2h");
         }
 
-        shared_expert();
+        if (!overlap_shexp) shared_expert();
 #ifndef STRATA_USE_HIP
         if (parallel_route) check_cuda(cudaStreamWaitEvent(stream, qsa_join_ev, 0), "wait router join");
 #endif
@@ -22680,20 +22771,36 @@ struct GpuModel::Impl {
                                    d_active_experts.as<int>(), d_n_active.as<int>());
                     } else {
                         const bool use_moe_pdl = cuda_nvfp4_pdl && (M <= kMaxVerifyTokens);
-                        launch_pdl(use_moe_pdl, dim3((ff_dim + 31) / 32, max_active), dim3(32, 4), 0, stream,
-                                   nvfp4_k::moe_nvfp4_mma_gate_up_kernel,
-                                   gate_tv.data, gate_tv.expert_bytes,
-                                   up_tv.data, up_tv.expert_bytes,
-                                   d_hidden_nvfp4_fp4.as<uint8_t>(), d_hidden_nvfp4_sf.as<uint8_t>(), d_hidden_nvfp4_outer.as<float>(),
-                                   d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
-                                   d_moe_mid.as<float>(), width, ff_dim, slots_of,
-                                   d_active_experts.as<int>(), d_n_active.as<int>());
-                        const int m_rows = static_cast<int>(pairs);
-                        nvfp4_k::launch_quantize_rows_nvfp4(
-                            d_moe_mid.as<float>(), d_nvfp4_x_fp4.as<uint8_t>(),
-                            d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(), m_rows, ff_dim, stream,
-                            use_moe_pdl);
+                        const bool use_moe_zero_q = cuda_moe_zero_quant && (M <= kMaxVerifyTokens) && (ff_dim % 32 == 0);
+                        if (use_moe_zero_q) {
+                            launch_pdl(use_moe_pdl, dim3((ff_dim + 31) / 32, max_active), dim3(32, 4), 0, stream,
+                                       nvfp4_k::moe_nvfp4_mma_gate_up_emit_fp4_kernel,
+                                       gate_tv.data, gate_tv.expert_bytes,
+                                       up_tv.data, up_tv.expert_bytes,
+                                       d_hidden_nvfp4_fp4.as<uint8_t>(), d_hidden_nvfp4_sf.as<uint8_t>(), d_hidden_nvfp4_outer.as<float>(),
+                                       d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
+                                       d_nvfp4_x_fp4.as<uint8_t>(), d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(),
+                                       width, ff_dim, slots_of,
+                                       d_active_experts.as<int>(), d_n_active.as<int>(), 0.25f);
+                        } else {
+                            launch_pdl(use_moe_pdl, dim3((ff_dim + 31) / 32, max_active), dim3(32, 4), 0, stream,
+                                       nvfp4_k::moe_nvfp4_mma_gate_up_kernel,
+                                       gate_tv.data, gate_tv.expert_bytes,
+                                       up_tv.data, up_tv.expert_bytes,
+                                       d_hidden_nvfp4_fp4.as<uint8_t>(), d_hidden_nvfp4_sf.as<uint8_t>(), d_hidden_nvfp4_outer.as<float>(),
+                                       d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
+                                       d_moe_mid.as<float>(), width, ff_dim, slots_of,
+                                       d_active_experts.as<int>(), d_n_active.as<int>());
+                            const int m_rows = static_cast<int>(pairs);
+                            nvfp4_k::launch_quantize_rows_nvfp4(
+                                d_moe_mid.as<float>(), d_nvfp4_x_fp4.as<uint8_t>(),
+                                d_nvfp4_x_sf.as<uint8_t>(), d_nvfp4_x_outer.as<float>(), m_rows, ff_dim, stream,
+                                use_moe_pdl);
+                        }
                         if (nvfp4_verify_direct_accum) {
+                            if (overlap_shexp) {
+                                check_cuda(cudaStreamWaitEvent(stream, qsa_join_ev, 0), "wait shexp join");
+                            }
                             launch_pdl(use_moe_pdl, dim3((width + 63) / 64, max_active), dim3(32, 4), 0, stream,
                                        nvfp4_k::moe_nvfp4_mma_down_accum_kernel,
                                        L.down_exps.data, L.down_exps.expert_bytes,
@@ -30793,7 +30900,20 @@ struct GpuModel::Impl {
             const int v_mode = use_bp ? 2 : (inline_top20 ? 1 : 0);
             const bool use_pp_step = cuda_gdn_pingpong && ssm_dim == 128 && !cache.total_rows &&
                                      sequences.size() <= 1 && !env_flag("TINTERO_QWEN4_VERIFY_GDN_FUSED");
+            bool use_mega_step = use_pp_step && cuda_gdn_mega && !exact_rows && !active_lora_generation &&
+                                 ssm_taps == 4 && ssm_dim == 128 && ssm_val_heads == 32 &&
+                                 ssm_key_heads > 0 && (ssm_val_heads % ssm_key_heads == 0);
+            if (use_mega_step) {
+                for (const GpuLayer& L : layers) {
+                    if (L.is_recurrent && (L.rotate_out || !L.ssm_out.on_gpu || L.ssm_out.type != QUANT_NVFP4 ||
+                                           L.ssm_out.width != 4096 || !L.d_conv_state_alt.ptr)) {
+                        use_mega_step = false;
+                        break;
+                    }
+                }
+            }
             gdn_pingpong_active = use_pp_step;
+            gdn_conv_pingpong_active = use_mega_step;
             launch_graph(verify_graph[gdn_parity][ablate][v_mode][count], [&] {
                 launch_verify_body_gpu(count, use_bp);
                 if (use_bp && !cache.total_rows) {
@@ -30809,6 +30929,7 @@ struct GpuModel::Impl {
                 }
             }, false, verify_begin_ev);
             gdn_pingpong_active = false;
+            gdn_conv_pingpong_active = false;
             if (verify_end_ev) check_cuda(cudaEventRecord(verify_end_ev, stream), "record verify end");
             const auto submitted = verify_begin_ev ? Clock::now() : Clock::time_point{};
             fetch_graph_status();
@@ -30843,6 +30964,7 @@ struct GpuModel::Impl {
             }
             if (graph_step_kept(count)) {
                 gdn_pingpong_pending = use_pp_step;
+                gdn_conv_pingpong_pending = use_mega_step;
                 pos += count;
                 d_pos_dirty = true;
                 verifying = false;
@@ -30947,7 +31069,8 @@ struct GpuModel::Impl {
                 float* rb_dst = gdn_pingpong_pending ? L.d_ssm_state_first.as<float>() : L.d_ssm_state.as<float>();
                 delta.layers[n_delta++] = {L.d_ssm_verify_qkv.as<float>(), L.d_ssm_verify_ba.as<float>(),
                     L.d_ssm_dt, L.d_ssm_a, rb_saved, rb_dst};
-                if (L.d_conv_state_snaps.bytes && !add(L.d_conv_state, L.d_conv_state_snaps)) return false;
+                GpuBuf& rb_conv_dst = gdn_conv_pingpong_pending ? L.d_conv_state_alt : L.d_conv_state;
+                if (L.d_conv_state_snaps.bytes && !add(rb_conv_dst, L.d_conv_state_snaps)) return false;
             } else if (L.pool_size > 0 && L.id < n_layers && !add(L.d_pool_sum, L.d_pool_sum_first)) {
                 return false;
             }
@@ -31017,7 +31140,8 @@ struct GpuModel::Impl {
                                 rb_dst,
                                 ssm_dim, ssm_key_heads, ssm_val_heads, kept);
                             if (L.d_conv_state_snaps.bytes) {
-                                check_cuda(cudaMemcpyAsync(L.d_conv_state.ptr,
+                                GpuBuf& rb_conv_dst = gdn_conv_pingpong_pending ? L.d_conv_state_alt : L.d_conv_state;
+                                check_cuda(cudaMemcpyAsync(rb_conv_dst.ptr,
                                                            L.d_conv_state_snaps.as<uint8_t>() + snap * L.d_conv_state.bytes,
                                                            L.d_conv_state.bytes, cudaMemcpyDeviceToDevice, stream),
                                            "restore conv state");
@@ -31082,6 +31206,13 @@ struct GpuModel::Impl {
                 if (L.is_recurrent) std::swap(L.d_ssm_state, L.d_ssm_state_first);
             }
             gdn_parity ^= 1;
+        }
+        if (gdn_conv_pingpong_pending) {
+            gdn_conv_pingpong_pending = false;
+            for (GpuLayer& L : layers) {
+                if (L.is_recurrent && L.d_conv_state_alt.ptr) std::swap(L.d_conv_state, L.d_conv_state_alt);
+            }
+            gdn_conv_parity ^= 1;
         }
         if (has_dflash) {
             dflash_inject(verify_start, kept, verify_from_batch ? d_verify_df_taps.as<float>() : d_df_taps.as<float>());

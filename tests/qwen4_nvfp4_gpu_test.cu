@@ -313,6 +313,34 @@ int main() {
             for (size_t i = 0; i < got_acc.size(); ++i) max_acc_err = std::max(max_acc_err, std::fabs(got_acc[i] - ref_acc[i]));
             std::printf("sm_120a verify MoE down_accum (atomicAdd) vs slot+sum: max_abs=%.3e\n", max_acc_err);
             check(max_acc_err < 1e-3f, "verify MoE down_accum matches slot+sum");
+
+            // 2b3. Phase B3a: Verify zero-quant gate_up_emit_fp4 + down_accum (zero mid FP32, zero quant launch!)
+            {
+                uint8_t *d_mfp4 = nullptr, *d_msf = nullptr;
+                float* d_mouter = nullptr;
+                ck(cudaMalloc(&d_mfp4, size_t(pairs) * (FF >> 1)), "b3 mfp4");
+                ck(cudaMalloc(&d_msf, size_t(pairs) * (FF >> 4)), "b3 msf");
+                ck(cudaMalloc(&d_mouter, size_t(pairs) * sizeof(float)), "b3 mouter");
+                ck(cudaMemcpy(d_acc, h_seed.data(), h_seed.size() * sizeof(float), cudaMemcpyHostToDevice), "cp seed b3");
+                nvfp4_k::launch_quantize_rows_nvfp4(d_hid_m, d_xfp4, d_xsf, d_xouter, M, K);
+                nvfp4_k::moe_nvfp4_mma_gate_up_emit_fp4_kernel<<<dim3((FF + 31) / 32, h_nact), dim3(32, 4)>>>(
+                    d_gate, g_eb, d_up, g_eb, d_xfp4, d_xsf, d_xouter, d_off, d_btok,
+                    d_mfp4, d_msf, d_mouter, K, FF, nullptr, d_act, d_nact, 0.25f);
+                nvfp4_k::moe_nvfp4_mma_down_accum_kernel<<<dim3((K + 63) / 64, h_nact), dim3(32, 4)>>>(
+                    d_down, d_eb, d_mfp4, d_msf, d_mouter, d_off, d_btok, d_bw, d_acc, FF, K, nullptr, d_act, d_nact);
+                ck(cudaDeviceSynchronize(), "sync b3 emit_fp4");
+                std::vector<float> got_b3(h_seed.size());
+                ck(cudaMemcpy(got_b3.data(), d_acc, got_b3.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h b3");
+                double b3_ref = 0.0, b3_err = 0.0;
+                for (size_t i = 0; i < got_b3.size(); ++i) {
+                    b3_ref += double(ref_acc[i]) * double(ref_acc[i]);
+                    b3_err += double(got_b3[i] - ref_acc[i]) * double(got_b3[i] - ref_acc[i]);
+                }
+                const double b3_rl2 = std::sqrt(b3_err / std::max(b3_ref, 1e-12));
+                std::printf("Phase B3a zero-quant gate_up_emit_fp4+down_accum vs dynamic-quant W4A4 rel L2: %.4f\n", b3_rl2);
+                check(b3_rl2 < 0.04, "Phase B3a zero-quant MoE matches dynamic-quant W4A4");
+                cudaFree(d_mfp4); cudaFree(d_msf); cudaFree(d_mouter);
+            }
             cudaFree(d_bw); cudaFree(d_acc);
         }
 

@@ -1070,12 +1070,12 @@ __device__ __forceinline__ float exact_dot_q8_raw_warp(const uint8_t* __restrict
         float w[8];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const uint16_t pair = q[i];
+            const uint16_t pair = __ldg(q + i);
             w[2 * i] = static_cast<float>(static_cast<int8_t>(pair & 255));
             w[2 * i + 1] = static_cast<float>(static_cast<int8_t>(pair >> 8));
         }
-        const float4 x0 = *reinterpret_cast<const float4*>(x + base);
-        const float4 x1 = *reinterpret_cast<const float4*>(x + base + 4);
+        const float4 x0 = __ldg(reinterpret_cast<const float4*>(x + base));
+        const float4 x1 = __ldg(reinterpret_cast<const float4*>(x + base + 4));
         float acc = 0.0f;
         acc = fmaf(w[0], x0.x, acc);
         acc = fmaf(w[1], x0.y, acc);
@@ -1262,41 +1262,79 @@ static __global__ void __launch_bounds__(32) bitplane_eval_seed_kernel(
 }
 
 // ---- Stage 2: Exact tile refinement only on surviving tiles (tile_hi >= final_lo) ----
+// Flat 1D work-balanced grid across (chunk16, token) so a single heavy/outlier token saturates ALL SMs,
+// warp-ballot coalesced 16-tile pruning, and warp-uniform dynamic d_max_lo tightening (0-ULP exact!).
 
 template <int SRC>
 static __global__ void __launch_bounds__(128) bitplane_stage2_tiles_kernel(
     ExactWeightSource src, const float* __restrict__ x, const float* __restrict__ d_x_norm,
-    int n_in, int n_vocab, int n_tiles,
-    const unsigned int* __restrict__ d_max_lo,
+    int n_in, int n_vocab, int n_tiles, int T,
+    unsigned int* __restrict__ d_max_lo,
     const float* __restrict__ d_tile_hi,
     unsigned long long* __restrict__ d_best) {
-    const int t = static_cast<int>(blockIdx.y);
-    if (!isfinite(d_x_norm[t])) return;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int global_warp = static_cast<int>(blockIdx.x) * 4 + warp;
     const int total_warps = static_cast<int>(gridDim.x) * 4;
+    const int n_chunks = (n_tiles + 15) >> 4;
+    const int total_work = T * n_chunks;
 
-    const unsigned int lo_ord = d_max_lo[t];
-    const float final_lo = (lo_ord > 0u) ? u32_ordered_to_float(lo_ord) : -INFINITY;
-    const float* th = d_tile_hi + static_cast<size_t>(t) * static_cast<size_t>(n_tiles);
-    const float* xt = x + static_cast<size_t>(t) * static_cast<size_t>(n_in);
+    for (int idx = global_warp; idx < total_work; idx += total_warps) {
+        const int chunk = idx / T;
+        const int t = idx - chunk * T;
+        if (!isfinite(d_x_norm[t])) continue;
 
-    unsigned long long best = 0ull;
-    for (int tile = global_warp; tile < n_tiles; tile += total_warps) {
-        if (th[tile] < final_lo) continue;
-        const int r0 = tile << 4;
-        const int r_end = min(r0 + 16, n_vocab);
-        for (int row = r0; row < r_end; ++row) {
-            const float val = exact_dot_dispatch<SRC>(src, row, xt, n_in, lane);
-            if (lane == 0 && isfinite(val)) {
-                const unsigned long long cand = pack_val_row(val, row);
-                if (cand > best) best = cand;
+        unsigned int lo_ord = (lane == 0)
+            ? *reinterpret_cast<const volatile unsigned int*>(d_max_lo + t) : 0u;
+        lo_ord = __shfl_sync(0xffffffffu, lo_ord, 0);
+        float final_lo = (lo_ord > 0u) ? u32_ordered_to_float(lo_ord) : -INFINITY;
+
+        const float* th = d_tile_hi + static_cast<size_t>(t) * static_cast<size_t>(n_tiles);
+        const int tile0 = chunk << 4;
+        const int tile = tile0 + lane;
+        const bool surv = (lane < 16) && (tile < n_tiles) && (th[tile] >= final_lo);
+        uint32_t mask = __ballot_sync(0xffffffffu, surv);
+        if (!mask) continue;
+
+        const float* xt = x + static_cast<size_t>(t) * static_cast<size_t>(n_in);
+        unsigned long long best = 0ull;
+        while (mask) {
+            const int b = __ffs(mask) - 1;
+            mask &= (mask - 1u);
+            const int cur_tile = tile0 + b;
+
+            // Warp-uniform re-check of dynamic threshold in case another warp raised d_max_lo[t].
+            unsigned int cur_lo = (lane == 0)
+                ? *reinterpret_cast<const volatile unsigned int*>(d_max_lo + t) : 0u;
+            cur_lo = __shfl_sync(0xffffffffu, cur_lo, 0);
+            if (cur_lo > lo_ord) {
+                lo_ord = cur_lo;
+                final_lo = u32_ordered_to_float(lo_ord);
+                if (th[cur_tile] < final_lo) continue;
             }
+
+            const int r0 = cur_tile << 4;
+            const int r_end = min(r0 + 16, n_vocab);
+            for (int row = r0; row < r_end; ++row) {
+                const float val = exact_dot_dispatch<SRC>(src, row, xt, n_in, lane);
+                if (lane == 0 && isfinite(val)) {
+                    const unsigned long long cand = pack_val_row(val, row);
+                    if (cand > best) best = cand;
+                }
+            }
+            if (lane == 0 && best != 0ull) {
+                const unsigned int best_ord = static_cast<unsigned int>(best >> 32);
+                if (best_ord > lo_ord) {
+                    atomicMax(d_max_lo + t, best_ord);
+                    lo_ord = best_ord;
+                }
+            }
+            lo_ord = __shfl_sync(0xffffffffu, lo_ord, 0);
+            final_lo = (lo_ord > 0u) ? u32_ordered_to_float(lo_ord) : -INFINITY;
         }
-    }
-    if (lane == 0 && best != 0ull) {
-        atomicMax(d_best + t, best);
+        if (lane == 0 && best != 0ull) {
+            atomicMax(d_best + t, best);
+        }
     }
 }
 
@@ -1976,13 +2014,15 @@ struct HeadBitplane {
         }
 
         const detail::ExactWeightSource src{hi_tiled, lo_tiled, d_tiled, ref_q8, ref_q8d, ref_raw};
-        const dim3 grid_s2(32u, static_cast<unsigned>(T));
+        const unsigned n_chunks16 = static_cast<unsigned>((active_tiles + 15) >> 4);
+        const unsigned work_blocks = (static_cast<unsigned>(T) * n_chunks16 + 3u) >> 2;
+        const unsigned grid_s2 = std::min(512u, std::max(64u, work_blocks));
         auto launch_exact = [&](auto src_tag) {
             constexpr int kSrc = decltype(src_tag)::value;
             detail::bitplane_eval_seed_kernel<kSrc><<<static_cast<unsigned>(T), 32, 0, stream>>>(
                 src, d_x, d_x_norm, n_in, n_vocab, d_seed_best, d_max_lo, d_best);
             detail::bitplane_stage2_tiles_kernel<kSrc><<<grid_s2, 128, 0, stream>>>(
-                src, d_x, d_x_norm, n_in, n_vocab, active_tiles, d_max_lo, d_tile_hi, d_best);
+                src, d_x, d_x_norm, n_in, n_vocab, active_tiles, T, d_max_lo, d_tile_hi, d_best);
         };
         switch (src_kind) {
             case detail::kSrcQ8Split:  launch_exact(std::integral_constant<int, detail::kSrcQ8Split>{}); break;
