@@ -24,14 +24,8 @@ void check_cuda(cudaError_t st, const char* what) {
 }
 
 void check_cublas(cublasStatus_t st, const char* what) {
-    if (st != CUBLAS_STATUS_SUCCESS) throw std::runtime_error(std::string(what) + " failed");
-}
-
-uint16_t f32_to_f16_bits(float v) {
-    __half h = __float2half(v);
-    uint16_t bits;
-    std::memcpy(&bits, &h, sizeof(bits));
-    return bits;
+    if (st != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error(std::string(what) + " failed (" + std::to_string(int(st)) + ")");
 }
 
 float f16_to_f32(uint16_t bits) {
@@ -363,12 +357,10 @@ __global__ void flash_attn_kernel(const float* q, const float* k, const float* v
     for (int i = threadIdx.x; i < dim; i += blockDim.x) oh[i] = acc[i] * inv;
 }
 
-void gemm_f16_f32(cublasHandle_t cublas, int n, int m, int k, const __half* w, const float* x, float* y) {
+void gemm_f32(cublasHandle_t cublas, int n, int m, int k, const float* w, const float* x, float* y) {
     // y[m, n] = x[m, k] * W[n, k]^T. Weights stored as GGUF [k, n] with k fastest = column-major [k, n].
     const float alpha = 1.f, beta = 0.f;
-    check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha, w, CUDA_R_16F, k, x,
-                              CUDA_R_32F, k, &beta, y, CUDA_R_32F, n, CUBLAS_COMPUTE_32F,
-                              CUBLAS_GEMM_DEFAULT),
+    check_cublas(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha, w, k, x, k, &beta, y, n),
                  "vision gemm");
 }
 
@@ -437,8 +429,8 @@ VisionEncoder::VisionEncoder(const std::string& mmproj, int max_tokens) : impl_(
     const auto* eps = gg.get("clip.vision.attention.layer_norm_epsilon");
     if (eps && eps->is_num()) m.eps = float(eps->num());
 
-    upload_f16(gg, need(gg, "v.patch_embd.weight"), m.patch0);
-    upload_f16(gg, need(gg, "v.patch_embd.weight.1"), m.patch1);
+    upload_f32(gg, need(gg, "v.patch_embd.weight"), m.patch0);
+    upload_f32(gg, need(gg, "v.patch_embd.weight.1"), m.patch1);
     upload_f32(gg, need(gg, "v.patch_embd.bias"), m.patch_bias);
     const auto& pos = need(gg, "v.position_embd.weight");
     upload_f32(gg, pos, m.pos_embd);
@@ -447,9 +439,9 @@ VisionEncoder::VisionEncoder(const std::string& mmproj, int max_tokens) : impl_(
         upload_f32(gg, need(gg, "v.post_ln.weight"), m.post_w);
         upload_f32(gg, need(gg, "v.post_ln.bias"), m.post_b);
     }
-    upload_f16(gg, need(gg, "mm.0.weight"), m.mm0_w);
+    upload_f32(gg, need(gg, "mm.0.weight"), m.mm0_w);
     upload_f32(gg, need(gg, "mm.0.bias"), m.mm0_b);
-    upload_f16(gg, need(gg, "mm.2.weight"), m.mm1_w);
+    upload_f32(gg, need(gg, "mm.2.weight"), m.mm1_w);
     upload_f32(gg, need(gg, "mm.2.bias"), m.mm1_b);
 
     m.layers.resize(m.n_layer);
@@ -460,15 +452,15 @@ VisionEncoder::VisionEncoder(const std::string& mmproj, int max_tokens) : impl_(
         auto& L = m.layers[il];
         upload_f32(gg, need(gg, name("ln1", "weight")), L.ln1_w);
         upload_f32(gg, need(gg, name("ln1", "bias")), L.ln1_b);
-        upload_f16(gg, need(gg, name("attn_qkv", "weight")), L.qkv_w);
+        upload_f32(gg, need(gg, name("attn_qkv", "weight")), L.qkv_w);
         upload_f32(gg, need(gg, name("attn_qkv", "bias")), L.qkv_b);
-        upload_f16(gg, need(gg, name("attn_out", "weight")), L.o_w);
+        upload_f32(gg, need(gg, name("attn_out", "weight")), L.o_w);
         upload_f32(gg, need(gg, name("attn_out", "bias")), L.o_b);
         upload_f32(gg, need(gg, name("ln2", "weight")), L.ln2_w);
         upload_f32(gg, need(gg, name("ln2", "bias")), L.ln2_b);
-        upload_f16(gg, need(gg, name("ffn_up", "weight")), L.up_w);
+        upload_f32(gg, need(gg, name("ffn_up", "weight")), L.up_w);
         upload_f32(gg, need(gg, name("ffn_up", "bias")), L.up_b);
-        upload_f16(gg, need(gg, name("ffn_down", "weight")), L.down_w);
+        upload_f32(gg, need(gg, name("ffn_down", "weight")), L.down_w);
         upload_f32(gg, need(gg, name("ffn_down", "bias")), L.down_b);
         m.weights += L.ln1_w.bytes + L.ln1_b.bytes + L.qkv_w.bytes + L.qkv_b.bytes + L.o_w.bytes + L.o_b.bytes +
                      L.ln2_w.bytes + L.ln2_b.bytes + L.up_w.bytes + L.up_b.bytes + L.down_w.bytes + L.down_b.bytes;
@@ -523,8 +515,8 @@ VisionEncodeResult VisionEncoder::encode_file(const std::string& path) {
                                                                 image.height, m.patch, grid_w, grid_h);
 
     DeviceBuf patch_a(size_t(patches) * dim * 4), patch_b(size_t(patches) * dim * 4);
-    gemm_f16_f32(m.cublas, dim, patches, k_patch, m.patch0.as<__half>(), m.col.as<float>(), patch_a.as<float>());
-    gemm_f16_f32(m.cublas, dim, patches, k_patch, m.patch1.as<__half>(), m.col.as<float>(), patch_b.as<float>());
+    gemm_f32(m.cublas, dim, patches, k_patch, m.patch0.as<float>(), m.col.as<float>(), patch_a.as<float>());
+    gemm_f32(m.cublas, dim, patches, k_patch, m.patch1.as<float>(), m.col.as<float>(), patch_b.as<float>());
     add_f32<<<(size_t(patches) * dim + 255) / 256, 256>>>(patch_a.as<float>(), patch_b.as<float>(),
                                                         size_t(patches) * dim);
     add_bias_f32<<<(patches * dim + 255) / 256, 256>>>(patch_a.as<float>(), m.patch_bias.as<float>(), patches, dim);
@@ -594,7 +586,7 @@ VisionEncodeResult VisionEncoder::encode_file(const std::string& path) {
         auto& L = m.layers[il];
         layer_norm_kernel<<<patches, 256>>>(m.hidden.as<float>(), L.ln1_w.as<float>(), L.ln1_b.as<float>(),
                                             m.norm.as<float>(), patches, dim, m.eps);
-        gemm_f16_f32(m.cublas, dim * 3, patches, dim, L.qkv_w.as<__half>(), m.norm.as<float>(), m.qkv.as<float>());
+        gemm_f32(m.cublas, dim * 3, patches, dim, L.qkv_w.as<float>(), m.norm.as<float>(), m.qkv.as<float>());
         add_bias_f32<<<(patches * dim * 3 + 255) / 256, 256>>>(m.qkv.as<float>(), L.qkv_b.as<float>(), patches,
                                                              dim * 3);
         float* q = m.qkv.as<float>();
@@ -621,17 +613,17 @@ VisionEncodeResult VisionEncoder::encode_file(const std::string& path) {
         flash_attn_kernel<<<grid, 128, d_head * sizeof(float)>>>(qplane.as<float>(), kplane.as<float>(),
                                                                 vplane.as<float>(), m.attn.as<float>(), patches, heads,
                                                                 d_head, 1.f / std::sqrt(float(d_head)));
-        gemm_f16_f32(m.cublas, dim, patches, dim, L.o_w.as<__half>(), m.attn.as<float>(), m.norm.as<float>());
+        gemm_f32(m.cublas, dim, patches, dim, L.o_w.as<float>(), m.attn.as<float>(), m.norm.as<float>());
         add_bias_f32<<<(patches * dim + 255) / 256, 256>>>(m.norm.as<float>(), L.o_b.as<float>(), patches, dim);
         add_f32<<<(size_t(patches) * dim + 255) / 256, 256>>>(m.hidden.as<float>(), m.norm.as<float>(),
                                                             size_t(patches) * dim);
 
         layer_norm_kernel<<<patches, 256>>>(m.hidden.as<float>(), L.ln2_w.as<float>(), L.ln2_b.as<float>(),
                                             m.norm.as<float>(), patches, dim, m.eps);
-        gemm_f16_f32(m.cublas, m.n_ff, patches, dim, L.up_w.as<__half>(), m.norm.as<float>(), m.ff.as<float>());
+        gemm_f32(m.cublas, m.n_ff, patches, dim, L.up_w.as<float>(), m.norm.as<float>(), m.ff.as<float>());
         add_bias_f32<<<(patches * m.n_ff + 255) / 256, 256>>>(m.ff.as<float>(), L.up_b.as<float>(), patches, m.n_ff);
         gelu_tanh_kernel<<<(size_t(patches) * m.n_ff + 255) / 256, 256>>>(m.ff.as<float>(), size_t(patches) * m.n_ff);
-        gemm_f16_f32(m.cublas, dim, patches, m.n_ff, L.down_w.as<__half>(), m.ff.as<float>(), m.norm.as<float>());
+        gemm_f32(m.cublas, dim, patches, m.n_ff, L.down_w.as<float>(), m.ff.as<float>(), m.norm.as<float>());
         add_bias_f32<<<(patches * dim + 255) / 256, 256>>>(m.norm.as<float>(), L.down_b.as<float>(), patches, dim);
         add_f32<<<(size_t(patches) * dim + 255) / 256, 256>>>(m.hidden.as<float>(), m.norm.as<float>(),
                                                             size_t(patches) * dim);
@@ -650,11 +642,11 @@ VisionEncodeResult VisionEncoder::encode_file(const std::string& path) {
                "merger pack");
     const int merged_dim = dim * 4;
     DeviceBuf mm_h(size_t(tokens) * merged_dim * 4);
-    gemm_f16_f32(m.cublas, merged_dim, tokens, merged_dim, m.mm0_w.as<__half>(), m.merged.as<float>(), mm_h.as<float>());
+    gemm_f32(m.cublas, merged_dim, tokens, merged_dim, m.mm0_w.as<float>(), m.merged.as<float>(), mm_h.as<float>());
     add_bias_f32<<<(tokens * merged_dim + 255) / 256, 256>>>(mm_h.as<float>(), m.mm0_b.as<float>(), tokens, merged_dim);
     gelu_tanh_kernel<<<(size_t(tokens) * merged_dim + 255) / 256, 256>>>(mm_h.as<float>(), size_t(tokens) * merged_dim);
     DeviceBuf out(size_t(tokens) * m.proj * 4);
-    gemm_f16_f32(m.cublas, m.proj, tokens, merged_dim, m.mm1_w.as<__half>(), mm_h.as<float>(), out.as<float>());
+    gemm_f32(m.cublas, m.proj, tokens, merged_dim, m.mm1_w.as<float>(), mm_h.as<float>(), out.as<float>());
     add_bias_f32<<<(tokens * m.proj + 255) / 256, 256>>>(out.as<float>(), m.mm1_b.as<float>(), tokens, m.proj);
     check_cuda(cudaDeviceSynchronize(), "vision encode sync");
 
