@@ -1299,6 +1299,7 @@ __global__ void moe_nvfp4_mma_gate_up_emit_fp4_kernel(const uint8_t* __restrict_
         }
         if (t0 + 8 < end) __syncthreads();
     }
+    __syncthreads();
     pdl_trigger();
 #else
     (void)gate_exps; (void)g_eb; (void)up_exps; (void)u_eb;

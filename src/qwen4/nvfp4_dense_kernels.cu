@@ -611,6 +611,7 @@ __global__ void gemm_nvfp4_mma_small_kernel(const uint8_t* __restrict__ w_slab,
         emit_nvfp4_quad<SplitK>(y, M, N, r0, r1, col0, col1,
                                 v0 * sc0, v1 * sc1, v2 * sc0, v3 * sc1);
     }
+    __syncthreads();
     pdl_trigger();
 #else
     (void)w_slab; (void)x_fp4; (void)x_sf; (void)x_outer; (void)y; (void)M; (void)K; (void)N;
@@ -695,6 +696,7 @@ __global__ void gemm_nvfp4_mma_small_u4_kernel(const uint8_t* __restrict__ w_sla
         emit_nvfp4_quad<false>(y, M, N, r0, r1, col0, col1,
                                v0 * sc0, v1 * sc1, v2 * sc0, v3 * sc1);
     }
+    __syncthreads();
     pdl_trigger();
 #else
     (void)w_slab; (void)x_fp4; (void)x_sf; (void)x_outer; (void)y; (void)M; (void)K; (void)N;
@@ -813,6 +815,7 @@ __global__ void gemm_nvfp4_mma_small_u4_nt2_kernel(const uint8_t* __restrict__ w
             emit_nvfp4_quad<false>(y, M, N, rb0, rb1, col0, col1,
                                    vb0 * sc0, vb1 * sc1, vb2 * sc0, vb3 * sc1);
         }
+        __syncthreads();
     }
     pdl_trigger();
 #else
@@ -903,6 +906,7 @@ __global__ void gemm_nvfp4_mma_small_u4_k128scale_kernel(const uint8_t* __restri
         emit_nvfp4_quad<false>(y, M, N, r0, r1, col0, col1,
                                v0 * w_s2, v1 * w_s2, v2 * w_s2, v3 * w_s2);
     }
+    __syncthreads();
     pdl_trigger();
 #else
     (void)w_slab; (void)x_fp4; (void)x_sf; (void)x_outer_k128; (void)y; (void)M; (void)K; (void)N;
@@ -1298,6 +1302,7 @@ __global__ void hc_down_nvfp4_mma_split_kernel(const uint8_t* __restrict__ w_sla
             if (col1 < M) dst[size_t(col1) * down_rows + r1] = (s_red[0][group + 8][col1] + s_red[1][group + 8][col1] + s_red[2][group + 8][col1] + s_red[3][group + 8][col1]) * sc1;
         }
     }
+    __syncthreads();
     pdl_trigger();
 #else
     (void)w_slab; (void)x_fp4; (void)x_sf; (void)x_outer; (void)tmp_part; (void)M; (void)K; (void)down_rows;
@@ -1641,6 +1646,7 @@ __global__ void hc_down_nvfp4_cluster4_fp4_kernel(const uint8_t* __restrict__ w_
             scatter[size_t(m) * streams + (r - rank)] = 2.0f * sigmoid_f(vm);
         }
     }
+    __syncthreads();
     pdl_trigger();
 #else
     (void)w_slab; (void)x_fp4; (void)x_sf; (void)x_outer;
@@ -2569,6 +2575,7 @@ __global__ void hc_up_reduce_nvfp4_mma_fp4_kernel(const uint8_t* __restrict__ w_
             hid_fp4[size_t(t) * (width >> 1) + blockIdx.x * 8 + (loc >> 1)] = static_cast<uint8_t>(pair & 0xFFu);
         }
     }
+    __syncthreads();
     pdl_trigger();
 #else
     (void)w_slab; (void)low_fp4; (void)low_sf; (void)low_outer; (void)normalized_h; (void)hidden; (void)M; (void)width;
@@ -2915,6 +2922,7 @@ __global__ void shexp_fused_gate_up_nvfp4_mma_kernel(const uint8_t* __restrict__
             out[size_t(col1) * ff_dim + row] = (gv * sigmoid_f(gv)) * uv;
         }
     }
+    __syncthreads();
     pdl_trigger();
 #else
     (void)g_slab; (void)u_slab; (void)x_fp4; (void)x_sf; (void)x_outer; (void)out; (void)M; (void)K; (void)ff_dim;
@@ -3043,6 +3051,7 @@ __global__ void shexp_down_nvfp4_mma_kernel(const uint8_t* __restrict__ w_slab,
             if (col1 < M) y[size_t(col1) * width + r1] = (s_red[0][group + 8][col1] + s_red[1][group + 8][col1] + s_red[2][group + 8][col1] + s_red[3][group + 8][col1]) * sc1;
         }
     }
+    __syncthreads();
     pdl_trigger();
 #else
     (void)w_slab; (void)x_f32; (void)y; (void)M; (void)width; (void)shexp_logit;
@@ -3876,6 +3885,7 @@ __global__ void gemm_bf16_mma_small_kernel(const uint8_t* __restrict__ w_bf16, s
             for (int w = 0; w < SPLIT_K; ++w) tot += s_aux[w][lane];
             y_aux[lane] = tot;
         }
+        __syncthreads();
         pdl_trigger();
         return;
     }
@@ -3952,6 +3962,7 @@ __global__ void gemm_bf16_mma_small_kernel(const uint8_t* __restrict__ w_bf16, s
             }
         }
     }
+    __syncthreads();
     pdl_trigger();
 #else
     (void)w_bf16; (void)row_bytes; (void)w_aux_bf16; (void)x; (void)y; (void)y_aux; (void)M; (void)K; (void)N;

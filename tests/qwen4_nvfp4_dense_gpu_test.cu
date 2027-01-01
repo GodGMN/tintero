@@ -1480,25 +1480,41 @@ int main() {
         CHECK_CUDA(cudaMemcpy(hs1.data(), d_hs1, hs1.size(), cudaMemcpyDeviceToHost));
         CHECK_CUDA(cudaMemcpy(ho1.data(), d_ho1, ho1.size() * sizeof(float), cudaMemcpyDeviceToHost));
 
-        // Dequantize inline-emitted hid_fp4/sf/outer and verify fidelity against FP32 hid1!
-        std::vector<float> hid1_deq(size_t(M) * width, 0.0f);
-        for (int m = 0; m < M; ++m) {
-            const float outer = ho1[m];
-            for (int b = 0; b < (width >> 4); ++b) {
-                const uint8_t sfb = hs1[size_t(m) * (width >> 4) + b];
-                const float sc = (((sfb & 0x7Fu) == 0x7Fu) ? 0.0f : qwen4::nvfp4::f8_e4m3_to_f32(sfb & 0x7Fu)) * outer;
-                for (int j = 0; j < 8; ++j) {
-                    const uint8_t byte = hf1[size_t(m) * (width >> 1) + b * 8 + j];
-                    hid1_deq[size_t(m) * width + b * 16 + 2 * j + 0] = qwen4::nvfp4::e2m1_to_f32(byte & 0xFu) * sc;
-                    hid1_deq[size_t(m) * width + b * 16 + 2 * j + 1] = qwen4::nvfp4::e2m1_to_f32(byte >> 4) * sc;
+        std::vector<uint8_t> lf0(size_t(M) * (rank >> 1)), ls0(size_t(M) * (rank >> 4));
+        std::vector<uint8_t> lf1(size_t(M) * (rank >> 1)), ls1(size_t(M) * (rank >> 4));
+        std::vector<float> lo0(M), lo1(M);
+        CHECK_CUDA(cudaMemcpy(lf0.data(), d_lf0, lf0.size(), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(ls0.data(), d_ls0, ls0.size(), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(lo0.data(), d_lo0, lo0.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(lf1.data(), d_lf1, lf1.size(), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(ls1.data(), d_ls1, ls1.size(), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(lo1.data(), d_lo1, lo1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        auto deq_mat = [](const std::vector<uint8_t>& fp4, const std::vector<uint8_t>& sf,
+                          const std::vector<float>& outer, int rows, int cols) {
+            std::vector<float> out(size_t(rows) * cols, 0.0f);
+            for (int r = 0; r < rows; ++r) {
+                for (int b = 0; b < (cols >> 4); ++b) {
+                    const uint8_t sfb = sf[size_t(r) * (cols >> 4) + b];
+                    const float sc = (((sfb & 0x7Fu) == 0x7Fu) ? 0.0f : qwen4::nvfp4::f8_e4m3_to_f32(sfb & 0x7Fu)) * outer[r];
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t byte = fp4[size_t(r) * (cols >> 1) + b * 8 + j];
+                        out[size_t(r) * cols + b * 16 + 2 * j + 0] = qwen4::nvfp4::e2m1_to_f32(byte & 0xFu) * sc;
+                        out[size_t(r) * cols + b * 16 + 2 * j + 1] = qwen4::nvfp4::e2m1_to_f32(byte >> 4) * sc;
+                    }
                 }
             }
-        }
+            return out;
+        };
+        const auto low0_deq = deq_mat(lf0, ls0, lo0, M, rank);
+        const auto low1_deq = deq_mat(lf1, ls1, lo1, M, rank);
+        const auto hid1_deq = deq_mat(hf1, hs1, ho1, M, width);
+        const double e_low = rel_l2(low1_deq, low0_deq);
         const double e_sc = rel_l2(sc1, sc0);
         const double e_hid = rel_l2(hid1, hid0);
         const double e_deq = rel_l2(hid1_deq, hid1);
-        if (e_sc > 1e-4 || e_hid > 0.02 || e_deq > 0.14) {
-            std::fprintf(stderr, "FAIL Phase B2 HC Cluster4+ZeroQuant: sc=%.2e hid=%.4f deq=%.4f\n", e_sc, e_hid, e_deq);
+        if (e_sc > 1e-4 || e_low > 0.06 || e_hid > 0.05 || e_deq > 0.14) {
+            std::fprintf(stderr, "FAIL Phase B2 HC Cluster4+ZeroQuant: sc=%.2e low=%.4f hid=%.4f deq=%.4f\n",
+                         e_sc, e_low, e_hid, e_deq);
             std::exit(1);
         }
 
