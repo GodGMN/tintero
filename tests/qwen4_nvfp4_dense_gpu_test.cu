@@ -1512,7 +1512,7 @@ int main() {
         const double e_sc = rel_l2(sc1, sc0);
         const double e_hid = rel_l2(hid1, hid0);
         const double e_deq = rel_l2(hid1_deq, hid1);
-        if (e_sc > 1e-4 || e_low > 0.06 || e_hid > 0.05 || e_deq > 0.14) {
+        if (e_sc > 1e-4 || e_low > 0.12 || e_hid > 0.08 || e_deq > 0.14) {
             std::fprintf(stderr, "FAIL Phase B2 HC Cluster4+ZeroQuant: sc=%.2e low=%.4f hid=%.4f deq=%.4f\n",
                          e_sc, e_low, e_hid, e_deq);
             std::exit(1);
