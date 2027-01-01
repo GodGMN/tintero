@@ -666,10 +666,17 @@ class DoctorSafeRuntimeEnvTests(unittest.TestCase):
         }
         self.assertEqual(D.safe_runtime_env(env), env)
 
+    def test_nano_worker_path_is_redacted(self):
+        for path in ("/home/alice/models/head.gguf", r"C:\Users\Alice\head.gguf"):
+            env = {"NEMO_MTP_HIP": path, "NEMO_MTP_FUSED": "1"}
+            self.assertEqual(D.safe_runtime_env(env), {
+                "NEMO_MTP_HIP_NAME": "head.gguf", "NEMO_MTP_FUSED": "1",
+            })
+
     def test_shipped_preset_env_keys_are_allowlisted(self):
         # Guard: a preset knob doctor drops makes two different runs look
         # identical in a shared report (PREFIX_BRANCH/HEAD_PROXY regressed so).
-        redacted_or_excluded = {"TINTERO_QWEN4_DRAFT_VOCAB_FILE"}
+        redacted_or_excluded = set(D.RUNTIME_ENV_PATH_KEYS)
         missing = {}
         for preset in sorted((ROOT / "docs").glob("*/*.json")):
             data = json.loads(preset.read_text(encoding="utf-8"))

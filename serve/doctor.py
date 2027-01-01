@@ -46,7 +46,14 @@ try:
 except OSError:
     MAYA_VERSION = None
 
+RUNTIME_ENV_PATH_KEYS = ("TINTERO_QWEN4_DRAFT_VOCAB_FILE", "NEMO_MTP_HIP")
+
 SAFE_RUNTIME_ENV_KEYS = frozenset({
+    "GPU_MAX_HW_QUEUES",
+    "NEMO_MTP_STEPS", "NEMO_MTP_HIP_ROWS", "NEMO_MTP_MIN_GAP", "NEMO_MTP_RECENT",
+    "NEMO_MTP_SHORTLIST", "NEMO_MTP_FUSED",
+    "TINTERO_QWEN4_HALO_VERIFY", "TINTERO_QWEN4_HALO_PREFILL",
+    "TINTERO_QWEN4_VRAM_CAP_MIB", "TINTERO_QWEN4_PLE_HOST_MIB",
     "TINTERO_QWEN4_KV", "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_KV_Q4", "TINTERO_QWEN4_KV_K8V4",
     "TINTERO_QWEN4_ELASTIC", "TINTERO_QWEN4_ELASTIC_KV",
     "TINTERO_QWEN4_VRAM_RESERVE_MIB",
@@ -112,9 +119,9 @@ def safe_runtime_env(env: dict[str, Any] | None) -> dict[str, str]:
             continue
         if v is not None and str(v) != "":
             out[k] = str(v)
-    vocab_file = env.get("TINTERO_QWEN4_DRAFT_VOCAB_FILE")
-    if vocab_file:
-        out["TINTERO_QWEN4_DRAFT_VOCAB_FILE_NAME"] = Path(str(vocab_file).replace("\\", "/")).name
+    for key in RUNTIME_ENV_PATH_KEYS:
+        if env.get(key):
+            out[key + "_NAME"] = safe_basename(env[key]) or ""
     return out
 
 SCHEMA_VERSION = 1
@@ -2094,10 +2101,10 @@ def collect_engine_config(
         env_knobs.update(safe_runtime_env(config_data["env"]))
     if isinstance(srv_rc, dict) and isinstance(srv_rc.get("env"), dict):
         env_knobs.update(safe_runtime_env(srv_rc["env"]))
-        if srv_rc["env"].get("TINTERO_QWEN4_DRAFT_VOCAB_FILE_NAME"):
-            env_knobs["TINTERO_QWEN4_DRAFT_VOCAB_FILE_NAME"] = safe_basename(
-                srv_rc["env"]["TINTERO_QWEN4_DRAFT_VOCAB_FILE_NAME"]
-            ) or ""
+        for key in RUNTIME_ENV_PATH_KEYS:
+            name = key + "_NAME"
+            if srv_rc["env"].get(name):
+                env_knobs[name] = safe_basename(srv_rc["env"][name]) or ""
 
     max_context = (
         clean_int(eng.get("max_context"))
