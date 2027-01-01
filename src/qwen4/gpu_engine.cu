@@ -15617,11 +15617,11 @@ struct GpuModel::Impl {
         cuda_nvfp4_pdl = cuda_pdl && cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_NVFP4_PDL");
         cuda_hc_rmsnorm_cluster = cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_HC_RMSNORM_CLUSTER");
         cuda_hc_down_cluster = cuda_sm120a_fp4_mma && env_flag("TINTERO_QWEN4_HC_DOWN_CLUSTER");
-        cuda_hc_down_cluster4 = cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_HC_DOWN_CLUSTER4");
+        cuda_hc_down_cluster4 = cuda_sm120a_fp4_mma && env_flag("TINTERO_QWEN4_HC_DOWN_CLUSTER4");
         cuda_hc_zero_quant = cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_HC_ZERO_QUANT");
         cuda_gdn_pingpong = (cc_major >= 12) && env_flag_default_on("TINTERO_QWEN4_GDN_PINGPONG");
-        cuda_gdn_mega = cuda_sm120a_fp4_mma && cuda_gdn_pingpong && env_flag_default_on("TINTERO_QWEN4_GDN_MEGA");
-        cuda_moe_zero_quant = cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_MOE_ZERO_QUANT");
+        cuda_gdn_mega = cuda_sm120a_fp4_mma && cuda_gdn_pingpong && env_flag("TINTERO_QWEN4_GDN_MEGA");
+        cuda_moe_zero_quant = cuda_sm120a_fp4_mma && env_flag("TINTERO_QWEN4_MOE_ZERO_QUANT");
         cuda_shexp_overlap = cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_SHEXP_OVERLAP");
         cuda_dflash_fuse = cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_DFLASH_FUSE");
         rdna4_top20 = (cc_major >= 12) && env_flag_default_on("TINTERO_QWEN4_FAST_TOP20");
