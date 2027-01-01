@@ -127,6 +127,11 @@ def safe_runtime_env(env: dict[str, Any] | None) -> dict[str, str]:
 SCHEMA_VERSION = 1
 CORPUS_ID = "tintero-doctor-synthetic-v1"
 CORPUS_SEED = 20261213
+CODING_CORPUS_ID = "tintero-doctor-coding-v1"
+CODING_CORPUS_SEED = 20261214
+CODING_EDIT_TURNS = 2
+DRIFT_WARN_THRESHOLD_PCT = 10.0
+DISPERSION_MIN_MAX_RATIO_THRESHOLD = 0.60
 DEFAULT_DEPTHS = (1024, 8192, 32768, 65536, 131072, 262144)
 QUICK_DEPTHS = (1024, 8192, 32768)
 DEFAULT_GEN_TOKENS = 128
@@ -288,13 +293,28 @@ ALLOWED_DEPTH_AGG_KEYS = frozenset({
     "per_gpu",
 })
 
+ALLOWED_DRIFT_CHECK_KEYS = frozenset({
+    "nominal_depth", "status", "skip_reason",
+    "baseline_prefill_tok_s", "recheck_prefill_tok_s", "prefill_drift_pct",
+    "baseline_decode_tok_s", "recheck_decode_tok_s", "decode_drift_pct",
+    "drift_pct", "threshold_pct", "warning", "warning_message",
+    "run",
+})
+
+ALLOWED_DISPERSION_ALERT_KEYS = frozenset({
+    "nominal_depth", "phase", "metric",
+    "sample_count", "min_value", "max_value",
+    "min_to_max_ratio", "threshold_ratio", "message",
+})
+
 ALLOWED_BENCHMARK_KEYS = frozenset({
     "enabled", "skipped_reason", "simulated_engine",
-    "corpus_id", "corpus_seed", "sizing_method",
+    "workload_profile", "corpus_id", "corpus_seed", "sizing_method",
     "calibrated_chars_per_token", "calibrated_template_overhead",
     "requested_depths", "gen_tokens", "repeats", "warmup_runs_requested",
     "prefix_reuse_enabled", "temperature", "reasoning_effort_sent",
     "max_context", "warmup", "depths", "decode_summary",
+    "drift_check", "dispersion_alerts",
 })
 
 ALLOWED_DIAGNOSTICS_KEYS = frozenset({
@@ -449,46 +469,95 @@ _MODES = (
 )
 _UNITS = ("KiB", "MiB", "GiB", "us", "ms", "slots", "pages", "tiles", "blocks", "lanes")
 
+_CODE_DOMAINS = (
+    "cache", "router", "queue", "pager", "codec", "index",
+    "batch", "token", "frame", "lease", "ring", "table",
+)
+_CODE_VERBS = (
+    "resolve", "compact", "evict", "schedule", "verify", "encode",
+    "decode", "merge", "partition", "rebalance", "acquire", "flush",
+)
+_CODE_ERRORS = (
+    "invalid_bounds", "capacity_exhausted", "stale_epoch", "checksum_mismatch",
+    "slot_locked", "overflow_guard", "empty_window", "alignment_error",
+)
+
 
 class DoctorPromptGenerator:
     """Deterministic, public-vocabulary technical prompt builder up to 256K+ tokens.
 
-    Each numbered block is generated from a fixed seed so consecutive segments stay
-    distinct (avoiding trivial single-token repetition that skews suffix drafters and
-    MoE routers) while remaining 100% reproducible without bundled multi-MB text files.
+    Supports both the default technical prose corpus (`profile="standard"`) and a
+    synthetic coding + repeated-edit workload (`profile="coding"`). Each numbered
+    block is generated from a fixed seed so consecutive segments stay distinct
+    (avoiding trivial single-token repetition that skews suffix drafters and
+    MoE routers) while remaining 100% reproducible without bundled multi-MB files.
     """
 
-    def __init__(self, seed: int = CORPUS_SEED, tokenizer: Any = None, template: Any = None):
+    def __init__(self, seed: int = CORPUS_SEED, tokenizer: Any = None, template: Any = None,
+                 *, profile: str = "standard"):
+        if profile not in ("standard", "coding"):
+            raise ValueError(f"unsupported prompt profile {profile!r}")
+        self.profile = profile
+        self.corpus_id = CODING_CORPUS_ID if profile == "coding" else CORPUS_ID
         self.seed = seed
         self.tokenizer = tokenizer
         self.template = template
-        self.chars_per_token = 3.8
+        self.chars_per_token = 3.5 if profile == "coding" else 3.8
         self.template_overhead = 24
         self._blocks: list[str] = []
+
+    def _standard_block(self, i: int) -> str:
+        rng = random.Random(self.seed ^ ((i + 1) * 0x9E3779B1))
+        sub_a = _SUBSYSTEMS[rng.randrange(len(_SUBSYSTEMS))]
+        sub_b = _SUBSYSTEMS[rng.randrange(len(_SUBSYSTEMS))]
+        act_a = _ACTIONS[rng.randrange(len(_ACTIONS))]
+        act_b = _ACTIONS[rng.randrange(len(_ACTIONS))]
+        mode = _MODES[rng.randrange(len(_MODES))]
+        m1 = _METRICS[rng.randrange(len(_METRICS))]
+        m2 = _METRICS[rng.randrange(len(_METRICS))]
+        u1 = _UNITS[rng.randrange(len(_UNITS))]
+        u2 = _UNITS[rng.randrange(len(_UNITS))]
+        v1 = rng.randint(12, 9980)
+        v2 = rng.randint(100, 65500)
+        v3 = rng.randint(1, 512)
+        code_id = f"sec_{i:05d}_{rng.randint(100, 999)}"
+        return (
+            f"Section {i:05d} ({code_id}): The {mode} {sub_a} {act_a} entries from {sub_b} "
+            f"when {m1}={v1} {u1} and {m2}={v2} {u2} across {v3} active segments. "
+            f"During steady execution, worker {sub_b} {act_b} pending descriptors, updates "
+            f"checkpoint {i % 97:02d}, and records delta={rng.randint(10, 999)} before advancing.\n"
+        )
+
+    def _coding_block(self, i: int) -> str:
+        rng = random.Random(self.seed ^ ((i + 1) * 0x9E3779B1))
+        dom = _CODE_DOMAINS[rng.randrange(len(_CODE_DOMAINS))]
+        verb = _CODE_VERBS[rng.randrange(len(_CODE_VERBS))]
+        err = _CODE_ERRORS[rng.randrange(len(_CODE_ERRORS))]
+        limit = rng.randint(64, 4096)
+        stride = rng.choice((8, 16, 32, 64, 128))
+        weight = rng.randint(1, 19)
+        cls_name = f"{dom.capitalize()}Stage{i:04d}"
+        fn_name = f"{verb}_{dom}_{i:04d}"
+        return (
+            f"# File: src/{dom}/mod_{i:05d}.py\n"
+            f"class {cls_name}:\n"
+            f"    LIMIT = {limit}\n"
+            f"    STRIDE = {stride}\n"
+            f"    def __init__(self, cap: int = {limit}) -> None:\n"
+            f"        self.cap = cap\n"
+            f"        self.items: list[int] = []\n"
+            f"    def {fn_name}(self, values: list[int], epoch: int) -> dict[str, int]:\n"
+            f"        if epoch < 0 or len(values) > self.cap:\n"
+            f"            return {{\"ok\": 0, \"code\": {weight}, \"err\": \"{err}\"}}\n"
+            f"        total = sum((v * {weight} + epoch) % self.STRIDE for v in values)\n"
+            f"        self.items.append(total)\n"
+            f"        return {{\"ok\": 1, \"total\": total, \"count\": len(self.items)}}\n\n"
+        )
 
     def _block(self, idx: int) -> str:
         while len(self._blocks) <= idx:
             i = len(self._blocks)
-            rng = random.Random(self.seed ^ ((i + 1) * 0x9E3779B1))
-            sub_a = _SUBSYSTEMS[rng.randrange(len(_SUBSYSTEMS))]
-            sub_b = _SUBSYSTEMS[rng.randrange(len(_SUBSYSTEMS))]
-            act_a = _ACTIONS[rng.randrange(len(_ACTIONS))]
-            act_b = _ACTIONS[rng.randrange(len(_ACTIONS))]
-            mode = _MODES[rng.randrange(len(_MODES))]
-            m1 = _METRICS[rng.randrange(len(_METRICS))]
-            m2 = _METRICS[rng.randrange(len(_METRICS))]
-            u1 = _UNITS[rng.randrange(len(_UNITS))]
-            u2 = _UNITS[rng.randrange(len(_UNITS))]
-            v1 = rng.randint(12, 9980)
-            v2 = rng.randint(100, 65500)
-            v3 = rng.randint(1, 512)
-            code_id = f"sec_{i:05d}_{rng.randint(100, 999)}"
-            text = (
-                f"Section {i:05d} ({code_id}): The {mode} {sub_a} {act_a} entries from {sub_b} "
-                f"when {m1}={v1} {u1} and {m2}={v2} {u2} across {v3} active segments. "
-                f"During steady execution, worker {sub_b} {act_b} pending descriptors, updates "
-                f"checkpoint {i % 97:02d}, and records delta={rng.randint(10, 999)} before advancing.\n"
-            )
+            text = self._coding_block(i) if self.profile == "coding" else self._standard_block(i)
             self._blocks.append(text)
         return self._blocks[idx]
 
@@ -514,14 +583,24 @@ class DoctorPromptGenerator:
 
     def build_prompt(self, target_tokens: int, *, tag: str, block_offset: int = 0,
                      reasoning_effort: str | None = None, max_tokens_cap: int | None = None) -> str:
-        header = (
-            f"[Tintero Doctor Benchmark | {CORPUS_ID} | tag={tag}]\n"
-            "Technical system trace follows.\n"
-        )
-        footer = (
-            "\nEnd of trace. Continue with a numbered technical checklist of 250 concise items "
-            "starting at Item 1, covering scheduling, memory pools, cache eviction, and verification.\n"
-        )
+        if self.profile == "coding":
+            header = (
+                f"[Tintero Doctor Benchmark | {self.corpus_id} | tag={tag}]\n"
+                "Synthetic repository snapshot follows.\n\n"
+            )
+            footer = (
+                "\nEnd of repository snapshot. Produce a unified diff refactoring the final module above "
+                "to validate negative inputs, preserve deterministic checksums, and add a focused unit test.\n"
+            )
+        else:
+            header = (
+                f"[Tintero Doctor Benchmark | {self.corpus_id} | tag={tag}]\n"
+                "Technical system trace follows.\n"
+            )
+            footer = (
+                "\nEnd of trace. Continue with a numbered technical checklist of 250 concise items "
+                "starting at Item 1, covering scheduling, memory pools, cache eviction, and verification.\n"
+            )
         cap = max_tokens_cap if max_tokens_cap is not None else target_tokens
 
         if self.tokenizer is not None:
@@ -587,8 +666,27 @@ class DoctorPromptGenerator:
         return header + "".join(chunks) + footer
 
     def build_prefix_followup(self, cold_prompt: str, suffix_tokens: int = DEFAULT_PREFIX_SUFFIX_TOKENS,
-                              tag: str = "reuse") -> str:
+                              tag: str = "reuse", edit_turn: int = 1) -> str:
         """Append a deterministic short suffix to cold_prompt so the entire cold_prompt is a prefix."""
+        if self.profile == "coding":
+            edit_focus = (
+                "tighten capacity guard checks and emit a minimal unified diff without rewriting unchanged methods",
+                "add an idempotent reset helper, preserve existing return keys, and extend the unit test assertions",
+                "extract the stride accumulation loop into a helper method and update the diff and regression checks",
+            )[(max(1, edit_turn) - 1) % 3]
+            extra_lines = [
+                f"\n[Edit Pass {edit_turn} | {tag}] Apply the next incremental edit against the preceding code snapshot:",
+                f"Task: {edit_focus}.",
+                "Return only the updated unified diff and test snippet with exact symbol names from the snapshot.",
+            ]
+            suffix = "\n".join(extra_lines) + "\n"
+            want_chars = max(len(suffix), int(suffix_tokens * self.chars_per_token))
+            i = 0
+            while len(suffix) < want_chars:
+                suffix += f"# Edit constraint {edit_turn}.{i + 1}: keep diff hunks minimal and deterministic (rule E{edit_turn}{i + 10}).\n"
+                i += 1
+            return cold_prompt + suffix
+
         extra_lines = [
             f"\n[Follow-up | {tag}] Now continue from the preceding trace without repeating it.",
             "List 250 distinct numbered engineering checks starting at Check 1 covering PCIe bandwidth,",
@@ -616,7 +714,8 @@ class DoctorPromptGenerator:
 # ------------------------------------------------------------------------------------------------ context planning
 def plan_depths(requested_depths: list[int], max_context: int | None, gen_tokens: int,
                 *, run_prefix_reuse: bool = True, exact_tokenizer: bool = False,
-                prefix_suffix_tokens: int = DEFAULT_PREFIX_SUFFIX_TOKENS) -> list[dict[str, Any]]:
+                prefix_suffix_tokens: int = DEFAULT_PREFIX_SUFFIX_TOKENS,
+                reuse_turns: int = 1) -> list[dict[str, Any]]:
     """Plan benchmark depths strictly respecting max_context and reserving room for output tokens."""
     plans: list[dict[str, Any]] = []
     for depth in requested_depths:
@@ -645,7 +744,7 @@ def plan_depths(requested_depths: list[int], max_context: int | None, gen_tokens
 
         margin = 32 if exact_tokenizer else min(2048, max(64, int(0.02 * depth)))
         max_total_prompt = max_context - gen_tokens - margin
-        suffix_reserve = prefix_suffix_tokens if run_prefix_reuse else 0
+        suffix_reserve = prefix_suffix_tokens * max(1, reuse_turns) if run_prefix_reuse else 0
         max_cold_prompt = max_total_prompt - suffix_reserve
 
         if max_cold_prompt < MIN_PROMPT_TOKENS:
@@ -2579,6 +2678,131 @@ def _execute_measured_request(
     return result, None
 
 
+def _signed_drift_pct(baseline: float | None, recheck: float | None) -> float | None:
+    if baseline is None or recheck is None or baseline <= 0:
+        return None
+    return round((recheck - baseline) / baseline * 100.0, 2)
+
+
+def compute_drift_check(
+    nominal_depth: int,
+    baseline_summary: dict[str, Any],
+    recheck_run: dict[str, Any],
+    *,
+    threshold_pct: float = DRIFT_WARN_THRESHOLD_PCT,
+) -> dict[str, Any]:
+    """Compare end-of-sweep re-check at the first measured depth against its initial baseline."""
+    base_pp = clean_float(baseline_summary.get("cold_prefill_tok_s_median"), 2)
+    base_tg = clean_float(baseline_summary.get("cold_decode_tok_s_median"), 2)
+    if recheck_run.get("status") != "ok":
+        return _allow_dict({
+            "nominal_depth": nominal_depth,
+            "status": "error",
+            "skip_reason": None,
+            "baseline_prefill_tok_s": base_pp,
+            "recheck_prefill_tok_s": None,
+            "prefill_drift_pct": None,
+            "baseline_decode_tok_s": base_tg,
+            "recheck_decode_tok_s": None,
+            "decode_drift_pct": None,
+            "drift_pct": None,
+            "threshold_pct": threshold_pct,
+            "warning": False,
+            "warning_message": None,
+            "run": recheck_run,
+        }, ALLOWED_DRIFT_CHECK_KEYS)
+
+    rec_pp = clean_float(recheck_run.get("prefill_tok_s"), 2)
+    rec_tg = clean_float(recheck_run.get("decode_tok_s"), 2)
+    pp_drift = _signed_drift_pct(base_pp, rec_pp)
+    tg_drift = _signed_drift_pct(base_tg, rec_tg)
+    mags = [abs(x) for x in (tg_drift, pp_drift) if x is not None]
+    drift_pct = round(max(mags), 2) if mags else None
+    warning = bool(drift_pct is not None and drift_pct > threshold_pct)
+    warning_msg = None
+    if warning and drift_pct is not None:
+        parts: list[str] = []
+        if tg_drift is not None and abs(tg_drift) > threshold_pct:
+            parts.append(f"decode {tg_drift:+.1f}% ({base_tg} -> {rec_tg} tok/s)")
+        if pp_drift is not None and abs(pp_drift) > threshold_pct:
+            parts.append(f"prefill {pp_drift:+.1f}% ({base_pp} -> {rec_pp} tok/s)")
+        detail = ", ".join(parts) or f"{drift_pct:.1f}%"
+        warning_msg = (
+            f"Drift check at {format_depth_label(nominal_depth)} varied by {drift_pct:.1f}% "
+            f"(>{threshold_pct:.0f}% threshold: {detail}); possible thermal throttling or external contention."
+        )
+    return _allow_dict({
+        "nominal_depth": nominal_depth,
+        "status": "ok",
+        "skip_reason": None,
+        "baseline_prefill_tok_s": base_pp,
+        "recheck_prefill_tok_s": rec_pp,
+        "prefill_drift_pct": pp_drift,
+        "baseline_decode_tok_s": base_tg,
+        "recheck_decode_tok_s": rec_tg,
+        "decode_drift_pct": tg_drift,
+        "drift_pct": drift_pct,
+        "threshold_pct": threshold_pct,
+        "warning": warning,
+        "warning_message": warning_msg,
+        "run": recheck_run,
+    }, ALLOWED_DRIFT_CHECK_KEYS)
+
+
+def check_dispersion(
+    depth_entries: list[dict[str, Any]],
+    *,
+    threshold_ratio: float = DISPERSION_MIN_MAX_RATIO_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """Flag same-mode (same depth and phase) request throughput where min drops below 60% of max."""
+    alerts: list[dict[str, Any]] = []
+    checks = (
+        ("prefill_cold", "cold_runs", "prefill_tok_s"),
+        ("prefill_cold", "cold_runs", "decode_tok_s"),
+        ("prefix_reuse", "reuse_runs", "decode_tok_s"),
+    )
+    for entry in depth_entries:
+        if entry.get("status") not in ("ok", "partial"):
+            continue
+        nominal = entry.get("nominal_depth")
+        lbl = format_depth_label(nominal) if isinstance(nominal, int) else str(nominal)
+        for phase_label, runs_key, metric_key in checks:
+            vals = [
+                float(r[metric_key])
+                for r in (entry.get(runs_key) or [])
+                if r.get("status") == "ok"
+                and isinstance(r.get(metric_key), (int, float))
+                and not isinstance(r.get(metric_key), bool)
+                and math.isfinite(float(r[metric_key]))
+                and float(r[metric_key]) > 0.0
+            ]
+            if len(vals) < 2:
+                continue
+            v_min = min(vals)
+            v_max = max(vals)
+            ratio = v_min / v_max
+            if ratio < threshold_ratio - 1e-9:
+                pct_of_max = round(ratio * 100.0, 1)
+                thresh_pct = round(threshold_ratio * 100.0, 0)
+                alerts.append(_allow_dict({
+                    "nominal_depth": nominal,
+                    "phase": phase_label,
+                    "metric": metric_key,
+                    "sample_count": len(vals),
+                    "min_value": round(v_min, 2),
+                    "max_value": round(v_max, 2),
+                    "min_to_max_ratio": round(ratio, 4),
+                    "threshold_ratio": threshold_ratio,
+                    "message": (
+                        f"High dispersion at {lbl} ({phase_label} {metric_key}): "
+                        f"min {v_min:.2f} is {pct_of_max:.1f}% of max {v_max:.2f} "
+                        f"(<{thresh_pct:.0f}% threshold across {len(vals)} runs); "
+                        f"possible late disk I/O (PLE or tier-3) or CPU/GPU contention."
+                    ),
+                }, ALLOWED_DISPERSION_ALERT_KEYS))
+    return alerts
+
+
 def run_benchmark(
     client: TinteroClient,
     model_id: str,
@@ -2597,10 +2821,15 @@ def run_benchmark(
     gpu_indices: list[int] | None = None,
     sample_interval_s: float = 0.5,
     simulated_engine: bool = False,
+    coding: bool = False,
     log=lambda s: None,
 ) -> dict[str, Any]:
     """Run warmup + multi-depth cold-prefill and prefix-reuse benchmarks."""
     exact_tok = prompt_gen.tokenizer is not None
+    profile = "coding" if (coding or prompt_gen.profile == "coding") else "standard"
+    corpus_id = prompt_gen.corpus_id
+    corpus_seed = prompt_gen.seed
+    reuse_turns = CODING_EDIT_TURNS if (profile == "coding" and run_prefix_reuse) else 1
     warmup_results: list[dict[str, Any]] = []
 
     if max_context is None or max_context <= 0:
@@ -2608,8 +2837,9 @@ def run_benchmark(
             "enabled": False,
             "skipped_reason": "unknown_max_context",
             "simulated_engine": simulated_engine,
-            "corpus_id": CORPUS_ID,
-            "corpus_seed": CORPUS_SEED,
+            "workload_profile": profile,
+            "corpus_id": corpus_id,
+            "corpus_seed": corpus_seed,
             "sizing_method": "exact_local_tokenizer" if exact_tok else "calibrated_chars",
             "calibrated_chars_per_token": prompt_gen.chars_per_token if not exact_tok else None,
             "calibrated_template_overhead": prompt_gen.template_overhead if not exact_tok else None,
@@ -2623,8 +2853,11 @@ def run_benchmark(
             "max_context": max_context,
             "warmup": [],
             "depths": plan_depths(depths, max_context, gen_tokens,
-                                  run_prefix_reuse=run_prefix_reuse, exact_tokenizer=exact_tok),
+                                  run_prefix_reuse=run_prefix_reuse, exact_tokenizer=exact_tok,
+                                  reuse_turns=reuse_turns),
             "decode_summary": [],
+            "drift_check": None,
+            "dispersion_alerts": [],
         }, ALLOWED_BENCHMARK_KEYS)
 
     # 1. Warmup (separate from measured runs; also calibrates chars_per_token if no local tokenizer).
@@ -2653,6 +2886,7 @@ def run_benchmark(
     plans = plan_depths(
         depths, max_context, gen_tokens,
         run_prefix_reuse=run_prefix_reuse, exact_tokenizer=exact_tok,
+        reuse_turns=reuse_turns,
     )
 
     depth_entries: list[dict[str, Any]] = []
@@ -2695,7 +2929,8 @@ def run_benchmark(
             # If character-calibrated prompt slightly overshot max_context, recalibrate once and retry.
             if cold_res["status"] == "error" and overflow_n and not exact_tok:
                 prompt_gen.update_calibration(cold_prompt, overflow_n)
-                safe_cap = max(MIN_PROMPT_TOKENS, max_context - gen_tokens - (DEFAULT_PREFIX_SUFFIX_TOKENS if run_prefix_reuse else 0) - 96)
+                suffix_res_total = DEFAULT_PREFIX_SUFFIX_TOKENS * reuse_turns if run_prefix_reuse else 0
+                safe_cap = max(MIN_PROMPT_TOKENS, max_context - gen_tokens - suffix_res_total - 96)
                 retry_target = min(cold_target, safe_cap)
                 cold_prompt = prompt_gen.build_prompt(
                     retry_target, tag=tag_cold + "-cal", block_offset=offset,
@@ -2714,24 +2949,44 @@ def run_benchmark(
 
             if run_prefix_reuse and cold_res["status"] == "ok":
                 actual_cold_toks = cold_res.get("prompt_tokens") or cold_target
-                remaining_for_suffix = max_context - gen_tokens - actual_cold_toks - 16
-                if remaining_for_suffix >= 16:
+                running_prompt = cold_prompt
+                running_tokens = actual_cold_toks
+                for turn in range(1, reuse_turns + 1):
+                    remaining_for_suffix = max_context - gen_tokens - running_tokens - 16
+                    if remaining_for_suffix < 16:
+                        break
                     suffix_budget = min(DEFAULT_PREFIX_SUFFIX_TOKENS, remaining_for_suffix)
-                    reuse_prompt = prompt_gen.build_prefix_followup(
-                        cold_prompt, suffix_tokens=suffix_budget, tag=f"reuse-d{nominal}-r{rep}"
+                    reuse_tag = (
+                        f"reuse-d{nominal}-r{rep}-e{turn}" if profile == "coding"
+                        else f"reuse-d{nominal}-r{rep}"
                     )
+                    reuse_prompt = prompt_gen.build_prefix_followup(
+                        running_prompt, suffix_tokens=suffix_budget, tag=reuse_tag, edit_turn=turn,
+                    )
+                    turn_label = f" edit {turn}/{reuse_turns}" if profile == "coding" else ""
                     log(
                         f"[doctor] depth {format_depth_label(nominal)} rep {rep}/{repeats}: "
-                        f"prefix reuse (+~{suffix_budget} tok, gen {gen_tokens}) ..."
+                        f"prefix reuse{turn_label} (+~{suffix_budget} tok, gen {gen_tokens}) ..."
+                    )
+                    reuse_repeat_idx = (rep - 1) * reuse_turns + turn if profile == "coding" else rep
+                    target_reuse = (
+                        (running_tokens + suffix_budget) if profile == "coding"
+                        else (reuse_target or (running_tokens + suffix_budget))
                     )
                     reuse_res, _ = _execute_measured_request(
                         client, model_id, reuse_prompt, gen_tokens,
-                        phase="prefix_reuse", repeat=rep,
-                        target_prompt_tokens=reuse_target or (actual_cold_toks + suffix_budget),
-                        temperature=temperature, reasoning_effort=reasoning_effort, seed=142 + rep,
-                        nvml_reader=nvml_reader, gpu_index=gpu_index, gpu_indices=gpu_indices, sample_interval_s=sample_interval_s,
+                        phase="prefix_reuse", repeat=reuse_repeat_idx,
+                        target_prompt_tokens=target_reuse,
+                        temperature=temperature, reasoning_effort=reasoning_effort,
+                        seed=142 + reuse_repeat_idx,
+                        nvml_reader=nvml_reader, gpu_index=gpu_index, gpu_indices=gpu_indices,
+                        sample_interval_s=sample_interval_s,
                     )
                     reuse_runs.append(reuse_res)
+                    if reuse_res["status"] != "ok":
+                        break
+                    running_prompt = reuse_prompt
+                    running_tokens = reuse_res.get("prompt_tokens") or (running_tokens + suffix_budget)
 
         agg = _aggregate_depth(cold_runs, reuse_runs)
         status = "ok"
@@ -2759,12 +3014,83 @@ def run_benchmark(
                 "decode_pcie_rx_mb_s": agg.get("decode_pcie_rx_mb_s_mean"),
             })
 
+    # 3. End-of-sweep drift check: repeat the first measured depth cold to detect throttling/contention.
+    first_measured = next(
+        (
+            d for d in depth_entries
+            if d.get("status") in ("ok", "partial")
+            and isinstance(d.get("summary"), dict)
+            and d.get("target_cold_prompt_tokens") is not None
+        ),
+        None,
+    )
+    if first_measured is not None:
+        drift_nominal = first_measured["nominal_depth"]
+        drift_target = first_measured["target_cold_prompt_tokens"]
+        drift_prompt = prompt_gen.build_prompt(
+            drift_target, tag=f"drift-d{drift_nominal}", block_offset=900000,
+            reasoning_effort=reasoning_effort, max_tokens_cap=drift_target,
+        )
+        log(
+            f"[doctor] drift check: repeating {format_depth_label(drift_nominal)} cold prefill "
+            f"(target {drift_target} tok, gen {gen_tokens}) ..."
+        )
+        drift_res, overflow_n = _execute_measured_request(
+            client, model_id, drift_prompt, gen_tokens,
+            phase="drift_check", repeat=1, target_prompt_tokens=drift_target,
+            temperature=temperature, reasoning_effort=reasoning_effort, seed=43,
+            nvml_reader=nvml_reader, gpu_index=gpu_index, gpu_indices=gpu_indices,
+            sample_interval_s=sample_interval_s,
+        )
+        if drift_res["status"] == "error" and overflow_n and not exact_tok:
+            prompt_gen.update_calibration(drift_prompt, overflow_n)
+            safe_cap = max(MIN_PROMPT_TOKENS, max_context - gen_tokens - 96)
+            retry_target = min(drift_target, safe_cap)
+            drift_prompt = prompt_gen.build_prompt(
+                retry_target, tag=f"drift-d{drift_nominal}-cal", block_offset=900000,
+                reasoning_effort=reasoning_effort, max_tokens_cap=retry_target,
+            )
+            drift_res, _ = _execute_measured_request(
+                client, model_id, drift_prompt, gen_tokens,
+                phase="drift_check", repeat=1, target_prompt_tokens=retry_target,
+                temperature=temperature, reasoning_effort=reasoning_effort, seed=43,
+                nvml_reader=nvml_reader, gpu_index=gpu_index, gpu_indices=gpu_indices,
+                sample_interval_s=sample_interval_s,
+            )
+        drift_check = compute_drift_check(drift_nominal, first_measured["summary"], drift_res)
+        if drift_check.get("warning") and drift_check.get("warning_message"):
+            log(f"[doctor] warning: {drift_check['warning_message']}")
+    else:
+        drift_check = _allow_dict({
+            "nominal_depth": None,
+            "status": "skipped",
+            "skip_reason": "no_measured_depth",
+            "baseline_prefill_tok_s": None,
+            "recheck_prefill_tok_s": None,
+            "prefill_drift_pct": None,
+            "baseline_decode_tok_s": None,
+            "recheck_decode_tok_s": None,
+            "decode_drift_pct": None,
+            "drift_pct": None,
+            "threshold_pct": DRIFT_WARN_THRESHOLD_PCT,
+            "warning": False,
+            "warning_message": None,
+            "run": None,
+        }, ALLOWED_DRIFT_CHECK_KEYS)
+
+    # 4. Same-mode dispersion alerts (min < 60% of max within a single depth and phase).
+    dispersion_alerts = check_dispersion(depth_entries)
+    for alert in dispersion_alerts:
+        if alert.get("message"):
+            log(f"[doctor] warning: {alert['message']}")
+
     return _allow_dict({
         "enabled": True,
         "skipped_reason": None,
         "simulated_engine": simulated_engine,
-        "corpus_id": CORPUS_ID,
-        "corpus_seed": CORPUS_SEED,
+        "workload_profile": profile,
+        "corpus_id": corpus_id,
+        "corpus_seed": corpus_seed,
         "sizing_method": "exact_local_tokenizer" if exact_tok else "calibrated_chars",
         "calibrated_chars_per_token": prompt_gen.chars_per_token if not exact_tok else None,
         "calibrated_template_overhead": prompt_gen.template_overhead if not exact_tok else None,
@@ -2779,6 +3105,8 @@ def run_benchmark(
         "warmup": warmup_results,
         "depths": depth_entries,
         "decode_summary": decode_summary,
+        "drift_check": drift_check,
+        "dispersion_alerts": dispersion_alerts,
     }, ALLOWED_BENCHMARK_KEYS)
 
 
@@ -2887,6 +3215,16 @@ def build_availability_and_notes(
     ]
     if benchmark.get("simulated_engine"):
         notes.append("SIMULATED ENGINE: results were collected against Tintero's mock engine and do not reflect real GPU performance.")
+    if benchmark.get("workload_profile") == "coding":
+        notes.append(
+            f"Coding profile (`--coding`, corpus `{CODING_CORPUS_ID}`) uses synthetic source-code snapshots and repeated-edit turns; do not compare directly against default `{CORPUS_ID}` runs."
+        )
+    drift_info = benchmark.get("drift_check")
+    if isinstance(drift_info, dict) and drift_info.get("warning") and drift_info.get("warning_message"):
+        notes.append(str(drift_info["warning_message"]))
+    for alert in benchmark.get("dispersion_alerts") or []:
+        if isinstance(alert, dict) and alert.get("message"):
+            notes.append(str(alert["message"]))
     if benchmark.get("sizing_method") == "calibrated_chars":
         notes.append(
             "Prompt lengths were character-calibrated against server-reported prompt_tokens (no local GGUF tokenizer loaded); compare actual_prompt_tokens rather than nominal depth labels."
@@ -2984,12 +3322,16 @@ def validate_report_schema(report: dict[str, Any]) -> None:
                 if extra_pg:
                     raise ValueError(f"Disallowed keys in {win}.per_gpu: {sorted(extra_pg)}")
 
-    for run in (report.get("benchmark") or {}).get("warmup") or []:
+    bench_sec = report.get("benchmark") or {}
+    wp_prof = bench_sec.get("workload_profile")
+    if wp_prof is not None and wp_prof not in ("standard", "coding"):
+        raise ValueError(f"Invalid benchmark.workload_profile: {wp_prof!r}")
+    for run in bench_sec.get("warmup") or []:
         extra_w = set(run.keys()) - ALLOWED_REQUEST_RESULT_KEYS
         if extra_w:
             raise ValueError(f"Disallowed keys in warmup result: {sorted(extra_w)}")
         _validate_run_telemetry(run)
-    for depth in (report.get("benchmark") or {}).get("depths") or []:
+    for depth in bench_sec.get("depths") or []:
         extra = set(depth.keys()) - ALLOWED_DEPTH_SUMMARY_KEYS
         if extra:
             raise ValueError(f"Disallowed keys in benchmark.depths: {sorted(extra)}")
@@ -3006,6 +3348,30 @@ def validate_report_schema(report: dict[str, Any]) -> None:
                 extra_pg = set(item.keys()) - ALLOWED_PER_GPU_DEPTH_AGG_KEYS
                 if extra_pg:
                     raise ValueError(f"Disallowed keys in depth summary.per_gpu: {sorted(extra_pg)}")
+    dc = bench_sec.get("drift_check")
+    if dc is not None:
+        if not isinstance(dc, dict):
+            raise ValueError("benchmark.drift_check must be a dict or None")
+        extra_dc = set(dc.keys()) - ALLOWED_DRIFT_CHECK_KEYS
+        if extra_dc:
+            raise ValueError(f"Disallowed keys in benchmark.drift_check: {sorted(extra_dc)}")
+        if dc.get("run") is not None:
+            if not isinstance(dc["run"], dict):
+                raise ValueError("benchmark.drift_check.run must be a dict or None")
+            extra_dr = set(dc["run"].keys()) - ALLOWED_REQUEST_RESULT_KEYS
+            if extra_dr:
+                raise ValueError(f"Disallowed keys in drift_check.run: {sorted(extra_dr)}")
+            _validate_run_telemetry(dc["run"])
+    disp = bench_sec.get("dispersion_alerts")
+    if disp is not None:
+        if not isinstance(disp, list):
+            raise ValueError("benchmark.dispersion_alerts must be a list")
+        for alert in disp:
+            if not isinstance(alert, dict):
+                raise ValueError("Each item in benchmark.dispersion_alerts must be a dict")
+            extra_da = set(alert.keys()) - ALLOWED_DISPERSION_ALERT_KEYS
+            if extra_da:
+                raise ValueError(f"Disallowed keys in benchmark.dispersion_alerts: {sorted(extra_da)}")
 
 
 # ------------------------------------------------------------------------------------------------ markdown renderer
@@ -3224,8 +3590,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         if bench.get("simulated_engine"):
             lines.append("> **WARNING: SIMULATED / MOCK ENGINE** — numbers below are synthetic test data, not real GPU measurements.")
             lines.append("")
+        profile_note = f", `profile={bench['workload_profile']}`" if bench.get("workload_profile") == "coding" else ""
         lines.append(
-            f"- Corpus: `{bench['corpus_id']}` (seed `{bench['corpus_seed']}`, sizing `{bench['sizing_method']}`), "
+            f"- Corpus: `{bench['corpus_id']}` (seed `{bench['corpus_seed']}`, sizing `{bench['sizing_method']}`{profile_note}), "
             f"`gen={bench['gen_tokens']}`, `repeats={bench['repeats']}`, `temperature={bench['temperature']}`, "
             f"`reasoning_effort={bench['reasoning_effort_sent']}`, `max_context={bench['max_context']}`"
         )
@@ -3337,6 +3704,37 @@ def render_markdown(report: dict[str, Any]) -> str:
         if skipped_rows:
             lines += ["", "### Skipped Depths", ""] + skipped_rows
 
+        drift_info = bench.get("drift_check")
+        disp_alerts = bench.get("dispersion_alerts")
+        if isinstance(drift_info, dict) or disp_alerts is not None:
+            lines += ["", "### Reliability Checks (Drift & Dispersion)", ""]
+            if isinstance(drift_info, dict):
+                d_st = drift_info.get("status")
+                if d_st == "ok":
+                    d_lbl = format_depth_label(drift_info["nominal_depth"]) if isinstance(drift_info.get("nominal_depth"), int) else "N/A"
+                    d_pct = _fmt(drift_info.get("drift_pct"), "%", 1)
+                    tg_d = f"{drift_info['decode_drift_pct']:+.1f}%" if drift_info.get("decode_drift_pct") is not None else "N/A"
+                    pp_d = f"{drift_info['prefill_drift_pct']:+.1f}%" if drift_info.get("prefill_drift_pct") is not None else "N/A"
+                    verdict = "**WARNING**" if drift_info.get("warning") else "OK"
+                    lines.append(
+                        f"- End-of-sweep drift ({d_lbl} cold re-check): {verdict}, max variation `{d_pct}` "
+                        f"(decode `{tg_d}`: `{_fmt(drift_info.get('baseline_decode_tok_s'), '', 1)}` -> `{_fmt(drift_info.get('recheck_decode_tok_s'), '', 1)}` tok/s; "
+                        f"prefill `{pp_d}`: `{_fmt(drift_info.get('baseline_prefill_tok_s'), '', 1)}` -> `{_fmt(drift_info.get('recheck_prefill_tok_s'), '', 1)}` tok/s)"
+                    )
+                    if drift_info.get("warning") and drift_info.get("warning_message"):
+                        lines.append(f"  - {drift_info['warning_message']}")
+                elif d_st == "error":
+                    d_lbl = format_depth_label(drift_info["nominal_depth"]) if isinstance(drift_info.get("nominal_depth"), int) else "N/A"
+                    err_code = ((drift_info.get("run") or {}).get("error_code") or "error")
+                    lines.append(f"- End-of-sweep drift ({d_lbl} cold re-check): error (`{err_code}`)")
+                else:
+                    lines.append(f"- End-of-sweep drift: skipped (`{_fmt(drift_info.get('skip_reason'))}`)")
+            if disp_alerts:
+                for alert in disp_alerts:
+                    lines.append(f"- **WARNING** (dispersion): {alert.get('message')}")
+            elif disp_alerts is not None:
+                lines.append("- Request dispersion: OK (no same-mode min/max ratio below 60%).")
+
     lines += ["", "## Metric Availability & Limits", ""]
     for key, info in avail.items():
         state = "available" if info.get("available") else "unavailable (N/A)"
@@ -3442,6 +3840,7 @@ def run_doctor(
     warmup_runs: int = 1,
     run_prefix_reuse: bool = True,
     no_bench: bool = False,
+    coding: bool = False,
     memory_limits: bool = False,
     temperature: float = 0.0,
     reasoning_effort: str = "server-default",
@@ -3609,13 +4008,18 @@ def run_doctor(
         )
 
         depth_list = list(depths) if depths is not None else list(DEFAULT_DEPTHS)
+        profile = "coding" if coding else "standard"
+        corpus_id = CODING_CORPUS_ID if coding else CORPUS_ID
+        corpus_seed = CODING_CORPUS_SEED if coding else CORPUS_SEED
+        reuse_turns = CODING_EDIT_TURNS if (coding and run_prefix_reuse) else 1
         if no_bench or client is None:
             benchmark = _allow_dict({
                 "enabled": False,
                 "skipped_reason": "no_bench_flag" if no_bench else "no_server_configured",
                 "simulated_engine": simulated_engine,
-                "corpus_id": CORPUS_ID,
-                "corpus_seed": CORPUS_SEED,
+                "workload_profile": profile,
+                "corpus_id": corpus_id,
+                "corpus_seed": corpus_seed,
                 "sizing_method": "exact_local_tokenizer" if tok is not None else "calibrated_chars",
                 "calibrated_chars_per_token": None,
                 "calibrated_template_overhead": None,
@@ -3629,12 +4033,15 @@ def run_doctor(
                 "max_context": engine_config.get("max_context"),
                 "warmup": [],
                 "depths": plan_depths(depth_list, engine_config.get("max_context"), gen_tokens,
-                                      run_prefix_reuse=run_prefix_reuse, exact_tokenizer=tok is not None),
+                                      run_prefix_reuse=run_prefix_reuse, exact_tokenizer=tok is not None,
+                                      reuse_turns=reuse_turns),
                 "decode_summary": [],
+                "drift_check": None,
+                "dispersion_alerts": [],
             }, ALLOWED_BENCHMARK_KEYS)
         else:
             model_id = engine_config.get("model_id") or "qwen4"
-            prompt_gen = DoctorPromptGenerator(seed=CORPUS_SEED, tokenizer=tok, template=tmpl)
+            prompt_gen = DoctorPromptGenerator(seed=corpus_seed, tokenizer=tok, template=tmpl, profile=profile)
             probed_gpu_indices = [
                 g["index"] for g in (hardware.get("gpus") or [])
                 if isinstance(g.get("index"), int) and not isinstance(g.get("index"), bool)
@@ -3657,6 +4064,7 @@ def run_doctor(
                 gpu_indices=bench_gpu_indices,
                 sample_interval_s=sample_interval_s,
                 simulated_engine=simulated_engine,
+                coding=coding,
                 log=log,
             )
 
@@ -3752,6 +4160,8 @@ def build_parser(prog: str = "tintero.py doctor") -> argparse.ArgumentParser:
                     help="comma-separated context depths (default: 1k,8k,32k,64k,128k,256k)")
     ap.add_argument("--quick", action="store_true",
                     help="shorthand for --depths 1k,8k,32k")
+    ap.add_argument("--coding", action="store_true",
+                    help="use synthetic coding and repeated-edit workload profile (privacy-safe)")
     ap.add_argument("--gen", type=int, default=DEFAULT_GEN_TOKENS,
                     help=f"output tokens reserved & generated per measured request (default: {DEFAULT_GEN_TOKENS})")
     ap.add_argument("--repeats", type=int, default=1,
@@ -3838,6 +4248,7 @@ def main(argv: list[str] | None = None, *, prog: str = "tintero.py doctor") -> i
             warmup_runs=args.warmup,
             run_prefix_reuse=not args.no_prefix_reuse,
             no_bench=args.no_bench,
+            coding=args.coding,
             memory_limits=args.memory_limits,
             temperature=args.temperature,
             reasoning_effort=args.reasoning_effort,
