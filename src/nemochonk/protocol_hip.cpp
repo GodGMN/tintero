@@ -143,7 +143,12 @@ struct Session {
         if (mtp && pos < req.prompt.size()) {
             logits = gpu.prefill_mtp(std::span(req.prompt).subspan(pos), prefix_state, stop,
                 [&](std::span<const int> ids, std::span<const float> rows) {
-                    mtp->update(pos, ids, rows, 0);
+                    // Each state precedes its token. Keep the two spans in
+                    // lockstep even when the target outgrows a worker frame.
+                    for (size_t i = 0; i < ids.size(); i += mtp_batch) {
+                        auto frame = ids.subspan(i, std::min<size_t>(mtp_batch, ids.size()-i));
+                        mtp->update(pos+int(i), frame, rows.subspan(i*width, frame.size()*width), 0);
+                    }
                     prefix.advance(gpu, ids, req.prompt);
                     progress(ids.size());
                 });

@@ -9,6 +9,87 @@
 
 namespace qwen4 {
 
+// One workgroup owns an entire value head, so the recurrence can pass its
+// output to the RMS/gate reduction in LDS. Each wave keeps several state
+// rows in registers while the tokens are consumed in causal order.
+template<int MaxTokens>
+static __global__ void halo_verify_delta_gate_kernel(
+        const float* __restrict__ qkv, size_t stride, const float* beta, const float* alpha,
+        size_t ba_stride, const float* dt, const float* a, float* __restrict__ state,
+        float* __restrict__ out, int keys, int heads, int tokens, float* __restrict__ saved,
+        const float* z, size_t z_stride, const float* norm, float eps, bool silu) {
+    static_assert(MaxTokens == 4 || MaxTokens == 8);
+    constexpr int Waves = MaxTokens * 4, Rows = 128 / Waves;
+    auto sum32 = [](float x) {
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) x += __shfl_down(x, d);
+        return x;
+    };
+    const int h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int kh = h % keys;
+    __shared__ float raw[MaxTokens][128], partial[MaxTokens][4], decay[MaxTokens], update[MaxTokens];
+    if (tid < tokens) {
+        const float t = alpha[tid * ba_stride + h] + dt[h];
+        decay[tid] = expf(a[h] * (fmaxf(t, 0.0f) + log1pf(expf(-fabsf(t)))));
+        update[tid] = 1.0f / (1.0f + expf(-beta[tid * ba_stride + h]));
+    }
+    const int idx = (h * 128 + wave) * 32 + lane;
+    float4 rv[Rows];
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        const int offset = idx + r * Waves * 32;
+        rv[r] = reinterpret_cast<const float4*>(state)[offset];
+        reinterpret_cast<float4*>(saved)[offset] = rv[r];
+    }
+    __syncthreads();
+    for (int m = 0; m < tokens; ++m) {
+        const float* row = qkv + m * stride;
+        const float4 q = reinterpret_cast<const float4*>(row + kh * 128)[lane];
+        const float4 k = reinterpret_cast<const float4*>(row + (keys + kh) * 128)[lane];
+        const float* v = row + (2 * keys + h) * 128;
+        const float d = decay[m], u = update[m];
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const int j = wave + r * Waves;
+            float4& s = rv[r];
+            s.x *= d; s.y *= d; s.z *= d; s.w *= d;
+            float pred = s.x * k.x + s.y * k.y + s.z * k.z + s.w * k.w;
+            pred = __shfl(sum32(pred), 0);
+            const float delta = (v[j] - pred) * u;
+            s.x = fmaf(delta, k.x, s.x);
+            s.y = fmaf(delta, k.y, s.y);
+            s.z = fmaf(delta, k.z, s.z);
+            s.w = fmaf(delta, k.w, s.w);
+            const float val = sum32(s.x * q.x + s.y * q.y + s.z * q.z + s.w * q.w);
+            if (lane == 0) raw[m][j] = val * rsqrtf(128.0f);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r)
+        reinterpret_cast<float4*>(state)[idx + r * Waves * 32] = rv[r];
+    __syncthreads();
+    const int m = tid / 128, j = tid % 128;
+    const float x = m < tokens ? raw[m][j] : 0.0f;
+    if (m < tokens) {
+        const float sum = sum32(fmaf(x, x, 0.0f));
+        if (!lane) partial[m][j / 32] = sum;
+    }
+    __syncthreads();
+    // Materialize the inverse once, matching the separate RMS kernel.
+    if (m < tokens && j == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) total += partial[m][w];
+        partial[m][0] = rsqrtf(total / 128.0f + eps);
+    }
+    __syncthreads();
+    if (m < tokens) {
+        const float v = z[m * z_stride + h * 128 + j];
+        const float gate = 1.0f / (1.0f + expf(-v));
+        out[(m * heads + h) * 128 + j] = x * partial[m][0] * norm[j] * (silu ? v * gate : gate);
+    }
+}
+
 // One Wave32 owns a whole 128-channel head. Read the other three
 // ring slots and commit the unfiltered input before overwriting QKV.
 static __global__ void recurrent_conv4_decode_kernel(float* __restrict__ qkv,

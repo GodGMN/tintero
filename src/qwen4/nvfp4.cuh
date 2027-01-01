@@ -19,7 +19,7 @@
 #include <cstdint>
 #include <cstring>
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define QWEN4_NVFP4_HD __host__ __device__ __forceinline__
 #else
 #define QWEN4_NVFP4_HD inline

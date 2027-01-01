@@ -2,14 +2,71 @@
 
 #ifdef STRATA_USE_HIP
 #include "prefill_fp16.cuh"
+#include "dense_rdna3_wmma.cuh"
 
 namespace qwen4 {
 
-// Keep the XOR reduction tree, using immediate lane offsets on gfx1201.
+#if defined(QWEN4_MMA_RDNA3_WMMA)
+// Each wave owns 16 rank rows and reuses their weights for two 16-token
+// tiles. Wave zero of the last group also writes the four injection gates.
+static __global__ void halo_hc_down_kernel(const __half* __restrict__ w, const __half* __restrict__ x,
+                                           __half* __restrict__ low, float* __restrict__ scatter, int M) {
+#if defined(__gfx1151__)
+    constexpr int K = 8192, step = 64, pitch = step + 8;
+    __shared__ __align__(16) __half weights[68][pitch], tokens[32][pitch];
+    const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+    const int r0 = 64 * blockIdx.x, t0 = 32 * blockIdx.y;
+    const int row = tid / 4, col = (tid % 4) * 16;
+    const int p = lane & 15, rank = wave * 16 + p;
+    const bool inject = blockIdx.x == 3 && wave == 0;
+    mma_emu::WmmaFloat8 acc[2] = {}, gates[2] = {};
+    #pragma unroll 1
+    for (int k = 0; k < K; k += step) {
+        const __half* in = t0 + row < M ? x + (t0 + row) * K : nullptr;
+        dense_wmma::stage_16(w + (r0 + row) * K, k + col, &weights[row][col]);
+        dense_wmma::stage_16(w + (r0 + row + 32) * K, k + col, &weights[row + 32][col]);
+        dense_wmma::stage_16(in, k + col, &tokens[row][col]);
+        if (blockIdx.x == 3 && row < 4)
+            dense_wmma::stage_16(w + (256 + row) * K, k + col, &weights[64 + row][col]);
+        __syncthreads();
+        #pragma unroll
+        for (int j = 0; j < step; j += 16) {
+            #pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const __half* v = &tokens[u * 16 + p][j];
+                mma_emu::wmma_product_16(v, &weights[rank][j], acc[u]);
+                if (inject) mma_emu::wmma_product_16(v, &weights[64 + (p & 3)][j], gates[u]);
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int t = t0 + u * 16 + 2 * i + lane / 16;
+            if (t >= M) continue;
+            const float v = acc[u][i] * 0.25f;
+            low[t * 256 + r0 + rank] = activation_to_fp16(v * (1.0f / (1.0f + expf(-v))));
+            if (inject && p < 4)
+                scatter[t * 4 + p] = 2.0f * (1.0f / (1.0f + expf(-gates[u][i] * 0.25f)));
+        }
+    }
+#endif
+}
+
+inline void launch_halo_hc_down(const __half* w, const __half* x, __half* low, float* scatter,
+                                int tokens, hipStream_t stream) {
+    halo_hc_down_kernel<<<dim3(4, (tokens + 31) / 32), 128, 0, stream>>>(w, x, low, scatter, tokens);
+}
+
+#endif
+
+// Keep the XOR reduction tree, using immediate lane offsets on supported RDNA targets.
 // Within a quad the DPP permutations swap pairs (2) or neighbours (1).
 template<int Offset>
 __device__ __forceinline__ float mixer_wave_sum(float value) {
-#if defined(__gfx1201__) || defined(__gfx1100__)
+#if defined(__gfx1201__) || defined(__gfx1100__) || defined(__gfx1151__)
     int bits = __float_as_int(value);
     if constexpr (Offset < 4)
         bits = __builtin_amdgcn_mov_dpp(bits, Offset == 2 ? 0x4e : 0xb1, 0xf, 0xf, false);

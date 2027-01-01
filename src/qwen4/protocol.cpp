@@ -1,5 +1,6 @@
 #include "protocol.hpp"
 #include "deep_spec.hpp"
+#include "mtp_depth.hpp"
 #include "draft_vocab.hpp"
 #include "gpu_engine.hpp"
 #include "model.hpp"
@@ -1413,7 +1414,8 @@ struct Session {
         if (draft_steps && gpu_model->draft_vocab().fifo) {
             const auto t0 = Clock::now();
             fifo.emplace(gpu_model->draft_vocab());
-            for (int tok : req.prompt) fifo->push(tok);
+            if (env_flag("TINTERO_QWEN4_MTP_PROJECT")) fifo->seed_project(req.prompt);
+            else for (int tok : req.prompt) fifo->push(tok);
             fifo_setup_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         }
         // Use the full draft vocabulary while any of the last 32 input or emitted IDs
@@ -1470,6 +1472,16 @@ struct Session {
                 suffix.enable_edit_tracking();
         }
         int drafted = 0, accepted = 0, proposed_total = 0;
+        const bool adaptive_mtp = draft_steps > 1 && rid.empty() && env_flag("TINTERO_QWEN4_MTP_ADAPTIVE");
+        const bool mtp_trace = draft_steps && rid.empty() && env_flag("TINTERO_QWEN4_MTP_TRACE");
+        const bool depth_stats = draft_steps && env_flag("TINTERO_QWEN4_MTP_DEPTH_STATS");
+        MtpDepth depth(draft_steps);
+        int depth_changes = 0;
+        int tried_at[kMaxVerifyTokens] = {}, matched_at[kMaxVerifyTokens] = {};
+        struct DepthStats {
+            int rounds = 0, offered = 0, accepted = 0;
+            double draft_ms = 0, verify_ms = 0;
+        } by_depth[kMaxVerifyTokens] = {};
         int mtp_chains = 0, mtp_short = 0;
         int spec_rounds = 0;
         const bool draft_trace = env_flag("TINTERO_QWEN4_DRAFT_TRACE");
@@ -1871,7 +1883,7 @@ struct Session {
                 (static_cast<size_t>(context) > read + 1) ? (static_cast<size_t>(context) - read - 1) : 0));
             const int max_lim_drafts = std::max(0, limit - static_cast<int>(out.size()) - 1);
             const int want_total = std::min(max_ctx_drafts, max_lim_drafts);
-            const int want_mtp = std::min(draft_steps, want_total);
+            const int want_mtp = std::min(adaptive_mtp ? depth.depth() : draft_steps, want_total);
             const auto t_d0 = Clock::now();
             if (fifo) {
                 const int uploaded = gpu_model->sync_draft_fifo(*fifo);
@@ -1914,6 +1926,7 @@ struct Session {
                 if (d < 0 || d >= vocab) break;
                 batch[1 + usable_drafts++] = d;
             }
+            int mtp_offered = direct || suffix_only ? 0 : usable_drafts;
             int suffix_extra = direct ? direct - 1 : 0;
             if (!suffix_only && use_suffix && usable_drafts == 1 && want_total > 1) {
                 const int room = std::min(suffix_max_extra, want_total - 1);
@@ -1936,6 +1949,7 @@ struct Session {
                             batch[1 + usable_drafts++] = ext[j];
                         }
                         if (usable_drafts > 1) {
+                            mtp_offered = 0;
                             suffix_extra = usable_drafts - 1;
                             ++suffix_direct_wins;
                         }
@@ -1976,9 +1990,35 @@ struct Session {
             if (acc < kMaxVerifyTokens) ++acc_hist[acc];
             const double draft_ms = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
             const double verify_ms = std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
+            const double keep_ms = std::chrono::duration<double, std::milli>(t_k1 - t_k0).count();
+            if (mtp_trace && !stopped && mtp_offered && !suffix_extra && mtp_offered == draft_steps) {
+                const auto& probs = gpu_model->mtp_confidences();
+                if (int(probs.size()) == mtp_offered) {
+                    std::fprintf(stderr, "MTP_TRACE %zu %d %.6f %.6f %.6f", read, acc, draft_ms, verify_ms, keep_ms);
+                    for (float prob : probs) std::fprintf(stderr, " %.9g", prob);
+                    std::fprintf(stderr, "\n");
+                }
+            }
+            if (mtp_offered && depth_stats) {
+                auto& row = by_depth[want_mtp];
+                ++row.rounds;
+                row.offered += mtp_offered;
+                for (int j = 1; j <= mtp_offered && j <= acc + 1; ++j) {
+                    if (stopped && j > acc) break;
+                    ++tried_at[j];
+                    if (j <= acc) ++matched_at[j];
+                }
+                row.accepted += std::min(acc, mtp_offered);
+                row.draft_ms += draft_ms;
+                row.verify_ms += verify_ms;
+            }
+            if (adaptive_mtp && mtp_offered && !stopped && want_mtp == depth.depth()) {
+                depth.observe(acc, draft_ms + verify_ms + keep_ms);
+                if (depth.depth() != want_mtp) ++depth_changes;
+            }
             spec_draft_ms += draft_ms;
             spec_verify_ms += verify_ms;
-            spec_keep_ms += std::chrono::duration<double, std::milli>(t_k1 - t_k0).count();
+            spec_keep_ms += keep_ms;
             if (spec_metrics_on)
                 record_window({usable_drafts, acc, !stopped && acc < usable_drafts, draft_ms, verify_ms}, stopped);
             if (stopped) break;
@@ -2005,6 +2045,17 @@ struct Session {
                          "qwen4 suffix: confirm_win=%d direct_win=%d extra_proposed=%d extra_accepted=%d\n",
                          suffix_confirm_wins, suffix_direct_wins, suffix_extra_proposed, suffix_extra_accepted);
             std::fflush(stderr);
+        }
+        if (depth_stats) {
+            std::fprintf(stderr, "qwen4 MTP depth_changes=%d\n", depth_changes);
+            for (int i = 1; i < kMaxVerifyTokens; ++i) {
+                if (tried_at[i]) std::fprintf(stderr, "qwen4 MTP position: index=%d tried=%d matched=%d\n",
+                                              i, tried_at[i], matched_at[i]);
+                const auto& row = by_depth[i];
+                if (row.rounds) std::fprintf(stderr,
+                    "qwen4 MTP depth: requested=%d rounds=%d offered=%d accepted=%d draft_ms=%.6f verify_ms=%.6f\n",
+                    i, row.rounds, row.offered, row.accepted, row.draft_ms, row.verify_ms);
+            }
         }
         if (spec_rounds > 0 && (env_flag("TINTERO_QWEN4_SPEC_STATS") || env_flag("TINTERO_QWEN4_PROFILE"))) {
             if (fifo) {

@@ -1991,7 +1991,7 @@ int main(int argc, char** argv) {
             !draft_path.empty() || !lora_args.empty())
             die("NemoChonk requires one GPU slot and a text model without draft or LoRA");
         return nemo::run(model, toks, gen, explicit_ctx ? ctx : 4096, serve, eos_ids,
-                         {vram_limit, cache_limit, ram_limit, explicit_chunk ? std::min(chunk, 512) : 128});
+                         {vram_limit, cache_limit, ram_limit, explicit_chunk ? std::min(chunk, nemo::max_chunk) : 128});
 #else
         die("native NemoChonk requires a CUDA or HIP build");
 #endif

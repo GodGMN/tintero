@@ -8,6 +8,10 @@ namespace qwen4 {
 // coverage. Keep their verification on the per-slot exact path.
 constexpr int kMaxFastMtpSlots = 2;
 
+constexpr bool resident_mtp_graph_requested(std::string_view arch, int slots, int graph_setting) {
+    return graph_setting == 1 && slots == 1 && arch.substr(0, arch.find(':')) == "gfx1151";
+}
+
 constexpr bool strict_draft_verification(bool has_mtp, int requested_slots, const char* setting) {
     if (has_mtp && requested_slots > kMaxFastMtpSlots) return true;
     const std::string_view value = setting ? setting : "";

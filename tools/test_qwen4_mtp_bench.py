@@ -13,6 +13,78 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import qwen4_mtp_bench as bench
 
 
+class FeatureMeasurements(unittest.TestCase):
+    def test_graph_control(self):
+        for candidate in (False, True):
+            env = bench.feature_env(["chain"], candidate)
+            self.assertEqual(env["TINTERO_QWEN4_MTP_GRAPH"], "1")
+            self.assertEqual(env["TINTERO_QWEN4_MTP_FIXED_CHAIN"], str(int(candidate)))
+        self.assertEqual(set(bench.feature_env(list(bench.FEATURES), False).values()), {"0"})
+
+    def test_depth_and_fallbacks(self):
+        row, = bench.depth_metrics("qwen4 MTP depth: requested=3 rounds=2 offered=4 accepted=3 draft_ms=2 verify_ms=9")
+        self.assertEqual(row["acceptance"], .75)
+        graph = "resident MTP graph: 10 launches, 2 first launches, 8 replays"
+        with self.assertRaises(RuntimeError):
+            bench.check_work(graph, ["chain"])
+        with self.assertRaises(RuntimeError):
+            bench.check_work(graph.replace("8 replays", "0 replays"), ["graph"])
+        work = bench.check_work(graph + "\nMTP work: fixed_chains=5 fixed_steps=15 direct_picks=7", ["chain", "graph", "direct"])
+        self.assertEqual(work["steps"], 15)
+
+
+    def test_halo_candidates(self):
+        for candidate in (False, True):
+            env = bench.feature_env(["hybrid"], candidate)
+            self.assertEqual(env["TINTERO_QWEN4_MTP_GRAPH"], "1")
+            self.assertEqual(env["TINTERO_QWEN4_MTP_HYBRID"], str(int(candidate)))
+            self.assertEqual(env["TINTERO_QWEN4_MTP_FIXED_CHAIN"], "0")
+        for feature in ("hybrid", "suffix", "iq3"):
+            with self.assertRaises(RuntimeError):
+                bench.check_work("", [feature])
+        paths = "MTP paths: suffix_skips=2 hybrid_tails=3 hybrid_stops=5 iq3_dispatches=42"
+        self.assertEqual(bench.check_work(paths, ["suffix", "hybrid", "iq3"])["hybrid_tails"], 3)
+
+
+class RepositorySuite(unittest.TestCase):
+    class Tokenizer:
+        def encode(self, text, **kwargs):
+            return list(text.encode())
+
+        def decode(self, tokens):
+            return bytes(tokens).decode()
+
+    class Template:
+        def render(self, messages, **kwargs):
+            return messages[-2]["content"] + messages[-1]["content"] + "<think>"
+
+        def opens_thinking(self, text):
+            return text.endswith("<think>")
+
+    def test_budgets_and_revisions(self):
+        budgets = [4096, 16384, 32768, 65536, 131072]
+        with patch.object(bench, "bench_frontend", return_value=(self.Tokenizer(), self.Template())):
+            cases = list(bench.repository_prompts(None, budgets, 512))
+        self.assertEqual(len(cases), 20)
+        for i, (name, ids, expected) in enumerate(cases):
+            self.assertEqual(len(ids) + 512, budgets[i // 4])
+            if i % 4:
+                self.assertIn(cases[i - 1][2].encode(), bytes(ids))
+                self.assertGreater(bench.first_mismatch(cases[i - 1][1], ids), len(ids) // 2)
+            else:
+                self.assertIn(b"inteval", bytes(ids))
+
+    def test_useful_code_after_thinking(self):
+        tokenizer = self.Tokenizer()
+        for _, _, _, _, expected in bench.repository_tasks():
+            prefix = expected + "</think>\n```cpp\n"
+            tokens = tokenizer.encode(prefix + expected + "\n```<|im_end|>")
+            arrivals = list(range(1, len(tokens) + 1))
+            self.assertEqual(bench.repository_delivery(tokenizer, tokens, arrivals, expected),
+                             dict(repo_correct=True, useful_code_ms=len(prefix + expected)))
+            self.assertFalse(bench.repository_delivery(tokenizer, tokens, arrivals, "wrong")["repo_correct"])
+
+
 class DraftWarmup(unittest.TestCase):
     def test_reads_distinguish_zero_from_missing(self):
         with patch.object(bench.sys, "platform", "linux"):

@@ -65,7 +65,7 @@ struct MtpWeights {
 
 template<class Head, int MaxDepth = 3>
 int serve_mtp(int argc, char** argv) try {
-    constexpr int batch = 512;
+    constexpr int batch = mtp_batch;
     if (argc != 3) throw std::runtime_error("expected MTP GGUF and context");
     int ctx = std::stoi(argv[2]);
     if (ctx < 1 || ctx > 1048576) throw std::runtime_error("invalid MTP context");

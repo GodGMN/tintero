@@ -12,6 +12,7 @@ constexpr int layers = 40, width = 3072, vocab = 262144;
 constexpr int experts = 512, selected = 10, latent = 768, hidden = 4096;
 constexpr int channels = 16896, heads = 24, state_size = heads * 64 * 128;
 constexpr int index_limit = 2048;
+constexpr int mtp_batch = 512;  // Maximum rows per worker frame, independent of target chunk size.
 
 struct Weight {
     const uint8_t* data = nullptr;

@@ -1,0 +1,46 @@
+{
+  "backend": "hip",
+  "exe": "build/tintero",
+  "args": [
+    "--model",
+    "models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+    "--max-context",
+    "131072"
+  ],
+  "tokenizer_from_model": true,
+  "model_name": "qwen4-35b-a3b",
+  "reasoning_effort": "high",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0
+  },
+  "env": {
+    "GPU_MAX_HW_QUEUES": "1",
+    "TINTERO_QWEN4_CACHE_SLOTS": "1",
+    "TINTERO_QWEN4_BATCH": "1",
+    "TINTERO_QWEN4_KV": "q8",
+    "TINTERO_QWEN4_HEAD_PROXY": "1",
+    "TINTERO_QWEN4_VRAM_CAP_MIB": "39936",
+    "TINTERO_QWEN4_ELASTIC": "0",
+    "TINTERO_QWEN4_PLE_READ_AHEAD": "1",
+    "TINTERO_QWEN4_PLE_NEXT_WINDOW": "1",
+    "TINTERO_QWEN4_PLE_HOST_MIB": "0",
+    "TINTERO_QWEN4_PREFIX": "0",
+    "TINTERO_QWEN4_MTP": "1",
+    "TINTERO_QWEN4_MTP_GRAPH": "0",
+    "TINTERO_QWEN4_MTP_STEPS": "6",
+    "TINTERO_QWEN4_MTP_MIN_P": "0.75",
+    "TINTERO_QWEN4_HALO_VERIFY": "1",
+    "TINTERO_QWEN4_HALO_PREFILL": "1",
+    "TINTERO_QWEN4_PREFILL_CHUNK": "4096",
+    "TINTERO_QWEN4_DRAFT_VOCAB_FILE": "data/qwen4-draft/qwen4-code-es-40960.u32",
+    "TINTERO_QWEN4_DRAFT_FIFO": "8192",
+    "TINTERO_QWEN4_SUFFIX_FIRST": "1",
+    "TINTERO_QWEN4_SUFFIX_EDIT": "1",
+    "TINTERO_QWEN4_SUFFIX_MAX_EXTRA": "6"
+  }
+}

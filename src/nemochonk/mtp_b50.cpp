@@ -11,7 +11,7 @@ namespace {
 using namespace nemo;
 namespace s = sycl;
 using Half = s::half;
-constexpr int batch = 512;
+constexpr int batch = mtp_batch;
 
 struct Device {
     s::queue q;
