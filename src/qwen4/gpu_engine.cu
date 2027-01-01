@@ -15871,7 +15871,7 @@ struct GpuModel::Impl {
         cuda_dflash_fuse = cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_DFLASH_FUSE");
         cuda_ple_chunk = (cc_major >= 12) && env_flag_default_on("TINTERO_QWEN4_PLE_CHUNK");
         cuda_head_q8_mma_greedy = (cc_major >= 12) && env_flag_default_on("TINTERO_QWEN4_HEAD_Q8_MMA_GREEDY");
-        cuda_head_q8_mma_topk = (cc_major >= 12) && env_flag_default_on("TINTERO_QWEN4_HEAD_Q8_MMA_TOPK");
+        cuda_head_q8_mma_topk = (cc_major >= 12) && env_flag("TINTERO_QWEN4_HEAD_Q8_MMA_TOPK");
         cuda_bf16_fast = (cc_major >= 12) && env_flag_default_on("TINTERO_QWEN4_BF16_FAST");
         cuda_attn_fuse_nvfp4 = cuda_sm120a_fp4_mma && env_flag_default_on("TINTERO_QWEN4_ATTN_FUSE_NVFP4");
         cuda_selector_fast = (cc_major >= 12) && env_flag_default_on("TINTERO_QWEN4_SELECTOR_FAST");
