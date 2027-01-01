@@ -7,7 +7,7 @@ namespace qwen4 {
 
 // One 32-lane warp/wave selects eight of 256 experts. Contiguous IDs within
 // each lane let the first matching lane break ties by the lowest expert ID.
-static __global__ void moe_route8_kernel(const float* __restrict__ logits, int* __restrict__ ids,
+static __device__ __forceinline__ void route8_wave(const float* __restrict__ logits, int* __restrict__ ids,
                                          float* __restrict__ weights, int tokens) {
     const int m = blockIdx.x * 4 + threadIdx.x / 32;
     if (m >= tokens) return;
@@ -57,6 +57,10 @@ static __global__ void moe_route8_kernel(const float* __restrict__ logits, int* 
     }
 }
 
+static __global__ void moe_route8_kernel(const float* logits, int* ids, float* weights, int tokens) {
+    route8_wave(logits, ids, weights, tokens);
+}
+
 inline void launch_moe_route8(const float* logits, int* ids, float* weights, int tokens, cudaStream_t stream) {
     if (tokens <= 0) return;
     const int threads = tokens < 4 ? tokens * 32 : 128;
@@ -66,7 +70,7 @@ inline void launch_moe_route8(const float* logits, int* ids, float* weights, int
 // One block handles at most 2,048 tokens. Retain the slot returned by
 // the histogram atomic so the scatter needs no second atomic cursor.
 template<int Steps, bool Plan = false>
-static __global__ void moe_bucket8_kernel(
+static __device__ __forceinline__ void bucket8_block(
         const int* __restrict__ ids, const float* __restrict__ weights, int tokens,
         int* __restrict__ offsets, int* __restrict__ bucket_tok, float* __restrict__ bucket_w,
         int* __restrict__ bucket_pos, int* __restrict__ active, int* __restrict__ n_active,
@@ -148,6 +152,36 @@ static __global__ void moe_bucket8_kernel(
         }
     }
 }
+
+template<int Steps, bool Plan = false>
+static __global__ void moe_bucket8_kernel(
+        const int* __restrict__ ids, const float* __restrict__ weights, int tokens,
+        int* __restrict__ offsets, int* __restrict__ bucket_tok, float* __restrict__ bucket_w,
+        int* __restrict__ bucket_pos, int* __restrict__ active, int* __restrict__ n_active,
+        int4* __restrict__ jobs = nullptr) {
+    bucket8_block<Steps, Plan>(ids, weights, tokens, offsets, bucket_tok, bucket_w, bucket_pos, active, n_active, jobs);
+}
+
+#ifdef STRATA_USE_HIP
+inline int route_bucket_threads(int tokens) { return tokens <= 8 ? 256 : 512; }
+
+// A single workgroup covers up to sixteen rows. The barrier after clearing
+// counts in bucket8_block also publishes all the selected IDs and weights.
+static __global__ void moe_route_bucket8_kernel(
+        const float* logits, int* ids, float* weights, int tokens, int* offsets,
+        int* bucket_tok, float* bucket_w, int* bucket_pos, int* active, int* n_active) {
+    __shared__ int selected[128];
+    __shared__ float probabilities[128];
+    route8_wave(logits, selected, probabilities, tokens);
+    bucket8_block<1>(selected, probabilities, tokens, offsets, bucket_tok,
+                     bucket_w, bucket_pos, active, n_active);
+    const int i = threadIdx.x;
+    if (i < tokens * 8) {
+        ids[i] = selected[i];
+        weights[i] = probabilities[i];
+    }
+}
+#endif
 
 // Short batches and verification need only one slot per thread (up to 32 tokens = 256 slots).
 // Keep 256 threads to clear all expert counters in parallel.

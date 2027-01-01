@@ -306,14 +306,19 @@ inline bool launch_gemm_impl(const void* w, const void* x, float* y, int M, int 
         return false;
     }
     const bool use_rdna3_wide = is_gfx1151 || is_gfx1100;
-    if (is_gfx1100 && wide_step == 0) {
+    if (use_rdna3_wide && wide_step == 0) {
         static const int default_step = [] {
             const char* v = std::getenv("TINTERO_QWEN4_HALO_WIDE");
             if (v && std::strcmp(v, "0") == 0) return 0;
             if (v && std::strcmp(v, "32") == 0) return 32;
-            return 64;
+            if (v && std::strcmp(v, "64") == 0) return 64;
+            return -1;
         }();
-        wide_step = default_step;
+        static const bool halo_prefill = [] {
+            const char* v = std::getenv("TINTERO_QWEN4_HALO_PREFILL");
+            return v && *v && std::strcmp(v, "0") != 0;
+        }();
+        wide_step = default_step >= 0 ? default_step : (is_gfx1100 || halo_prefill ? 64 : 0);
         tail = true;
     }
     const int rows = M;

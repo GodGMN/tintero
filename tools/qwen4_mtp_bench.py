@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import statistics
 import struct
 import subprocess
@@ -108,8 +109,56 @@ def read_expert_profile(path):
     raise argparse.ArgumentTypeError(f"invalid Qwen4 expert profile: {path}")
 
 
+FEATURES = {"graph": "GRAPH", "chain": "FIXED_CHAIN", "direct": "DIRECT", "adaptive": "ADAPTIVE",
+            "hybrid": "HYBRID", "suffix": "SUFFIX", "iq3": "IQ3_DOWN",
+            "head": "HEAD", "fused": "FUSED", "project": "PROJECT"}
+
+
+def feature_env(features, candidate):
+    selected = set(features) if candidate else set()
+    # Chain requires the graph. Use graph-only controls for incremental tests.
+    if {"chain", "hybrid"}.intersection(features) and "graph" not in features:
+        selected.add("graph")
+    return {"TINTERO_QWEN4_MTP_" + key: str(int(name in selected)) for name, key in FEATURES.items()}
+
+
+def depth_metrics(log):
+    rows = []
+    for line in log.splitlines():
+        if line.startswith("qwen4 MTP depth: "):
+            row = dict(item.split("=") for item in line.split()[3:])
+            row = {k: float(v) if k.endswith("_ms") else int(v) for k, v in row.items()}
+            row["acceptance"] = row["accepted"] / row["offered"]
+            rows.append(row)
+    return rows
+
+
+def check_work(log, features):
+    graph = re.search(r"resident MTP graph: (\d+) launches, (\d+) first launches, (\d+) replays", log)
+    work = re.search(r"MTP work: fixed_chains=(\d+) fixed_steps=(\d+) direct_picks=(\d+)", log)
+    launches, first, replays = map(int, graph.groups()) if graph else (0, 0, 0)
+    chains, steps, direct = map(int, work.groups()) if work else (0, 0, 0)
+    if ("graph" in features or "chain" in features) and not replays:
+        raise RuntimeError("no resident MTP graph replay")
+    if "chain" in features and not chains:
+        raise RuntimeError("no fixed GPU chain ran")
+    if "direct" in features and not direct:
+        raise RuntimeError("no direct MTP picks")
+    paths = re.search(r"MTP paths: suffix_skips=(\d+) hybrid_tails=(\d+) hybrid_stops=(\d+) iq3_dispatches=(\d+)", log)
+    skips, tails, stops, iq3 = map(int, paths.groups()) if paths else (0, 0, 0, 0)
+    for name, count in (("suffix", skips), ("hybrid", tails), ("iq3", iq3)):
+        if name in features and not count:
+            raise RuntimeError(f"no {name} work observed")
+    head = re.search(r"MTP head: picks=(\d+) rows=(\d+) reduced=(\d+)", log)
+    picks, rows, reduced = map(int, head.groups()) if head else (0, 0, 0)
+    if ("head" in features and not reduced) or ("fused" in features and not picks):
+        raise RuntimeError("no requested head work observed")
+    return dict(head_picks=picks, head_rows=rows, reduced=reduced, launches=launches, first=first, replays=replays, chains=chains, steps=steps, direct=direct,
+                suffix_skips=skips, hybrid_tails=tails, hybrid_stops=stops, iq3_dispatches=iq3)
+
+
 @contextmanager
-def benchmark_process(cmd, env, profile):
+def benchmark_process(cmd, env, profile, stderr=None):
     # The engine writes the updated profile at shutdown. Each policy must
     # start with the same snapshot, including after a draft warmup.
     workspace = tempfile.TemporaryDirectory() if profile is not None else nullcontext()
@@ -119,7 +168,7 @@ def benchmark_process(cmd, env, profile):
             path.write_bytes(profile)
             env["TINTERO_QWEN4_EXPERT_PROFILE"] = str(path)
         start = time.perf_counter_ns()
-        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as proc:
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env=env) as proc:
             yield proc, start
 
 
@@ -143,6 +192,17 @@ def run(args, prompts, policy, reference, edit_checks=None, workspaces=None, *, 
         arm=None, records=None):
     steps, threshold, suffix_cap = policy
     env = {**os.environ, **args.preset_env}
+    features = getattr(args, "mtp_features", None)
+    if getattr(args, "trace", False):
+        env["TINTERO_QWEN4_MTP_TRACE"] = str(int(bool(steps)))
+    if features:
+        if arm == "candidate" and getattr(args, "project_vocab", None):
+            env["TINTERO_QWEN4_DRAFT_VOCAB_FILE"] = str(args.project_vocab.resolve())
+        env.update(feature_env(features, arm == "candidate"))
+        if {"chain", "hybrid"}.intersection(features):
+            # Host PLE hints consume each intermediate ID and prevent unrolling.
+            env["TINTERO_QWEN4_PLE_MTP_HINTS"] = "0"
+        env.update(TINTERO_QWEN4_SPEC_STATS="1", TINTERO_QWEN4_MTP_DEPTH_STATS="1")
     exact_verify = exact_verify_enabled(args, drafting=bool(steps))
     env.update(TINTERO_QWEN4_MTP=str(int(steps != 0 or args.serial_verify)),
                TINTERO_QWEN4_SERIAL_VERIFY=str(int(not steps and args.serial_verify)),
@@ -164,7 +224,22 @@ def run(args, prompts, policy, reference, edit_checks=None, workspaces=None, *, 
         env["TINTERO_QWEN4_DRAFT_N"] = str(steps)
         cmd.extend(["--draft", str(args.dflash)])
     ok = True
-    with benchmark_process(cmd, env, args.expert_profile) as (proc, start):
+    capture = tempfile.TemporaryDirectory() if features else nullcontext()
+    with (capture as directory,
+          (open(Path(directory) / "stderr", "wb") if features else nullcontext()) as log,
+          benchmark_process(cmd, env, args.expert_profile, log) as (proc, start)):
+        offset = fifo_rows = changes = 0
+        observed_depths = set()
+
+        def read_log():
+            nonlocal offset
+            with open(log.name, "rb") as reader:
+                reader.seek(offset)
+                text = reader.read().decode(errors="replace")
+                offset = reader.tell()
+            sys.stderr.write(text)
+            return text
+
         try:
             info = {}
             for line in proc.stdout:
@@ -191,6 +266,18 @@ def run(args, prompts, policy, reference, edit_checks=None, workspaces=None, *, 
                     result = generate(proc, prompt, args.length, args.sampled, args.seed, args.prefix,
                                       args.stop_token, arrivals=arrivals)
                     process_elapsed_ms = (time.perf_counter_ns() - start) / 1e6
+                    if features:
+                        request_log = read_log()
+                        fifo_rows += sum(map(int, re.findall(r"draft fifo: updates=\d+ rows=(\d+)", request_log)))
+                        result["mtp_depth"] = depth_metrics(request_log)
+                        result["mtp_positions"] = [
+                            dict(index=int(i), tried=int(n), matched=int(k), acceptance=int(k) / int(n))
+                            for i, n, k in re.findall(r"MTP position: index=(\d+) tried=(\d+) matched=(\d+)", request_log)]
+                        changes += sum(map(int, re.findall(r"MTP depth_changes=(\d+)", request_log)))
+                        observed_depths.update(row["requested"] for row in result["mtp_depth"])
+                        result["mtp_features"] = [name for name, key in FEATURES.items()
+                                                  if env["TINTERO_QWEN4_MTP_" + key] == "1"]
+                        result["ms_per_token"] = result["decode_ms"] / max(1, result["generated"] - 1)
                     after = storage_read_bytes(proc.pid)
                     reads = after - before if before is not None and after is not None and after >= before else None
                     if not result["tokens"] or (not steps and result["offered"]):
@@ -208,6 +295,10 @@ def run(args, prompts, policy, reference, edit_checks=None, workspaces=None, *, 
                     if name in chats:
                         result.update(chat_delivery(bench_frontend(args.model)[0], result["tokens"],
                                                     arrivals, result["finish"]))
+                    if name in getattr(args, "repo_answers", {}):
+                        result.update(repository_delivery(bench_frontend(args.model)[0], result["tokens"],
+                                                          arrivals, args.repo_answers[name]))
+                        ok &= result["repo_correct"]
                     if check_edit:
                         tokenizer, prefix, edits = edit_checks[name]
                         result.update(edit_delivery(tokenizer, result["tokens"], prefix, arrivals, edits))
@@ -246,10 +337,21 @@ def run(args, prompts, policy, reference, edit_checks=None, workspaces=None, *, 
             proc.stdin.write("QUIT\n")
             proc.stdin.flush()
             if proc.wait(timeout=60):
+                if log:
+                    read_log()
                 raise RuntimeError("engine exited with an error")
+            if features and steps:
+                work = check_work(read_log(), result["mtp_features"])
+                if not fifo_rows or not observed_depths:
+                    raise RuntimeError("coding run did not exercise draft FIFO updates and MTP depth telemetry")
+                if "adaptive" in result["mtp_features"] and not changes:
+                    raise RuntimeError("no adaptive depth change, try a longer generation")
+                print("MTP_WORK", json.dumps(dict(arm=arm, fifo_rows=fifo_rows, changes=changes, **work)), file=sys.stderr)
         finally:
             if proc.poll() is None:
                 proc.terminate()
+            if log:
+                read_log()
     return ok
 
 
@@ -382,6 +484,87 @@ def code_prompts(model):
     }
 
 
+def repository_tasks():
+    """Successive in-memory edits on real Tintero source. Never execute generated code."""
+    root = Path(__file__).resolve().parents[1]
+    source = (root / "src/qwen4/cache_decay.hpp").read_text()
+    function = source[source.index("constexpr int cache_decay_interval"):].split("\n}", 1)[0] + "\n}"
+    if "interval > 256" not in function or "fast ? 8 : 64" not in function:
+        raise ValueError("update repository fixtures for cache_decay_interval")
+    broken = function.replace("interval > 256", "inteval > 256")
+    changed = function.replace("interval > 256", "interval > 512")
+    renamed = changed.replace("fallback", "default_interval")
+    tests = (root / "tests/qwen4_cache_decay_test.cpp").read_text()
+    example = next(line for line in tests.splitlines() if line.startswith('static_assert(cache_decay_interval("1",'))
+    return [
+        ("compile", broken, "error: 'inteval' was not declared in this scope",
+         "Fix only the misspelled identifier. Return the complete function.", function),
+        ("limit", function, "static assertion failed: cache_decay_interval(\"512\", false) == 512",
+         "Raise the inclusive upper bound to 512. Change only the literal. Return the complete function.", changed),
+        ("rename", changed, "Build passed.",
+         "Rename the local variable fallback to default_interval everywhere. Return the complete function.", renamed),
+        ("tests", renamed, "Existing test style:\n" + example,
+         "Write exactly two static_assert lines in that style for inputs 512 and 513 in order, fast=false. "
+         "Check the exact integer results. Do not include the function.",
+         'static_assert(cache_decay_interval("512", false) == 512);\n'
+         'static_assert(cache_decay_interval("513", false) == 64);'),
+    ]
+
+
+def repository_prompts(model, budgets, output):
+    tokenizer, template = bench_frontend(model)
+    root = Path(__file__).resolve().parents[1] / "src/qwen4"
+    context = []
+    # Only project source. Exclude the answer file and the matching tests.
+    for name in ("model.cpp", "attention.cpp", "recurrent.cpp", "moe.cpp", "cpu_experts.cpp",
+                 "suffix_draft.hpp", "protocol.cpp", "gpu_engine.cu"):
+        context.extend(tokenizer.encode(f"\n--- {name} ---\n" + (root / name).read_text()))
+        if len(context) >= max(budgets):
+            break
+    tools = [{"type": "function", "function": {"name": "inspect_build",
+              "description": "Read the workspace and latest compiler output.",
+              "parameters": {"type": "object", "properties": {}}}}]
+    marker = "__WORKSPACE_SOURCE__"
+    for budget in budgets:
+        for label, code, log, instruction, expected in repository_tasks():
+            messages = [
+                {"role": "user", "content": "Inspect the current repository and apply the requested edit. "
+                 "Preserve formatting. Return only the requested C++ code."},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"type": "function", "id": "inspect_1", "function": {"name": "inspect_build", "arguments": {}}}]},
+                {"role": "tool", "tool_call_id": "inspect_1", "content":
+                    f"{marker}\n--- src/qwen4/cache_decay.hpp (excerpt) ---\n{code}\n--- build ---\n{log}"},
+                {"role": "user", "content": instruction},
+            ]
+            rendered = template.render(messages, tools=tools, enable_thinking=True)
+            if rendered.count(marker) != 1 or not template.opens_thinking(rendered):
+                raise ValueError("repository suite requires tool results and open thinking")
+            head, tail = [tokenizer.encode(part, parse_special=True) for part in rendered.split(marker)]
+            room = budget - output - len(head) - len(tail)
+            if not 0 <= room <= len(context):
+                raise ValueError(f"insufficient repository source or context for budget {budget} with {output} output tokens")
+            yield f"repo-{budget}-{label}", head + context[:room] + tail, expected
+
+
+def repository_delivery(tokenizer, tokens, arrivals, expected):
+    text = tokenizer.decode(tokens)
+    _, boundary, answer = text.partition("</think>")
+    code = answer.split("<|im_end|>", 1)[0].strip()
+    if code.startswith("```") and code.endswith("```"):
+        code = code.partition("\n")[2][:-3].strip()
+    if not boundary or not code or code != expected:
+        return dict(repo_correct=False, useful_code_ms=None)
+    end = text.index(expected, len(text) - len(answer)) + len(expected)
+    lo, hi = 1, len(tokens)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if tokenizer.decode(tokens[:mid]).startswith(text[:end]):
+            hi = mid
+        else:
+            lo = mid + 1
+    return dict(repo_correct=True, useful_code_ms=arrivals[lo - 1])
+
+
 def agent_prompt(model, length):
     """Render a coding turn with a tool result, test logs and a file to edit."""
     tokenizer, template = bench_frontend(model)
@@ -450,7 +633,8 @@ def rust_workspace(model, length, *, revisit=False):
         versions[3:3] = [versions[1], versions[2], versions[1], versions[2], (731, 258, 963), versions[2]]
     for values in versions:
         ids = head.copy()
-        offset = 0
+        offset = fifo_rows = changes = 0
+        observed_depths = set()
         for depth, name, path, value in zip((10, 50, 90), names, files, values):
             gap = length * depth // 100 - len(ids)
             if gap < 0:
@@ -495,8 +679,8 @@ def coding_policies(args, parser):
     """Bracket one MTP change with fresh copies of the shipped coding preset."""
     if args.dflash or args.suffix_after:
         parser.error("--coding-ab uses the coding preset's embedded MTP and suffix policy")
-    if len(args.steps or []) + len(args.min_p or []) + int(args.suffix_cap is not None) != 1:
-        parser.error("--coding-ab requires one candidate: --steps N, --min-p P or --suffix-cap N")
+    if bool(args.mtp_features) + len(args.steps or []) + len(args.min_p or []) + int(args.suffix_cap is not None) != 1:
+        parser.error("--coding-ab requires one candidate: --steps N, --min-p P or --suffix-cap N or --mtp-features")
     root = Path(__file__).resolve().parents[1]
     preset = json.loads((root / "docs/qwen4/native-iq3-xxs-code.json").read_text())
     env = preset["env"]
@@ -511,7 +695,7 @@ def coding_policies(args, parser):
     candidate = Policy(args.steps[0] if args.steps else control.steps,
                        args.min_p[0] if args.min_p else control.threshold,
                        args.suffix_cap or control.suffix_cap)
-    if candidate == control:
+    if candidate == control and not args.mtp_features:
         parser.error("candidate matches the coding preset")
     return [control, candidate, control]
 
@@ -539,6 +723,8 @@ def report_comparison(runs, code_names):
                        control_drift_pct=100 * (rates[2] / rates[0] - 1),
                        decode_vs_faster_control_pct=100 * (rates[1] / max(rates[0], rates[2]) - 1),
                        faster_decode_than_both=rates[1] > max(rates[0], rates[2]))
+        if "useful_code_ms" in samples[0][0]:
+            summary["useful_code_ms"] = [row["useful_code_ms"] for row in samples[0]]
         if "edit_file_ms" in samples[0][0]:
             times = [row["edit_file_ms"] for row in samples[0]]
             summary.update(edit_file_ms=times, faster_edit_than_both=times[1] < min(times[0], times[2]))
@@ -572,6 +758,8 @@ def main():
     parser.add_argument("--suffix-cap", type=int, choices=range(7, 16),
                         help="maximum suffix proposals with --suffix-first (default 7)")
     parser.add_argument("--prefix", action="store_true", help="enable prompt caching and report reused tokens")
+    parser.add_argument("--repo-suite", nargs="+", type=int, choices=(4096, 16384, 32768, 65536, 131072),
+                        help="repository edit budgets including output tokens")
     parser.add_argument("--code-suite", action="store_true", help="include four code completions and two coding chats")
     parser.add_argument("--workspace-revisit", action="store_true",
                         help="include repeated middle edits followed by tail changes in --workspace-tokens")
@@ -591,7 +779,22 @@ def main():
                              "one-row reference; --no-exact-verify forces fast multi-row "
                              "arithmetic. An unset or empty environment uses the draft mode default. Rows record "
                              "the effective mode as verify_decode_math")
+    parser.add_argument("--mtp-features", nargs="+", choices=list(FEATURES),
+                        help="coding A/B candidate switches. Chain alone uses graph-only controls")
+    parser.add_argument("--project-vocab", type=Path, help="candidate .u32 vocabulary with --mtp-features project")
+    parser.add_argument("--trace", action="store_true", help="emit uncensored MTP_TRACE rows to stderr")
     args = parser.parse_args()
+    if args.project_vocab and ("project" not in (args.mtp_features or []) or not args.project_vocab.is_file()):
+        parser.error("--project-vocab requires an existing file and --mtp-features project")
+    if args.trace:
+        if args.dflash or args.coding_ab or args.suffix_first or args.suffix_after or args.prime_drafts or args.min_p not in (None, [0.0]):
+            parser.error("--trace requires plain MTP without warmup, suffix or confidence gating")
+        args.min_p = [0.0]
+        args.steps = args.steps or list(range(1, 8))
+    if args.mtp_features and (not args.coding_ab or args.prime_drafts):
+        parser.error("--mtp-features needs --coding-ab without --prime-drafts")
+    if {"hybrid", "chain"}.issubset(args.mtp_features or []):
+        parser.error("choose either hybrid or fixed chain")
     args.preset_env = {}
     if args.coding_ab:
         policies = coding_policies(args, parser)
@@ -602,7 +805,7 @@ def main():
         parser.error("stop token IDs must be nonnegative")
     if args.workspace_revisit and args.workspace_tokens is None:
         parser.error("--workspace-revisit needs --workspace-tokens")
-    if not args.prompts and not args.code_suite and args.edit_tokens is None and args.agent_tokens is None and args.workspace_tokens is None:
+    if not args.prompts and not args.repo_suite and not args.code_suite and args.edit_tokens is None and args.agent_tokens is None and args.workspace_tokens is None:
         parser.error("provide a prompt file, --code-suite, --edit-tokens, --agent-tokens or --workspace-tokens")
     if args.edit_pair and args.edit_tokens is None:
         parser.error("--edit-pair requires --edit-tokens")
@@ -628,6 +831,17 @@ def main():
         prompts[str(path)] = ",".join(map(str, ids))
     chats = set()
     code_names = set()
+    args.repo_answers = {}
+    if args.repo_suite:
+        if max(args.repo_suite) > args.context:
+            parser.error("repository budget exceeds --context")
+        try:
+            for name, ids, expected in repository_prompts(args.model, args.repo_suite, args.length):
+                prompts[name] = ",".join(map(str, ids))
+                chats.add(name)
+                args.repo_answers[name] = expected
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.code_suite:
         chats.update(("code-go", "code-pychat"))
         for name, ids in code_prompts(args.model).items():

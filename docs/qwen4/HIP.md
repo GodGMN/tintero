@@ -3,13 +3,218 @@
 See [selective KV on gfx1201](SELECTIVE_KV.md) for the experimental Q8 history, FP16 window and checkpoint tests.
 See [four simultaneous coding requests](FOUR_SESSIONS.md) for the experimental Q8 MTP verification path and its 256K benchmark.
 
-The native Qwen4 engine builds for RDNA 2 (`gfx1030`–`gfx1036`), RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`, `gfx1151`), and RDNA 4 (`gfx1200`, `gfx1201`) from the same sources as the CUDA engine, through the HIP shim in `include/strata/hip_compat`. Support is experimental. The mixed-quant port was built with ROCm 7.2 and run on an RX 7900 XT (`gfx1100`). Other AMD targets were not covered by this run.
+The native Qwen4 engine builds for RDNA 2 (`gfx1030`–`gfx1036`), RDNA 3 and 3.5 (`gfx1100`–`gfx1103`, `gfx1150`, `gfx1151`), and RDNA 4 (`gfx1200`, `gfx1201`) from the same sources as the CUDA engine, through the HIP shim in `include/strata/hip_compat`. Support is experimental. The mixed-quant port was built with ROCm 7.2 and run on an RX 7900 XT (`gfx1100`). The Strix Halo checks below cover the single-request path on an AMD Radeon 8060S (`gfx1151`).
 
 On the R9700, eligible resident Qwen4-35B-A3B IQ3_XXS runs with FP16 KV
 use 2,048-token prefill and preserve sensitive 1,024-token GEMM shapes by default.
 With prefix reuse enabled, the last checkpoint can fall halfway through
 a block. See [adaptive prefill](#r9700-adaptive-prefill) for eligibility,
 overrides and measurements with and without MTP.
+
+## Strix Halo single-request verification
+
+On gfx1151, strict single-slot MTP verification uses fused kernels by
+default for the 40-layer, 2048-wide model on one GPU. Set
+`TINTERO_QWEN4_HALO_VERIFY=0` for the unfused control. Keep the same
+weights, draft settings, prompt and prefill chunk size when comparing
+the two. `TINTERO_QWEN4_SPEC_STATS=1` prints `gfx1151 fused verification`
+when the path is enabled. Disable statistics for throughput runs.
+
+For two to eight rows, the recurrent kernel saves the incoming state,
+updates each head in registers, then normalizes and gates its output in
+the same workgroup. The saved state is needed when the target rejects a
+draft. Compatible MoE layers group routes as the router selects experts.
+The projection kernels share activations across adjacent output rows.
+Unsupported shapes keep their existing dispatch.
+
+The [IQ3_XXS coding preset](native-iq3-xxs-code-gfx1151.json) uses six
+draft steps, a 0.75 confidence threshold and the bundled 40,960-token
+draft vocabulary plus an 8,192-entry FIFO. Run from the repository root
+with both GGUF shards together. The preset targets a single request
+with a 131,072-token context on a 128 GB Ryzen AI Max+ 395.
+
+```sh
+python3 -m serve.server --engine tintero \
+  --config docs/qwen4/native-iq3-xxs-code-gfx1151.json \
+  --model "$MODEL"
+```
+
+The preset also enables `TINTERO_QWEN4_HALO_PREFILL=1` for wide dense
+WMMA tiles, routed expert projections and a fused HC down projection
+that writes the activated FP16 rank and four FP32 scatter weights.
+This switch is independent of verification. The preset sets
+`TINTERO_QWEN4_PREFILL_CHUNK=4096`. Changing the chunk size can change
+floating-point results and greedy output, even with fusion disabled.
+The [Q4_K_M coding preset](native-q4-k-m-code-gfx1151.json) keeps the
+engine's default chunk size. Both presets disable prefix reuse for
+independent requests. For greedy timing, send `temperature: 0` and
+`reasoning_effort: "none"` in each request. The server defaults allow
+sampling and reasoning.
+
+Build the following targets with tests enabled, then run on gfx1151.
+
+```sh
+cmake --build build --target tintero qwen4_mixer_test qwen4_recurrent_test qwen4_moe_route_test
+build/qwen4_mixer_test
+build/qwen4_recurrent_test
+build/qwen4_moe_route_test
+python3 tools/qwen4_gpu_parity.py build/tintero --halo-verify
+```
+
+## Experimental resident MTP graphs on Strix Halo
+
+On gfx1151, set `TINTERO_QWEN4_MTP_GRAPH=1` to capture the MTP draft step
+for a single slot with fully resident experts and a draft head proxy.
+Leaving it unset preserves eager resident drafting on this GPU.
+`TINTERO_QWEN4_MTP_GRAPH=0` disables the draft graphs, including those
+used with the expert cache. Target verification has its own graph.
+
+Run this check on gfx1151 before benchmarking a new build.
+
+```sh
+python3 tools/qwen4_gpu_parity.py build/tintero --resident-mtp-graph
+```
+
+It compares prompt logits, draft proposals, acceptance and output tokens
+with eager execution across several prompt lengths. It fails if no graph
+is replayed. For a real model set `TINTERO_QWEN4_SPEC_STATS=1` as well
+and check the resident MTP graph counts on stderr at engine shutdown.
+Each row count warms up before capture. Changes to scratch addresses can
+require recapture. A zero replay count means the run did not demonstrate
+graph reuse.
+
+### Coding experiments
+
+All switches below default to off. The synthetic parity check covers
+single-step graphs, direct inputs, fixed chains and hybrid chains at confidence thresholds
+0 and 0.75. Use a real Qwen4 model for the coding vocabulary and FIFO.
+
+| Switch | Effect |
+|---|---|
+| `TINTERO_QWEN4_MTP_FIXED_CHAIN=1` | With resident graphs and device embeddings, capture the requested depth and return all picks in one transfer. The host keeps the confidence-qualified prefix. Discarded steps still cost GPU time. |
+| `TINTERO_QWEN4_MTP_HYBRID=1` | Read the first pick and check confidence before capturing the remaining two or more steps together. Requires resident graphs and device embeddings. Select either hybrid or fixed chains. |
+| `TINTERO_QWEN4_MTP_SUFFIX=1` | With fast verification, suffix-first and `TINTERO_QWEN4_SUFFIX_STATE_ONLY=1`, update only KV and the pooled index when a direct suffix supplies the proposals. |
+| `TINTERO_QWEN4_MTP_IQ3_DOWN=1` | Experimental IQ3_XXS grouped down projection for 2–8 rows, width 2048 and FFN 512. Quantizes intermediate activations to Q8_1. This can change target tokens. Reject divergent runs before comparing throughput. |
+| `TINTERO_QWEN4_MTP_DIRECT=1` | On single-slot gfx1151 with resident experts and embeddings, read chained residuals directly, omit the final graph save and fuse eager embedding and input setup for up to four rows. |
+| `TINTERO_QWEN4_MTP_ADAPTIVE=1` | In single-request mode, compare adjacent depths over eight eligible rounds each. Switch for a reduction of at least 3% in milliseconds per token, up to the configured MTP depth. Each request starts at the maximum. |
+| `TINTERO_QWEN4_MTP_DEPTH_STATS=1` | Report totals by requested depth and conditional matches by proposal position. Direct suffix rounds are excluded. Verify time includes any suffix extension. |
+
+Run each experiment with the same model, seed and prompts. Repeat for
+IQ3_XXS and Q4_K_M. The coding harness uses the same IQ3 coding preset
+for both and checks the output against seeded serial verification.
+
+```sh
+for features in graph direct chain adaptive "graph chain direct adaptive"; do
+  python3 tools/qwen4_mtp_bench.py build/tintero "$MODEL" --coding-ab \
+    --code-suite --length 512 --repeat 3 --mtp-features $features || break
+done
+```
+
+Each candidate runs between two control processes. For `chain` alone
+both controls use graphs. Include `graph chain` to compare against eager
+controls. Chain experiments disable host PLE draft hints in every arm
+because those hints need the intermediate IDs. The harness requires
+FIFO uploads, depth telemetry and evidence that each requested feature
+ran. JSON rows include milliseconds per decoded token and acceptance
+by position. The process totals appear on stderr as `MTP_WORK`.
+
+### Repository edits on gfx1151
+
+Run the rollback and IQ3 checks separately. The IQ3 check compares greedy
+output with the normal grouped projection and reports the first divergence.
+The IQ3 dispatch counter counts host submissions including graph capture,
+so it does not count every replay.
+
+```sh
+python3 tools/qwen4_gpu_parity.py build/tintero --halo-suffix
+python3 tools/qwen4_gpu_parity.py build/tintero --halo-iq3
+for feature in hybrid suffix iq3; do
+  python3 tools/qwen4_mtp_bench.py build/tintero "$MODEL" --coding-ab \
+    --repo-suite 4096 16384 32768 65536 131072 --length 1024 --repeat 2 \
+    --mtp-features "$feature" || break
+done
+```
+
+Use `iq3` only with IQ3_XXS down weights. As with fixed chains, a
+`hybrid` comparison enables graphs in both controls and disables host
+draft hints in every arm. Add `graph` explicitly to use eager controls.
+
+Each budget includes the output allowance. The suite sends real Qwen4
+sources and four successive in-memory revisions of `cache_decay.hpp` as
+tool results with simulated build feedback. It asks for a typo fix, a
+boundary change, a rename and two compile-time tests. The revisions
+use reference edits so every engine sees the same prompts. The tool
+never executes generated code. It requires the expected source after
+thinking, allowing an optional Markdown fence. Equivalent alternatives
+with different formatting can fail. The `useful_code_ms` field measures
+time from request submission through the last token of the expected
+code, including prefill and reasoning. A missing match gives null and
+invalidates the comparison.
+
+### Draft head and project vocabulary
+
+On gfx1151, `TINTERO_QWEN4_MTP_FUSED=1` uses one workgroup to find the
+histogram cutoff and collect candidate IDs. This saves one launch but
+reduces parallelism. `TINTERO_QWEN4_MTP_HEAD=1` adds a variable budget
+using the approximate gap between the top two proxy logits. Gaps of
+at least 4, 2 and 1 choose 256, 512 and 1024 rows respectively. Smaller
+gaps keep up to 2048. The configured proxy size remains an upper bound.
+These thresholds are experimental. A smaller shortlist can change the
+draft winner and estimated confidence. Check acceptance and final tokens.
+
+`TINTERO_QWEN4_MTP_PROJECT=1` seeds each request's FIFO by prompt token
+frequency with recency breaking ties. Generated tokens then enter the
+usual FIFO. To build optional 8192 and 16384 row tables from explicit
+local files, use a matching Qwen4 GGUF and keep calibration files separate
+from benchmark tasks.
+
+```sh
+python3 tools/qwen4_draft_vocab.py --gguf "$MODEL" --out "$OUT/vocab" \
+  --project src/qwen4/attention.cpp src/qwen4/moe.cpp CMakeLists.txt
+python3 tools/qwen4_mtp_bench.py build/tintero "$MODEL" --coding-ab --code-suite \
+  --mtp-features project --project-vocab "$OUT/vocab/qwen4-project-8192.u32"
+```
+
+Half the rows come from the shipped ranking including required bytes
+and control IDs. Project frequencies fill the remaining slots with the
+shipped ranking as fallback. The generated tables inherit the seed's
+[attribution and license requirements](../../data/qwen4-draft/README.md).
+
+### Offline simulation and resumable search
+
+```sh
+python3 tools/qwen4_mtp_bench.py build/tintero "$MODEL" --code-suite --trace \
+  --serial-verify --length 512 > "$OUT/requests.jsonl" 2> "$OUT/trace.log" &&
+python3 tools/qwen4_mtp_sim.py "$OUT/trace.log" > "$OUT/estimates.jsonl"
+python3 tools/qwen4_mtp_tune.py build/tintero "$MODEL" "$OUT/search" --length 512
+```
+
+Collect a separate trace for each model and machine with sequential drafts
+and no fixed, hybrid or adaptive depth switches. Trace mode sweeps depths
+1–7 at zero threshold. Each complete round records context position,
+accepted count, draft/verify/keep times in ms and per-pick confidences.
+Only the stderr lines starting with `MTP_TRACE` enter the simulator.
+The simulator uses deepest observed prefixes and median costs for each
+width from the same 4096-token context band. It skips incomplete bands.
+It charges for the first rejected low-confidence pick. Estimates omit
+changes to future trajectories and are only for screening.
+
+The tuner starts fresh processes and clears inherited Qwen4 overrides.
+It compares each candidate against two controls and checks seeded serial
+token parity. It skips invalid runs or control drift above 5%, combines
+positive results, and retests up to three finalists with another seed.
+The score is the median decode gain over the faster control. Use
+`--features graph hybrid head project iq3` to narrow the search and include
+the optional IQ3 kernel. Use `--project-vocab FILE` with `project` to try
+one calibrated table. An optional `--repo-suite 4096 16384` replaces
+the coding suite with checked repository edits.
+
+Repeat the same command to reuse completed trials, including recorded
+failures. Interrupted trials restart. Use a fresh directory after changing
+the configuration or to retry failed checks. The manifest checks file
+hashes for code and binaries and file metadata for model shards. Logs and
+request rows stay in the output directory. Review `report.json` and the
+optional `candidate.json` before using the preset. Nothing is installed.
 
 ## What differs from CUDA
 
@@ -53,6 +258,34 @@ On `gfx1100`, prefill chunks of 128 tokens or more default to the ordinary chunk
 Windows HIP uses fixed KV allocations by default. On an RX 7900 XTX with ROCm 7.2, growing a virtual mapping failed the data-preservation test and the synthetic parity fixture crashed. The real model ran with fixed allocations. Set `TINTERO_QWEN4_ELASTIC=1` to test virtual memory on another driver.
 
 To serve over HTTP, copy a preset such as `docs/qwen4/native-q4-k-m.json` and set `"backend": "hip"` and `"exe": "build-hip/tintero"`, so the server reads the AMD card's memory from sysfs instead of NVML.
+
+## RX 7900 XTX fused MTP verification
+
+On gfx1100, single-slot, single-GPU Qwen4 with width 2,048 and strict MTP
+verification can combine routing and expert bucketing for 2–16 tokens
+with resident experts. For 2–8 tokens the recurrent path uses 32 waves
+per value head to combine the DeltaNet update, snapshot, RMS normalization
+and output gate. Set `TINTERO_QWEN4_RDNA3_VERIFY_FUSION=0` to disable both.
+
+On a 24 GiB RX 7900 XTX with ROCm 7.2.1, the same binary ran with the
+default, disabled, disabled and default settings in that order. The
+GSQ-RCO IQ3_XXS run used `native-iq3-xxs-code-gfx1100.json`, 131,072
+context, prefix caching off, one hardware queue, temperature zero and
+thinking off. Rates are total generated tokens divided by total decode
+time. The seven coding tasks ran three times per process, followed by
+two longer edits.
+
+| Workload | Disabled (tok/s) | Default (tok/s) |
+|---|---:|---:|
+| Seven coding tasks | 381.6 | 387.2 |
+| 32,767 input tokens | 412.8 | 418.6 |
+| 129,799 input tokens | 398.1 | 403.4 |
+
+All 92 responses passed their functional checks and matched the response
+hash for their task. The short edits accepted 7,290 of 8,304 proposed
+tokens in each arm. These rates reflect the high overlap of code edits
+with the prompt. A separate ROCm trace of one 89-token edit counted
+17,166 kernel launches with fusion disabled and 16,186 with it enabled.
 
 ## RX 7900 XT verification
 

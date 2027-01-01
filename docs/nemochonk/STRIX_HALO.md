@@ -22,6 +22,32 @@ python3 -m serve.server --engine tintero --config docs/nemochonk/dmix-hip-1m.jso
 
 Check for `ctx=1048576`, `experts/layer=512` and `mode=resident` on startup. The target KV uses 10 GiB and the draft KV adds 1.25 GiB at this capacity. The 25,008 MiB expert cache, dense weights, draft weights, recurrent snapshots and scratch space are additional. For plain decode unset both `NEMO_MTP_HIP` and `TINTERO_NEMOCHONK_SPEC`. With only the latter enabled the engine can still propose tokens from the current text.
 
+## DMix coding on gfx1151
+
+The [128 Ki coding preset](dmix-hip-code-gfx1151.json) expects the two files named above in `models/`. Start from the repository root with both executables in `build-hip/`. It targets one greedy request at a time.
+
+```sh
+unset NEMO_MTP_B50 NEMO_MTP_OVERLAP NEMO_MTP_POLICY
+python3 -m serve.server --engine tintero --config docs/nemochonk/dmix-hip-code-gfx1151.json --model "$GGUF"
+```
+
+The preset uses five draft steps, a gap threshold of 3.5, a 32,768-row shortlist, 2,048 recent tokens and up to seven suffix tokens after an eight-token match. The HIP worker reads `NEMO_MTP_FUSED=1` to normalize and quantize both input halves directly, group the KV and index projections, and reuse the predicted ID and hidden state on the device. Set it to `0` for the original worker. This switch is independent of the target kernels.
+
+On gfx1151 the target can process up to 2,048 prompt tokens per chunk. Larger chunks need more temporary memory. The client splits each chunk into at most 512 rows per worker message and pairs each ID with the preceding hidden state. Other GPUs retain the 512-token ceiling. Omitting `--chunk` still selects 128.
+
+To compare the worker replies and run the standalone coding harness with these settings, use a fresh shell from the repository root with `GGUF` and `head` set as above. Stop the server first.
+
+```sh
+export GPU_MAX_HW_QUEUES=1 NEMO_MTP_HIP="$head" NEMO_MTP_FUSED=1
+export NEMO_MTP_STEPS=5 NEMO_MTP_MIN_GAP=3.5 NEMO_MTP_HIP_ROWS=32768
+export NEMO_MTP_SHORTLIST=1 NEMO_MTP_RECENT=2048
+export TINTERO_NEMOCHONK_SPEC=1 TINTERO_NEMOCHONK_SUFFIX_MAX_DRAFT=7
+export TINTERO_NEMOCHONK_SUFFIX_MIN_MATCH=8
+python3 tools/nemochonk/check_hip_mtp.py "$head" --exe build-hip/nemo-mtp-hip
+python3 tools/nemochonk/bench_coding.py "$GGUF" --exe build-hip/tintero \
+  --context 131072 --chunk 2048 --limit 4096 --out coding.jsonl
+```
+
 ## GSQ-RCO on HIP
 
 The [GSQ preset](gsq-hip-1m.json) uses the original [ISTA-DASLab IQ2_XXS GGUF](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/tree/e91443894077fb5c48c426c242fe05e277bf9137). Use the same build, Q8_0 head and environment above. Replace the model and server command with the following.
@@ -37,7 +63,9 @@ This file mixes IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S across l
 ## What changes the rate
 
 * Wave32 matrix instructions handle prefill on gfx1151. The input fragments are replicated in both half-waves and each half reads alternating output rows. Decode groups dense projections and replays HIP graphs sized for the visible prefix and verification width.
-* Each verification window shares Q6_K or Q8_0 weight reads across two to four rows. Wider windows use less loop unrolling. When two routes select the same IQ expert, both consume one unpacked weight. The reduction order and the destination of each route stay fixed.
+* On gfx1151, eligible verification windows share dense Q6_K or Q8_0 weight reads across up to eight rows. Wider windows use less loop unrolling. When two routes select the same IQ expert, both consume one unpacked weight. The reduction order and the destination of each route stay fixed.
+* On gfx1151 the recurrent kernel saves rollback states, applies the gate and RMS normalization and quantizes directly for projection. Resident IQ2_XXS and IQ2_XS expert up projections combine activation and Q8 quantization in the same verification kernel.
+* Prompt chunks share keys across attention heads. A chunk crossing position 2,048 uses a contiguous causal prefix first and selected sparse indices for later queries. Recurrent tiles read three preceding samples directly, leaving only the first tile to update persistent history.
 * The worker scores the first `NEMO_MTP_HIP_ROWS` output IDs (default 32768) and the last `NEMO_MTP_RECENT` IDs (default 0). Including recent tokens requires the full draft output matrix in memory. A positive `NEMO_MTP_MIN_GAP` ends a serial draft chain early if its top two **distinct** token logits differ by less than this value. The default 0 disables early exit.
 * With greedy sampling and serial HIP drafting, a matching text suffix can supply the draft while the worker updates its KV. Otherwise the head predicts up to `NEMO_MTP_STEPS` tokens. The full target vocabulary decides every emitted token. On rejection the engine restores the corresponding recurrent and convolution states. The MTP path caches the last prompt only and accepts text input.
 

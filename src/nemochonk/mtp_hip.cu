@@ -9,7 +9,7 @@
 // the sampling state. All device allocations live until the process exits.
 namespace {
 using namespace nemo;
-constexpr int batch = 512;
+constexpr int batch = mtp_batch;
 constexpr int max_drafts = 7;
 template <class T> T setting(const char* name, T fallback, T minimum, T maximum) {
     const char* value = std::getenv(name);
@@ -41,6 +41,69 @@ __global__ void normrow(const float* in, float* dst, const float* w, int d, int 
     for (int i = threadIdx.x; i < d; i += 256)
         dst[off + i] = in[off + i] * scale * w[i];
 }
+
+// Keep the FP32 FMA order of normrow. Every 256-thread reduction
+// normalizes one vector before each wave writes its Q8 blocks.
+struct DraftRow {
+    float values[width/256];
+    float ss = 0;
+
+    __device__ void put(int i, float v) {
+        values[i] = v;
+        ss = fmaf(v, v, ss);
+    }
+
+    __device__ void store(int base, const float* gain, float* dst, int8_t* q, half* scales) const {
+        const float r = rsqrtf(sum_block(ss) / width + 1e-5f);
+        #pragma unroll
+        for (int i = 0; i < width/256; ++i) {
+            const int j = threadIdx.x + 256*i;
+            const float v = values[i] * r * gain[j];
+            if (dst) dst[base+j] = v;
+            quantize_value(v, q, scales, base+j);
+        }
+    }
+};
+
+// One block per half of the concatenation. Only the embedding half
+// appends to history, including when a rejected suffix is overwritten.
+__global__ void join_quant(const uint8_t* emb, const int* ids, const float* states, const float* en,
+                           const float* hn, int8_t* q, half* scales, int* history) {
+    const int row = blockIdx.x / 2;
+    const bool state = blockIdx.x % 2;
+    const int token = ids[row];
+    if (history && !state && !threadIdx.x) history[row] = token;
+    DraftRow input;
+    #pragma unroll
+    for (int i = 0; i < width/256; ++i) {
+        const int j = threadIdx.x + 256*i;
+        const auto* p = emb + (size_t(token)*width + j)/32 * 34;
+        input.put(i, state ? states[row*width + j] : float(int8_t(p[2+j%32])) * iq::ld_half_aligned2(p));
+    }
+    input.store(blockIdx.x*width, state ? hn : en, nullptr, q, scales);
+}
+
+struct DraftResidual {
+    float* add_to = nullptr;
+    const float* routed = nullptr;
+    const float* shared = nullptr;
+    GreedyKey* winner = nullptr;
+};
+
+__global__ void norm_quant(const float* x, float* dst, const float* w, int8_t* q, half* scales,
+                           DraftResidual skip = {}) {
+    const int base = blockIdx.x * width;
+    if (skip.winner && !threadIdx.x) *skip.winner = 0;
+    DraftRow input;
+    #pragma unroll
+    for (int i = 0; i < width/256; ++i) {
+        const int j = base + threadIdx.x + 256*i;
+        if (skip.add_to) skip.add_to[j] += x[j] + 0.f;
+        input.put(i, skip.routed ? x[j] + (skip.routed[j] + skip.shared[j]) : x[j]);
+    }
+    input.store(base, w, dst, q, scales);
+}
+
 __global__ void join_tokens(const uint8_t* emb, const int* ids, const float* states, float* dst) {
     int i = blockIdx.x * 256 + threadIdx.x, row = i / width, j = i % width;
     const uint8_t* p = emb + (size_t(ids[row]) * width + j) / 32 * 34;
@@ -93,7 +156,13 @@ __global__ void pack_proxy(const uint8_t* output, ProxyBlock* proxy) {
     block.scale[lane] = iq::ld_half_aligned2(p)*sum/norm;
 }
 
-__global__ void shortlist(const ProxyBlock* proxy, const int8_t* x, const half* scales, int* ids) {
+__global__ void shortlist(const ProxyBlock* proxy, const int8_t* x, const half* scales, int* ids,
+                          int tiles, const int* recent, int count) {
+    if (blockIdx.x >= tiles) {
+        const int i = (blockIdx.x-tiles)*256 + threadIdx.y*32 + threadIdx.x;
+        if (i < count) ids[tiles+i] = recent[i];
+        return;
+    }
     const int lane = threadIdx.x, row = blockIdx.x*8 + threadIdx.y;
     float sum = 0;
     #pragma unroll
@@ -138,11 +207,14 @@ __global__ void draft_vocab(const uint8_t* output, const int8_t* x, const half* 
 __global__ void unpack_id(const GreedyKey* key, int* id) { *id = ~unsigned(*key); }
 // Use the score gap between two distinct tokens. Repeated IDs in the
 // history would otherwise make even an unambiguous prediction look tied.
-__global__ void draft_gap(const float* scores, const int* id, const int* recent, int rows, int count, float* result) {
+__global__ void draft_gap(const float* scores, int* id, const int* recent, int rows, int count, float* result,
+                          const GreedyKey* best) {
+    const int chosen = best ? int(~unsigned(*best)) : *id;
+    if (best && !threadIdx.x) *id = chosen;
     float first = -INFINITY, second = -INFINITY;
     for (int i = threadIdx.x; i < rows + count; i += blockDim.x) {
         int token = i < rows ? i : recent[i - rows];
-        if (token == *id)
+        if (token == chosen)
             first = fmaxf(first, scores[i]);
         else
             second = fmaxf(second, scores[i]);
@@ -164,7 +236,21 @@ __global__ void draft_gap(const float* scores, const int* id, const int* recent,
     }
 }
 
+// The draft head stores its two expert matrices separately. The other
+// blocks can quantize the latent vector while the first picks the routes.
+__global__ void route_quant(DecodeRoutes routes, const uint8_t* down, const float* compressed,
+                            int8_t* q, half* scales) {
+    if (!blockIdx.x) {
+        choose_decode<1>(routes, down);
+        return;
+    }
+    static_assert(latent % 128 == 0);
+    const int i = (blockIdx.x-1)*128 + threadIdx.y*32 + threadIdx.x;
+    quantize_value(compressed[i], q, scales, i);
+}
+
 struct Head : MtpWeights {
+    const bool fused = setting("NEMO_MTP_FUSED", 0, 0, 1);
     const float margin = setting("NEMO_MTP_MIN_GAP", 0.f, 0.f, 100.f);
     void finish() { check_hip(cudaDeviceSynchronize()); }
 
@@ -255,7 +341,7 @@ struct Head : MtpWeights {
         routes = alloc<int>(selected);
         indices = alloc<int>(index_limit);
         states = alloc<float>(batch * width);
-        concat = alloc<float>(batch * 2 * width);
+        concat = fused ? nullptr : alloc<float>(batch * 2 * width);
         x = alloc<float>(batch * width);
         a = alloc<float>(batch * width);
 
@@ -270,8 +356,27 @@ struct Head : MtpWeights {
         check_hip(cudaMemcpy(states, h, n * width * sizeof(float), cudaMemcpyHostToDevice));
         ingest(pos, n);
     }
-    void ingest(int pos, int n) {
+    void ingest(int pos, int n, const int* next = nullptr, const float* hidden = nullptr) {
         mv.verifying = n >= 2 && n <= 4;
+        if (fused) {
+            join_quant<<<2*n,256>>>(emb.data, next ? next : tokens, hidden ? hidden : states, en, hn,
+                mv.q, mv.scales, recent ? history + pos : nullptr);
+            mv.apply(eh, x, n, nullptr, 1);
+            norm_quant<<<n,256>>>(x, a, an, mv.q, mv.scales);
+            if (n <= 4) {
+                dispatch_rows(n, [&]<int N>() {
+                    project_group<N,8><<<640/4,dim3(32,4)>>>(mv.q, mv.scales,
+                        DecodeTarget{key.data, kk, 256}, DecodeTarget{value.data, vv, 256},
+                        DecodeTarget{idx_k.data, ix, 128}, DecodeTarget{}, DecodeTarget{}, DecodeTarget{}, DecodeTarget{});
+                });
+            } else {
+                mv.apply(key, kk, n, nullptr, 1);
+                mv.apply(value, vv, n, nullptr, 1);
+                mv.apply(idx_k, ix, n, nullptr, 1);
+            }
+            store_kv_decode<<<n,128>>>(kv, kk, vv, ix, kn, kb, pos, nullptr);
+            return;
+        }
         if (recent)
             check_hip(cudaMemcpyAsync(history + pos, tokens, n * sizeof(int), cudaMemcpyDeviceToDevice));
         join_tokens<<<n * width / 256, 256>>>(emb.data, tokens, states, concat);
@@ -305,41 +410,61 @@ struct Head : MtpWeights {
         static_assert(sizeof(IndexScratch) >= 256 * index_limit * sizeof(half));
         split_kv_decode(scratch, kv, indices, length, scores, reinterpret_cast<half*>(hist), temp);
         mv(proj, temp, in, 1);
-        add<<<width / 256, 256>>>(in, residual, nullptr);
-        normrow<<<1, 256>>>(residual, residual, rn, width, width);
-        mat<<<experts / 4, dim3(32, 4)>>>(router, residual, scratch);
-        choose<<<1, experts>>>(scratch, bias, route_scale, routes, weights);
-        prepare_routes<<<1, selected>>>(routes, ptrs, up_ex, down_ex);
-        mv(compress, residual, scratch, 1);
-        mv(up_ex, scratch, temp, selected, ptrs, selected);
-        relu_squared<<<selected * hidden / 256, 256>>>(temp);
-        mv(down_ex, temp, scratch, selected, ptrs + selected);
-        combine<<<1, 256>>>(scratch, weights, ln, temp);
-        mv(expand, temp, residual, 1);
-        normrow<<<1, 256>>>(in, scratch, fn, width, width);
-        mv(up, scratch, temp, 1);
-        relu_squared<<<hidden / 256, 256>>>(temp);
-        mv(down, temp, scratch, 1);
-        add<<<width / 256, 256>>>(in, residual, scratch);
-        normrow<<<1, 256>>>(in, in, on, width, width);
-
+        if (fused) {
+            norm_quant<<<1,256>>>(residual, residual, rn, mv.q, mv.scales, DraftResidual{.add_to = in});
+            router_compress<1><<<(experts+latent)/4,dim3(32,4)>>>(router, residual, scratch,
+                compress.data, mv.q, mv.scales, scratch + experts);
+            DecodeRoutes pick{scratch, bias, route_scale, routes, weights, ptrs,
+                              up_ex.data, up_ex.stride, down_ex.stride};
+            route_quant<<<1+latent/128,dim3(32,4)>>>(pick, down_ex.data, scratch + experts, mv.q, mv.scales);
+            mv.apply(up_ex, temp, selected, ptrs, selected);
+            relu_quantize<<<selected * hidden / 256, 256>>>(temp, mv.q, mv.scales);
+            mv.apply(down_ex, scratch, selected, ptrs + selected, 1);
+            combine_decode<<<1,256>>>(scratch, weights, ln, mv.q, mv.scales);
+            mv.apply(expand, residual, 1, nullptr, 1);
+            norm_quant<<<1,256>>>(in, nullptr, fn, mv.q, mv.scales);
+            mv.apply(up, temp, 1, nullptr, 1);
+            relu_quantize<<<hidden / 256, 256>>>(temp, mv.q, mv.scales);
+            mv.apply(down, scratch, 1, nullptr, 1);
+            norm_quant<<<1,256>>>(in, in, on, mv.q, mv.scales,
+                DraftResidual{.routed = residual, .shared = scratch, .winner = winner});
+        } else {
+            add<<<width / 256, 256>>>(in, residual, nullptr);
+            normrow<<<1, 256>>>(residual, residual, rn, width, width);
+            mat<<<experts / 4, dim3(32, 4)>>>(router, residual, scratch);
+            choose<<<1, experts>>>(scratch, bias, route_scale, routes, weights);
+            prepare_routes<<<1, selected>>>(routes, ptrs, up_ex, down_ex);
+            mv(compress, residual, scratch, 1);
+            mv(up_ex, scratch, temp, selected, ptrs, selected);
+            relu_squared<<<selected * hidden / 256, 256>>>(temp);
+            mv(down_ex, temp, scratch, selected, ptrs + selected);
+            combine<<<1, 256>>>(scratch, weights, ln, temp);
+            mv(expand, temp, residual, 1);
+            normrow<<<1, 256>>>(in, scratch, fn, width, width);
+            mv(up, scratch, temp, 1);
+            relu_squared<<<hidden / 256, 256>>>(temp);
+            mv(down, temp, scratch, 1);
+            add<<<width / 256, 256>>>(in, residual, scratch);
+            normrow<<<1, 256>>>(in, in, on, width, width);
+            quantize<<<width / 256, 256>>>(in, mv.q, mv.scales, width);
+            check_hip(cudaMemsetAsync(winner, 0, sizeof(GreedyKey)));
+        }
         const int count = std::min(recent, length);
-        quantize<<<width / 256, 256>>>(in, mv.q, mv.scales, width);
-        check_hip(cudaMemsetAsync(winner, 0, sizeof(GreedyKey)));
         const int* ids = count ? history + length - count : nullptr;
         int prefix = rows, extra = count;
         if (screen) {
-            shortlist<<<rows/8,dim3(32,8)>>>(proxy, mv.q, mv.scales, candidates);
-            if (count) check_hip(cudaMemcpyAsync(candidates+rows/8, ids, count*sizeof(int), cudaMemcpyDeviceToDevice));
+            const int copied = fused ? count : 0;
+            shortlist<<<rows/8+(copied+255)/256,dim3(32,8)>>>(proxy, mv.q, mv.scales, candidates, rows/8, ids, copied);
+            if (!fused && count) check_hip(cudaMemcpyAsync(candidates+rows/8, ids, count*sizeof(int), cudaMemcpyDeviceToDevice));
             ids = candidates;
             prefix = 0;
             extra += rows/8;
         }
         draft_vocab<<<(prefix + extra + 3) / 4, dim3(32, 4)>>>(
             output.data, mv.q, mv.scales, prefix, ids, extra, winner, evaluate ? scratch : nullptr);
-        unpack_id<<<1, 1>>>(winner, proposals + step);
+        if (!evaluate || !fused) unpack_id<<<1, 1>>>(winner, proposals + step);
         if (evaluate)
-            draft_gap<<<1, 256>>>(scratch, proposals + step, ids, prefix, extra, scores);
+            draft_gap<<<1, 256>>>(scratch, proposals + step, ids, prefix, extra, scores, fused ? winner : nullptr);
     }
     // Keep the worker frame fixed-size. A trailing -1 ends a short chain.
     void reply(int start, int count, int pad = 0) {
@@ -374,11 +499,15 @@ struct Head : MtpWeights {
                 reply(0, depth);
             if (step + 1 == total)
                 break;
-            check_hip(cudaMemcpyAsync(tokens, proposals + step, sizeof(int), cudaMemcpyDeviceToDevice));
-            check_hip(cudaMemcpyAsync(states, a + (n - 1) * width, width * sizeof(float), cudaMemcpyDeviceToDevice));
             pos += n;
+            if (fused) {
+                ingest(pos, 1, proposals + step, a + (n - 1) * width);
+            } else {
+                check_hip(cudaMemcpyAsync(tokens, proposals + step, sizeof(int), cudaMemcpyDeviceToDevice));
+                check_hip(cudaMemcpyAsync(states, a + (n - 1) * width, width * sizeof(float), cudaMemcpyDeviceToDevice));
+                ingest(pos, 1);
+            }
             n = 1;
-            ingest(pos, n);
         }
         if (ahead)
             reply(depth, depth + 1);

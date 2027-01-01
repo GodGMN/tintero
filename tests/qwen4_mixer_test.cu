@@ -188,11 +188,63 @@ static void test_mixer(int tokens) {
     for (__half* p : {gate, norm, cached}) check(hipFree(p));
 }
 
+#if defined(QWEN4_MMA_RDNA3_WMMA)
+static __global__ void reference_low(const float* projection, float* low, float* scatter, int tokens) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tokens * 260) return;
+    const int token = i / 260, col = i % 260;
+    const float v = projection[i] * 0.25f;
+    const float prob = 1.0f / (1.0f + expf(-v));
+    if (col < 256) low[token * 256 + col] = v * prob;
+    else scatter[token * 4 + col - 256] = 2.0f * prob;
+}
+
+static void test_halo_down() {
+    std::mt19937 rng(521);
+    std::uniform_real_distribution<float> sample(-0.5f, 0.5f);
+    auto matrix = [&](int rows) {
+        std::vector<__half> data(rows * 8192);
+        for (auto& v : data) v = __float2half(sample(rng));
+        return upload(data);
+    };
+    auto* w = matrix(260);
+    for (int tokens : {64, 65, 95, 96, 128, 513, 2048}) {
+        auto* x = matrix(tokens);
+        auto* projection = upload(std::vector<float>(tokens * 260));
+        const int lows = tokens * 256 + 64, gates = tokens * 4 + 32;
+        auto* low = upload(std::vector<__half>(lows, __float2half(-123.0f)));
+        auto* scatter = upload(std::vector<float>(gates, -123.0f));
+        auto* ref_low = upload(std::vector<float>(lows, -123.0f));
+        auto* ref_scatter = upload(std::vector<float>(gates, -123.0f));
+        if (!qwen4::dense_wmma::launch_gemm(w, x, projection, tokens, 260, 8192, nullptr))
+            std::exit(1);
+        reference_low<<<(tokens * 260 + 255) / 256, 256>>>(projection, ref_low, ref_scatter, tokens);
+        qwen4::launch_halo_hc_down(w, x, low, scatter, tokens, nullptr);
+        check(hipGetLastError());
+        compare("HC low", low, ref_low, lows);
+        compare("HC scatter", scatter, ref_scatter, gates);
+        for (float* p : {projection, scatter, ref_low, ref_scatter}) check(hipFree(p));
+        check(hipFree(low));
+        check(hipFree(x));
+    }
+    check(hipFree(w));
+}
+#endif
+
 int main() {
     int devices = 0;
     if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) return 77;
     hipDeviceProp_t prop{};
     check(hipGetDeviceProperties(&prop, 0));
+#if defined(QWEN4_MMA_RDNA3_WMMA)
+    if (std::strncmp(prop.gcnArchName, "gfx1151", 7) == 0) {
+        test_decode();
+        test_halo_down();
+        for (int tokens : {256, 513, 2048, 4096}) test_mixer(tokens);
+        std::puts("gfx1151 mixer matches the FP32 and FP16 references");
+        return 0;
+    }
+#endif
     if (std::strncmp(prop.gcnArchName, "gfx1201", 7) != 0) return 77;
 
     test_decode();

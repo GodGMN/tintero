@@ -45,11 +45,11 @@ def catalog(root):
     return lines
 
 
-def build(stock, mandatory, counts, size):
+def build(stock, mandatory, counts, size, *, project=False):
     # Keep 90% of the slots for seed terms, active special tokens and raw bytes.
     # Top up with terms from the separate Spanish calibration data, then low IDs.
     ordered = dict.fromkeys(mandatory)
-    target = size * 9 // 10
+    target = size // 2 if project else size * 9 // 10
     for t in stock:
         if len(ordered) >= target:
             break
@@ -60,7 +60,7 @@ def build(stock, mandatory, counts, size):
             break
         ordered[t] = None
     n_es = len(ordered) - n_seed
-    for t in range(N):
+    for t in (stock if project else range(N)):
         if len(ordered) >= size:
             break
         ordered[t] = None
@@ -69,13 +69,15 @@ def build(stock, mandatory, counts, size):
     validate(
         set(result).issuperset(mandatory) and min(result) >= 0 and max(result) < N, "Bad table IDs"
     )
-    return result, {"seed": n_seed, "spanish": n_es, "filler": size - n_es - n_seed}
+    return result, {"seed": n_seed, ("project" if project else "spanish"): n_es, "filler": size - n_es - n_seed}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gguf", type=Path, required=True)
-    parser.add_argument("--seed", type=Path, required=True, help="AMD-XTX-Qwen4-Engine data/draft_vocab.u32")
+    sources = parser.add_mutually_exclusive_group(required=True)
+    sources.add_argument("--project", nargs="+", type=Path, help="explicit local UTF-8 code or dependency files")
+    sources.add_argument("--seed", type=Path, help="AMD-XTX-Qwen4-Engine data/draft_vocab.u32")
     parser.add_argument("--locale-dir", type=Path, default=Path("/usr/share/locale/es/LC_MESSAGES"))
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -102,6 +104,20 @@ def main():
         fingerprint == "49d2b7a591524ed8445681d348f965ed46110e5717924418e866a378bd0b8ed0",
         "Qwen4 token IDs differ",
     )
+    if args.project:
+        base = Path(__file__).resolve().parents[1] / "data/qwen4-draft/qwen4-code-es-40960.u32"
+        stock = read_ids(base, "958b6b2aaf4e5eda5f8638b1fe1b14d37b5455f8237ec3c2f1851d70b599c123")
+        counts = Counter()
+        for source in args.project:
+            counts.update(tok.encode(source.read_text(encoding="utf-8")))
+        validate(bool(counts), "Empty project sample")
+        for size in (8192, 16384):
+            ordered, info = build(stock, special + byte_ids, counts, size, project=True)
+            path = args.out / f"qwen4-project-{size}.u32"
+            payload = struct.pack(f"<{size}I", *ordered)
+            path.write_bytes(payload)
+            print(path.name, info, checksum(payload))
+        return
     stock = read_ids(args.seed, BASE_SHA)
     counts = Counter()
     for message in sorted(catalog(args.locale_dir)):

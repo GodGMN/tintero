@@ -85,11 +85,11 @@ def run(args):
     tok = Tokenizer.from_gguf(args.model)
     cmd = [str(args.exe.resolve()), "--model", str(args.model), "--serve"]
     if args.strata:
-        cmd.extend(["--ctx", str(args.context), "--tmax", "512"])
+        cmd.extend(["--ctx", str(args.context), "--tmax", str(args.chunk)])
         if args.dmtp5:
             cmd.extend(["--dmtp5", str(args.dmtp5)])
     else:
-        cmd.extend(["--max-context", str(args.context), "--chunk", "512"])
+        cmd.extend(["--max-context", str(args.context), "--chunk", str(args.chunk)])
     ref = []
     if args.reference:
         ref = list(map(json.loads, args.reference.read_text().splitlines()))
@@ -97,6 +97,7 @@ def run(args):
     if args.reference and len(ref) != len(tests):
         raise ValueError("Reference case count differs")
     steps, elapsed = 0, 0.0
+    prompt_tokens, prefill_ms, first_tokens = 0, 0.0, 0.0
     with args.out.open("x") as out, subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                      text=True) as proc:
         try:
@@ -111,6 +112,9 @@ def run(args):
                             or result["done"][5] != ref[i]["done"][5]):
                     raise ValueError(f"Parity failure for {name}")
                 if name not in ("warm", "arith"):
+                    prompt_tokens += len(result["ids"])
+                    prefill_ms += float(result["done"][3])
+                    first_tokens += result["ttft"]
                     steps += len(tokens) - 1
                     elapsed += result["decode"]
         finally:
@@ -119,6 +123,9 @@ def run(args):
                 proc.stdin.flush()
     if proc.returncode:
         raise RuntimeError(f"Engine exited with {proc.returncode}")
+    if prefill_ms > 0:
+        print(f"{prompt_tokens} prompt tokens, engine prefill {1000*prompt_tokens/prefill_ms:.2f} tokens/s")
+    print(f"Client totals: {first_tokens:.3f} s to first tokens, {first_tokens + elapsed:.3f} s to last tokens")
     print(f"{steps} decode steps in {elapsed:.3f} s, {steps/elapsed:.2f} tokens/s")
 
 
@@ -128,12 +135,15 @@ if __name__ == "__main__":
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--context", type=int, default=1048576)
+    parser.add_argument("--chunk", type=int, default=512, help="Prompt chunk size (--tmax for Strata)")
     parser.add_argument("--limit", type=int, default=2048)
     parser.add_argument("--strata", action="store_true")
     parser.add_argument("--dmtp5", type=Path)
     parser.add_argument("--reference", type=Path, help="Require identical prompts, outputs and stop reasons")
     parser.add_argument("--files", type=Path, nargs="+", help="Replace the six extra problems with UTF-8 prompt files")
     args = parser.parse_args()
+    if args.chunk < 1:
+        parser.error("--chunk must be positive")
     if args.dmtp5 and not args.strata:
         parser.error("--dmtp5 needs --strata")
     run(args)

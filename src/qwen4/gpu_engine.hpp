@@ -174,6 +174,7 @@ public:
     int draft_vocab_limit() const;
     // state_only permits an empty result when the caller already has a direct suffix draft.
     // Optional emitted output ends in token and supplies the history for advisory PLE reads.
+    const std::vector<float>& mtp_confidences() const;
     std::vector<int> draft_multi(int token, int count, bool limit_vocab = false, bool state_only = false,
                                  const std::vector<int>* output = nullptr);
     DraftBatch draft_block(int token, int max_draft, double temperature = 0.0, const double* uniforms = nullptr);
