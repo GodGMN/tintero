@@ -155,6 +155,38 @@ void grouped_projection_test(int type, int block) {
             throw std::runtime_error("grouped expert projection differs");
     };
     compare.template operator()<2>();
+    if constexpr (Cols == nemo::latent) {
+        if (type == 16 || type == 17) {
+            // The input ends on a partial 512-thread block. Use the same
+            // shuffled routes for singleton and paired activations.
+            Buffer<float> input(inputs);
+            for (int j = 0; j < inputs; ++j) input.data[j] = (int(rng()%201)-100)*0.01f;
+            Buffer<int8_t> in_q(inputs+32), in_ref(inputs+32);
+            Buffer<half> in_d(inputs/32+1), in_ds(inputs/32+1);
+            for (auto* p : {in_q.data, in_ref.data}) std::fill_n(p, inputs+32, -128);
+            for (auto* p : {in_d.data, in_ds.data}) std::fill_n(p, inputs/32+1, __float2half(-1.0f));
+            nemo::quantize<<<inputs/256,256>>>(input.data, in_ref.data, in_ds.data, inputs);
+            nemo::group_routes<2,true><<<1+(inputs+nemo::experts-1)/nemo::experts,nemo::experts>>>(
+                ids.data, count, groups.data, input.data, in_q.data, in_d.data);
+            check(cudaDeviceSynchronize());
+            if (std::memcmp(in_q.data, in_ref.data, inputs+32) ||
+                std::memcmp(in_d.data, in_ds.data, (inputs/32+1)*sizeof(half)))
+                throw std::runtime_error("routed input quantization differs");
+            Buffer<int8_t> ref_q(count*rows), fused_q(count*rows);
+            Buffer<half> ref_s(count*rows/32), fused_s(count*rows/32);
+            nemo::relu_quantize<<<count*rows/256,256>>>(ref.data, ref_q.data, ref_s.data);
+            auto run = [&]<int Type>() {
+                nemo::project_iq_up_quant<Type><<<dim3(rows/32,count),dim3(8,32)>>>(
+                    groups.data, routes.data, q.data, scales.data, fused_q.data, fused_s.data);
+            };
+            if (type == 16) run.template operator()<16>();
+            else run.template operator()<17>();
+            check(cudaDeviceSynchronize());
+            if (std::memcmp(ref_q.data, fused_q.data, count*rows) ||
+                std::memcmp(ref_s.data, fused_s.data, count*rows/32*sizeof(half)))
+                throw std::runtime_error("fused expert activation differs");
+        }
+    }
     compare.template operator()<4>();
     compare.template operator()<8>();
     int device = 0;
@@ -164,6 +196,10 @@ void grouped_projection_test(int type, int block) {
     if (type != 10 && (std::string(props.gcnArchName).starts_with("gfx1201") || std::string(props.gcnArchName).starts_with("gfx1151"))) {
         mv.fast_decode = true;
         compare.template operator()<16>();
+        if (std::string(props.gcnArchName).starts_with("gfx1151")) {
+            mv.shared_iq = true;
+            compare.template operator()<16>();
+        }
         if constexpr (Cols == nemo::hidden) {
             // Compare ungrouped verification and a partial final WMMA tile
             // against the same dense matrix applied one vector at a time.
@@ -789,7 +825,7 @@ void graph_index_test() {
     check(cudaStreamDestroy(stream));
 }
 
-void sparse_prefill_test() {
+void attention_prefill_test() {
     constexpr int context = 65536, batch = 512, channels = 16*256;
     Buffer<float> query(batch*channels), ref(batch*channels), result(batch*channels);
     Buffer<float> scratch(batch*16*(nemo::index_limit+1));
@@ -800,7 +836,7 @@ void sparse_prefill_test() {
     for (int i = 0; i < context*640; ++i) kv.data[i] = __float2half(sample());
     for (int i = 0; i < batch*channels; ++i)
         query.data[i] = i%channels < 256 ? 0.f : sample();
-    for (auto [pos, n] : {std::pair{2048,8}, {2713,37}, {context-batch,batch}}) {
+    for (auto [pos, n] : {std::pair{0,37}, {513,129}, {2040,17}, {2048,8}, {2713,37}, {context-batch,batch}}) {
         for (int t = 0; t < n; ++t) {
             // Select a different sorted subset per query including its last key.
             int visible = pos+t+1;
@@ -808,10 +844,10 @@ void sparse_prefill_test() {
                 ids.data[t*nemo::index_limit+k] = (k+1)*visible/nemo::index_limit-1;
         }
         nemo::attention<<<dim3(16,n),256>>>(query.data, kv.data, ids.data, pos, ref.data);
-        nemo::sparse_prefill(query.data, kv.data, ids.data, n, scratch.data, result.data, nullptr);
+        nemo::attention_prefill(query.data, kv.data, ids.data, pos, n, scratch.data, result.data, nullptr);
         check(cudaDeviceSynchronize());
         if (std::memcmp(ref.data, result.data, n*channels*sizeof(float)))
-            throw std::runtime_error("sparse prefill differs at " + std::to_string(pos));
+            throw std::runtime_error("prefill attention differs at " + std::to_string(pos));
     }
 }
 
@@ -987,6 +1023,94 @@ void resident_test() {
             throw std::runtime_error("incorrect resident expert addresses");
     }
 }
+
+#ifdef STRATA_USE_HIP
+void prefill_recurrent_test() {
+    constexpr int n = 513, channels = nemo::channels, heads = nemo::heads;
+    Buffer<float> q(n*nemo::width), k(n*9216), v(n*4608), filter(channels*4);
+    Buffer<float> history(3*channels), copy(3*channels), ref(n*channels), mixed(n*channels);
+    Buffer<float> a(n*heads), b(n*heads*3), ga(n*heads), gb(n*heads*3);
+    Buffer<float> dt(heads), decay(heads), gate(n*1536), y(n*1536), out(n*1536);
+    Buffer<float> state(nemo::state_size), saved(nemo::state_size);
+    std::mt19937 rng(418);
+    auto fill = [&](float* p, int count) {
+        for (int i = 0; i < count; ++i) p[i] = (int(rng()%201)-100)*.001f;
+    };
+    fill(q.data, n*nemo::width);
+    fill(k.data, n*9216);
+    fill(v.data, n*4608);
+    fill(filter.data, channels*4);
+    fill(a.data, n*heads);
+    fill(b.data, n*heads*3);
+    fill(dt.data, heads);
+    fill(decay.data, heads);
+    fill(gate.data, n*1536);
+    fill(history.data, 3*channels);
+    fill(state.data, nemo::state_size);
+    std::copy_n(history.data, 3*channels, copy.data);
+    std::copy_n(state.data, nemo::state_size, saved.data);
+    for (int tokens : {8, 9, 15, 16, 511, 512, 513}) {
+        std::copy_n(a.data, tokens*heads, ga.data);
+        std::copy_n(b.data, tokens*heads*3, gb.data);
+        nemo::convolution<<<channels/256,256>>>(history.data, filter.data, q.data, k.data, v.data, ref.data, tokens);
+        nemo::l2_queries_keys<<<dim3(heads*4,tokens),128>>>(ref.data);
+        constexpr int tile = nemo::conv_tile;
+        nemo::prefill_conv<<<dim3(channels/128+tile,(tokens+tile-1)/tile),128>>>(
+            copy.data, filter.data, q.data, k.data, v.data, mixed.data, tokens, ga.data, gb.data, dt.data, decay.data);
+        nemo::recurrent<<<dim3(heads,16),dim3(32,4)>>>(state.data, ref.data, a.data, b.data, dt.data,
+            decay.data, gate.data, y.data, tokens);
+        nemo::recurrent<true><<<dim3(heads,16),dim3(32,4)>>>(saved.data, mixed.data, ga.data, gb.data,
+            nullptr, nullptr, gate.data, out.data, tokens);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(history.data, copy.data, 3*channels*sizeof(float)) ||
+            std::memcmp(ref.data, mixed.data, tokens*channels*sizeof(float)))
+            throw std::runtime_error("tiled GDP convolution differs");
+        if (std::memcmp(state.data, saved.data, nemo::state_size*sizeof(float)) ||
+            std::memcmp(y.data, out.data, tokens*1536*sizeof(float)))
+            throw std::runtime_error("prepared GDP gates differ");
+    }
+}
+
+void recurrent_quant_test() {
+    constexpr int size = nemo::state_size, stride = size + 256, rows = 8;
+    Buffer<float> state(size), copy(size), history(rows*stride), saved(rows*stride);
+    Buffer<float> mixed(rows*nemo::channels), a(rows*nemo::heads), b(rows*nemo::heads*3);
+    Buffer<float> dt(nemo::heads), decay(nemo::heads), gate(rows*1536), y(rows*1536), weight(1536);
+    Buffer<int8_t> ref(rows*1536 + 64), got(rows*1536 + 64);
+    Buffer<half> scales(rows*48 + 16), fused(rows*48 + 16);
+    std::mt19937 rng(847);
+    auto fill = [&](float* p, int count) {
+        for (int i = 0; i < count; ++i) p[i] = (int(rng()%201)-100)*.001f;
+    };
+    fill(mixed.data, rows*nemo::channels);
+    fill(a.data, rows*nemo::heads);
+    fill(b.data, rows*nemo::heads*3);
+    fill(dt.data, nemo::heads);
+    fill(decay.data, nemo::heads);
+    fill(gate.data, rows*1536);
+    fill(weight.data, 1536);
+    std::fill_n(gate.data, 64, 0.0f);
+    for (int n = 1; n <= rows; ++n) {
+        fill(state.data, size);
+        std::copy_n(state.data, size, copy.data);
+        for (auto* p : {history.data, saved.data}) std::fill_n(p, rows*stride, -123.0f);
+        for (auto* p : {ref.data, got.data}) std::fill_n(p, rows*1536 + 64, -128);
+        for (auto* p : {scales.data, fused.data}) std::fill_n(p, rows*48 + 16, __float2half(-1.0f));
+        nemo::recurrent<<<dim3(nemo::heads,16), dim3(32,4)>>>(state.data, mixed.data, a.data, b.data,
+            dt.data, decay.data, gate.data, y.data, n, n > 1 ? history.data : nullptr, stride);
+        nemo::norm_heads<true><<<n*nemo::heads,64>>>(y.data, weight.data, ref.data, scales.data);
+        nemo::recurrent_quant<<<nemo::heads,1024>>>(copy.data, mixed.data, a.data, b.data, dt.data,
+            decay.data, gate.data, weight.data, got.data, fused.data, n, n > 1 ? saved.data : nullptr, stride);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(state.data, copy.data, size*sizeof(float)) ||
+            std::memcmp(history.data, saved.data, rows*stride*sizeof(float)))
+            throw std::runtime_error("fused GDP changed recurrent state or rollback history");
+        if (std::memcmp(ref.data, got.data, rows*1536 + 64) ||
+            std::memcmp(scales.data, fused.data, (rows*48 + 16)*sizeof(half)))
+            throw std::runtime_error("fused GDP changed quantized output or scales");
+    }
+}
+#endif
 
 void recurrent_test() {
     constexpr int n = 7;
@@ -1367,12 +1491,15 @@ int main() {
     schedule_test<4>(129);
     schedule_test<8>(512);
     schedule_test<16>(512);
+    schedule_test<16>(2048);
     for (auto [type, block] : {std::pair{10,84}, {16,66}, {17,74}, {18,98}, {19,50}, {21,110}, {22,82}, {29,56}}) {
         grouped_projection_test<nemo::latent>(type, block);
         grouped_projection_test<nemo::hidden>(type, block);
     }
     greedy_test();
     fusion_test();
+    prefill_recurrent_test();
+    recurrent_quant_test();
     decode_outputs_test();
     route_decode_test<1>();
     route_decode_test<2>();
@@ -1381,7 +1508,7 @@ int main() {
     cached_index_test();
     for (int rows : {1, 2}) decode_index_test(rows);
     graph_index_test();
-    sparse_prefill_test();
+    attention_prefill_test();
     split_kv_test();
 #endif
     route_test();

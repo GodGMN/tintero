@@ -596,15 +596,39 @@ __global__ void proxy_find_cut_parallel_kernel(const uint32_t* __restrict__ hist
     }
 }
 
+template<bool Fused>
 __global__ void proxy_collect_kernel(const float* __restrict__ scores,
                                      uint32_t* __restrict__ aux,
                                      int* __restrict__ cand_ids,
-                                     int vocab, int k_cand, const int* ids) {
+                                     int vocab, int k_cand, const int* ids, const uint32_t* hist, bool adaptive) {
     vocab = live_rows(ids, vocab);
     const float hi = ord_to_f32(aux[kAuxMaxOrd]);
     const float raw_lo = ord_to_f32(aux[kAuxMinOrd]);
     const float lo = fmaxf(raw_lo, hi - 64.0f);
     const float inv_span = (hi > lo) ? (float(kHistBins - 1) / (hi - lo)) : 0.0f;
+    // A single workgroup can choose the cutoff and collect IDs without
+    // publishing a second grid. The gap is a proxy logit margin, not a probability.
+    if constexpr (Fused) {
+        if (threadIdx.x == 0) {
+            int target = k_cand, above = 0, top = -1;
+            for (int b = kHistBins - 1; b >= 0; --b) {
+                const int n = int(hist[b]);
+                if (!n) continue;
+                if (adaptive && above < 2 && above + n >= 2 && inv_span > 0 && !aux[kAuxNonFinite]) {
+                    const float gap = above == 1 ? float(top - b) / inv_span : 0.0f;
+                    target = min(k_cand, gap >= 4 ? 256 : gap >= 2 ? 512 : gap >= 1 ? 1024 : 2048);
+                }
+                if (!above) top = b;
+                if (above + n >= target) {
+                    aux[kAuxCutBin] = b;
+                    aux[kAuxEqBudget] = target - above;
+                    break;
+                }
+                above += n;
+            }
+        }
+        __syncthreads();
+    }
     const int cut_bin = static_cast<int>(aux[kAuxCutBin]);
     const uint32_t eq_budget = aux[kAuxEqBudget];
 
@@ -655,8 +679,10 @@ __global__ void proxy_argmax_candidates_kernel(const int* __restrict__ cand_ids,
                                                int proxy_cap,
                                                int full_vocab,
                                                int* __restrict__ out_id,
-                                               float* __restrict__ out_prob = nullptr) {
+                                               float* __restrict__ out_prob = nullptr,
+                                               int* out_count = nullptr) {
     const int n_cand = min(static_cast<int>(aux[kAuxOutCount]), k_cap);
+    if (!threadIdx.x && out_count) *out_count = n_cand;
     float best_v = -INFINITY;
     int best_id = 0x7fffffff;
     for (int i = threadIdx.x; i < n_cand; i += blockDim.x) {
@@ -801,6 +827,7 @@ struct HeadProxy {
     int vocab = 0;
     int full_vocab = 0;
     int k_cand = 0;
+    bool fused_cut = false, adaptive_cut = false;
     int sm_count = 0;
     bool use_dp4a = false;
     void* d_codes = nullptr;
@@ -998,24 +1025,29 @@ struct HeadProxy {
     void collect_candidates(int rows, const float* scores, uint32_t* aux, uint32_t* hist, cudaStream_t stream) const {
         const int hgrid = std::min((rows + 255) / 256, sm_count * 4);
         head_proxy_detail::proxy_hist_kernel<<<hgrid, 256, 0, stream>>>(scores, aux, hist, rows, d_row_ids);
+        if (fused_cut) {
+            head_proxy_detail::proxy_collect_kernel<true><<<1, 256, 0, stream>>>(
+                scores, aux, d_cand_ids, rows, k_cand, d_row_ids, hist, adaptive_cut);
+            return;
+        }
         if (head_proxy_detail::proxy_opt_enabled()) {
             head_proxy_detail::proxy_find_cut_parallel_kernel<<<1, 256, 0, stream>>>(hist, aux, k_cand);
         } else {
             head_proxy_detail::proxy_find_cut_kernel<<<1, 1, 0, stream>>>(hist, aux, k_cand);
         }
-        head_proxy_detail::proxy_collect_kernel<<<hgrid, 256, 0, stream>>>(scores, aux, d_cand_ids, rows, k_cand, d_row_ids);
+        head_proxy_detail::proxy_collect_kernel<false><<<hgrid, 256, 0, stream>>>(scores, aux, d_cand_ids, rows, k_cand, d_row_ids, nullptr, false);
     }
 
-    void argmax_candidates(int* d_out_id, cudaStream_t stream, float* d_out_prob = nullptr) const {
-        argmax_candidates(d_out_id, stream, d_out_prob, d_aux, d_hist);
+    void argmax_candidates(int* d_out_id, cudaStream_t stream, float* d_out_prob = nullptr, int* count = nullptr) const {
+        argmax_candidates(d_out_id, stream, d_out_prob, d_aux, d_hist, count);
     }
 
     void argmax_candidates(int* d_out_id, cudaStream_t stream, float* d_out_prob,
-                           const uint32_t* aux, const uint32_t* hist) const {
+                           const uint32_t* aux, const uint32_t* hist, int* count = nullptr) const {
         const uint32_t* tail_hist = head_proxy_detail::proxy_tail_prob_enabled() ? hist : nullptr;
         const int eff_full = (full_vocab > vocab) ? full_vocab : vocab;
         head_proxy_detail::proxy_argmax_candidates_kernel<<<1, 256, 0, stream>>>(
-            d_cand_ids, d_cand_scores, aux, tail_hist, d_row_ids, k_cand, vocab, eff_full, d_out_id, d_out_prob);
+            d_cand_ids, d_cand_scores, aux, tail_hist, d_row_ids, k_cand, vocab, eff_full, d_out_id, d_out_prob, count);
     }
 
     void top20_candidates(uint64_t* keys, uint64_t* next, RankedLogit* out, cudaStream_t stream) const {

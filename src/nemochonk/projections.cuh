@@ -21,7 +21,7 @@ __device__ __forceinline__ int wmma_token(int t, int half_wave) {
 #endif
 }
 
-__device__ __forceinline__ WmmaDots wmma_product(WmmaBytes a, WmmaBytes b) {
+__device__ __forceinline__ WmmaDots wmma_product(WmmaBytes a, WmmaBytes b, int active_half = -1) {
 #if defined(__gfx1151__)
     // RDNA 3 duplicates each K16 fragment in both halves of a wave.
     using Fragment = int __attribute__((ext_vector_type(4)));
@@ -30,11 +30,12 @@ __device__ __forceinline__ WmmaDots wmma_product(WmmaBytes a, WmmaBytes b) {
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int from = lane + (i/2)*16;
-        x[i] = __shfl(a[i%2], from, 32);
+        x[i] = active_half < 0 || i/2 == active_half ? __shfl(a[i%2], from, 32) : 0;
         y[i] = __shfl(b[i%2], from, 32);
     }
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, x, true, y, WmmaDots{}, false);
 #else
+    if (active_half >= 0 && threadIdx.x/16 != active_half) a = WmmaBytes{};
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, WmmaDots{}, false);
 #endif
 }
@@ -100,7 +101,12 @@ __device__ __forceinline__ void q6_rows(const uint8_t* p, int cols, const int8_t
                                          float (&sum)[N]) {
     const int lane = threadIdx.x, offset = q6_offset(lane);
     // Wider windows need more live accumulators per unpacked weight.
+#if defined(__gfx1151__)
+    // Beyond four rows the second unpack overlaps too many live dot products.
+    constexpr int q6_unroll = N > 4 ? 1 : 2;
+#else
     constexpr int q6_unroll = N > 2 ? 2 : 4;
+#endif
     #pragma unroll q6_unroll
     for (int b = 0; b < cols; b += 256, p += 210) {
         uint32_t a, c;
@@ -128,6 +134,9 @@ template<int N, int Type>
 __device__ __forceinline__ void dense_rows(const uint8_t* w, int row, int cols, const int8_t* x, const half* scales,
                                             float (&sum)[N]) {
     if constexpr (Type == 14) {
+#if defined(__gfx1151__)
+        row = __builtin_amdgcn_readfirstlane(row);
+#endif
         q6_rows(w + row*(cols/256*210), cols, x, scales, sum);
     } else {
         static_assert(Type == 8);
@@ -289,6 +298,11 @@ struct PackedIQ3 {
     uint32_t subscales;
 };
 static_assert(sizeof(PackedIQ3) == 136);
+
+__device__ __forceinline__ float activation(float value) {
+    const float f = 16.0f * tanhf(fmaxf(value, 0.0f) / 16.0f);
+    return f * f;
+}
 
 template<int Type>
 constexpr int expert_block =
@@ -466,8 +480,9 @@ __global__ void project_iq_shared(const uint8_t* w, const int8_t* x, const half*
 
 // Share weights across two tokens routed to the same expert. Keep each
 // logical lane and each original route slot independent for exact rollback.
-template<int Type, int Cols, int Count>
-__device__ __forceinline__ void iq_slots(int slot, int second, const uint8_t* const* routes, const int8_t* x, const half* scales, float* y) {
+template<int Type, int Cols, int Count, bool Fuse = false>
+__device__ __forceinline__ void iq_slots(int slot, int second, const uint8_t* const* routes, const int8_t* x,
+                                         const half* scales, float* y, int8_t* q = nullptr, half* ds = nullptr) {
     static_assert(Count == 1 || Count == 2);
     constexpr int rows = Cols == latent ? hidden : latent;
     constexpr int parts = 4;
@@ -511,13 +526,39 @@ __device__ __forceinline__ void iq_slots(int slot, int second, const uint8_t* co
             #pragma unroll
             for (int j = 0; j < dist; ++j) sum[j] += sum[j+dist];
         }
-        if (!threadIdx.x) y[(k ? second : slot)*rows + row] = sum[0];
+        if constexpr (!Fuse) {
+            if (!threadIdx.x) y[(k ? second : slot)*rows + row] = sum[0];
+        }
+    }
+    if constexpr (Fuse) {
+        // Eight lanes own one row. Exchange leaders through LDS to form
+        // a contiguous group of 32 for the exact activation scale.
+        __shared__ float tile[Count][32];
+        if (!threadIdx.x) {
+            #pragma unroll
+            for (int k = 0; k < Count; ++k) tile[k][threadIdx.y] = sums[k][0];
+        }
+        __syncthreads();
+        const int t = threadIdx.y * 8 + threadIdx.x, k = t / 32, c = t % 32;
+        if (k < Count) {
+            const int i = (k ? second : slot)*rows + blockIdx.x*32 + c;
+            quantize_value(activation(tile[k][c]), q, ds, i);
+        }
     }
 }
 
 template<int Type, int Cols>
 __global__ void project_iq_decode(const uint8_t* const* routes, const int8_t* x, const half* scales, float* y) {
     iq_slots<Type,Cols,1>(blockIdx.y, 0, routes, x, scales, y);
+}
+
+template<int Type>
+__global__ void project_iq_up_quant(const int* groups, const uint8_t* const* routes, const int8_t* x,
+                                    const half* scales, int8_t* q, half* ds) {
+    if (blockIdx.y >= groups[0]) return;
+    const int slot = groups[1+2*blockIdx.y], second = groups[2+2*blockIdx.y];
+    if (second < 0) iq_slots<Type,latent,1,true>(slot, 0, routes, x, scales, nullptr, q, ds);
+    else iq_slots<Type,latent,2,true>(slot, second, routes, x, scales, nullptr, q, ds);
 }
 
 template<int Type, int Cols>
@@ -533,27 +574,28 @@ __device__ __forceinline__ void project_expert_tile(const int* group, const uint
                                                     const int8_t* x, const half* scales, float* y);
 
 #if defined(__gfx1201__) || defined(__gfx1151__)
-template<int Type, bool Routed>
+template<int Type, bool Routed, int Waves = 4>
 __device__ __forceinline__ void iq_tile(const uint8_t* p, int cols, int rows, int row, int input,
                                         const int* slots, int tokens, const int8_t* x, const half* scales, float* y) {
     const int lane = threadIdx.x, wave = threadIdx.y, half_wave = lane/16;
-    float sum[4][2][8] = {};
+    static_assert(Waves == 4 || Waves == 8);
+    constexpr int groups = 16/Waves;
+    float sum[groups][2][8] = {};
     #pragma unroll 1
     for (int b = 0; b < cols; b += 256, p += expert_block<Type>) {
         #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const int k = wave*2 + half_wave + g*8;
+        for (int g = 0; g < groups; ++g) {
+            const int k = wave*2 + half_wave + g*2*Waves;
             uint32_t a, c;
             float d, minus = 0;
-            unpack_expert<Type>(p, k, a, c, d, minus);
+            unpack_expert<Type, Waves == 8>(p, k, a, c, d, minus);
             WmmaBytes act;
             const int i = input + b + k*8;
             __builtin_memcpy(&act, x+i, 8);
             const float scale = __half2float(scales[i/32]);
             #pragma unroll
             for (int r = 0; r < 2; ++r) {
-                const WmmaBytes masked = half_wave == r ? act : WmmaBytes{};
-                const WmmaDots dots = wmma_product(masked, WmmaBytes{int(a), int(c)});
+                const WmmaDots dots = wmma_product(act, WmmaBytes{int(a), int(c)}, r);
                 #pragma unroll
                 for (int t = 0; t < 8; ++t)
                     sum[g][r][t] += __shfl_sync(0xffffffff, scale, wmma_token(t, half_wave)) * (d * dots[t]);
@@ -561,22 +603,33 @@ __device__ __forceinline__ void iq_tile(const uint8_t* p, int cols, int rows, in
         }
     }
 
-    // Reproduce sum_warp's XOR distances 16 and 8 in registers, then
-    // exchange partial sums across waves for distances 4, 2 and 1.
-    __shared__ float part[4][2][8][32];
+    // Keep the original XOR tree. Eight waves move the distance-8
+    // addition into LDS and halve the live accumulator count per lane.
+    __shared__ float part[Waves][2][8][32];
     #pragma unroll
     for (int r = 0; r < 2; ++r) {
         #pragma unroll
-        for (int t = 0; t < 8; ++t)
-            part[wave][r][t][lane] = (sum[0][r][t]+sum[2][r][t]) + (sum[1][r][t]+sum[3][r][t]);
+        for (int t = 0; t < 8; ++t) {
+            if constexpr (Waves == 8) part[wave][r][t][lane] = sum[0][r][t] + sum[1][r][t];
+            else part[wave][r][t][lane] = (sum[0][r][t]+sum[2][r][t]) + (sum[1][r][t]+sum[3][r][t]);
+        }
     }
     __syncthreads();
     #pragma unroll
-    for (int t = wave; t < 8; t += 4) {
+    for (int t = wave; t < 8; t += Waves) {
         float z[2];
         #pragma unroll
-        for (int r = 0; r < 2; ++r)
-            z[r] = (part[0][r][t][lane]+part[2][r][t][lane]) + (part[1][r][t][lane]+part[3][r][t][lane]);
+        for (int r = 0; r < 2; ++r) {
+            float v[Waves];
+            #pragma unroll
+            for (int j = 0; j < Waves; ++j) v[j] = part[j][r][t][lane];
+            #pragma unroll
+            for (int delta = Waves/2; delta; delta >>= 1) {
+                #pragma unroll
+                for (int j = 0; j < delta; ++j) v[j] += v[j+delta];
+            }
+            z[r] = v[0];
+        }
         const int token = wmma_token(t, half_wave);
         const int slot = Routed ? slots[token] : int(blockIdx.y)*16 + token;
         if (Routed ? slot >= 0 : slot < tokens) y[slot*rows+row] = z[0]+z[1];
@@ -595,11 +648,11 @@ __global__ void project_dense_iq_tile(const uint8_t* weights, int cols, int rows
 #endif
 }
 
-// Four Wave32 groups cover sixteen rows and sixteen routes of one expert.
+// Four or eight Wave32 groups cover sixteen rows and sixteen routes of one expert.
 // Split K16 into two masked products so the original eight-element integer
 // dots are scaled separately. All supported IQ formats share each weight
 // scale across at least 16 consecutive values.
-template<int Type, int Cols>
+template<int Type, int Cols, int Waves = 4>
 __global__ void project_iq_wmma(const int* groups, const uint8_t* const* routed,
                                 const int8_t* x, const half* scales, float* y) {
 #if defined(__gfx1201__) || defined(__gfx1151__)
@@ -614,6 +667,7 @@ __global__ void project_iq_wmma(const int* groups, const uint8_t* const* routed,
     // smallest direct tile for short tails, uniformly across the block
     // before any WMMA barriers. Both paths write the original route slots.
     if (slots[4] < 0) {
+        if (threadIdx.y >= 4) return;
         if (slots[1] < 0) project_expert_tile<Type, 1, Cols>(slots, routed, x, scales, y);
         else if (slots[2] < 0) project_expert_tile<Type, 2, Cols>(slots, routed, x, scales, y);
         else project_expert_tile<Type, 4, Cols>(slots, routed, x, scales, y);
@@ -621,7 +675,7 @@ __global__ void project_iq_wmma(const int* groups, const uint8_t* const* routed,
     }
     const uint8_t* p = routed[slots[0]] + row*stride;
     const int input = max(0, slots[lane%16])/fanout*Cols;
-    iq_tile<Type,true>(p, Cols, rows, row, input, slots, 0, x, scales, y);
+    iq_tile<Type,true,Waves>(p, Cols, rows, row, input, slots, 0, x, scales, y);
 #endif
 }
 
@@ -1050,6 +1104,13 @@ struct Projections {
                 }
             }
             if constexpr (Tile == 16 && Type != 10) {
+                if constexpr (Type == 16 || Type == 17 || Type == 18) {
+                    if (shared_iq) {
+                        project_iq_wmma<Type, Cols, 8><<<dim3(rows/16,tiles),dim3(32,8),0,stream>>>(
+                            groups, routes, q, scales, y);
+                        return;
+                    }
+                }
                 project_iq_wmma<Type, Cols><<<dim3(rows/16,tiles),dim3(32,4),0,stream>>>(
                     groups, routes, q, scales, y);
             } else {
@@ -1243,7 +1304,8 @@ struct Projections {
             break;
         case 14:
 #ifdef STRATA_USE_HIP
-            if (fast_decode && verifying && tokens <= 4 && !routes && fanout == 1 && w.stride == size_t(w.rows)*(w.cols/256*210)) {
+            if (verifying && decode_rows(tokens) && !routes && fanout == 1 &&
+                w.stride == size_t(w.rows)*(w.cols/256*210)) {
                 dispatch_rows(tokens, [&]<int N>() {
                     project_dense_decode<N,14><<<(w.rows+3)/4,dim3(32,4),0,stream>>>(w.data, w.cols, q, scales, y, w.rows);
                 });

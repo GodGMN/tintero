@@ -72,6 +72,25 @@ public:
         for (int id : table.ids) present_[id] = 1;
     }
 
+    // Keep frequent prompt tokens near the end so new output evicts
+    // less frequent entries first. Break ties by most recent occurrence.
+    void seed_project(const std::vector<int>& prompt) {
+        if (ring_.empty()) return;
+        std::vector<int> counts(present_.size()), ids;
+        std::vector<size_t> last(present_.size());
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            const int id = prompt[i];
+            if (static_cast<unsigned>(id) >= present_.size() || present_[id]) continue;
+            if (!counts[id]++) ids.push_back(id);
+            last[id] = i;
+        }
+        const size_t n = std::min(ids.size(), ring_.size());
+        std::partial_sort(ids.begin(), ids.begin() + n, ids.end(), [&](int a, int b) {
+            return counts[a] != counts[b] ? counts[a] > counts[b] : last[a] > last[b];
+        });
+        for (size_t i = n; i; --i) push(ids[i - 1]);
+    }
+
     void push(int id) {
         if (ring_.empty() || static_cast<unsigned>(id) >= present_.size() || present_[id]) return;
         int& victim = ring_[next_ % ring_.size()];

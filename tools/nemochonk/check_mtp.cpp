@@ -7,11 +7,12 @@
 #include <sstream>
 
 int main(int argc, char** argv) {
-    if (argc < 2 || argc > 3) return 2;
-    const int depth = argc == 3 ? std::stoi(argv[2]) : 1;
-    if (depth < 1 || depth > 3) return 2;
+    if (argc < 2 || argc > 4) return 2;
+    const int depth = argc >= 3 ? std::stoi(argv[2]) : 1;
+    const int batch = argc == 4 ? std::stoi(argv[3]) : 512;
+    if (depth < 1 || depth > 7 || batch <= depth || batch > nemo::max_chunk) return 2;
     using namespace nemo;
-    Engine gpu(argv[1], 4096, {.batch = 512, .mtp_steps = depth});
+    Engine gpu(argv[1], 4096, {.batch = batch, .mtp_steps = depth});
     size_t failures = 0, checks = 0;
     for (std::string line; std::getline(std::cin, line);) {
         std::istringstream input(line);

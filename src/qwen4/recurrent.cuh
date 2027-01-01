@@ -13,7 +13,7 @@ namespace qwen4 {
 // output to the RMS/gate reduction in LDS. Each wave keeps several state
 // rows in registers while the tokens are consumed in causal order.
 template<int MaxTokens>
-static __global__ void verify_delta_gate_kernel(
+static __global__ void halo_verify_delta_gate_kernel(
         const float* __restrict__ qkv, size_t stride, const float* beta, const float* alpha,
         size_t ba_stride, const float* dt, const float* a, float* __restrict__ state,
         float* __restrict__ out, int keys, int heads, int tokens, float* __restrict__ saved,

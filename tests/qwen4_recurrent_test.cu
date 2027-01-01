@@ -455,10 +455,10 @@ static void test_delta_gate(std::mt19937& rng, bool wide) {
         delta_reference<<<dim3(heads, 128), 32>>>(qkv, ba, dt, a, ref, raw, keys, heads, n, pitch);
         delta_gate_reference<<<dim3(heads, n), 128>>>(raw, z, pitch, norm, silu);
         if (!wide && n <= 4)
-            qwen4::verify_delta_gate_kernel<4><<<heads, 512>>>(qkv, pitch, ba, ba + heads, 2 * heads,
+            qwen4::halo_verify_delta_gate_kernel<4><<<heads, 512>>>(qkv, pitch, ba, ba + heads, 2 * heads,
                 dt, a, s, y, keys, heads, n, saved, z, pitch, norm, eps, silu);
         else
-            qwen4::verify_delta_gate_kernel<8><<<heads, 1024>>>(qkv, pitch, ba, ba + heads, 2 * heads,
+            qwen4::halo_verify_delta_gate_kernel<8><<<heads, 1024>>>(qkv, pitch, ba, ba + heads, 2 * heads,
                 dt, a, s, y, keys, heads, n, saved, z, pitch, norm, eps, silu);
         compare("delta snapshot", saved, initial);
         check(hipMemcpy(initial.data(), ref, initial.size() * sizeof(float), hipMemcpyDeviceToHost));

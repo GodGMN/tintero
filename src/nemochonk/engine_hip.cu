@@ -391,7 +391,7 @@ struct Engine::Impl {
 
     Impl(const std::string& path, int ctx, Limits limits)
         : file(path), model(file), context(ctx), batch(limits.batch), steps(std::max(limits.mtp_steps, limits.suffix_steps)) {
-        if (ctx <= 0 || ctx > model.max_context || batch < 1 || batch > 512)
+        if (ctx <= 0 || ctx > model.max_context || batch < 1 || batch > max_chunk)
             throw std::invalid_argument("invalid NemoChonk context or batch");
         if (steps < 0 || steps >= hip_verify_rows || steps >= std::min(ctx, batch))
             throw std::invalid_argument("invalid NemoChonk MTP depth for context or batch");
@@ -403,6 +403,7 @@ struct Engine::Impl {
         const std::string arch(props.gcnArchName);
         const auto target = arch.substr(0, arch.find(':'));
         w.mv.shared_iq = target == "gfx1151";
+        if (!w.mv.shared_iq) batch = std::min(batch, 512);
         w.mv.fast_decode = target == "gfx1201" || target == "gfx1151";
         if (limits.mtp_steps && !w.mv.fast_decode) throw std::invalid_argument("MTP requires gfx1201 or gfx1151");
 #endif
@@ -532,7 +533,11 @@ struct Engine::Impl {
         // Match single-token decode and retain each possible rollback point.
         constexpr int stride = recurrent_bytes / sizeof(float);
 #ifdef STRATA_USE_HIP
-        if (w.mv.fast_decode && (n == 1 || verify)) {
+        const bool tiled = w.mv.shared_iq && !verify && n >= conv_tile;
+        if (tiled) {
+            prefill_conv<<<dim3(channels/128 + conv_tile, (n+conv_tile-1)/conv_tile),128,0,w.mv.stream>>>(
+                s.history, b.conv.f32(), w.q, w.k, w.v, w.mixed, n, w.alpha, w.beta, b.dt.f32(), b.decay.f32());
+        } else if (w.mv.fast_decode && (n == 1 || verify)) {
             // The samples for each rollback point are still in registers.
             RecurrentGates gates{reinterpret_cast<const uint16_t*>(b.alpha.data),
                 reinterpret_cast<const uint16_t*>(b.beta.data), w.x, w.alpha, w.beta};
@@ -551,8 +556,22 @@ struct Engine::Impl {
             }
             l2_queries_keys<<<dim3(heads*4,n),128, 0, w.mv.stream>>>(w.mixed);
         }
-        recurrent<<<dim3(heads,16), dim3(32,4), 0, w.mv.stream>>>(s.recurrent, w.mixed, w.alpha, w.beta, b.dt.f32(),
-                                                  b.decay.f32(), w.gate, w.out, n, snapshot, stride);
+#ifdef STRATA_USE_HIP
+        if (w.mv.shared_iq && n <= 8 && w.mv.decode_rows(n) && (b.out.type == 8 || b.out.type == 14)) {
+            recurrent_quant<<<heads,1024,0,w.mv.stream>>>(s.recurrent, w.mixed, w.alpha, w.beta, b.dt.f32(),
+                b.decay.f32(), w.gate, b.norm.f32(), w.mv.q, w.mv.scales, n, snapshot, stride);
+            project_residual<1536>(b.out, b.attn, n);
+            return;
+        }
+        if (tiled) {
+            recurrent<true><<<dim3(heads,16), dim3(32,4), 0, w.mv.stream>>>(
+                s.recurrent, w.mixed, w.alpha, w.beta, nullptr, nullptr, w.gate, w.out, n);
+        } else
+#endif
+        {
+            recurrent<<<dim3(heads,16), dim3(32,4), 0, w.mv.stream>>>(s.recurrent, w.mixed, w.alpha, w.beta,
+                b.dt.f32(), b.decay.f32(), w.gate, w.out, n, snapshot, stride);
+        }
 #ifdef STRATA_USE_HIP
         if (w.mv.decode_rows(n) && (b.out.type == 8 || b.out.type == 14)) {
             norm_heads<true><<<n*heads,64,0,w.mv.stream>>>(w.out, b.norm.f32(), w.mv.q, w.mv.scales);
@@ -614,10 +633,8 @@ struct Engine::Impl {
             }
         }
 #ifdef STRATA_USE_HIP
-        // All rows must have a complete sparse list. Mixed batches at the
-        // dense boundary still use the per-row attention path below.
-        if (w.mv.fast_decode && !verify && n >= 8 && pos >= index_limit) {
-            sparse_prefill(w.q, s.kv, w.indices, n, w.scores, w.out, w.mv.stream);
+        if (w.mv.fast_decode && !verify && n >= 8 && (pos >= index_limit || w.mv.shared_iq)) {
+            attention_prefill(w.q, s.kv, w.indices, pos, n, w.scores, w.out, w.mv.stream);
             return;
         }
         if (w.mv.fast_decode && (n == 1 || verify) && visible >= 32) {
@@ -726,6 +743,24 @@ struct Engine::Impl {
         // schedule between up and down, including the original slot IDs.
         static_assert(1 + selected*Tile <= index_limit);
         const int count = n*selected;
+        if constexpr (Tile == 2) {
+            if (w.mv.shared_iq && w.mv.verifying && (b.up_exps.type == 16 || b.up_exps.type == 17)) {
+                // Use the unused FP32 up buffer for the projection input.
+                // The activated output occupies the normal Q8 workspace.
+                auto* x = reinterpret_cast<int8_t*>(w.up);
+                auto* ds = reinterpret_cast<half*>(x + n*latent);
+                group_routes<2, true><<<1+(n*latent+experts-1)/experts,experts,0,w.mv.stream>>>(
+                    w.ids, count, w.indices, w.x, x, ds);
+                auto up = [&]<int Type>() {
+                    project_iq_up_quant<Type><<<dim3(hidden/32,count),dim3(8,32),0,w.mv.stream>>>(
+                        w.indices, w.pointers, x, ds, w.mv.q, w.mv.scales);
+                };
+                if (b.up_exps.type == 16) up.template operator()<16>();
+                else up.template operator()<17>();
+                w.mv.project_routes<2, hidden>(b.down_exps.type, w.down, count, w.pointers+count, w.indices);
+                return;
+            }
+        }
         group_routes<Tile><<<1,experts,0,w.mv.stream>>>(w.ids, count, w.indices);
         quantize<<<n*latent/256,256,0,w.mv.stream>>>(w.x, w.mv.q, w.mv.scales, n*latent);
         w.mv.project_routes<Tile, latent>(b.up_exps.type, w.up, count, w.pointers, w.indices);
