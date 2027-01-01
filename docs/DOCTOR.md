@@ -432,3 +432,19 @@ If no cold request succeeds, the depth is `error`. Mixed results are `partial`. 
 | `--temperature F` | `0.0` | Sampling temperature (`0.0` = greedy) |
 | `--max-context N` | from preset | Override `--max-context` in managed `--config` mode |
 | `--out PREFIX` | timestamped | Write `<PREFIX>.json` and `<PREFIX>.md` |
+| `--tune` | off | Run bounded local knob autotuning (alias for `tintero tune`) |
+
+## Bounded knob autotuning (`tintero tune` / `tintero doctor --tune`)
+
+`tintero tune` (also available as `tintero doctor --tune`) sweeps a small per-architecture, per-backend allowlist of parity-preserving performance knobs on local hardware and reports the best verified override without mutating the preset file.
+
+```sh
+./tintero.sh tune --config docs/qwen4/native-iq3-xxs.json --model /path/to/Qwen4.gguf --out qwen4-tune
+./tintero.sh doctor --tune --config docs/qwen4/native-iq3-xxs.json --model /path/to/Qwen4.gguf --check-cache
+```
+
+- **Bounded allowlist.** Each architecture and backend sweeps a short fixed list (for example `TINTERO_QWEN4_VRAM_RESERVE_MIB`, `TINTERO_QWEN4_MTP_MIN_P`, and `TINTERO_QWEN4_ZERO_COPY` on 12 GB CUDA; `TINTERO_QWEN4_PREFILL_CHUNK`, `TINTERO_QWEN4_PLE_VRAM_CACHE_MIB`, and `TINTERO_QWEN4_MTP_MIN_P` on HIP), capped by `--max-candidates` (default `8`) and `--max-seconds` (default `900`). Use `--knobs` to narrow the sweep to a subset of the allowlist; knobs outside the allowlist are rejected.
+- **Exact token parity in the same math mode.** Requests run at `temperature=0` with `return_token_ids=true` and fixed seeds. Every candidate must keep the same math mode and produce the exact same token ID sequence as the baseline across every prompt. Candidates with missing token IDs or any token mismatch are rejected; approximate text comparisons are never used.
+- **WDDM spill, control drift, and noise rejection.** Candidates that trigger Windows shared GPU memory growth, VRAM oversubscription, or pinned host-pool fallback (`bad_alloc` / backoff) are rejected. Passing gains below `--min-gain-pct` (default `4.0%`) are rejected as noise, and `--metric balanced` also rejects secondary-metric regressions beyond `--max-regression-pct` (default `5.0%`). Whenever any candidate beats the initial baseline, the tuner runs a trailing `baseline_after` control and requires winners to beat `max(baseline, baseline_after)` by at least `--min-gain-pct`, filtering out cold page-cache or cold-clock warmup drift. On Windows, the tuner waits for host RAM release between managed server restarts up to `--ram-settle-timeout`.
+- **Local fingerprint cache.** Each run stores a local fingerprint (CPU, GPU, driver version, engine binary hash, GGUF byte size plus 64 KiB head/tail hashes, and baseline knobs) in `~/.cache/tintero/tune-cache.json` (or `--cache`). Run `--check-cache` to see whether a previous recommendation became stale after a driver, binary, model, or knob change.
+- **Preset safety.** Presets are never modified automatically. Use `--write-preset <new.json>` to write a separate copy, or pass `--apply` to review the env diff and confirm interactively before updating `--config`. Confirm any local recommendation with an independent ABBA A/B run using `tools/qwen4_mtp_bench.py --code-suite --serial-verify`.

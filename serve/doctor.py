@@ -53,7 +53,7 @@ SAFE_RUNTIME_ENV_KEYS = frozenset({
     "NEMO_MTP_STEPS", "NEMO_MTP_HIP_ROWS", "NEMO_MTP_MIN_GAP", "NEMO_MTP_RECENT",
     "NEMO_MTP_SHORTLIST", "NEMO_MTP_FUSED",
     "TINTERO_QWEN4_HALO_VERIFY", "TINTERO_QWEN4_HALO_PREFILL",
-    "TINTERO_QWEN4_VRAM_CAP_MIB", "TINTERO_QWEN4_PLE_HOST_MIB",
+    "TINTERO_QWEN4_VRAM_CAP_MIB", "TINTERO_QWEN4_PLE_HOST_MIB", "TINTERO_QWEN4_PLE_VRAM_CACHE_MIB",
     "TINTERO_QWEN4_KV", "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_KV_Q4", "TINTERO_QWEN4_KV_K8V4",
     "TINTERO_QWEN4_ELASTIC", "TINTERO_QWEN4_ELASTIC_KV",
     "TINTERO_QWEN4_VRAM_RESERVE_MIB",
@@ -3782,13 +3782,21 @@ def build_parser(prog: str = "tintero.py doctor") -> argparse.ArgumentParser:
     ap.add_argument("--out-md", help="explicit output path for the human-readable Markdown summary")
     ap.add_argument("--out-dir", default=".", help="directory for default timestamped report files (default: .)")
     ap.add_argument("--stdout", action="store_true", help="also print the full Markdown summary to stdout")
+    ap.add_argument("--tune", action="store_true",
+                    help="run bounded local knob autotuning with exact token parity (same as `tintero.py tune`)")
     ap.add_argument("--quiet", action="store_true", help="suppress progress messages on stderr")
     return ap
 
 
 def main(argv: list[str] | None = None, *, prog: str = "tintero.py doctor") -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if "--tune" in raw_args:
+        from serve.tune import main as tune_main
+        tune_args = [a for a in raw_args if a != "--tune"]
+        return tune_main(tune_args, prog=f"{prog} --tune")
+
     ap = build_parser(prog=prog)
-    args = ap.parse_args(argv)
+    args = ap.parse_args(raw_args)
 
     if args.gen < 1:
         ap.error("--gen must be at least 1")
