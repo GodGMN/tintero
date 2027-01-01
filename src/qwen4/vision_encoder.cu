@@ -94,25 +94,6 @@ struct DeviceBuf {
     T* as() { return static_cast<T*>(ptr); }
 };
 
-void upload_f16(const strata::GgufFile& gg, const strata::TensorInfo& t, DeviceBuf& dst) {
-    const uint8_t* src = gg.tensor_data(t);
-    const size_t n = t.elements();
-    std::vector<uint16_t> host(n);
-    if (t.type == 1) {
-        std::memcpy(host.data(), src, n * 2);
-    } else if (t.type == 0) {
-        const float* f = reinterpret_cast<const float*>(src);
-        for (size_t i = 0; i < n; ++i) host[i] = f32_to_f16_bits(f[i]);
-    } else if (t.type == 30) {
-        const uint16_t* b = reinterpret_cast<const uint16_t*>(src);
-        for (size_t i = 0; i < n; ++i) host[i] = f32_to_f16_bits(bf16_to_f32(b[i]));
-    } else {
-        throw std::runtime_error("vision tensor " + t.name + " is not F16/F32/BF16");
-    }
-    dst.alloc(n * 2);
-    check_cuda(cudaMemcpy(dst.ptr, host.data(), n * 2, cudaMemcpyHostToDevice), "upload f16");
-}
-
 void upload_f32(const strata::GgufFile& gg, const strata::TensorInfo& t, DeviceBuf& dst) {
     const uint8_t* src = gg.tensor_data(t);
     const size_t n = t.elements();
