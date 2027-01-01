@@ -29,3 +29,4 @@
 - [Run the kernel and host reference tests](HIP-PORT.md#verification)
 - [Compare decode logits with the CPU reference](HIP-PORT.md#forced-decode-comparison)
 - [RX 7900 XTX throughput and VRAM measurements](HIP-PORT.md#full-model-measurements-at-393216-reserved-tokens)
+- [Evaluate MFlashKV on Linux against regular files](MFLASHKV-EVAL.md)
