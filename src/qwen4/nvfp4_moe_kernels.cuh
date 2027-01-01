@@ -15,6 +15,7 @@
 //     with zero weight bit-shuffling (ModelOpt packs positions 0..7 contiguously per uint32).
 
 #include "nvfp4.cuh"
+#include "pdl.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -888,6 +889,8 @@ __global__ void quantize_rows_nvfp4_fast_kernel(const float* __restrict__ x,
     const int n4   = K >> 2;
     const float4* x4 = reinterpret_cast<const float4*>(x + size_t(row) * K);
 
+    pdl_wait();
+
     float4 vals[MAX_V4];
     float amax = 0.0f;
     #pragma unroll
@@ -961,6 +964,7 @@ __global__ void quantize_rows_nvfp4_fast_kernel(const float* __restrict__ x,
             fp4_u16[i4] = packed2;
         }
     }
+    pdl_trigger();
 }
 
 // General fallback quantizer for arbitrary K % 64 == 0 (K > 8192).
@@ -1042,16 +1046,21 @@ __global__ void quantize_rows_nvfp4_kernel(const float* __restrict__ x,
 }
 
 inline void launch_quantize_rows_nvfp4(const float* x, uint8_t* x_fp4, uint8_t* x_sf,
-                                       float* x_outer, int M, int K, cudaStream_t s = nullptr) {
+                                       float* x_outer, int M, int K, cudaStream_t s = nullptr,
+                                       bool use_pdl = false) {
     if (M <= 0 || K <= 0) return;
     if (K <= 1024) {
-        quantize_rows_nvfp4_fast_kernel<128, 2><<<M, 128, 0, s>>>(x, x_fp4, x_sf, x_outer, M, K);
+        launch_pdl(use_pdl, dim3(M), dim3(128), 0, s,
+                   quantize_rows_nvfp4_fast_kernel<128, 2>, x, x_fp4, x_sf, x_outer, M, K);
     } else if (K <= 2048) {
-        quantize_rows_nvfp4_fast_kernel<512, 1><<<M, 512, 0, s>>>(x, x_fp4, x_sf, x_outer, M, K);
+        launch_pdl(use_pdl, dim3(M), dim3(512), 0, s,
+                   quantize_rows_nvfp4_fast_kernel<512, 1>, x, x_fp4, x_sf, x_outer, M, K);
     } else if (K <= 4096) {
-        quantize_rows_nvfp4_fast_kernel<512, 2><<<M, 512, 0, s>>>(x, x_fp4, x_sf, x_outer, M, K);
+        launch_pdl(use_pdl, dim3(M), dim3(512), 0, s,
+                   quantize_rows_nvfp4_fast_kernel<512, 2>, x, x_fp4, x_sf, x_outer, M, K);
     } else if (K <= 8192) {
-        quantize_rows_nvfp4_fast_kernel<512, 4><<<M, 512, 0, s>>>(x, x_fp4, x_sf, x_outer, M, K);
+        launch_pdl(use_pdl, dim3(M), dim3(512), 0, s,
+                   quantize_rows_nvfp4_fast_kernel<512, 4>, x, x_fp4, x_sf, x_outer, M, K);
     } else {
         quantize_rows_nvfp4_kernel<<<M, 256, 0, s>>>(x, x_fp4, x_sf, x_outer, M, K);
     }
@@ -1073,6 +1082,7 @@ __global__ void moe_nvfp4_mma_gate_up_kernel(const uint8_t* __restrict__ gate_ex
                                              const int* __restrict__ active_experts,
                                              const int* __restrict__ n_active) {
 #ifdef QWEN4_HAS_SM120A_FP4
+    pdl_wait();
     const int exp = active_experts ? ((blockIdx.y < *n_active) ? active_experts[blockIdx.y] : -1)
                                    : static_cast<int>(blockIdx.y);
     if (exp < 0) return;
@@ -1129,11 +1139,173 @@ __global__ void moe_nvfp4_mma_gate_up_kernel(const uint8_t* __restrict__ gate_ex
             t0 += 8;
         }
     }
+    pdl_trigger();
 #else
     (void)gate_exps; (void)g_eb; (void)up_exps; (void)u_eb;
     (void)x_fp4; (void)x_sf; (void)x_outer;
     (void)exp_offsets; (void)bucket_tok; (void)moe_mid; (void)K; (void)ff_dim;
     (void)slot_of; (void)active_experts; (void)n_active;
+#endif
+}
+
+// Mega-Fusion B3a: Blackwell sm_120a FP4 Tensor Core Gate + Up + SwiGLU + Inline Fixed-Outer NVFP4 Quant!
+// Warps 0..3 compute 32 contiguous rows (2 exact 16-elem NVFP4 blocks) into 1 KiB SMEM, then quantize
+// directly into mid_fp4/mid_sf/mid_outer with fixed_outer (0.25 -> covers |SwiGLU| up to 672!),
+// eliminating 40 quantize_rows_nvfp4 launches + 40 FP32 d_moe_mid DRAM roundtrips per verify step!
+// Grid: ((ff_dim + 31) / 32, grid_y), Block: (32, 4). Requires ff_dim % 32 == 0, K % 64 == 0.
+__global__ void moe_nvfp4_mma_gate_up_emit_fp4_kernel(const uint8_t* __restrict__ gate_exps, size_t g_eb,
+                                                      const uint8_t* __restrict__ up_exps, size_t u_eb,
+                                                      const uint8_t* __restrict__ x_fp4,
+                                                      const uint8_t* __restrict__ x_sf,
+                                                      const float* __restrict__ x_outer,
+                                                      const int* __restrict__ exp_offsets,
+                                                      const int* __restrict__ bucket_tok,
+                                                      uint8_t* __restrict__ mid_fp4,
+                                                      uint8_t* __restrict__ mid_sf,
+                                                      float* __restrict__ mid_outer,
+                                                      int K, int ff_dim,
+                                                      const int* __restrict__ slot_of,
+                                                      const int* __restrict__ active_experts,
+                                                      const int* __restrict__ n_active,
+                                                      float fixed_outer = 0.25f) {
+#ifdef QWEN4_HAS_SM120A_FP4
+    pdl_wait();
+    const int exp = active_experts ? ((blockIdx.y < *n_active) ? active_experts[blockIdx.y] : -1)
+                                   : static_cast<int>(blockIdx.y);
+    if (exp < 0) { pdl_trigger(); return; }
+    const int start = exp_offsets[exp];
+    const int end = exp_offsets[exp + 1];
+    if (start == end) { pdl_trigger(); return; }
+    const int row_cta = blockIdx.x * 32;
+    if (row_cta >= ff_dim) { pdl_trigger(); return; }
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y; // 0..3
+    const int r_in_warp = lane >> 2; // 0..7
+    const int t_sub = lane & 3;      // 0..3
+    const int local_row = warp * 8 + r_in_warp; // 0..31
+    const int row = row_cta + local_row;
+    const int safe_row = (row < ff_dim) ? row : (ff_dim - 1);
+
+    const size_t e_idx = size_t(slot_of ? slot_of[exp] : exp);
+    const uint8_t* g_slab = gate_exps + e_idx * g_eb;
+    const uint8_t* u_slab = up_exps + e_idx * u_eb;
+    const size_t fp4_rb = nvfp4::fp4_row_bytes(K);
+    const size_t sf_off = nvfp4::sf_offset(ff_dim, K);
+    const size_t sf_rb = nvfp4::sf_row_bytes(K);
+    const size_t meta_off = nvfp4::meta_offset(ff_dim, K);
+
+    const uint8_t* g_fp4_row = g_slab + size_t(safe_row) * fp4_rb;
+    const uint8_t* g_sf_row  = g_slab + sf_off + size_t(safe_row) * sf_rb;
+    const uint8_t* u_fp4_row = u_slab + size_t(safe_row) * fp4_rb;
+    const uint8_t* u_sf_row  = u_slab + sf_off + size_t(safe_row) * sf_rb;
+    const float g_s2 = *reinterpret_cast<const float*>(g_slab + meta_off);
+    const float u_s2 = *reinterpret_cast<const float*>(u_slab + meta_off);
+
+    const int n64 = K >> 6;
+    const float inv_6_outer = 1.0f / (6.0f * fixed_outer);
+    __shared__ float s_mid[8][32];
+
+    for (int t0 = start; t0 < end; t0 += 8) {
+        const int cnt = min(8, end - t0);
+        const int tok_slot = (r_in_warp < cnt) ? (t0 + r_in_warp) : t0;
+        const int tok_id_lane = bucket_tok[tok_slot];
+        const uint8_t* xf_row = x_fp4 + size_t(tok_id_lane) * fp4_rb;
+        const uint8_t* xs_row = x_sf  + size_t(tok_id_lane) * sf_rb;
+
+        float acc[4] = {};
+        if ((n64 & 1) == 0) {
+            const int n128 = n64 >> 1;
+            const uint8_t* w_sf_ptr = (t_sub & 1) ? u_sf_row : g_sf_row;
+            #pragma unroll 2
+            for (int k128 = 0; k128 < n128; ++k128) {
+                const size_t off64 = size_t(k128) * 64;
+                const size_t off8  = size_t(k128) * 8;
+                uint32_t g0_e, g2_e, g0_o, g2_o;
+                uint32_t u0_e, u2_e, u0_o, u2_o;
+                uint32_t x0_e, x1_e, x0_o, x1_o;
+                moe_load_2k64_u4(g_fp4_row, off64, t_sub, g0_e, g2_e, g0_o, g2_o);
+                moe_load_2k64_u4(u_fp4_row, off64, t_sub, u0_e, u2_e, u0_o, u2_o);
+                moe_load_2k64_u4(xf_row, off64, t_sub, x0_e, x1_e, x0_o, x1_o);
+                const uint2 raw_sf2 = __ldg(reinterpret_cast<const uint2*>(w_sf_ptr + off8));
+                const uint32_t ws_e = (raw_sf2.x & 0x7f7f7f7fu) & ~__vcmpeq4(raw_sf2.x, 0x7f7f7f7fu);
+                const uint32_t ws_o = (raw_sf2.y & 0x7f7f7f7fu) & ~__vcmpeq4(raw_sf2.y, 0x7f7f7f7fu);
+                const uint2 xs2 = __ldg(reinterpret_cast<const uint2*>(xs_row + off8));
+                mma_m16n8k64_acc_direct(acc, g0_e, u0_e, g2_e, u2_e, ws_e, x0_e, x1_e, xs2.x);
+                mma_m16n8k64_acc_direct(acc, g0_o, u0_o, g2_o, u2_o, ws_o, x0_o, x1_o, xs2.y);
+            }
+        } else {
+            #pragma unroll 4
+            for (int k64 = 0; k64 < n64; ++k64) {
+                const size_t off32 = size_t(k64) * 32;
+                const size_t off4  = size_t(k64) * 4;
+                const uint32_t q0 = __ldg(reinterpret_cast<const uint32_t*>(g_fp4_row + off32 + 4 * t_sub));
+                const uint32_t q1 = __ldg(reinterpret_cast<const uint32_t*>(u_fp4_row + off32 + 4 * t_sub));
+                const uint32_t q2 = __ldg(reinterpret_cast<const uint32_t*>(g_fp4_row + off32 + 16 + 4 * t_sub));
+                const uint32_t q3 = __ldg(reinterpret_cast<const uint32_t*>(u_fp4_row + off32 + 16 + 4 * t_sub));
+                const uint32_t raw_sf = __ldg(reinterpret_cast<const uint32_t*>(((t_sub & 1) ? u_sf_row : g_sf_row) + off4));
+                const uint32_t w_scales = (raw_sf & 0x7f7f7f7fu) & ~__vcmpeq4(raw_sf, 0x7f7f7f7fu);
+                const uint32_t xq0 = __ldg(reinterpret_cast<const uint32_t*>(xf_row + off32 + 4 * t_sub));
+                const uint32_t xq1 = __ldg(reinterpret_cast<const uint32_t*>(xf_row + off32 + 16 + 4 * t_sub));
+                const uint32_t x_scales = __ldg(reinterpret_cast<const uint32_t*>(xs_row + off4));
+                mma_m16n8k64_acc_direct(acc, q0, q1, q2, q3, w_scales, xq0, xq1, x_scales);
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int local_t = t_sub * 2 + j;
+            if (local_t < cnt) {
+                const int tok_id = bucket_tok[t0 + local_t];
+                const float xo = __ldg(x_outer + tok_id);
+                const float gv = (j ? acc[1] : acc[0]) * (g_s2 * xo);
+                const float uv = (j ? acc[3] : acc[2]) * (u_s2 * xo);
+                s_mid[local_t][local_row] = (row < ff_dim) ? ((gv * sigmoid_f(gv)) * uv) : 0.0f;
+            }
+        }
+        __syncthreads();
+
+        // Each warp quantizes 1 token across 32 contiguous channels (lanes 0..15 = blk 0, lanes 16..31 = blk 1).
+        for (int base = 0; base < cnt; base += 4) {
+            const int lt = base + warp;
+            const bool active = (lt < cnt);
+            const float v = active ? s_mid[lt][lane] : 0.0f;
+            float bm = fabsf(v);
+            bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 8));
+            bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 4));
+            bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 2));
+            bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 1));
+            uint8_t sf_byte = 0;
+            if (bm > 0.0f) {
+                uint16_t enc = 0;
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;" : "=h"(enc) : "f"(bm * inv_6_outer));
+                sf_byte = static_cast<uint8_t>(enc & 0x7Fu);
+            }
+            const int slot_idx = t0 + lt;
+            if (active && (lane & 15) == 0) {
+                mid_sf[size_t(slot_idx) * (ff_dim >> 4) + blockIdx.x * 2 + (lane >> 4)] = sf_byte;
+                if (blockIdx.x == 0 && lane == 0) mid_outer[slot_idx] = fixed_outer;
+            }
+            const float sf_f32 = decode_f8_e4m3_one(sf_byte);
+            const float inv = (sf_f32 > 0.0f) ? (1.0f / (sf_f32 * fixed_outer)) : 0.0f;
+            const float qv0 = v * inv;
+            const float qv1 = __shfl_down_sync(0xffffffffu, qv0, 1);
+            if (active && (lane & 1) == 0) {
+                uint16_t pair = 0;
+                asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; mov.b16 %0, {q, 0}; }"
+                    : "=h"(pair) : "f"(qv0), "f"(qv1));
+                mid_fp4[size_t(slot_idx) * (ff_dim >> 1) + blockIdx.x * 16 + (lane >> 1)] = static_cast<uint8_t>(pair & 0xFFu);
+            }
+        }
+        if (t0 + 8 < end) __syncthreads();
+    }
+    __syncthreads();
+    pdl_trigger();
+#else
+    (void)gate_exps; (void)g_eb; (void)up_exps; (void)u_eb;
+    (void)x_fp4; (void)x_sf; (void)x_outer;
+    (void)exp_offsets; (void)bucket_tok; (void)mid_fp4; (void)mid_sf; (void)mid_outer;
+    (void)K; (void)ff_dim; (void)slot_of; (void)active_experts; (void)n_active; (void)fixed_outer;
 #endif
 }
 
@@ -1150,6 +1322,7 @@ __global__ void moe_nvfp4_mma_down_slot_kernel(const uint8_t* __restrict__ down_
                                                const int* __restrict__ active_experts,
                                                const int* __restrict__ n_active) {
 #ifdef QWEN4_HAS_SM120A_FP4
+    pdl_wait();
     const int exp = active_experts ? ((blockIdx.y < *n_active) ? active_experts[blockIdx.y] : -1)
                                    : static_cast<int>(blockIdx.y);
     if (exp < 0) return;
@@ -1206,6 +1379,7 @@ __global__ void moe_nvfp4_mma_down_slot_kernel(const uint8_t* __restrict__ down_
             t0 += 8;
         }
     }
+    pdl_trigger();
 #else
     (void)down_exps; (void)d_eb; (void)x_fp4; (void)x_sf; (void)x_outer;
     (void)exp_offsets; (void)slot_out;
@@ -1229,6 +1403,7 @@ __global__ void moe_nvfp4_mma_down_accum_kernel(const uint8_t* __restrict__ down
                                                 const int* __restrict__ active_experts,
                                                 const int* __restrict__ n_active) {
 #ifdef QWEN4_HAS_SM120A_FP4
+    pdl_wait();
     const int exp = active_experts ? ((blockIdx.y < *n_active) ? active_experts[blockIdx.y] : -1)
                                    : static_cast<int>(blockIdx.y);
     if (exp < 0) return;
@@ -1266,6 +1441,7 @@ __global__ void moe_nvfp4_mma_down_accum_kernel(const uint8_t* __restrict__ down
                                          x_fp4, x_sf, x_outer, out, bucket_tok, bucket_w,
                                          t0, end, row0, row1, width, n64, fp4_rb, sf_rb, r_in_warp, t_sub);
     }
+    pdl_trigger();
 #else
     (void)down_exps; (void)d_eb; (void)x_fp4; (void)x_sf; (void)x_outer;
     (void)exp_offsets; (void)bucket_tok; (void)bucket_w; (void)out;
@@ -1306,6 +1482,7 @@ __global__ void moe_nvfp4_mma_gate_up_async_kernel(const uint8_t* __restrict__ g
                                                    const int* __restrict__ active_experts,
                                                    const int* __restrict__ n_active) {
 #ifdef QWEN4_HAS_SM120A_FP4
+    pdl_wait();
     const int exp = active_experts ? ((blockIdx.y < *n_active) ? active_experts[blockIdx.y] : -1)
                                    : static_cast<int>(blockIdx.y);
     if (exp < 0) return;
@@ -1423,6 +1600,7 @@ __global__ void moe_nvfp4_mma_gate_up_async_kernel(const uint8_t* __restrict__ g
         }
         if (t0 + 8 < end) __syncthreads();
     }
+    pdl_trigger();
 #else
     (void)gate_exps; (void)g_eb; (void)up_exps; (void)u_eb;
     (void)x_fp4; (void)x_sf; (void)x_outer;
@@ -1445,6 +1623,7 @@ __global__ void moe_nvfp4_mma_down_slot_async_kernel(const uint8_t* __restrict__
                                                      const int* __restrict__ active_experts,
                                                      const int* __restrict__ n_active) {
 #ifdef QWEN4_HAS_SM120A_FP4
+    pdl_wait();
     const int exp = active_experts ? ((blockIdx.y < *n_active) ? active_experts[blockIdx.y] : -1)
                                    : static_cast<int>(blockIdx.y);
     if (exp < 0) return;
@@ -1555,6 +1734,7 @@ __global__ void moe_nvfp4_mma_down_slot_async_kernel(const uint8_t* __restrict__
         }
         if (t0 + 8 < end) __syncthreads();
     }
+    pdl_trigger();
 #else
     (void)down_exps; (void)d_eb; (void)x_fp4; (void)x_sf; (void)x_outer;
     (void)exp_offsets; (void)slot_out;
@@ -1656,6 +1836,7 @@ __global__ void moe_nvfp4_mma_gate_up_fp4_kernel(const uint8_t* __restrict__ gat
                                                  const int* __restrict__ active_experts,
                                                  const int* __restrict__ n_active) {
 #ifdef QWEN4_HAS_SM120A_FP4
+    pdl_wait();
     const int exp = active_experts ? ((blockIdx.y < *n_active) ? active_experts[blockIdx.y] : -1)
                                    : static_cast<int>(blockIdx.y);
     if (exp < 0) return;
@@ -1768,6 +1949,7 @@ __global__ void moe_nvfp4_mma_gate_up_fp4_kernel(const uint8_t* __restrict__ gat
         }
         if (t0 + 8 < end) __syncthreads();
     }
+    pdl_trigger();
 #else
     (void)gate_exps; (void)g_eb; (void)up_exps; (void)u_eb;
     (void)x_fp4; (void)x_sf; (void)x_outer; (void)exp_offsets; (void)bucket_tok;
@@ -1789,6 +1971,7 @@ __global__ void moe_nvfp4_mma_down_slot_k64_kernel(const uint8_t* __restrict__ d
                                                    const int* __restrict__ active_experts,
                                                    const int* __restrict__ n_active) {
 #ifdef QWEN4_HAS_SM120A_FP4
+    pdl_wait();
     const int exp = active_experts ? ((blockIdx.y < *n_active) ? active_experts[blockIdx.y] : -1)
                                    : static_cast<int>(blockIdx.y);
     if (exp < 0) return;
@@ -1863,6 +2046,7 @@ __global__ void moe_nvfp4_mma_down_slot_k64_kernel(const uint8_t* __restrict__ d
             if (row1 < width) slot_out[size_t(t0 + lt1) * width + row1] = acc[3] * d_s2;
         }
     }
+    pdl_trigger();
 #else
     (void)down_exps; (void)d_eb; (void)x_fp4; (void)x_sf; (void)x_outer_k64;
     (void)exp_offsets; (void)slot_out; (void)ff_dim; (void)width;

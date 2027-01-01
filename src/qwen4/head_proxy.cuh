@@ -794,6 +794,230 @@ __global__ void unpack_top20_candidates_kernel(const uint64_t* __restrict__ keys
     out[i] = {id, score};
 }
 
+inline bool proxy_1bit_mma_enabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("TINTERO_QWEN4_PROXY_1BIT_MMA");
+        return !v || !*v || std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
+
+__device__ __forceinline__ uint32_t unpack_4bit_to_i8x4(uint32_t nib) {
+    return (nib * 0x00204081u) & 0x01010101u;
+}
+
+// SM80+ (including Blackwell sm_120a) INT8 Tensor Core batched 1-bit LM-head proxy GEMM.
+// Each warp computes 16 vocab rows x B (2..8) queries per 32-element group using a single
+// `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` instruction (zero warp reduction, zero weight
+// shuffles via L1-broadcast uint4/uint2 loads, dead-column skipping for B < 8, resident-wave grid).
+// Requires K % 512 == 0 (n_groups % 16 == 0) and 2 <= B <= 8.
+template <int B>
+__global__ void proxy_gemm_1bit_mma_kernel(const void* __restrict__ codes_v,
+                                           const __half* __restrict__ scales,
+                                           const float* __restrict__ x,
+                                           float* __restrict__ scores,
+                                           uint32_t* __restrict__ aux,
+                                           int K, int vocab) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ uint32_t smem_u32[];
+    const int n_groups = K >> 5;
+    const int tid = threadIdx.x; // 0..255 (8 warps)
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2; // 0..7
+    const int t4 = lane & 3;     // 0..3
+
+    // Bank-conflict-free SMEM layout:
+    //   s_x[g * 64 + half * 32 + tok * 4 + t4] -> lane reads s_x[g * 64 + half * 32 + lane]!
+    //   s_sc2[g * 8 + tok]  = 2.0f * x_sc
+    //   s_bias[g * 8 + tok] = -float(qsum) * x_sc
+    uint32_t* s_x = smem_u32;
+    float* s_sc2 = reinterpret_cast<float*>(s_x + n_groups * 64);
+    float* s_bias = s_sc2 + n_groups * 8;
+
+    const int total_tg = n_groups * 8;
+    for (int tg = warp; tg < total_tg; tg += 8) {
+        const int g = tg >> 3;
+        const int tok = tg & 7;
+        if (tok >= B) {
+            if (lane == 0) {
+                s_sc2[g * 8 + tok] = 0.0f;
+                s_bias[g * 8 + tok] = 0.0f;
+            }
+            if (lane < 4) {
+                s_x[g * 64 + tok * 4 + lane] = 0u;
+                s_x[g * 64 + 32 + tok * 4 + lane] = 0u;
+            }
+        } else {
+            const float xv = x[size_t(tok) * K + (g << 5) + lane];
+            float amax = fabsf(xv);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            }
+            const bool fin = isfinite(amax);
+            const float inv = (fin && amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            const int32_t q = fin ? max(-127, min(127, __float2int_rn(xv * inv))) : 0;
+            int32_t qsum = q;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                qsum += __shfl_xor_sync(0xffffffffu, qsum, off);
+            }
+            if (lane == 0) {
+                const float xsc = fin ? (amax * (1.0f / 127.0f)) : amax;
+                s_sc2[g * 8 + tok] = 2.0f * xsc;
+                s_bias[g * 8 + tok] = fin ? (-static_cast<float>(qsum) * xsc) : amax;
+            }
+            const uint32_t b0 = static_cast<uint32_t>(q & 0xFF);
+            const uint32_t b1 = static_cast<uint32_t>(__shfl_down_sync(0xffffffffu, q, 1) & 0xFF);
+            const uint32_t b2 = static_cast<uint32_t>(__shfl_down_sync(0xffffffffu, q, 2) & 0xFF);
+            const uint32_t b3 = static_cast<uint32_t>(__shfl_down_sync(0xffffffffu, q, 3) & 0xFF);
+            if ((lane & 3) == 0) {
+                const int idx4 = lane >> 2; // 0..7
+                const int half = idx4 >> 2; // 0..1
+                const int t4_w = idx4 & 3;  // 0..3
+                s_x[g * 64 + half * 32 + tok * 4 + t4_w] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            }
+        }
+    }
+    __syncthreads();
+
+    const int col0 = 2 * t4;
+    const int col1 = col0 + 1;
+    const bool act0 = (col0 < B);
+    const bool act1 = (col1 < B);
+    float lmax0 = -INFINITY, lmin0 = INFINITY;
+    float lmax1 = -INFINITY, lmin1 = INFINITY;
+    int lnf0 = 0, lnf1 = 0;
+
+    const uint32_t* codes_u32 = static_cast<const uint32_t*>(codes_v);
+    const int row_step = gridDim.x * 128;
+    const int sh0 = 4 * t4;
+    const int sh1 = 16 + 4 * t4;
+
+    for (int row0 = (blockIdx.x * 8 + warp) * 16; row0 < vocab; row0 += row_step) {
+        const int r0 = row0 + group;
+        const int r1 = r0 + 8;
+        const int r0_c = min(r0, vocab - 1);
+        const int r1_c = min(r1, vocab - 1);
+        const uint32_t* c0_ptr = codes_u32 + size_t(r0_c) * n_groups;
+        const uint32_t* c1_ptr = codes_u32 + size_t(r1_c) * n_groups;
+        const __half* s0_ptr = scales + size_t(r0_c) * n_groups;
+        const __half* s1_ptr = scales + size_t(r1_c) * n_groups;
+
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+        #pragma unroll 4
+        for (int g4 = 0; g4 < n_groups; g4 += 4) {
+            // Uniform across t4=0..3: L1 broadcasts 16B codes + 8B scales with ZERO shuffles!
+            const uint4 vc0 = __ldg(reinterpret_cast<const uint4*>(c0_ptr + g4));
+            const uint4 vc1 = __ldg(reinterpret_cast<const uint4*>(c1_ptr + g4));
+            const uint2 vs0 = __ldg(reinterpret_cast<const uint2*>(s0_ptr + g4));
+            const uint2 vs1 = __ldg(reinterpret_cast<const uint2*>(s1_ptr + g4));
+            const uint32_t mc0[4] = {vc0.x, vc0.y, vc0.z, vc0.w};
+            const uint32_t mc1[4] = {vc1.x, vc1.y, vc1.z, vc1.w};
+            __half2 h0a, h0b, h1a, h1b;
+            memcpy(&h0a, &vs0.x, 4); memcpy(&h0b, &vs0.y, 4);
+            memcpy(&h1a, &vs1.x, 4); memcpy(&h1b, &vs1.y, 4);
+            const float2 f0a = __half22float2(h0a), f0b = __half22float2(h0b);
+            const float2 f1a = __half22float2(h1a), f1b = __half22float2(h1b);
+            const float sc0[4] = {f0a.x, f0a.y, f0b.x, f0b.y};
+            const float sc1[4] = {f1a.x, f1a.y, f1b.x, f1b.y};
+
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int g = g4 + j;
+                const uint32_t m0 = mc0[j];
+                const uint32_t m1 = mc1[j];
+                const uint32_t a0 = unpack_4bit_to_i8x4((m0 >> sh0) & 0xFu);
+                const uint32_t a1 = unpack_4bit_to_i8x4((m1 >> sh0) & 0xFu);
+                const uint32_t a2 = unpack_4bit_to_i8x4((m0 >> sh1) & 0xFu);
+                const uint32_t a3 = unpack_4bit_to_i8x4((m1 >> sh1) & 0xFu);
+                const uint32_t b0 = s_x[g * 64 + lane];
+                const uint32_t b1 = s_x[g * 64 + 32 + lane];
+                int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                const int32_t z = 0;
+                asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+                    : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z));
+                if (act0) {
+                    const float xsc2 = s_sc2[g * 8 + col0];
+                    const float xbi  = s_bias[g * 8 + col0];
+                    acc0 = fmaf(fmaf(static_cast<float>(d0), xsc2, xbi), sc0[j], acc0);
+                    acc2 = fmaf(fmaf(static_cast<float>(d2), xsc2, xbi), sc1[j], acc2);
+                }
+                if (act1) {
+                    const float xsc2 = s_sc2[g * 8 + col1];
+                    const float xbi  = s_bias[g * 8 + col1];
+                    acc1 = fmaf(fmaf(static_cast<float>(d1), xsc2, xbi), sc0[j], acc1);
+                    acc3 = fmaf(fmaf(static_cast<float>(d3), xsc2, xbi), sc1[j], acc3);
+                }
+            }
+        }
+
+        if (r0 < vocab) {
+            if (act0) {
+                scores[size_t(col0) * vocab + r0] = acc0;
+                if (isfinite(acc0)) { lmax0 = fmaxf(lmax0, acc0); lmin0 = fminf(lmin0, acc0); }
+                else { lnf0 = 1; }
+            }
+            if (act1) {
+                scores[size_t(col1) * vocab + r0] = acc1;
+                if (isfinite(acc1)) { lmax1 = fmaxf(lmax1, acc1); lmin1 = fminf(lmin1, acc1); }
+                else { lnf1 = 1; }
+            }
+        }
+        if (r1 < vocab) {
+            if (act0) {
+                scores[size_t(col0) * vocab + r1] = acc2;
+                if (isfinite(acc2)) { lmax0 = fmaxf(lmax0, acc2); lmin0 = fminf(lmin0, acc2); }
+                else { lnf0 = 1; }
+            }
+            if (act1) {
+                scores[size_t(col1) * vocab + r1] = acc3;
+                if (isfinite(acc3)) { lmax1 = fmaxf(lmax1, acc3); lmin1 = fminf(lmin1, acc3); }
+                else { lnf1 = 1; }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off >= 4; off >>= 1) {
+        lmax0 = fmaxf(lmax0, __shfl_xor_sync(0xffffffffu, lmax0, off));
+        lmin0 = fminf(lmin0, __shfl_xor_sync(0xffffffffu, lmin0, off));
+        lnf0  |= __shfl_xor_sync(0xffffffffu, lnf0, off);
+        lmax1 = fmaxf(lmax1, __shfl_xor_sync(0xffffffffu, lmax1, off));
+        lmin1 = fminf(lmin1, __shfl_xor_sync(0xffffffffu, lmin1, off));
+        lnf1  |= __shfl_xor_sync(0xffffffffu, lnf1, off);
+    }
+
+    __shared__ float sm_max[8][8], sm_min[8][8];
+    __shared__ int sm_nf[8][8];
+    if (group == 0) {
+        sm_max[col0][warp] = lmax0; sm_min[col0][warp] = lmin0; sm_nf[col0][warp] = lnf0;
+        sm_max[col1][warp] = lmax1; sm_min[col1][warp] = lmin1; sm_nf[col1][warp] = lnf1;
+    }
+    __syncthreads();
+    if (tid < B) {
+        float bmax = -INFINITY, bmin = INFINITY;
+        int bnf = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            bmax = fmaxf(bmax, sm_max[tid][w]);
+            bmin = fminf(bmin, sm_min[tid][w]);
+            bnf |= sm_nf[tid][w];
+        }
+        uint32_t* row_aux = aux + tid * kAuxInts;
+        if (isfinite(bmax)) atomicMax(&row_aux[kAuxMaxOrd], f32_to_ord(bmax));
+        if (isfinite(bmin)) atomicMin(&row_aux[kAuxMinOrd], f32_to_ord(bmin));
+        if (bnf) atomicOr(&row_aux[kAuxNonFinite], 1u);
+    }
+#else
+    (void)codes_v; (void)scales; (void)x; (void)scores; (void)aux; (void)K; (void)vocab;
+#endif
+}
+
 // Batched multi-query (1 <= B <= 8) 1-bit / 2-bit dp4a proxy GEMV.
 // Compile-time B keeps acc[B] in registers (zero local-memory spills) and reads codes+scales ONCE for all B rows.
 template <int BITS, int B>
@@ -1104,6 +1328,7 @@ struct HeadProxy {
     int k_cand = 0;
     int sm_count = 0;
     bool use_dp4a = false;
+    bool use_int8_mma = false;
     void* d_codes = nullptr;
     __half* d_scales = nullptr;
     float* d_proxy_scores = nullptr;
@@ -1151,6 +1376,7 @@ struct HeadProxy {
         fr(d_cand_scores);
         bits = width = vocab = full_vocab = k_cand = 0;
         use_dp4a = false;
+        use_int8_mma = false;
         bytes = 0;
     }
 
@@ -1188,6 +1414,7 @@ struct HeadProxy {
         cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev);
         use_dp4a = (cc_maj > 7 || (cc_maj == 7 && cc_min >= 5)) && (width % 32 == 0) && (width <= 4096);
+        use_int8_mma = (cc_maj >= 8) && (width % 512 == 0) && (width <= 4096);
         if (head_proxy_detail::proxy_carveout_enabled(cc_maj, cc_min)) {
             // 33 KB SMEM/CTA fits 3 CTAs/SM on SM89 with 100 KB carveout vs 1 CTA/SM at default 64 KB (bit-exact).
             if (bits == 1) {
@@ -1339,31 +1566,52 @@ struct HeadProxy {
     void shortlist_batch_candidates(const float* d_x, int B,
                                     float* d_scores_batch, uint32_t* d_aux_batch,
                                     uint32_t* d_hist_batch, int* d_cand_ids_batch,
-                                    cudaStream_t stream) const {
+                                    cudaStream_t stream, int mma_override = -1) const {
         if (B <= 0 || B > 8 || !ready() || d_row_ids != nullptr || !use_dp4a) return;
         head_proxy_detail::proxy_reset_aux_kernel<<<B, 256, 0, stream>>>(d_aux_batch, d_hist_batch);
         const int n_groups = width >> 5;
-        const size_t smem_bytes = size_t(B) * size_t(n_groups) * (8 * sizeof(int32_t) + sizeof(float) + sizeof(int32_t));
-        const int grid = std::min((vocab + 7) / 8, sm_count * 12);
-        auto launch_b = [&](auto b_tag) {
-            constexpr int kB = decltype(b_tag)::value;
-            if (bits == 1) {
-                head_proxy_detail::proxy_gemv_dp4a_batch_kernel<1, kB><<<grid, 256, smem_bytes, stream>>>(
+        const bool want_mma = (bits == 1) && (B >= 3) && use_int8_mma &&
+                              ((mma_override >= 0) ? (mma_override != 0) : head_proxy_detail::proxy_1bit_mma_enabled());
+        if (want_mma) {
+            const size_t smem_bytes = size_t(n_groups) * (64 * sizeof(uint32_t) + 8 * sizeof(float) + 8 * sizeof(float));
+            const int grid = std::min((vocab + 127) / 128, sm_count * 4);
+            auto launch_mma = [&](auto b_tag) {
+                constexpr int kB = decltype(b_tag)::value;
+                head_proxy_detail::proxy_gemm_1bit_mma_kernel<kB><<<grid, 256, smem_bytes, stream>>>(
                     d_codes, d_scales, d_x, d_scores_batch, d_aux_batch, width, vocab);
-            } else {
-                head_proxy_detail::proxy_gemv_dp4a_batch_kernel<2, kB><<<grid, 256, smem_bytes, stream>>>(
-                    d_codes, d_scales, d_x, d_scores_batch, d_aux_batch, width, vocab);
+            };
+            switch (B) {
+                case 2: launch_mma(std::integral_constant<int, 2>{}); break;
+                case 3: launch_mma(std::integral_constant<int, 3>{}); break;
+                case 4: launch_mma(std::integral_constant<int, 4>{}); break;
+                case 5: launch_mma(std::integral_constant<int, 5>{}); break;
+                case 6: launch_mma(std::integral_constant<int, 6>{}); break;
+                case 7: launch_mma(std::integral_constant<int, 7>{}); break;
+                default: launch_mma(std::integral_constant<int, 8>{}); break;
             }
-        };
-        switch (B) {
-            case 1: launch_b(std::integral_constant<int, 1>{}); break;
-            case 2: launch_b(std::integral_constant<int, 2>{}); break;
-            case 3: launch_b(std::integral_constant<int, 3>{}); break;
-            case 4: launch_b(std::integral_constant<int, 4>{}); break;
-            case 5: launch_b(std::integral_constant<int, 5>{}); break;
-            case 6: launch_b(std::integral_constant<int, 6>{}); break;
-            case 7: launch_b(std::integral_constant<int, 7>{}); break;
-            default: launch_b(std::integral_constant<int, 8>{}); break;
+        } else {
+            const size_t smem_bytes = size_t(B) * size_t(n_groups) * (8 * sizeof(int32_t) + sizeof(float) + sizeof(int32_t));
+            const int grid = std::min((vocab + 7) / 8, sm_count * 12);
+            auto launch_b = [&](auto b_tag) {
+                constexpr int kB = decltype(b_tag)::value;
+                if (bits == 1) {
+                    head_proxy_detail::proxy_gemv_dp4a_batch_kernel<1, kB><<<grid, 256, smem_bytes, stream>>>(
+                        d_codes, d_scales, d_x, d_scores_batch, d_aux_batch, width, vocab);
+                } else {
+                    head_proxy_detail::proxy_gemv_dp4a_batch_kernel<2, kB><<<grid, 256, smem_bytes, stream>>>(
+                        d_codes, d_scales, d_x, d_scores_batch, d_aux_batch, width, vocab);
+                }
+            };
+            switch (B) {
+                case 1: launch_b(std::integral_constant<int, 1>{}); break;
+                case 2: launch_b(std::integral_constant<int, 2>{}); break;
+                case 3: launch_b(std::integral_constant<int, 3>{}); break;
+                case 4: launch_b(std::integral_constant<int, 4>{}); break;
+                case 5: launch_b(std::integral_constant<int, 5>{}); break;
+                case 6: launch_b(std::integral_constant<int, 6>{}); break;
+                case 7: launch_b(std::integral_constant<int, 7>{}); break;
+                default: launch_b(std::integral_constant<int, 8>{}); break;
+            }
         }
         const int hgrid = std::min((vocab + 255) / 256, sm_count * 4);
         head_proxy_detail::proxy_hist_batch_kernel<<<dim3(hgrid, B), 256, 0, stream>>>(

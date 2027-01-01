@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cuda_runtime.h>
 
+#include "pdl.cuh"
+
 namespace qwen4 {
 
 // One 32-lane warp/wave selects eight of 256 experts. Contiguous IDs within
@@ -166,6 +168,7 @@ static __global__ void moe_route_bucket8_small_kernel(
     const int lane = tid & 31;
     counts[tid] = 0;
 
+    pdl_wait();
     if (m < tokens) {
         const int base = lane * 8;
         const float* row = logits + size_t(m) * 256;
@@ -257,16 +260,19 @@ static __global__ void moe_route_bucket8_small_kernel(
         bucket_w[dst] = s_weights[tid];
         bucket_pos[tid] = dst;
     }
+    __syncthreads();
+    pdl_trigger();
 }
 
 inline void launch_moe_route_bucket8_small(
         const float* logits, int tokens,
         int* ids, float* weights,
         int* offsets, int* bucket_tok, float* bucket_w, int* bucket_pos,
-        int* active, int* n_active, cudaStream_t stream) {
+        int* active, int* n_active, cudaStream_t stream, bool use_pdl = false) {
     if (tokens <= 0 || tokens > 8) return;
-    moe_route_bucket8_small_kernel<<<1, 256, 0, stream>>>(
-        logits, tokens, ids, weights, offsets, bucket_tok, bucket_w, bucket_pos, active, n_active);
+    launch_pdl(use_pdl, dim3(1), dim3(256), 0, stream,
+               moe_route_bucket8_small_kernel,
+               logits, tokens, ids, weights, offsets, bucket_tok, bucket_w, bucket_pos, active, n_active);
 }
 
 // Short batches and verification need only one slot per thread (up to 32 tokens = 256 slots).
