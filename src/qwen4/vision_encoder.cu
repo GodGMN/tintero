@@ -144,11 +144,6 @@ const strata::TensorInfo& need(const strata::GgufFile& gg, const std::string& na
     return *t;
 }
 
-__global__ void f32_to_f16_kernel(const float* in, __half* out, size_t n) {
-    const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = __float2half(in[i]);
-}
-
 __global__ void add_bias_f32(float* x, const float* bias, int rows, int cols) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int n = rows * cols;
@@ -205,7 +200,7 @@ __global__ void gelu_tanh_kernel(float* x, size_t n) {
     }
 }
 
-__global__ void im2col_patch_kernel(const float* img, __half* col, int width, int height,
+__global__ void im2col_patch_kernel(const float* img, float* col, int width, int height,
                                     int patch, int grid_w, int grid_h) {
     const int patches = grid_w * grid_h;
     const int k = 3 * patch * patch;
@@ -220,8 +215,7 @@ __global__ void im2col_patch_kernel(const float* img, __half* col, int width, in
     const int py = p / grid_w;
     const int x = px * patch + kw;
     const int y = py * patch + kh;
-    const float v = img[(ic * height + y) * width + x];
-    col[size_t(p) * k + kk] = __float2half(v);
+    col[size_t(p) * k + kk] = img[(ic * height + y) * width + x];
 }
 
 __global__ void raster_to_merge_kernel(const float* raster, float* merged, int grid_w, int grid_h, int dim) {
@@ -369,15 +363,12 @@ __global__ void flash_attn_kernel(const float* q, const float* k, const float* v
     for (int i = threadIdx.x; i < dim; i += blockDim.x) oh[i] = acc[i] * inv;
 }
 
-void gemm_f16_f32(cublasHandle_t cublas, int n, int m, int k, const __half* w, const float* x, float* y,
-                  __half* xh) {
+void gemm_f16_f32(cublasHandle_t cublas, int n, int m, int k, const __half* w, const float* x, float* y) {
     // y[m, n] = x[m, k] * W[n, k]^T. Weights stored as GGUF [k, n] with k fastest = column-major [k, n].
-    const size_t xn = size_t(m) * k;
-    f32_to_f16_kernel<<<(xn + 255) / 256, 256>>>(x, xh, xn);
     const float alpha = 1.f, beta = 0.f;
-    check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha, w, CUDA_R_16F, k, xh,
-                              CUDA_R_16F, k, &beta, y, CUDA_R_32F, n, CUBLAS_COMPUTE_32F,
-                              CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+    check_cublas(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha, w, CUDA_R_16F, k, x,
+                              CUDA_R_32F, k, &beta, y, CUDA_R_32F, n, CUBLAS_COMPUTE_32F,
+                              CUBLAS_GEMM_DEFAULT),
                  "vision gemm");
 }
 
@@ -404,7 +395,7 @@ struct VisionEncoder::Impl {
     };
     std::vector<Layer> layers;
     cublasHandle_t cublas = nullptr;
-    DeviceBuf img, col, hidden, norm, qkv, attn, ff, merged, pos_interp, pos_merge, half_x;
+    DeviceBuf img, col, hidden, norm, qkv, attn, ff, merged, pos_interp, pos_merge;
     DeviceBuf pos_y, pos_x;
 
     ~Impl() {
@@ -527,20 +518,13 @@ VisionEncodeResult VisionEncoder::encode_file(const std::string& path) {
 
     m.img.alloc(image.chw.size() * 4);
     check_cuda(cudaMemcpy(m.img.ptr, image.chw.data(), image.chw.size() * 4, cudaMemcpyHostToDevice), "upload image");
-    m.col.alloc(size_t(patches) * k_patch * 2);
-    im2col_patch_kernel<<<(patches * k_patch + 255) / 256, 256>>>(m.img.as<float>(), m.col.as<__half>(), image.width,
+    m.col.alloc(size_t(patches) * k_patch * 4);
+    im2col_patch_kernel<<<(patches * k_patch + 255) / 256, 256>>>(m.img.as<float>(), m.col.as<float>(), image.width,
                                                                 image.height, m.patch, grid_w, grid_h);
 
     DeviceBuf patch_a(size_t(patches) * dim * 4), patch_b(size_t(patches) * dim * 4);
-    const float alpha = 1.f, beta = 0.f;
-    check_cublas(cublasGemmEx(m.cublas, CUBLAS_OP_T, CUBLAS_OP_N, dim, patches, k_patch, &alpha, m.patch0.ptr,
-                              CUDA_R_16F, k_patch, m.col.ptr, CUDA_R_16F, k_patch, &beta, patch_a.ptr, CUDA_R_32F,
-                              dim, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                 "patch gemm 0");
-    check_cublas(cublasGemmEx(m.cublas, CUBLAS_OP_T, CUBLAS_OP_N, dim, patches, k_patch, &alpha, m.patch1.ptr,
-                              CUDA_R_16F, k_patch, m.col.ptr, CUDA_R_16F, k_patch, &beta, patch_b.ptr, CUDA_R_32F,
-                              dim, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                 "patch gemm 1");
+    gemm_f16_f32(m.cublas, dim, patches, k_patch, m.patch0.as<__half>(), m.col.as<float>(), patch_a.as<float>());
+    gemm_f16_f32(m.cublas, dim, patches, k_patch, m.patch1.as<__half>(), m.col.as<float>(), patch_b.as<float>());
     add_f32<<<(size_t(patches) * dim + 255) / 256, 256>>>(patch_a.as<float>(), patch_b.as<float>(),
                                                         size_t(patches) * dim);
     add_bias_f32<<<(patches * dim + 255) / 256, 256>>>(patch_a.as<float>(), m.patch_bias.as<float>(), patches, dim);
@@ -606,14 +590,11 @@ VisionEncodeResult VisionEncoder::encode_file(const std::string& path) {
     m.qkv.alloc(size_t(patches) * dim * 3 * 4);
     m.attn.alloc(size_t(patches) * dim * 4);
     m.ff.alloc(size_t(patches) * m.n_ff * 4);
-    m.half_x.alloc(size_t(patches) * std::max(dim * 3, m.n_ff) * 2);
-
     for (int il = 0; il < m.n_layer; ++il) {
         auto& L = m.layers[il];
         layer_norm_kernel<<<patches, 256>>>(m.hidden.as<float>(), L.ln1_w.as<float>(), L.ln1_b.as<float>(),
                                             m.norm.as<float>(), patches, dim, m.eps);
-        gemm_f16_f32(m.cublas, dim * 3, patches, dim, L.qkv_w.as<__half>(), m.norm.as<float>(), m.qkv.as<float>(),
-                     m.half_x.as<__half>());
+        gemm_f16_f32(m.cublas, dim * 3, patches, dim, L.qkv_w.as<__half>(), m.norm.as<float>(), m.qkv.as<float>());
         add_bias_f32<<<(patches * dim * 3 + 255) / 256, 256>>>(m.qkv.as<float>(), L.qkv_b.as<float>(), patches,
                                                              dim * 3);
         float* q = m.qkv.as<float>();
@@ -640,20 +621,17 @@ VisionEncodeResult VisionEncoder::encode_file(const std::string& path) {
         flash_attn_kernel<<<grid, 128, d_head * sizeof(float)>>>(qplane.as<float>(), kplane.as<float>(),
                                                                 vplane.as<float>(), m.attn.as<float>(), patches, heads,
                                                                 d_head, 1.f / std::sqrt(float(d_head)));
-        gemm_f16_f32(m.cublas, dim, patches, dim, L.o_w.as<__half>(), m.attn.as<float>(), m.norm.as<float>(),
-                     m.half_x.as<__half>());
+        gemm_f16_f32(m.cublas, dim, patches, dim, L.o_w.as<__half>(), m.attn.as<float>(), m.norm.as<float>());
         add_bias_f32<<<(patches * dim + 255) / 256, 256>>>(m.norm.as<float>(), L.o_b.as<float>(), patches, dim);
         add_f32<<<(size_t(patches) * dim + 255) / 256, 256>>>(m.hidden.as<float>(), m.norm.as<float>(),
                                                             size_t(patches) * dim);
 
         layer_norm_kernel<<<patches, 256>>>(m.hidden.as<float>(), L.ln2_w.as<float>(), L.ln2_b.as<float>(),
                                             m.norm.as<float>(), patches, dim, m.eps);
-        gemm_f16_f32(m.cublas, m.n_ff, patches, dim, L.up_w.as<__half>(), m.norm.as<float>(), m.ff.as<float>(),
-                     m.half_x.as<__half>());
+        gemm_f16_f32(m.cublas, m.n_ff, patches, dim, L.up_w.as<__half>(), m.norm.as<float>(), m.ff.as<float>());
         add_bias_f32<<<(patches * m.n_ff + 255) / 256, 256>>>(m.ff.as<float>(), L.up_b.as<float>(), patches, m.n_ff);
         gelu_tanh_kernel<<<(size_t(patches) * m.n_ff + 255) / 256, 256>>>(m.ff.as<float>(), size_t(patches) * m.n_ff);
-        gemm_f16_f32(m.cublas, dim, patches, m.n_ff, L.down_w.as<__half>(), m.ff.as<float>(), m.norm.as<float>(),
-                     m.half_x.as<__half>());
+        gemm_f16_f32(m.cublas, dim, patches, m.n_ff, L.down_w.as<__half>(), m.ff.as<float>(), m.norm.as<float>());
         add_bias_f32<<<(patches * dim + 255) / 256, 256>>>(m.norm.as<float>(), L.down_b.as<float>(), patches, dim);
         add_f32<<<(size_t(patches) * dim + 255) / 256, 256>>>(m.hidden.as<float>(), m.norm.as<float>(),
                                                             size_t(patches) * dim);
@@ -672,14 +650,11 @@ VisionEncodeResult VisionEncoder::encode_file(const std::string& path) {
                "merger pack");
     const int merged_dim = dim * 4;
     DeviceBuf mm_h(size_t(tokens) * merged_dim * 4);
-    gemm_f16_f32(m.cublas, merged_dim, tokens, merged_dim, m.mm0_w.as<__half>(), m.merged.as<float>(), mm_h.as<float>(),
-                 m.half_x.as<__half>());
+    gemm_f16_f32(m.cublas, merged_dim, tokens, merged_dim, m.mm0_w.as<__half>(), m.merged.as<float>(), mm_h.as<float>());
     add_bias_f32<<<(tokens * merged_dim + 255) / 256, 256>>>(mm_h.as<float>(), m.mm0_b.as<float>(), tokens, merged_dim);
     gelu_tanh_kernel<<<(size_t(tokens) * merged_dim + 255) / 256, 256>>>(mm_h.as<float>(), size_t(tokens) * merged_dim);
     DeviceBuf out(size_t(tokens) * m.proj * 4);
-    m.half_x.alloc(size_t(tokens) * merged_dim * 2);
-    gemm_f16_f32(m.cublas, m.proj, tokens, merged_dim, m.mm1_w.as<__half>(), mm_h.as<float>(), out.as<float>(),
-                 m.half_x.as<__half>());
+    gemm_f16_f32(m.cublas, m.proj, tokens, merged_dim, m.mm1_w.as<__half>(), mm_h.as<float>(), out.as<float>());
     add_bias_f32<<<(tokens * m.proj + 255) / 256, 256>>>(out.as<float>(), m.mm1_b.as<float>(), tokens, m.proj);
     check_cuda(cudaDeviceSynchronize(), "vision encode sync");
 
