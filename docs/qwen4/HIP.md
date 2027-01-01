@@ -287,6 +287,11 @@ tokens in each arm. These rates reflect the high overlap of code edits
 with the prompt. A separate ROCm trace of one 89-token edit counted
 17,166 kernel launches with fusion disabled and 16,186 with it enabled.
 
+The HIP tests `qwen4_moe_route_test` and `qwen4_recurrent_test` compare
+the fused kernels with separate operations. Routing checks include tied
+logits and bucket positions. The recurrent test compares the saved state,
+updated state and gated output, including the guard after the output.
+
 ## RX 7900 XT verification
 
 These measurements use the default FP16 IQ expert tiles on RDNA 3 (`iq_i8_tiles_ported() == false`)
