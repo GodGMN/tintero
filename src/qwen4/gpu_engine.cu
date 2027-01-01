@@ -14604,6 +14604,7 @@ struct GpuModel::Impl {
     bool hip_gdn_wmma = false;
     bool rdna2 = false;
     bool gfx1100 = false;
+    bool xtx_verify = false;
     bool gfx1201 = false;
     bool gfx1151_wmma = false;
     bool resident_mtp_graph = false;
@@ -15105,6 +15106,8 @@ struct GpuModel::Impl {
         has_mtp = enable_mtp && !has_dflash && w.has(mtp_prefix + "nextn.eh_proj.weight");
         const char* verify_setting = std::getenv("TINTERO_QWEN4_VERIFY_DECODE_MATH");
         verify_decode_math = strict_draft_verification(has_mtp, requested_slots, verify_setting);
+        xtx_verify = gfx1100 && requested_slots == 1 && gpus == 1 && width == 2048 && has_mtp &&
+                     verify_decode_math && env_flag_default_on("TINTERO_QWEN4_RDNA3_VERIFY_FUSION");
         fast_verify_limited = has_mtp && verify_decode_math && !strict_draft_verification(true, 1, verify_setting);
         int mtp_snap_slots = 0;
         if (has_mtp) {
@@ -19005,6 +19008,8 @@ struct GpuModel::Impl {
             const bool short_verify = verifying && (!verify_from_batch || rdna4_batch_rows) &&
                                       M <= (gfx1100 ? kMaxVerifyTokens : 4) && ssm_dim == 128;
             const bool verify_conv = rdna4_verify_conv && short_verify && do_snap && ssm_taps == 4;
+            const bool fused_delta = xtx_verify && verify_conv && exact_rows && M >= 2 && M <= 8 &&
+                                     !verify_from_batch && L.d_ssm_state_first.ptr;
 #ifdef STRATA_USE_HIP
             if (verify_conv) {
                 verify_conv_rows(L, M, qkv_base, qkv_stride, b_base, a_base, b_stride, d_pos.as<int>());
@@ -19098,6 +19103,14 @@ struct GpuModel::Impl {
                         L.d_ssm_verify_qkv.as<float>(), L.d_ssm_verify_ba.as<float>(),
                         ssm_ch, ssm_val_heads, M - 1);
                 }
+#ifdef STRATA_USE_HIP
+                if (fused_delta) {
+                    verify_delta_gate_kernel<8><<<ssm_val_heads, 1024, 0, stream>>>(
+                        qkv_base, qkv_stride, b_base, a_base, b_stride, L.d_ssm_dt, L.d_ssm_a,
+                        L.d_ssm_state.as<float>(), d_ssm_in.as<float>(), ssm_key_heads, ssm_val_heads, M,
+                        L.d_ssm_state_first.as<float>(), z_base, z_stride, L.d_ssm_norm, eps, arch.silu_recurrent_gate);
+                } else
+#endif
                 recurrent_deltanet_chunk_kernel<<<dim3(ssm_val_heads, deltanet_row_blocks(M)), 256, 0, stream>>>(
                     qkv_base, qkv_stride, b_base, b_stride, a_base, a_stride,
                     L.d_ssm_dt, L.d_ssm_a, L.d_ssm_state.as<float>(), d_ssm_in.as<float>(),
@@ -19121,7 +19134,7 @@ struct GpuModel::Impl {
                 d_small_q8.alloc(size_t(M) * L.ssm_out.width * sizeof(int8_t));
                 d_small_ds.alloc(size_t(s_blks) * sizeof(__half2));
             }
-            recurrent_rmsnorm_gate_chunk_kernel<<<dim3(ssm_val_heads, M), 128, 0, stream>>>(
+            if (!fused_delta) recurrent_rmsnorm_gate_chunk_kernel<<<dim3(ssm_val_heads, M), 128, 0, stream>>>(
                 d_ssm_in.as<float>(), z_base, z_stride, L.d_ssm_norm, ssm_dim, ssm_val_heads, eps, arch.silu_recurrent_gate,
                 fuse_ssm_out_q8 ? d_small_q8.as<int8_t>() : nullptr,
                 fuse_ssm_out_q8 ? d_small_ds.as<__half2>() : nullptr);
@@ -20313,7 +20326,17 @@ struct GpuModel::Impl {
         } else {
             project(L.gate_inp, d_hidden.as<float>(), d_router_logits.as<float>());
         }
-#ifndef STRATA_USE_HIP
+#ifdef STRATA_USE_HIP
+        const bool routed_buckets = xtx_verify && M <= 16 &&
+                                    verifying && M >= 2 && use_wave_router(M) &&
+                                    !cache.total_rows && !batch_verify && !batch_decode;
+        if (routed_buckets) {
+            moe_route_bucket8_kernel<<<1, route_bucket_threads(M), 0, stream>>>(d_router_logits.as<float>(), d_exp_ids.as<int>(),
+                d_exp_w.as<float>(), M, d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_bucket_w.as<float>(),
+                d_bucket_pos.as<int>(), d_active_experts.as<int>(), d_n_active.as<int>());
+        } else
+#else
+        constexpr bool routed_buckets = false;
         const bool parallel_route = side_route && !cached && !L.remote && use_wave_router(M) &&
                                     !batch_decode && !batch_verify && M <= 8 && qsa_stream && !reading_prompt;
         if (parallel_route) {
@@ -21148,8 +21171,10 @@ struct GpuModel::Impl {
             if (gfx1201 && reading_prompt && !verifying && M >= 160 && M <= 2048 && use_wave_router(M))
                 jobs = d_iq_jobs.as<int4>();
 #endif
-            bucket_experts(M, d_exp_ids.as<int>(), d_exp_w.as<float>(), d_bucket_tok.as<int>(),
-                           d_bucket_w.as<float>(), d_bucket_pos.as<int>(), jobs);
+            if (!routed_buckets) {
+                bucket_experts(M, d_exp_ids.as<int>(), d_exp_w.as<float>(), d_bucket_tok.as<int>(),
+                               d_bucket_w.as<float>(), d_bucket_pos.as<int>(), jobs);
+            }
             if (!batch_decode && !batch_verify && run_moe_mma(L, M, slots_of, jobs)) {
                 if (use_cache) {
                     check_cuda(cudaEventRecord(moe_done_ev, stream), "record moe_done");

@@ -184,6 +184,8 @@ static void test_conv(std::mt19937& rng) {
         test_verify_conv<2>(x, state, expected, w, position, pos);
         test_verify_conv<3>(x, state, expected, w, position, pos);
         test_verify_conv<4>(x, state, expected, w, position, pos);
+        test_verify_conv<5>(x, state, expected, w, position, pos);
+        test_verify_conv<8>(x, state, expected, w, position, pos);
         check(hipFree(position));
         check(hipFree(slots));
         check(hipFree(token));
@@ -310,7 +312,7 @@ static __global__ void scan(const __half* w, const __half* u, const __half* q, c
                             const __half* mat, const float* decay, float* state, float* out,
                             int heads, int tokens, int chunks) {
     if constexpr (!Reference) {
-#if defined(QWEN4_MMA_RDNA3_WMMA) && defined(__gfx1151__)
+#if defined(QWEN4_MMA_RDNA3_WMMA) && (defined(__gfx1151__) || defined(__gfx1100__))
         qwen4::recurrent_wy_scan_gfx1151(w, u, q, k, mat, decay, state, out, heads, tokens, chunks);
 #else
         qwen4::recurrent_wy_scan_rdna4(w, u, q, k, mat, decay, state, out, heads, tokens, chunks);
@@ -395,14 +397,91 @@ static void test_scan(std::mt19937& rng, int tokens = 65, bool native = false) {
     for (auto p : {g, ref_s, ref_y, s, y}) check(hipFree(p));
 }
 
+// One reference wave per state row, then a separate normalization launch.
+static __global__ void delta_reference(const float* qkv, const float* ba, const float* dt, const float* a,
+                                       float* state, float* raw, int keys, int heads, int tokens, int pitch) {
+    const int h = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
+    const int offset = (h * 128 + row) * 128 + 4 * lane;
+    float s[4];
+    for (int j = 0; j < 4; ++j) s[j] = state[offset + j];
+    for (int m = 0; m < tokens; ++m) {
+        const float* q = qkv + m * pitch + (h % keys) * 128 + lane * 4;
+        const float* k = q + keys * 128;
+        const float v = qkv[m * pitch + (2 * keys + h) * 128 + row];
+        const float t = ba[(2 * m + 1) * heads + h] + dt[h];
+        const float decay = expf(a[h] * (fmaxf(t, 0.0f) + log1pf(expf(-fabsf(t)))));
+        const float update = 1.0f / (1.0f + expf(-ba[2 * m * heads + h]));
+        for (auto& x : s) x *= decay;
+        float pred = s[0] * k[0] + s[1] * k[1] + s[2] * k[2] + s[3] * k[3];
+        for (int d = 16; d; d >>= 1) pred += __shfl_down(pred, d);
+        const float delta = (v - __shfl(pred, 0)) * update;
+        for (int j = 0; j < 4; ++j) s[j] = fmaf(delta, k[j], s[j]);
+        float val = s[0] * q[0] + s[1] * q[1] + s[2] * q[2] + s[3] * q[3];
+        for (int d = 16; d; d >>= 1) val += __shfl_down(val, d);
+        if (!lane) raw[(m * heads + h) * 128 + row] = val * rsqrtf(128.0f);
+    }
+    for (int j = 0; j < 4; ++j) state[offset + j] = s[j];
+}
+
+static __global__ void delta_gate_reference(float* raw, const float* z, int pitch, const float* gamma, bool silu) {
+    const int j = threadIdx.x, row = blockIdx.y * gridDim.x + blockIdx.x;
+    const float x = raw[row * 128 + j], v = z[blockIdx.y * pitch + blockIdx.x * 128 + j];
+    float sum = fmaf(x, x, 0.0f);
+    for (int d = 16; d; d >>= 1) sum += __shfl_down(sum, d);
+    __shared__ float part[4], inv;
+    if (!(j % 32)) part[j / 32] = sum;
+    __syncthreads();
+    if (!j) inv = rsqrtf((part[0] + part[1] + part[2] + part[3]) / 128.0f + eps);
+    __syncthreads();
+    const float sigmoid = 1.0f / (1.0f + expf(-v));
+    raw[row * 128 + j] = x * inv * gamma[j] * (silu ? v * sigmoid : sigmoid);
+}
+
+static void test_delta_gate(std::mt19937& rng, bool wide) {
+    constexpr int keys = 2, heads = 6, pitch = (2 * keys + 2 * heads) * 128;
+    auto random = [&](int n) {
+        std::vector<float> v(n);
+        for (auto& x : v) x = std::uniform_real_distribution<float>(-0.2f, 0.2f)(rng);
+        return v;
+    };
+    float* qkv = upload(random(8 * pitch));
+    float* z = qkv + (2 * keys + heads) * 128;
+    float* ba = upload(random(16 * heads));
+    float *dt = upload(random(heads)), *a = upload(random(heads)), *norm = upload(random(128));
+    for (int n = 2; n <= 8; ++n) for (bool silu : {false, true}) {
+        auto initial = random(128 * 128 * heads), output = random(n * heads * 128 + 32);
+        float *s = upload(initial), *ref = upload(initial), *saved = upload(random(initial.size()));
+        float *y = upload(output), *raw = upload(output);
+        delta_reference<<<dim3(heads, 128), 32>>>(qkv, ba, dt, a, ref, raw, keys, heads, n, pitch);
+        delta_gate_reference<<<dim3(heads, n), 128>>>(raw, z, pitch, norm, silu);
+        if (!wide && n <= 4)
+            qwen4::verify_delta_gate_kernel<4><<<heads, 512>>>(qkv, pitch, ba, ba + heads, 2 * heads,
+                dt, a, s, y, keys, heads, n, saved, z, pitch, norm, eps, silu);
+        else
+            qwen4::verify_delta_gate_kernel<8><<<heads, 1024>>>(qkv, pitch, ba, ba + heads, 2 * heads,
+                dt, a, s, y, keys, heads, n, saved, z, pitch, norm, eps, silu);
+        compare("delta snapshot", saved, initial);
+        check(hipMemcpy(initial.data(), ref, initial.size() * sizeof(float), hipMemcpyDeviceToHost));
+        check(hipMemcpy(output.data(), raw, output.size() * sizeof(float), hipMemcpyDeviceToHost));
+        compare("delta state", s, initial);
+        compare("delta output", y, output);
+        for (float* p : {s, ref, saved, y, raw}) check(hipFree(p));
+    }
+    for (float* p : {qkv, ba, dt, a, norm}) check(hipFree(p));
+}
+
 int main() {
     int devices = 0;
     if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) return 77;
     hipDeviceProp_t prop{};
     check(hipGetDeviceProperties(&prop, 0));
 #if defined(QWEN4_MMA_RDNA3_WMMA)
-    if (std::strncmp(prop.gcnArchName, "gfx1151", 7) == 0 &&
+    if ((std::strncmp(prop.gcnArchName, "gfx1151", 7) == 0 ||
+         std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0) &&
         (prop.gcnArchName[7] == 0 || prop.gcnArchName[7] == ':')) {
+        std::mt19937 conv_rng(349);
+        test_conv(conv_rng);
+        test_delta_gate(conv_rng, std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0);
         std::mt19937 rng(349);
         test_solve(rng);
         for (int n : {32, 33, 63, 64, 65, 257, 2048}) test_scan(rng, n, true);
