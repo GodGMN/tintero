@@ -539,7 +539,10 @@ void check_cuda(cudaError_t err, const char* op) {
 
 void check_cublas(cublasStatus_t st, const char* op) {
     if (st != CUBLAS_STATUS_SUCCESS) {
-        throw std::runtime_error(std::string("Qwen4 cuBLAS: ") + op + " failed (code " + std::to_string(int(st)) + ")");
+        const std::string detail = (st == CUBLAS_STATUS_ALLOC_FAILED)
+            ? "failed: out of GPU memory (code 3)"
+            : "failed (code " + std::to_string(int(st)) + ")";
+        throw std::runtime_error(std::string("Qwen4 cuBLAS: ") + op + " " + detail);
     }
 }
 
@@ -15484,7 +15487,7 @@ struct GpuModel::Impl {
                 std::to_string(e.free_bytes >> 20) + " MiB free of " + std::to_string(e.total_bytes >> 20) + " MiB" +
                 (e.capped ? " (limited by TINTERO_QWEN4_VRAM_CAP_MIB)" : "") + ". Needed: " +
                 std::to_string(mib(e.dense_bytes)) + " MiB dense weights, " +
-                std::to_string(mib(e.layer_bytes)) + " MiB for one layer of experts, " +
+                (e.layer_bytes ? std::to_string(mib(e.layer_bytes)) + " MiB for one layer of experts, " : std::string()) +
                 std::to_string(mib(kv_init_bytes)) + " MiB KV cache, " +
                 (draft_bytes ? std::to_string(mib(draft_bytes)) + " MiB draft head state, " : std::string()) +
                 (prefix_bytes ? std::to_string(mib(prefix_bytes)) + " MiB prefix checkpoints, " : std::string()) +
@@ -15841,6 +15844,9 @@ struct GpuModel::Impl {
             df_sel_succ = w.view("dflash.selector_successor.weight");
             if (df_sel_pred.type != df_sel_succ.type) {
                 throw std::runtime_error("Qwen4 GPU: DFlash2 predecessor/successor quant types differ");
+            }
+            if (!df_sel_pred.on_gpu || !df_sel_succ.on_gpu) {
+                throw std::runtime_error("Qwen4 GPU: not enough GPU memory for DFlash2 selector tables");
             }
             all_gpu = all_gpu && df_fc.on_gpu && df_sel_hidden.on_gpu && df_sel_pred.on_gpu && df_sel_succ.on_gpu;
             df_layers.resize(df_n_layers);
@@ -16487,12 +16493,19 @@ struct GpuModel::Impl {
 
     void ensure_lora_scratch(LoraBinding* binding, int M) {
         if (!binding || M <= binding->scratch_rows) return;
-        const size_t rows = static_cast<size_t>(M);
-        binding->scratch.low.alloc(rows * std::max(size_t(binding->dense_rank), size_t(binding->expert_rank) * k_used) * sizeof(float));
-        if (binding->expert_rank || mixed_gate_up_layers) {
-            binding->scratch.moe.alloc(rows * k_used * std::max(2 * ff_dim, width) * sizeof(float));
+        binding->scratch_rows = 0;
+        try {
+            const size_t rows = static_cast<size_t>(M);
+            binding->scratch.low.alloc(rows * std::max(size_t(binding->dense_rank), size_t(binding->expert_rank) * k_used) * sizeof(float));
+            if (binding->expert_rank || mixed_gate_up_layers) {
+                binding->scratch.moe.alloc(rows * k_used * std::max(2 * ff_dim, width) * sizeof(float));
+            }
+            binding->scratch_rows = M;
+        } catch (...) {
+            binding->scratch.low.free();
+            binding->scratch.moe.free();
+            throw;
         }
-        binding->scratch_rows = M;
     }
 
     void bind_layer_lora(GpuLayer& L, uint64_t generation, LoraBinding* binding) {
@@ -16646,69 +16659,122 @@ struct GpuModel::Impl {
         return size_t(M) * (lora_low_cols() + lora_moe_cols()) * sizeof(float);
     }
 
+    void free_activation_scratch() {
+        if (has_mtp && compact_mtp) {
+            d_last_residual.free();
+            d_mtp_cat.free();
+        }
+        d_tokens.free();
+        d_residual.free();
+        d_norm.free();
+        d_down_out.free();
+        d_low.free();
+        d_scatter.free();
+        d_gate.free();
+        d_hidden.free();
+        d_block_out.free();
+        d_qkv_gate.free();
+        d_qkv.free();
+        d_z.free();
+        d_ba.free();
+        d_beta.free();
+        d_alpha.free();
+        d_ssm_in.free();
+        d_qg.free();
+        d_k.free();
+        d_v.free();
+        d_attn_in.free();
+        d_idx_k.free();
+        d_idx_q.free();
+        d_ple_indices.free();
+        d_ple_emb.free();
+        d_ple_key.free();
+        d_ple_val.free();
+        d_router_logits.free();
+        d_exp_ids.free();
+        d_exp_w.free();
+        d_moe_mid.free();
+        d_lora_low.free();
+        d_lora_moe.free();
+        d_bucket_tok.free();
+        d_bucket_w.free();
+        d_bucket_pos.free();
+        d_shexp_g.free();
+        d_shexp_u.free();
+        d_shexp_logit.free();
+        d_shexp_out.free();
+        alloc_scratch_M = 0;
+    }
+
     void alloc_activation_scratch(int M) {
         if (M <= alloc_scratch_M) return;
         const int ch = streams * width;
         const int ssm_ch = 2 * ssm_key_heads * ssm_dim + ssm_val_heads * ssm_dim;
         const int ssm_vw = ssm_val_heads * ssm_dim;
 
-        if (has_mtp && compact_mtp) {
-            d_last_residual.alloc(size_t(M) * ch * sizeof(float));
-            d_mtp_cat.alloc(size_t(M) * 2 * ch * sizeof(float));
+        if (stashed_decode_M == 0) destroy_graphs();
+        alloc_scratch_M = 0;
+        try {
+            if (has_mtp && compact_mtp) {
+                d_last_residual.alloc(size_t(M) * ch * sizeof(float));
+                d_mtp_cat.alloc(size_t(M) * 2 * ch * sizeof(float));
+            }
+            d_tokens.alloc(size_t(M) * sizeof(int));
+            d_residual.alloc(size_t(M) * ch * sizeof(float));
+            d_norm.alloc(size_t(M) * ch * sizeof(float));
+            d_down_out.alloc(size_t(M) * (rank + streams) * sizeof(float));
+            d_low.alloc(size_t(M) * rank * sizeof(float));
+            d_scatter.alloc(size_t(M) * streams * sizeof(float));
+            if (!arch.hyper_connections) {
+                // No mixer writes the per-stream residual weights: the block output is added whole.
+                const std::vector<float> ones(size_t(M), 1.0f);
+                check_cuda(cudaMemcpy(d_scatter.ptr, ones.data(), ones.size() * sizeof(float), cudaMemcpyHostToDevice),
+                           "fill residual weights");
+            }
+            d_gate.alloc(size_t(M) * ch * sizeof(float));
+            d_hidden.alloc(size_t(M) * width * sizeof(float));
+            d_block_out.alloc(size_t(M) * width * sizeof(float));
+
+            d_qkv_gate.alloc(size_t(M) * (ssm_ch + ssm_vw) * sizeof(float));
+            d_qkv.alloc(size_t(M) * ssm_ch * sizeof(float));
+            d_z.alloc(size_t(M) * ssm_vw * sizeof(float));
+            d_ba.alloc(size_t(M) * 2 * ssm_val_heads * sizeof(float));
+            d_beta.alloc(size_t(M) * ssm_val_heads * sizeof(float));
+            d_alpha.alloc(size_t(M) * ssm_val_heads * sizeof(float));
+            d_ssm_in.alloc(size_t(M) * ssm_vw * sizeof(float));
+
+            d_qg.alloc(size_t(M) * 2 * attn_heads * attn_head_dim * sizeof(float));
+            d_k.alloc(size_t(M) * attn_kv_heads * attn_head_dim * sizeof(float));
+            d_v.alloc(size_t(M) * attn_kv_heads * attn_head_dim * sizeof(float));
+            d_attn_in.alloc(size_t(M) * attn_heads * attn_head_dim * sizeof(float));
+            d_idx_k.alloc(size_t(M) * max_idx_k_cap * sizeof(float));
+            d_idx_q.alloc(size_t(M) * max_idx_q_cap * sizeof(float));
+
+            if (has_any_ple) {
+                d_ple_indices.alloc(size_t(M) * ple_n_heads * sizeof(int64_t));
+                d_ple_emb.alloc(size_t(M) * width * sizeof(float));
+                d_ple_key.alloc(size_t(M) * ch * sizeof(float));
+                d_ple_val.alloc(size_t(M) * width * sizeof(float));
+            }
+
+            d_router_logits.alloc(size_t(M) * n_experts * sizeof(float));
+            d_exp_ids.alloc(size_t(M) * k_used * sizeof(int));
+            d_exp_w.alloc(size_t(M) * k_used * sizeof(float));
+            d_moe_mid.alloc(size_t(M) * k_used * ff_dim * sizeof(float));
+            d_lora_low.alloc(size_t(M) * lora_low_cols() * sizeof(float));
+            d_lora_moe.alloc(size_t(M) * lora_moe_cols() * sizeof(float));
+            d_bucket_tok.alloc(size_t(M) * k_used * sizeof(int));
+            d_bucket_w.alloc(size_t(M) * k_used * sizeof(float));
+            d_bucket_pos.alloc(size_t(M) * k_used * sizeof(int));
+            d_shexp_g.alloc(size_t(M) * sh_ff_dim * sizeof(float));
+            d_shexp_u.alloc(size_t(M) * sh_ff_dim * sizeof(float));
+            d_shexp_logit.alloc(size_t(M) * sizeof(float));
+            d_shexp_out.alloc(size_t(M) * width * sizeof(float));
+            alloc_scratch_M = M;
+        } catch (...) {
+            free_activation_scratch();
+            throw;
         }
-        d_tokens.alloc(size_t(M) * sizeof(int));
-        d_residual.alloc(size_t(M) * ch * sizeof(float));
-        d_norm.alloc(size_t(M) * ch * sizeof(float));
-        d_down_out.alloc(size_t(M) * (rank + streams) * sizeof(float));
-        d_low.alloc(size_t(M) * rank * sizeof(float));
-        d_scatter.alloc(size_t(M) * streams * sizeof(float));
-        if (!arch.hyper_connections) {
-            // No mixer writes the per-stream residual weights: the block output is added whole.
-            const std::vector<float> ones(size_t(M), 1.0f);
-            check_cuda(cudaMemcpy(d_scatter.ptr, ones.data(), ones.size() * sizeof(float), cudaMemcpyHostToDevice),
-                       "fill residual weights");
-        }
-        d_gate.alloc(size_t(M) * ch * sizeof(float));
-        d_hidden.alloc(size_t(M) * width * sizeof(float));
-        d_block_out.alloc(size_t(M) * width * sizeof(float));
-
-        d_qkv_gate.alloc(size_t(M) * (ssm_ch + ssm_vw) * sizeof(float));
-        d_qkv.alloc(size_t(M) * ssm_ch * sizeof(float));
-        d_z.alloc(size_t(M) * ssm_vw * sizeof(float));
-        d_ba.alloc(size_t(M) * 2 * ssm_val_heads * sizeof(float));
-        d_beta.alloc(size_t(M) * ssm_val_heads * sizeof(float));
-        d_alpha.alloc(size_t(M) * ssm_val_heads * sizeof(float));
-        d_ssm_in.alloc(size_t(M) * ssm_vw * sizeof(float));
-
-        d_qg.alloc(size_t(M) * 2 * attn_heads * attn_head_dim * sizeof(float));
-        d_k.alloc(size_t(M) * attn_kv_heads * attn_head_dim * sizeof(float));
-        d_v.alloc(size_t(M) * attn_kv_heads * attn_head_dim * sizeof(float));
-        d_attn_in.alloc(size_t(M) * attn_heads * attn_head_dim * sizeof(float));
-        d_idx_k.alloc(size_t(M) * max_idx_k_cap * sizeof(float));
-        d_idx_q.alloc(size_t(M) * max_idx_q_cap * sizeof(float));
-
-        if (has_any_ple) {
-            d_ple_indices.alloc(size_t(M) * ple_n_heads * sizeof(int64_t));
-            d_ple_emb.alloc(size_t(M) * width * sizeof(float));
-            d_ple_key.alloc(size_t(M) * ch * sizeof(float));
-            d_ple_val.alloc(size_t(M) * width * sizeof(float));
-        }
-
-        d_router_logits.alloc(size_t(M) * n_experts * sizeof(float));
-        d_exp_ids.alloc(size_t(M) * k_used * sizeof(int));
-        d_exp_w.alloc(size_t(M) * k_used * sizeof(float));
-        d_moe_mid.alloc(size_t(M) * k_used * ff_dim * sizeof(float));
-        d_lora_low.alloc(size_t(M) * lora_low_cols() * sizeof(float));
-        d_lora_moe.alloc(size_t(M) * lora_moe_cols() * sizeof(float));
-        d_bucket_tok.alloc(size_t(M) * k_used * sizeof(int));
-        d_bucket_w.alloc(size_t(M) * k_used * sizeof(float));
-        d_bucket_pos.alloc(size_t(M) * k_used * sizeof(int));
-        d_shexp_g.alloc(size_t(M) * sh_ff_dim * sizeof(float));
-        d_shexp_u.alloc(size_t(M) * sh_ff_dim * sizeof(float));
-        d_shexp_logit.alloc(size_t(M) * sizeof(float));
-        d_shexp_out.alloc(size_t(M) * width * sizeof(float));
-        if (M != alloc_scratch_M && stashed_decode_M == 0) destroy_graphs();
-        alloc_scratch_M = M;
     }
 
     template <class Fn>
@@ -16878,50 +16944,7 @@ struct GpuModel::Impl {
     void shrink_activation_scratch(int M) {
         if (alloc_scratch_M <= M) return;
         destroy_graphs();
-        if (has_mtp && compact_mtp) {
-            d_last_residual.free();
-            d_mtp_cat.free();
-        }
-        d_tokens.free();
-        d_residual.free();
-        d_norm.free();
-        d_down_out.free();
-        d_low.free();
-        d_scatter.free();
-        d_gate.free();
-        d_hidden.free();
-        d_block_out.free();
-        d_qkv_gate.free();
-        d_qkv.free();
-        d_z.free();
-        d_ba.free();
-        d_beta.free();
-        d_alpha.free();
-        d_ssm_in.free();
-        d_qg.free();
-        d_k.free();
-        d_v.free();
-        d_attn_in.free();
-        d_idx_k.free();
-        d_idx_q.free();
-        d_ple_indices.free();
-        d_ple_emb.free();
-        d_ple_key.free();
-        d_ple_val.free();
-        d_router_logits.free();
-        d_exp_ids.free();
-        d_exp_w.free();
-        d_moe_mid.free();
-        d_lora_low.free();
-        d_lora_moe.free();
-        d_bucket_tok.free();
-        d_bucket_w.free();
-        d_bucket_pos.free();
-        d_shexp_g.free();
-        d_shexp_u.free();
-        d_shexp_logit.free();
-        d_shexp_out.free();
-        alloc_scratch_M = 0;
+        free_activation_scratch();
         alloc_activation_scratch(M);
     }
 
@@ -17057,11 +17080,17 @@ struct GpuModel::Impl {
 
     void enter_decode_mode() {
         if (!in_prefill_mode) {
+            if (alloc_scratch_M < decode_scratch_rows()) {
+                with_expert_reclaim([&] { alloc_activation_scratch(decode_scratch_rows()); });
+            }
             if (zero_copy_slabs_ready && slab_ptrs_dirty) sync_d_row_of_full();
             return;
         }
         in_prefill_mode = false;
         if (!elastic_enabled || cache.total_rows == 0) {
+            if (alloc_scratch_M < decode_scratch_rows()) {
+                with_expert_reclaim([&] { alloc_activation_scratch(decode_scratch_rows()); });
+            }
             if (!win_offs_records.empty()) {
                 check_cuda(cudaStreamSynchronize(stream), "sync win_offs");
                 flush_win_offs_to_prefill_freq();
@@ -20670,11 +20699,15 @@ struct GpuModel::Impl {
         if (use_cache && !use_slab && !use_doorbell) {
             if (count > route_ids_capacity) {
                 if (h_route_ids) cudaFreeHost(h_route_ids);
+                h_route_ids = nullptr;
+                route_ids_capacity = 0;
                 check_cuda(cudaMallocHost(&h_route_ids, count * sizeof(int)), "allocate routed expert ids");
                 route_ids_capacity = count;
             }
             if (cold_prune && count > route_w_capacity) {
                 if (h_route_w) cudaFreeHost(h_route_w);
+                h_route_w = nullptr;
+                route_w_capacity = 0;
                 check_cuda(cudaMallocHost(&h_route_w, count * sizeof(float)), "allocate routed expert weights");
                 route_w_capacity = count;
             }
@@ -24605,6 +24638,8 @@ struct GpuModel::Impl {
                 } else {
                     if (nu > row_updates_capacity) {
                         if (h_row_updates) cudaFreeHost(h_row_updates);
+                        h_row_updates = nullptr;
+                        row_updates_capacity = 0;
                         check_cuda(cudaMallocHost(&h_row_updates, nu * sizeof(int2)), "allocate h_row_updates");
                         row_updates_capacity = nu;
                     }
@@ -24769,6 +24804,8 @@ struct GpuModel::Impl {
                 check_cuda(cudaEventSynchronize(upload_done_ev), "sync upload_done before post-staging row updates");
                 if (nu > row_updates_capacity) {
                     if (h_row_updates) cudaFreeHost(h_row_updates);
+                    h_row_updates = nullptr;
+                    row_updates_capacity = 0;
                     check_cuda(cudaMallocHost(&h_row_updates, nu * sizeof(int2)), "allocate h_row_updates");
                     row_updates_capacity = nu;
                 }
@@ -25980,6 +26017,8 @@ struct GpuModel::Impl {
             const size_t cap_need = std::max(nu, size_t(2) * size_t(n_experts));
             if (cap_need > row_updates_capacity) {
                 if (h_row_updates) cudaFreeHost(h_row_updates);
+                h_row_updates = nullptr;
+                row_updates_capacity = 0;
                 check_cuda(cudaMallocHost(&h_row_updates, cap_need * sizeof(int2)), "allocate h_row_updates");
                 row_updates_capacity = cap_need;
             }
@@ -26734,6 +26773,8 @@ struct GpuModel::Impl {
         check_cuda(cudaEventSynchronize(emb_stage_done), "wait for embedding staging buffer");
         if (want_bytes > h_emb_stage_bytes) {
             if (h_emb_stage) cudaFreeHost(h_emb_stage);
+            h_emb_stage = nullptr;
+            h_emb_stage_bytes = 0;
             check_cuda(cudaMallocHost(&h_emb_stage, want_bytes), "alloc h_emb_stage");
             h_emb_stage_bytes = want_bytes;
         }

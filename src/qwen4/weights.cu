@@ -703,6 +703,18 @@ struct Weights::Impl {
         const bool quant_kv_q8 = experts_will_cache && !env_flag_on("TINTERO_QWEN4_KEEP_BF16_KV_PROJ") &&
             !env_is_false(std::getenv("TINTERO_QWEN4_QUANT_DENSE_Q8"));
         const bool compact_mtp = experts_will_cache && env_flag_on("TINTERO_QWEN4_QUANT_MTP_IQ4");
+        auto rollback_gpu = [&]() {
+            uploads.clear();
+            for (auto& kv : tensors) kv.second.gpu_data = nullptr;
+            gpu_overrides.clear();
+            gpu_buffers.clear();
+            gpu_bytes = 0;
+            gpu_exp_layers = 0;
+            expert_cache = 0;
+        };
+        size_t cache_floor = 0;
+        for (const auto& layer : expert_by_layer) cache_floor = std::max(cache_floor, layer_floor(layer));
+
         int n_hc_q8 = 0, n_kv_q8 = 0, n_dense_q8 = 0, n_mtp_iq4 = 0;
         size_t quant_saved_bytes = 0;
         for (const auto& name : dense_names) {
@@ -728,7 +740,12 @@ struct Weights::Impl {
                 quant_saved_bytes += t.total_bytes - gpu_overrides[name].total_bytes;
                 continue;
             }
-            try_upload_tensor(t, budget);
+            if (!try_upload_tensor(t, budget)) {
+                rollback_gpu();
+                const size_t dense_needed = dense_bytes_actual > quant_saved_bytes
+                    ? (dense_bytes_actual - quant_saved_bytes) : dense_bytes_actual;
+                throw GpuBudgetError(free_mem, total_mem, reserve_bytes, dense_needed, cache_floor, vram_capped);
+            }
         }
         if (n_hc_q8 > 0 || n_kv_q8 > 0 || n_dense_q8 > 0 || n_mtp_iq4 > 0) {
             std::fprintf(stderr, "tintero: Qwen4 load-time quant: %d HC, %d attn_kv, %d dense BF16/F16->Q8_0, %d MTP dense->IQ4_NL (saved %.1f MiB VRAM)\n",
@@ -745,14 +762,22 @@ struct Weights::Impl {
         const size_t resident_budget = budget > resident_extra ? budget - resident_extra : 0;
         if (expert_bytes <= std::min(resident_budget, cache_limit)) {
             for (int blk = 0; blk < active_blocks; ++blk) {
-                for (const auto& name : expert_by_layer[blk]) try_upload_tensor(get_mut(name), budget);
+                for (const auto& name : expert_by_layer[blk]) {
+                    if (!try_upload_tensor(get_mut(name), budget)) {
+                        rollback_gpu();
+                        const size_t dense_needed = dense_bytes_actual > quant_saved_bytes
+                            ? (dense_bytes_actual - quant_saved_bytes) : dense_bytes_actual;
+                        throw GpuBudgetError(free_mem, total_mem, reserve_bytes, dense_needed, cache_floor, vram_capped);
+                    }
+                }
                 if (!expert_by_layer[blk].empty()) ++gpu_exp_layers;
             }
         } else {
-            size_t cache_floor = 0;
-            for (const auto& layer : expert_by_layer) cache_floor = std::max(cache_floor, layer_floor(layer));
             if (budget < cache_floor) {
-                throw GpuBudgetError(free_mem, total_mem, reserve_bytes, dense_bytes_actual, cache_floor, vram_capped);
+                rollback_gpu();
+                const size_t dense_needed = dense_bytes_actual > quant_saved_bytes
+                    ? (dense_bytes_actual - quant_saved_bytes) : dense_bytes_actual;
+                throw GpuBudgetError(free_mem, total_mem, reserve_bytes, dense_needed, cache_floor, vram_capped);
             }
             if (cache_limit < cache_floor) {
                 throw std::runtime_error("TINTERO_QWEN4_EXPERT_CACHE_MIB is below one layer of experts (" +
