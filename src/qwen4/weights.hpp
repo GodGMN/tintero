@@ -1,6 +1,7 @@
 #pragma once
 
 #include "arch.hpp"
+#include "expert_placement.hpp"
 
 #include <cstddef>
 #include <span>
@@ -232,7 +233,8 @@ public:
     // cache is used, or the last one when none does. Returns its index. Throws GpuBudgetError when the experts
     // need the cache and not even one layer of them fits.
     int prepare_gpu(std::span<const size_t> reserve, std::span<const size_t> borrow, size_t resident_extra = 0,
-                    bool skip_mtp = false, size_t secondary_budget = 0);
+                    bool skip_mtp = false, size_t secondary_budget = 0,
+                    const RemotePlacementConfig* secondary_cost = nullptr);
     bool secondary_experts(int layer) const;
     // Returns descriptor for a tensor (data is a GPU pointer when on_gpu is true).
     TensorView view(const std::string& name) const;

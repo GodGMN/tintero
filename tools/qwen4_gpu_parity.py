@@ -824,11 +824,14 @@ def test_two_gpu(engine: Path, tmp: Path):
                          TINTERO_QWEN4_KEEP_BF16_KV_PROJ="1", TINTERO_QWEN4_KV="f16")
     # 3 MiB holds the one Q5_K gate/up layer. 4 MiB on the primary forces cache misses.
     # Tile 64 forces the 137-token prompt across three pipelined double-buffered tiles.
+    # Use TINTERO_QWEN4_GPU1_COST=0 on the fixed-layer kernel parity cases so they always exercise
+    # the remote path regardless of card speed or P2P, then check default cost-based no-regression.
     cases = (
-        ("partial", 3, 0, 1, "1", "64"),
-        ("all", 16, 0, 4, "1", "64"),
-        ("host", 16, 1, 4, "1", "64"),
-        ("mma-host", 16, 1, 4, "0", "64"),
+        ("partial", 3, 0, 1, "1", "64", "0", "4"),
+        ("all", 16, 0, 4, "1", "64", "0", "4"),
+        ("host", 16, 1, 4, "1", "64", "0", "4"),
+        ("mma-host", 16, 1, 4, "0", "64", "0", "4"),
+        ("cost-resident", 16, 0, 0, "1", "64", "1", None),
     )
     references = {}
     for fp32 in ("1", "0"):
@@ -837,27 +840,32 @@ def test_two_gpu(engine: Path, tmp: Path):
         if " gpus=1 " not in control:
             raise RuntimeError(f"expected a one-GPU control (FP32={fp32}), got {control}")
         references[fp32] = ref_rows
-    for label, budget, host, layers, fp32, tile in cases:
+    for label, budget, host, layers, fp32, tile, cost_mode, cache_mib in cases:
         reference = references[fp32]
         profile = label in ("all", "mma-host")
         env = dict(base_settings, TINTERO_QWEN4_FP32=fp32, TINTERO_QWEN4_GPU1_MIB=str(budget),
                    TINTERO_QWEN4_GPU1_HOST=str(host), TINTERO_QWEN4_GPU1_TILE=tile,
                    TINTERO_QWEN4_GPU1_PROFILE=str(int(profile)),
-                   TINTERO_QWEN4_EXPERT_CACHE_MIB="4")
+                   TINTERO_QWEN4_GPU1_COST=cost_mode)
+        if cache_mib is not None:
+            env["TINTERO_QWEN4_EXPERT_CACHE_MIB"] = cache_mib
         info, rows = serve_requests(engine, model, lines, tmp, env, gpus=2)
         log = (tmp / "serve.err").read_text()
         ok = " gpus=2 " in info and log.count("Qwen4 GPU 1: layer ") == layers
-        ok &= bool(re.search(r"GPU 1: [1-9]\d* prompt and [1-9]\d* decode expert-layer rows", log))
-        ok &= not host or "pinned host copies" in log
-        for phase in ("prefill", "decode"):
-            counts = re.search(rf"GPU 1: {phase} rows=(\d+) tiles=(\d+) bytes=(\d+)", log)
-            # Each row transfers the hidden state twice plus four route IDs and weights.
-            ok &= bool(counts and int(counts[2]) > 0 and int(counts[3]) == int(counts[1]) * 2 * (256 + 4) * 4)
-            timing = re.search(rf"GPU 1: {phase} input_ms=([\d.]+) output_ms=([\d.]+) "
-                               r"compute_ms=([\d.]+) wait_ms=([\d.]+)", log)
-            ok &= bool(timing) == profile
-            if timing:
-                ok &= float(timing[3]) > 0 and all(np.isfinite(float(x)) for x in timing.groups())
+        if layers > 0:
+            ok &= bool(re.search(r"GPU 1: [1-9]\d* prompt and [1-9]\d* decode expert-layer rows", log))
+            ok &= not host or "pinned host copies" in log
+            for phase in ("prefill", "decode"):
+                counts = re.search(rf"GPU 1: {phase} rows=(\d+) tiles=(\d+) bytes=(\d+)", log)
+                # Each row transfers the hidden state twice plus four route IDs and weights.
+                ok &= bool(counts and int(counts[2]) > 0 and int(counts[3]) == int(counts[1]) * 2 * (256 + 4) * 4)
+                timing = re.search(rf"GPU 1: {phase} input_ms=([\d.]+) output_ms=([\d.]+) "
+                                   r"compute_ms=([\d.]+) wait_ms=([\d.]+)", log)
+                ok &= bool(timing) == profile
+                if timing:
+                    ok &= float(timing[3]) > 0 and all(np.isfinite(float(x)) for x in timing.groups())
+        else:
+            ok &= "keeping all routed expert layers on GPU 0" in log
         for i, (expected, actual) in enumerate(zip(reference, rows, strict=True), 1):
             a, b = (np.frombuffer(row["logits"], dtype=np.float32) for row in (expected, actual))
             valid = (a.size == b.size == 128 and np.isfinite(a).all() and np.isfinite(b).all())

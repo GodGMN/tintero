@@ -15702,6 +15702,8 @@ struct GpuModel::Impl {
         // made resident only when the KV for the whole context and any extra batch/live-LoRA headroom still fit
         // beside them; otherwise the expert cache takes them and shrinks as needed.
         size_t secondary_budget = 0;
+        RemotePlacementConfig secondary_cost{};
+        bool use_secondary_cost = false;
 #ifndef STRATA_USE_HIP
         if (gpus == 2) {
             if (device_id != 0 || !arch.moe || n_experts < 1 || n_experts > 256 ||
@@ -15722,13 +15724,23 @@ struct GpuModel::Impl {
                 if (!cap) throw std::invalid_argument("TINTERO_QWEN4_GPU1_MIB must be positive");
                 secondary_budget = std::min(cap, secondary_budget);
             }
+            use_secondary_cost = env_flag_default_on("TINTERO_QWEN4_GPU1_COST");
+            secondary_cost.hidden_width = width;
+            secondary_cost.experts = n_experts;
+            secondary_cost.active_experts = k_used;
+            secondary_cost.p2p = secondary->uses_p2p();
+            const double bw0 = ExpertDevice::query_memory_bw_gbps(device_id);
+            const double bw1 = secondary->memory_bw_gbps();
+            if (bw0 > 0.0) secondary_cost.gpu0_bw_gbps = bw0;
+            if (bw1 > 0.0) secondary_cost.gpu1_bw_gbps = bw1;
         }
 #endif
         int reserve_idx = 0;
         try {
             reserve_idx = w.prepare_gpu(reserve_bytes, borrow_bytes,
                                         elastic_kv_extra + batch_slot_reserve + live_lora_reserve,
-                                        has_dflash || !enable_mtp, secondary_budget);
+                                        has_dflash || !enable_mtp, secondary_budget,
+                                        use_secondary_cost ? &secondary_cost : nullptr);
         } catch (const GpuBudgetError& e) {
             const ReserveStep& s = reserve_steps[kReserveSteps - 1];
             const auto mib = [](size_t b) { return (b + (size_t(1) << 20) - 1) >> 20; };
@@ -15773,6 +15785,13 @@ struct GpuModel::Impl {
             std::fprintf(stderr, "tintero: Qwen4 low VRAM: the expert cache has little room to lend, so a long prompt "
                                  "may run out of GPU memory\n");
         }
+#ifndef STRATA_USE_HIP
+        if (secondary) {
+            bool any_remote = false;
+            for (int i = 0; i < n_layers && !any_remote; ++i) any_remote = w.secondary_experts(i);
+            if (!any_remote) secondary.reset();
+        }
+#endif
 
         token_embd = w.view("token_embd.weight");
         output_w = w.view(w.has("output.weight") ? "output.weight" : "token_embd.weight");
