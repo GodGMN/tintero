@@ -119,6 +119,7 @@ set(qwen4_gpu_sources
   src/qwen4/weights.cu
   src/qwen4/gpu_engine.cu
   src/qwen4/hadamard.cu
+  src/qwen4/vision_encoder.cu
 )
 set(systemone_sources
   src/systemone/score_session.cpp
@@ -132,6 +133,7 @@ set(qwen4_sources
   src/qwen4/moe.cpp
   src/qwen4/model.cpp
   src/qwen4/protocol.cpp
+  src/qwen4/vision_preproc.cpp
 )
 
 if(TINTERO_ENABLE_HIP)
@@ -417,6 +419,17 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME qwen4_draft_test COMMAND qwen4_draft_test)
   add_executable(qwen4_vision_test tests/qwen4_vision_test.cpp)
   add_test(NAME qwen4_vision_test COMMAND qwen4_vision_test)
+  add_executable(qwen4_vision_preproc_test tests/qwen4_vision_preproc_test.cpp src/qwen4/vision_preproc.cpp)
+  add_test(NAME qwen4_vision_preproc_test COMMAND qwen4_vision_preproc_test)
+  if(TINTERO_ENABLE_CUDA OR TINTERO_ENABLE_HIP)
+    add_executable(qwen4_vision_encode tools/qwen4_vision_encode.cpp src/qwen4/vision_preproc.cpp src/qwen4/vision_encoder.cu)
+    target_include_directories(qwen4_vision_encode PRIVATE src)
+    if(TINTERO_ENABLE_HIP)
+      target_link_libraries(qwen4_vision_encode PRIVATE hip::host roc::hipblas)
+    else()
+      target_link_libraries(qwen4_vision_encode PRIVATE CUDA::cudart CUDA::cublas)
+    endif()
+  endif()
   add_executable(qwen4_ple_file_rows_test tests/qwen4_ple_file_rows_test.cpp)
   target_link_libraries(qwen4_ple_file_rows_test PRIVATE Threads::Threads)
   add_test(NAME qwen4_ple_file_rows_test COMMAND qwen4_ple_file_rows_test)

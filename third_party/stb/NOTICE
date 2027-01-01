@@ -1,0 +1,4 @@
+stb_image.h is the public-domain image decoder from https://github.com/nothings/stb
+(stb_image v2.34). It is used by the native Qwen4 CUDA vision encoder to read still
+images. The file is redistributed under the public-domain / MIT dual license in
+stb_image.h.

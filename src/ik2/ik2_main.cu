@@ -1718,7 +1718,8 @@ struct ExpertTraffic {
 int main(int argc, char** argv) {
     using namespace ik2::engine;
 
-    std::string model, toks, dump, draft_path;
+    std::string model, toks, dump, draft_path, mmproj_path;
+    int vision_max_tokens = 0;
     std::vector<std::string> lora_args;
 #ifdef TINTERO_HAVE_MONGRELKV
     tintero::mongrelkv::Policy mk_policy;
@@ -1779,6 +1780,8 @@ int main(int argc, char** argv) {
         else if (a == "--threads") threads = std::atoi(next().c_str());
         else if (a == "--gpus") n_gpu = std::atoi(next().c_str());
         else if (a == "--draft") draft_path = next();
+        else if (a == "--mmproj") mmproj_path = next();
+        else if (a == "--vision-max-tokens") vision_max_tokens = std::atoi(next().c_str());
         else if (a == "--lora") lora_args.push_back(next());
         else if (a == "--serve") serve = true;
         else if (a == "--serve-ik2") serve = true, serve_maya = false;
@@ -1978,7 +1981,8 @@ int main(int argc, char** argv) {
             die("native Qwen4 does not support IK2 serving options or layer dumps");
         if (n_gpu != 1 && !(n_gpu == 2 && arch->s == "qwen4exp"))
             die("only Qwen4 MoE supports --gpus 2, other Qwen models require --gpus 1");
-        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args, n_gpu, decision
+        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args, n_gpu, decision,
+                          mmproj_path, vision_max_tokens
 #ifdef TINTERO_HAVE_MONGRELKV
                           , &mk_policy
 #endif
