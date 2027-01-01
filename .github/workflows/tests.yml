@@ -111,6 +111,8 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" tests/qwen4_hadamard_test.py build-check/qwen4_hadamard_test
       - name: Qwen4 block projection direction fixture
         run: |
+          c++ -std=c++20 -O2 tests/qwen4_expert_placement_test.cpp -o build-check/qwen4_expert_placement_test
+          build-check/qwen4_expert_placement_test
           c++ -std=c++20 tests/qwen4_block_projection_test.cpp -o build-check/qwen4_block_projection_test
           build-check/qwen4_block_projection_test "$RUNNER_TEMP/qwen4-directions.f32"
       - name: NemoChonk MXFP4 and hybrid doorbell host tests
@@ -209,10 +211,11 @@ jobs:
             tintero ik2_kernels_test ik2_dflash2_test ik2_host_ref_test \
             ik2_served_policy_test ik2_host_store_test ik2_memory_plan_test ik2_coda_transcode_test ik2_loop_q8_test ik2_sampler_test \
             ik2_spec_policy_test spec_pace_test \
-            head_bitplane_test qwen4_lora_test qwen4_ple_file_rows_test qwen4_cpu_experts_test \
+            head_bitplane_test qwen4_expert_placement_test qwen4_lora_test qwen4_ple_file_rows_test qwen4_cpu_experts_test \
             qwen4_doorbell_guard_test qwen4_dense_quant_test qwen4_pk_moe_test \
             nemochonk_cache_test nemochonk_sparse_w2_test \
             nemochonk_mxfp4_test nemochonk_doorbell_test nemochonk_cuda_test
+          build-cuda/qwen4_expert_placement_test
           build-cuda/qwen4_doorbell_guard_test
           build-cuda/qwen4_dense_quant_test
           build-cuda/nemochonk_cache_test
@@ -281,6 +284,8 @@ jobs:
           ik2_spec_policy_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc /Isrc\ik2 tests\spec_pace_test.cpp /Fe:spec_pace_test.exe || exit /b 1
           spec_pace_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\qwen4_expert_placement_test.cpp /Fe:qwen4_expert_placement_test.exe || exit /b 1
+          qwen4_expert_placement_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\qwen4_lora_test.cpp /Fe:qwen4_lora_test.exe || exit /b 1
           qwen4_lora_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\qwen4_draft_test.cpp /Fe:qwen4_draft_test.exe || exit /b 1

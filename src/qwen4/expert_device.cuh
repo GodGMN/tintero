@@ -50,6 +50,7 @@ class ExpertDevice {
     int width = 0, routes = 0, n_experts = 0;
     int tile = kDefaultRemoteTile;
     int dev_cc_major = 0;
+    double dev_bw_gbps = 0.0;
     struct Phase {
         size_t rows = 0, tiles = 0, bytes = 0;
         double input_ms = 0, output_ms = 0, compute_ms = 0, wait_ms = 0;
@@ -170,6 +171,18 @@ public:
 
     int cc_major() const { return dev_cc_major; }
     int tile_rows() const { return tile; }
+    bool uses_p2p() const { return !use_host; }
+    double memory_bw_gbps() const { return dev_bw_gbps; }
+
+    static double query_memory_bw_gbps(int device) {
+        int clock_khz = 0, bus_bits = 0;
+        if (cudaDeviceGetAttribute(&clock_khz, cudaDevAttrMemoryClockRate, device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, device) != cudaSuccess ||
+            clock_khz <= 0 || bus_bits <= 0) {
+            return 0.0;
+        }
+        return 2.0 * static_cast<double>(clock_khz) * (static_cast<double>(bus_bits) / 8.0) / 1e6;
+    }
 
     ~ExpertDevice() {
         bool timed = profile && primary_timers.finish();
@@ -217,6 +230,7 @@ public:
         check(cudaDeviceCanAccessPeer(&forward, 0, 1), "query forward access");
         check(cudaDeviceCanAccessPeer(&back, 1, 0), "query return access");
         check(cudaDeviceGetAttribute(&dev_cc_major, cudaDevAttrComputeCapabilityMajor, 1), "query compute capability");
+        dev_bw_gbps = query_memory_bw_gbps(1);
         use_host = force_host || !forward || !back;
         const size_t hidden_bytes = size_t(tile) * width * sizeof(float);
         const size_t route_bytes = size_t(tile) * routes * sizeof(float);

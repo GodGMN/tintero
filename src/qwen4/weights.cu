@@ -497,7 +497,8 @@ struct Weights::Impl {
     }
 
     int prepare_gpu(std::span<const size_t> reserve, std::span<const size_t> borrow, size_t resident_extra,
-                    bool skip_mtp, size_t secondary_budget) {
+                    bool skip_mtp, size_t secondary_budget,
+                    const RemotePlacementConfig* secondary_cost) {
         if (gpu_prepared) return reserve_step;
         if (reserve.empty() || reserve.size() != borrow.size())
             throw std::invalid_argument("Qwen4: prepare_gpu needs one borrow size per reserve candidate");
@@ -568,22 +569,6 @@ struct Weights::Impl {
             }
         }
 
-        if (secondary_budget) {
-            if (trunk_blocks <= 0 || trunk_blocks != active_blocks)
-                throw std::invalid_argument("Qwen4 secondary experts require a trunk without a draft head");
-            std::vector<size_t> bytes(trunk_blocks);
-            for (int l = 0; l < trunk_blocks; ++l)
-                for (const auto& name : expert_by_layer[l]) bytes[l] += get(name).total_bytes;
-            remote = place_remote_experts(bytes, secondary_budget);
-            if (std::none_of(remote.begin(), remote.end(), [](bool b) { return b; }))
-                throw std::runtime_error("Qwen4 GPU 1: not enough memory for one layer of routed experts");
-            for (int l = 0; l < trunk_blocks; ++l) {
-                if (!remote[l]) continue;
-                total_trunk_exp_bytes -= bytes[l];
-                expert_by_layer[l].clear();
-            }
-        }
-
         // The expert cache holds whole experts in rows as wide as the largest one, and never fewer rows than one
         // layer has experts.
         const auto layer_floor = [&](const std::vector<std::string>& names) {
@@ -595,13 +580,82 @@ struct Weights::Impl {
             }
             return experts * ((expert + 255) & ~size_t(255));
         };
+
+        const bool embd_may_stay_on_host = !host_embd_force_off && has_separate_output &&
+            (host_embd_force_on || token_embd_bytes >= (size_t(64) << 20));
+        const size_t min_dense_bytes = total_dense_bytes - (embd_may_stay_on_host ? token_embd_bytes : 0);
+
+        size_t cache_limit = std::numeric_limits<size_t>::max();
+        if (const char* mib = std::getenv("TINTERO_QWEN4_EXPERT_CACHE_MIB")) {
+            char* end = nullptr;
+            const double bytes = std::strtod(mib, &end) * double(1 << 20);
+            if (end == mib || *end != '\0' || !std::isfinite(bytes) || bytes < 1 ||
+                bytes >= static_cast<double>(std::numeric_limits<size_t>::max())) {
+                throw std::runtime_error("TINTERO_QWEN4_EXPERT_CACHE_MIB must be positive and in range. "
+                                         "Unset it for automatic sizing.");
+            }
+            cache_limit = static_cast<size_t>(bytes);
+        }
+
+        if (secondary_budget) {
+            if (trunk_blocks <= 0 || trunk_blocks != active_blocks)
+                throw std::invalid_argument("Qwen4 secondary experts require a trunk without a draft head");
+            std::vector<size_t> bytes(trunk_blocks);
+            size_t min_layer_bytes = std::numeric_limits<size_t>::max();
+            for (int l = 0; l < trunk_blocks; ++l) {
+                for (const auto& name : expert_by_layer[l]) bytes[l] += get(name).total_bytes;
+                if (bytes[l] > 0) min_layer_bytes = std::min(min_layer_bytes, bytes[l]);
+            }
+            if (min_layer_bytes == std::numeric_limits<size_t>::max() || min_layer_bytes > secondary_budget)
+                throw std::runtime_error("Qwen4 GPU 1: not enough memory for one layer of routed experts");
+
+            if (secondary_cost != nullptr) {
+                size_t all_max_layer = layer_floor(mtp_expert_names);
+                for (const auto& names : expert_by_layer) all_max_layer = std::max(all_max_layer, layer_floor(names));
+                std::vector<size_t> base_need(borrow.begin(), borrow.end());
+                for (size_t& n : base_need) n = min_dense_bytes + (all_max_layer ? all_max_layer + n : 0);
+                const int base_step = pick_reserve_step(free_mem, reserve.data(), base_need.data(),
+                                                        static_cast<int>(reserve.size()));
+                const size_t base_budget = free_mem > reserve[base_step] ? (free_mem - reserve[base_step]) : 0;
+                const size_t base_after_dense = base_budget > total_dense_bytes ? (base_budget - total_dense_bytes) : 0;
+                const size_t base_resident = base_after_dense > resident_extra ? (base_after_dense - resident_extra) : 0;
+                const size_t resident_cap = std::min(base_resident, cache_limit);
+                const size_t cache_cap = std::min(
+                    base_budget > min_dense_bytes ? (base_budget - min_dense_bytes) : 0, cache_limit);
+
+                RemotePlacementConfig cfg = *secondary_cost;
+                cfg.gpu0_expert_budget = (total_trunk_exp_bytes <= resident_cap) ? resident_cap : cache_cap;
+                const RemotePlacementPlan plan = plan_remote_experts(bytes, secondary_budget, cfg);
+                remote = plan.remote;
+                if (plan.remote_layers == 0) {
+                    std::fprintf(stderr,
+                                 "Qwen4 GPU 1: keeping all routed expert layers on GPU 0 "
+                                 "(estimated step %.1f us on GPU 0, hit rate %.1f%%, %s link)\n",
+                                 plan.baseline_step_us, plan.baseline_hit_rate * 100.0,
+                                 cfg.p2p ? "P2P" : "pinned host");
+                } else {
+                    std::fprintf(stderr,
+                                 "Qwen4 GPU 1: selected %zu/%d routed expert layers (%zu MiB) "
+                                 "(estimated step %.1f us -> %.1f us, GPU 0 hit rate %.1f%% -> %.1f%%, %s link)\n",
+                                 plan.remote_layers, trunk_blocks, plan.remote_bytes >> 20,
+                                 plan.baseline_step_us, plan.estimated_step_us,
+                                 plan.baseline_hit_rate * 100.0, plan.estimated_hit_rate * 100.0,
+                                 cfg.p2p ? "P2P" : "pinned host");
+                }
+            } else {
+                remote = place_remote_experts(bytes, secondary_budget);
+            }
+            for (int l = 0; l < trunk_blocks; ++l) {
+                if (!remote[l]) continue;
+                total_trunk_exp_bytes -= bytes[l];
+                expert_by_layer[l].clear();
+            }
+        }
+
         size_t max_layer_bytes = layer_floor(mtp_expert_names);
         for (const auto& names : expert_by_layer) max_layer_bytes = std::max(max_layer_bytes, layer_floor(names));
 
         // Pick the reserve before placing anything. A card that holds every expert passes the first test too.
-        const bool embd_may_stay_on_host = !host_embd_force_off && has_separate_output &&
-            (host_embd_force_on || token_embd_bytes >= (size_t(64) << 20));
-        const size_t min_dense_bytes = total_dense_bytes - (embd_may_stay_on_host ? token_embd_bytes : 0);
         std::vector<size_t> need(borrow.begin(), borrow.end());
         for (size_t& n : need) n = min_dense_bytes + (max_layer_bytes ? max_layer_bytes + n : 0);
         reserve_step = pick_reserve_step(free_mem, reserve.data(), need.data(), static_cast<int>(reserve.size()));
@@ -614,17 +668,6 @@ struct Weights::Impl {
         gpu_bytes += initial_budget - budget;
 
         // Check whether routed experts will overflow VRAM into the expert cache.
-        size_t cache_limit = std::numeric_limits<size_t>::max();
-        if (const char* mib = std::getenv("TINTERO_QWEN4_EXPERT_CACHE_MIB")) {
-            char* end = nullptr;
-            const double bytes = std::strtod(mib, &end) * double(1 << 20);
-            if (end == mib || *end != '\0' || !std::isfinite(bytes) || bytes < 1 ||
-                bytes >= static_cast<double>(std::numeric_limits<size_t>::max())) {
-                throw std::runtime_error("TINTERO_QWEN4_EXPERT_CACHE_MIB must be positive and in range. "
-                                         "Unset it for automatic sizing.");
-            }
-            cache_limit = static_cast<size_t>(bytes);
-        }
         const size_t approx_after_dense = budget > total_dense_bytes ? (budget - total_dense_bytes) : 0;
         const size_t approx_resident_budget = approx_after_dense > resident_extra ? (approx_after_dense - resident_extra) : 0;
         const bool experts_will_cache = (total_trunk_exp_bytes > std::min(approx_resident_budget, cache_limit));
@@ -993,8 +1036,9 @@ Vec Weights::mul(const std::string& name, const Vec& input, int expert) {
 }
 
 int Weights::prepare_gpu(std::span<const size_t> reserve, std::span<const size_t> borrow, size_t resident_extra,
-                         bool skip_mtp, size_t secondary_budget) {
-    return impl_->prepare_gpu(reserve, borrow, resident_extra, skip_mtp, secondary_budget);
+                         bool skip_mtp, size_t secondary_budget,
+                         const RemotePlacementConfig* secondary_cost) {
+    return impl_->prepare_gpu(reserve, borrow, resident_extra, skip_mtp, secondary_budget, secondary_cost);
 }
 
 bool Weights::secondary_experts(int layer) const {
