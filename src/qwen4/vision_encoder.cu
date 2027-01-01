@@ -197,11 +197,6 @@ __global__ void layer_norm_kernel(const float* x, const float* w, const float* b
         yr[i] = (xr[i] - s_mean) * s_inv * w[i] + b[i];
 }
 
-__global__ void gelu_erf_kernel(float* x, size_t n) {
-    const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] = 0.5f * x[i] * (1.f + erff(x[i] * 0.7071067811865475f));
-}
-
 __global__ void gelu_tanh_kernel(float* x, size_t n) {
     const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -656,7 +651,7 @@ VisionEncodeResult VisionEncoder::encode_file(const std::string& path) {
         gemm_f16_f32(m.cublas, m.n_ff, patches, dim, L.up_w.as<__half>(), m.norm.as<float>(), m.ff.as<float>(),
                      m.half_x.as<__half>());
         add_bias_f32<<<(patches * m.n_ff + 255) / 256, 256>>>(m.ff.as<float>(), L.up_b.as<float>(), patches, m.n_ff);
-        gelu_erf_kernel<<<(size_t(patches) * m.n_ff + 255) / 256, 256>>>(m.ff.as<float>(), size_t(patches) * m.n_ff);
+        gelu_tanh_kernel<<<(size_t(patches) * m.n_ff + 255) / 256, 256>>>(m.ff.as<float>(), size_t(patches) * m.n_ff);
         gemm_f16_f32(m.cublas, dim, patches, m.n_ff, L.down_w.as<__half>(), m.ff.as<float>(), m.norm.as<float>(),
                      m.half_x.as<__half>());
         add_bias_f32<<<(patches * dim + 255) / 256, 256>>>(m.norm.as<float>(), L.down_b.as<float>(), patches, dim);
