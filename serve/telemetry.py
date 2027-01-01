@@ -881,14 +881,16 @@ class _Pdh:
     class Item(ctypes.Structure):                        # PDH_FMT_COUNTERVALUE_ITEM_W (the value as a double)
         _fields_ = [("name", ctypes.c_wchar_p), ("status", ctypes.c_uint32), ("value", ctypes.c_double)]
 
-    def __init__(self):
+    def __init__(self, counters=None):
         self.query, self.counters = ctypes.c_void_p(), {}
+        self._default_counters = counters is None
+        wanted = self.COUNTERS if counters is None else counters
         try:
             self.lib = ctypes.windll.pdh
             if self.lib.PdhOpenQueryW(None, None, ctypes.byref(self.query)) != 0:
                 self.query = None
                 return
-            for key, path in self.COUNTERS.items():
+            for key, path in wanted.items():
                 c = ctypes.c_void_p()
                 if self.lib.PdhAddEnglishCounterW(self.query, path, None, ctypes.byref(c)) == 0:
                     self.counters[key] = c
@@ -897,7 +899,18 @@ class _Pdh:
             self.query = None
 
     def ok(self):
-        return bool(self.query) and "dedicated" in self.counters
+        if not self.query:
+            return False
+        return "dedicated" in self.counters if self._default_counters else bool(self.counters)
+
+    def close(self):
+        q, self.query = self.query, None
+        self.counters = {}
+        if q:
+            try:
+                self.lib.PdhCloseQuery(q)
+            except (OSError, AttributeError):
+                pass
 
     def values(self):
         out = {}
@@ -1044,8 +1057,111 @@ class _WinGpu:
         out["mem_total"] = self.card[2] if self.card and self.card[2] else None
         return out
 
+    def close(self):
+        if self.pdh is not None and hasattr(self.pdh, "close"):
+            self.pdh.close()
+
 
 WINDOWS = os.name == "nt"
+
+_VENDOR_IDS = {"nvidia": 0x10DE, "amd": 0x1002, "intel": 0x8086}
+
+
+def _format_luid(luid_high: int, luid_low: int) -> str:
+    return "luid_0x%08x_0x%08x" % (luid_high & 0xFFFFFFFF, luid_low & 0xFFFFFFFF)
+
+
+def _pci_bus_number(pci: str | None) -> int | None:
+    if not isinstance(pci, str) or ":" not in pci:
+        return None
+    parts = pci.strip().split(":")
+    if len(parts) < 2:
+        return None
+    try:
+        return int(parts[1], 16)
+    except ValueError:
+        return None
+
+
+class WinSharedMemory:
+    """Windows WDDM shared GPU memory reader via DXGI adapter matching and PDH
+    ``\\GPU Adapter Memory(*)\\Shared Usage``.
+
+    Works for both NVIDIA and AMD WDDM adapters on Windows. Inactive (``ok()`` is False)
+    on Linux/macOS or when DXGI/PDH counters are unavailable.
+    """
+
+    def __init__(self, cards=None, *, adapters=None, pdh=None, bus_of=None):
+        self.luids: dict[int, str] = {}
+        self.pdh = None
+        if not WINDOWS and adapters is None and pdh is None:
+            return
+        if not cards:
+            return
+        all_adapters = list(_dxgi_adapters() if adapters is None else adapters)
+        if not all_adapters:
+            return
+        bus_fn = bus_of or _adapter_bus
+        adapter_buses: dict[tuple[int, int], int | None] = {}
+        if any(_pci_bus_number(c.get("pci")) is not None for c in cards if isinstance(c, dict)):
+            for a in all_adapters:
+                adapter_buses[(a[3], a[4])] = bus_fn(a[3], a[4])
+
+        used_luids: set[str] = set()
+        for pos, card in enumerate(cards):
+            if not isinstance(card, dict):
+                continue
+            idx = card.get("index", pos)
+            vendor_id = _VENDOR_IDS.get((card.get("vendor") or "").lower())
+            pool = [a for a in all_adapters if vendor_id is None or a[1] == vendor_id]
+            if not pool:
+                continue
+            chosen = None
+            bus = _pci_bus_number(card.get("pci"))
+            if bus is not None:
+                chosen = next(
+                    (a for a in pool if adapter_buses.get((a[3], a[4])) == bus and _format_luid(a[3], a[4]) not in used_luids),
+                    None,
+                )
+            if chosen is None:
+                cname = (card.get("name") or "").strip().lower()
+                if cname:
+                    matches = [
+                        a for a in pool
+                        if (a[0] or "").strip().lower() == cname and _format_luid(a[3], a[4]) not in used_luids
+                    ]
+                    if len(matches) == 1:
+                        chosen = matches[0]
+            if chosen is None:
+                if 0 <= pos < len(pool) and _format_luid(pool[pos][3], pool[pos][4]) not in used_luids:
+                    chosen = pool[pos]
+                else:
+                    chosen = next((a for a in pool if _format_luid(a[3], a[4]) not in used_luids), None)
+            if chosen is not None:
+                luid = _format_luid(chosen[3], chosen[4])
+                self.luids[int(idx)] = luid
+                used_luids.add(luid)
+
+        if self.luids:
+            self.pdh = pdh if pdh is not None else _Pdh(counters={"shared": _Pdh.COUNTERS["shared"]})
+
+    def ok(self) -> bool:
+        return bool(self.luids) and self.pdh is not None and self.pdh.ok()
+
+    def read_all(self) -> dict[int, int | None]:
+        if not self.ok():
+            return {}
+        values = self.pdh.values() or {}
+        shared_items = values.get("shared", ())
+        out: dict[int, int | None] = {}
+        for idx, luid in self.luids.items():
+            vals = [v for name, v in shared_items if name.lower().startswith(luid)]
+            out[idx] = max(0, int(sum(vals))) if vals else None
+        return out
+
+    def close(self) -> None:
+        if self.pdh is not None and hasattr(self.pdh, "close"):
+            self.pdh.close()
 
 
 def amd_card(index=0):
@@ -1204,6 +1320,10 @@ class Telemetry:
             cards = [{"index": i, "pci": g.pci(), "name": g.name()} for i, g in self.amd]
         self.idx = [int(g["index"]) for g in cards]
         self.cards = [(int(g["index"]), g.get("pci"), g.get("name")) for g in cards]   # (the GPU map's)
+        self._win_shared = (
+            WinSharedMemory([{"index": i, "vendor": "nvidia", "pci": pci, "name": name} for i, pci, name in self.cards])
+            if WINDOWS and self.amd is None and self.cards else None
+        )
         try:
             import psutil  # noqa: F401
             self.ps = sys.modules["psutil"]
@@ -1244,7 +1364,12 @@ class Telemetry:
         if self.amd is not None:
             return [(i, dict(g.read(), procs=None)) for i, g in self.amd]
         rep = self.nv.call({"op": "read", "idx": self.idx}) or {}
-        return [(i, r) for i, r in zip(self.idx, rep.get("gpus") or []) if isinstance(r, dict)]
+        reads = [(i, r) for i, r in zip(self.idx, rep.get("gpus") or []) if isinstance(r, dict)]
+        if reads and self._win_shared is not None and self._win_shared.ok():
+            shared = self._win_shared.read_all()
+            for i, r in reads:
+                r["mem_shared"] = shared.get(i)
+        return reads
 
     def sample(self):
         s = {}
@@ -1257,16 +1382,24 @@ class Telemetry:
                 for k in ("mem_used", "mem_total", "power", "power_limit", "pcie_rx_mb", "pcie_tx_mb"):
                     v = vals(k)
                     g[k] = sum(v) if v else None
+                if any("mem_shared" in r for _, r in reads):
+                    sv = vals("mem_shared")
+                    g["mem_shared"] = sum(sv) if sv else None
                 u = vals("util")
                 g["util"] = sum(u) / len(u) if u else None
                 t = vals("temp")
                 g["temp"] = max(t) if t else None
-                s["gpus"] = [{"index": i, "util": r.get("util"), "mem_used": r.get("mem_used"),
-                              "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
-                              "power_limit": r.get("power_limit"), "pcie_gen": r.get("pcie_gen"),
-                              "pcie_gen_max": r.get("pcie_gen_max"), "pcie_width": r.get("pcie_width"),
-                              "pcie_rx_mb": r.get("pcie_rx_mb")}
-                             for i, r in reads]
+                s["gpus"] = [
+                    {
+                        "index": i, "util": r.get("util"), "mem_used": r.get("mem_used"),
+                        "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
+                        "power_limit": r.get("power_limit"), "pcie_gen": r.get("pcie_gen"),
+                        "pcie_gen_max": r.get("pcie_gen_max"), "pcie_width": r.get("pcie_width"),
+                        "pcie_rx_mb": r.get("pcie_rx_mb"),
+                        **({"mem_shared": r.get("mem_shared")} if "mem_shared" in r else {}),
+                    }
+                    for i, r in reads
+                ]
             s.update({f"gpu_{k}": v for k, v in g.items()})
             # each card's memory and the processes holding it, for the Monitor's map of a GPU (serve/gpu_map.py)
             by = dict(reads)
