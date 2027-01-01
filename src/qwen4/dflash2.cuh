@@ -1205,8 +1205,8 @@ struct SelectorStepOut {
 
 // DFlash2 conditional lattice walk over top-K (<=16) candidates for rows 0..n_draft-1.
 // Launches 1 block of 16 warps (512 threads): warp k scores candidate k against `prev` and `gate[r]`.
-// Preloads p_row * gate[r] once into SMEM, unpacks Q8_0 per-block, and parallelizes FP64/FP32 softmax
-// across warp 0 (eliminating the 16x serial FP64 exp() stall on consumer GPUs).
+// Preloads p_row * gate[r] once into SMEM (up to rank=2048) via warp-vectorized Q8_0 unpack,
+// parallelizes softmax + token-id rank sort across warp 0, and selectively prefetches top-2 pred_w rows.
 template <Quant Q>
 __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows, int top20_stride,
                                      const float* __restrict__ gates,
@@ -1218,7 +1218,7 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
                                      bool confidence, SelectorStepOut* __restrict__ out,
                                      const int* __restrict__ anchor_token_ptr = nullptr,
                                      const double* __restrict__ temperature_ptr = nullptr,
-                                     bool prefetch_pred = false) {
+                                     int prefetch_pred_mode = 0) {
     const int tid = threadIdx.x;
     const int k = tid >> 5;   // 0..15
     const int lane = tid & 31;
@@ -1227,14 +1227,15 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
     __shared__ int s_ids[16];
     __shared__ float s_scores[16];
     __shared__ double s_probs[16];
-    __shared__ float s_pg[512];
+    __shared__ int s_order[16];
+    __shared__ float s_pg[2048];
 
+    pdl_wait();
     const int init_prev = anchor_token_ptr ? *anchor_token_ptr : anchor_token;
     if (tid == 0) s_prev = init_prev;
 #if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    // All candidate token ids for r=0..n_draft-1 are already known: prefetch succ_w rows (and optionally
-    // pred_w rows for anchor + every predecessor candidate in r=0..n_draft-2) into L2 in parallel.
-    if (prefetch_pred && k == 0 && init_prev >= 0) {
+    // Prefetch succ_w rows for all candidates, plus pred_w for anchor and either top-2 (mode 1) or all (mode 2).
+    if (prefetch_pred_mode > 0 && k == 0 && init_prev >= 0) {
         const uint8_t* a_row = pred_w + size_t(init_prev) * pred_rb;
         for (size_t off = size_t(lane) * 128; off < pred_rb; off += 32 * 128) {
             const uint8_t* p = a_row + off;
@@ -1250,7 +1251,7 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
                     const uint8_t* p = s_row + off;
                     asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
                 }
-                if (prefetch_pred && rr + 1 < n_draft) {
+                if (rr + 1 < n_draft && ((prefetch_pred_mode == 1 && k < 2) || prefetch_pred_mode >= 2)) {
                     const uint8_t* pr_row = pred_w + size_t(cid) * pred_rb;
                     for (size_t off = size_t(lane) * 128; off < pred_rb; off += 32 * 128) {
                         const uint8_t* p = pr_row + off;
@@ -1261,19 +1262,39 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
         }
     }
 #else
-    (void)prefetch_pred;
+    (void)prefetch_pred_mode;
 #endif
     __syncthreads();
 
-    const bool use_smem_pg = (rank <= 512);
+    const bool use_smem_pg = (rank <= 2048);
     for (int r = 0; r < n_draft; ++r) {
         const int prev = s_prev;
         const uint8_t* p_row = pred_w + size_t(prev) * pred_rb;
         const float* g_row = gates + size_t(r) * rank;
-        if (use_smem_pg && tid < rank) {
-            s_pg[tid] = unpack_elem<Q>(p_row, tid) * g_row[tid];
+        if (use_smem_pg) {
+            if constexpr (Q == QUANT_Q8_0) {
+                if ((rank & 31) == 0) {
+                    const int nblk = rank >> 5;
+                    for (int b = k; b < nblk; b += 16) {
+                        const uint8_t* pblk = p_row + size_t(b) * 34;
+                        float dp = 0.0f;
+                        if (lane == 0) dp = load_f16_u8(pblk);
+                        dp = __shfl_sync(0xffffffffu, dp, 0);
+                        const int j = (b << 5) + lane;
+                        s_pg[j] = dp * static_cast<float>(static_cast<int8_t>(pblk[2 + lane])) * g_row[j];
+                    }
+                } else {
+                    for (int j = tid; j < rank; j += 512) {
+                        s_pg[j] = unpack_elem<Q>(p_row, j) * g_row[j];
+                    }
+                }
+            } else {
+                for (int j = tid; j < rank; j += 512) {
+                    s_pg[j] = unpack_elem<Q>(p_row, j) * g_row[j];
+                }
+            }
+            __syncthreads();
         }
-        if (use_smem_pg) __syncthreads();
 
         const RankedLogit cand = (k < top_k) ? top20_rows[r * top20_stride + k] : RankedLogit{-1, -INFINITY};
         if (k < top_k && lane == 0) s_ids[k] = cand.id;
@@ -1315,7 +1336,7 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
         if (k < top_k && lane == 0) s_scores[k] = score;
         __syncthreads();
 
-        // Warp 0 computes best index + parallel softmax probabilities across lanes 0..15.
+        // Warp 0 computes best index + parallel softmax probabilities + parallel exact token-id rank sort.
         if (k == 0) {
             float my_sc = (lane < top_k) ? s_scores[lane] : -INFINITY;
             int my_id = (lane < top_k) ? s_ids[lane] : 0x7fffffff;
@@ -1346,25 +1367,23 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
                 sumf = __shfl_sync(0xffffffffu, sumf, 0);
                 const double p = (lane < top_k && sumf > 0.0f) ? double(pf / sumf) : 0.0;
                 if (lane < 16) s_probs[lane] = p;
+                // Parallel rank sort by token id (stable on tie by original index), matching llama.cpp DFlash2.
+                if (lane < top_k) {
+                    const int id_l = s_ids[lane];
+                    int rpos = 0;
+                    for (int j = 0; j < top_k; ++j) {
+                        const int id_j = s_ids[j];
+                        if (id_j < id_l || (id_j == id_l && j < lane)) ++rpos;
+                    }
+                    s_order[rpos] = lane;
+                }
                 __syncwarp();
 
                 if (lane == 0) {
-                    // Sort indices by token id for seed stability (matching llama.cpp DFlash2).
-                    int order[16];
-                    for (int i = 0; i < top_k; ++i) order[i] = i;
-                    for (int i = 1; i < top_k; ++i) {
-                        int key = order[i];
-                        int j = i - 1;
-                        while (j >= 0 && s_ids[order[j]] > s_ids[key]) {
-                            order[j + 1] = order[j];
-                            --j;
-                        }
-                        order[j + 1] = key;
-                    }
                     double u = uniforms[r];
                     int picked = best;
                     for (int idx = 0; idx < top_k; ++idx) {
-                        const int i = order[idx];
+                        const int i = s_order[idx];
                         u -= s_probs[i];
                         if (u < 0.0) {
                             picked = i;

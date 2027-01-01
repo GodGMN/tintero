@@ -4,6 +4,9 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+#include "nvfp4.cuh"
+#include "pdl.cuh"
+
 namespace qwen4 {
 
 constexpr int kAttnSplitKVMax = 48;
@@ -288,7 +291,11 @@ static __global__ void attn_splitkv_reduce_kernel(const float* __restrict__ part
                                            float* __restrict__ out,
                                            int heads, int n_splits,
                                            int8_t* __restrict__ q_out = nullptr,
-                                           __half2* __restrict__ ds_out = nullptr) {
+                                           __half2* __restrict__ ds_out = nullptr,
+                                           uint8_t* __restrict__ fp4_out = nullptr,
+                                           uint8_t* __restrict__ sf_out = nullptr,
+                                           float* __restrict__ outer_out = nullptr,
+                                           float fixed_outer = 0.125f) {
     const int head = blockIdx.x;
     const int m = blockIdx.y;
     const int d = threadIdx.x;
@@ -305,6 +312,53 @@ static __global__ void attn_splitkv_reduce_kernel(const float* __restrict__ part
     const size_t out_base = (size_t(m) * heads + head) * 256;
     const float val = acc * (1.0f / (1.0f + expf(-gate)));
     out[out_base + d] = val;
+#ifndef STRATA_USE_HIP
+    if (fp4_out && sf_out && outer_out && blockDim.x == 256) {
+        const int loc = d & 15;
+        const int blk16 = head * 16 + (d >> 4);
+        const size_t row_w = size_t(heads) * 256;
+        float bm = fabsf(val);
+        bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 8));
+        bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 4));
+        bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 2));
+        bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 1));
+        uint8_t sf_byte = 0;
+        const float inv_6_outer = 1.0f / (6.0f * fixed_outer);
+        if (bm > 0.0f) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+            uint16_t enc = 0;
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;" : "=h"(enc) : "f"(bm * inv_6_outer));
+            sf_byte = static_cast<uint8_t>(enc & 0x7Fu);
+#else
+            sf_byte = nvfp4::f32_to_f8_e4m3_rn(bm * inv_6_outer);
+#endif
+        }
+        if (loc == 0) {
+            sf_out[size_t(m) * (row_w >> 4) + blk16] = sf_byte;
+            if (head == 0 && d == 0) outer_out[m] = fixed_outer;
+        }
+        const float sf_f32 = nvfp4::f8_e4m3_to_f32(sf_byte);
+        const float inv = (sf_f32 > 0.0f) ? (1.0f / (sf_f32 * fixed_outer)) : 0.0f;
+        const float qv0 = val * inv;
+        const float qv1 = __shfl_down_sync(0xffffffffu, qv0, 1);
+        if ((loc & 1) == 0) {
+            uint8_t packed;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+            uint16_t pair = 0;
+            asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; mov.b16 %0, {q, 0}; }"
+                : "=h"(pair) : "f"(qv0), "f"(qv1));
+            packed = static_cast<uint8_t>(pair & 0xFFu);
+#else
+            packed = static_cast<uint8_t>(nvfp4::encode_e2m1_rn(qv0) | (nvfp4::encode_e2m1_rn(qv1) << 4));
+#endif
+            fp4_out[size_t(m) * (row_w >> 1) + blk16 * 8 + (loc >> 1)] = packed;
+        }
+        __syncthreads();
+        pdl_trigger();
+    } else
+#else
+    (void)fp4_out; (void)sf_out; (void)outer_out; (void)fixed_outer;
+#endif
     if (q_out && ds_out && blockDim.x == 256) {
         const int lane = d & 31;
         const int warp = d >> 5;

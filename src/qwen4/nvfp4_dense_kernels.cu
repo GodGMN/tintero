@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
@@ -3970,6 +3971,74 @@ __global__ void gemm_bf16_mma_small_kernel(const uint8_t* __restrict__ w_bf16, s
 }
 
 // ============================================================================
+// 8b. M=1..8 Vectorized uint4 BF16 GEMV (+ optional 1-row aux) with PDL
+// 4 warps/CTA (128 threads), 128-bit uint4 weight loads (8 BF16s/load) + float4
+// activation loads via __ldg, zero pipeline drain between HC up and MoE routing.
+// Requires K % 8 == 0 and 16-byte aligned w_bf16, row_bytes, w_aux_bf16, x.
+// ============================================================================
+template <int NT>
+__global__ void __launch_bounds__(128) gemv_bf16_u4_pdl_kernel(
+    const uint8_t* __restrict__ w_bf16, size_t row_bytes,
+    const uint8_t* __restrict__ w_aux_bf16,
+    const float* __restrict__ x,
+    float* __restrict__ y, float* __restrict__ y_aux,
+    int K, int N) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const int b = static_cast<int>(blockIdx.x);
+    const bool is_aux = (w_aux_bf16 != nullptr && b == N);
+    if (b > N || (!w_aux_bf16 && b == N)) return;
+
+    const uint8_t* row_ptr = is_aux ? w_aux_bf16 : (w_bf16 + size_t(b) * row_bytes);
+    const int tid = static_cast<int>(threadIdx.y) * 32 + static_cast<int>(threadIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    const int warp = static_cast<int>(threadIdx.y);
+    const int n8 = K >> 3; // number of 8-BF16 (16-byte) chunks
+
+    pdl_wait();
+    const uint4* w_u4 = reinterpret_cast<const uint4*>(row_ptr);
+    float sum[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) sum[t] = 0.0f;
+
+    for (int c = tid; c < n8; c += 128) {
+        const uint4 wr = __ldg(w_u4 + c);
+        const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wr.x));
+        const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wr.y));
+        const float2 w45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wr.z));
+        const float2 w67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wr.w));
+        const int x_off = c << 3;
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float* xt = x + size_t(t) * K + x_off;
+            const float4 x0 = __ldg(reinterpret_cast<const float4*>(xt));
+            const float4 x1 = __ldg(reinterpret_cast<const float4*>(xt + 4));
+            float acc = fmaf(w01.x, x0.x, fmaf(w01.y, x0.y, fmaf(w23.x, x0.z, fmaf(w23.y, x0.w, sum[t]))));
+            sum[t] = fmaf(w45.x, x1.x, fmaf(w45.y, x1.y, fmaf(w67.x, x1.z, fmaf(w67.y, x1.w, acc))));
+        }
+    }
+
+    __shared__ float sm[4][NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float v = sum[t];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (lane == 0) sm[warp][t] = v;
+    }
+    __syncthreads();
+    if (warp == 0 && lane < NT) {
+        const float total = sm[0][lane] + sm[1][lane] + sm[2][lane] + sm[3][lane];
+        if (is_aux) y_aux[lane] = total;
+        else y[size_t(lane) * N + b] = total;
+    }
+    __syncthreads();
+    pdl_trigger();
+#else
+    (void)w_bf16; (void)row_bytes; (void)w_aux_bf16; (void)x; (void)y; (void)y_aux; (void)K; (void)N;
+#endif
+}
+
+// ============================================================================
 // 11. On-GPU Q8_0 -> planar NVFP4 converter (for DFlash2 draft weights & head)
 // ============================================================================
 __device__ __forceinline__ float load_f16_le(const uint8_t* p) {
@@ -4398,7 +4467,7 @@ void launch_bf16_mma_small(const uint8_t* w_bf16, size_t row_bytes,
                            const float* x, float* y,
                            int M, int K, int N, cudaStream_t s, bool use_pdl) {
     const int n_blocks = (N + 15) >> 4;
-    if (N <= 512) {
+    if (N <= 2048) {
         launch_pdl(use_pdl, dim3(n_blocks), dim3(32, 8), 0, s,
                    gemm_bf16_mma_small_kernel<8>,
                    w_bf16, row_bytes, static_cast<const uint8_t*>(nullptr), x, y, static_cast<float*>(nullptr), M, K, N);
@@ -4414,7 +4483,7 @@ void launch_bf16_mma_small_aux(const uint8_t* w_bf16, size_t row_bytes,
                                const float* x, float* y, float* y_aux,
                                int M, int K, int N, cudaStream_t s, bool use_pdl) {
     const int n_blocks = ((N + 15) >> 4) + (w_aux_bf16 ? 1 : 0);
-    if (N <= 512) {
+    if (N <= 2048) {
         launch_pdl(use_pdl, dim3(n_blocks), dim3(32, 8), 0, s,
                    gemm_bf16_mma_small_kernel<8>,
                    w_bf16, row_bytes, w_aux_bf16, x, y, y_aux, M, K, N);
@@ -4422,6 +4491,29 @@ void launch_bf16_mma_small_aux(const uint8_t* w_bf16, size_t row_bytes,
         launch_pdl(use_pdl, dim3(n_blocks), dim3(32, 4), 0, s,
                    gemm_bf16_mma_small_kernel<4>,
                    w_bf16, row_bytes, w_aux_bf16, x, y, y_aux, M, K, N);
+    }
+}
+
+void launch_bf16_gemv_u4_pdl(const uint8_t* w_bf16, size_t row_bytes,
+                             const uint8_t* w_aux_bf16,
+                             const float* x, float* y, float* y_aux,
+                             int M, int K, int N, cudaStream_t s, bool use_pdl) {
+    const int blocks = N + (w_aux_bf16 ? 1 : 0);
+    auto run = [&](auto nt_tag) {
+        constexpr int NT = decltype(nt_tag)::value;
+        launch_pdl(use_pdl, dim3(blocks), dim3(32, 4), 0, s,
+                   gemv_bf16_u4_pdl_kernel<NT>,
+                   w_bf16, row_bytes, w_aux_bf16, x, y, y_aux, K, N);
+    };
+    switch (M) {
+        case 1: run(std::integral_constant<int, 1>{}); break;
+        case 2: run(std::integral_constant<int, 2>{}); break;
+        case 3: run(std::integral_constant<int, 3>{}); break;
+        case 4: run(std::integral_constant<int, 4>{}); break;
+        case 5: run(std::integral_constant<int, 5>{}); break;
+        case 6: run(std::integral_constant<int, 6>{}); break;
+        case 7: run(std::integral_constant<int, 7>{}); break;
+        default: run(std::integral_constant<int, 8>{}); break;
     }
 }
 

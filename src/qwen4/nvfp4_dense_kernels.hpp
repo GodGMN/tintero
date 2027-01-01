@@ -169,6 +169,12 @@ void launch_bf16_mma_small_aux(const uint8_t* w_bf16, size_t row_bytes,
                                const float* x, float* y, float* y_aux,
                                int M, int K, int N, cudaStream_t s, bool use_pdl = false);
 
+// M=1..8 vectorized uint4 BF16 GEMV + optional 1-row aux with hardware PDL (for router+shexp_gate, ssm_ba, idx_k/q).
+void launch_bf16_gemv_u4_pdl(const uint8_t* w_bf16, size_t row_bytes,
+                             const uint8_t* w_aux_bf16,
+                             const float* x, float* y, float* y_aux,
+                             int M, int K, int N, cudaStream_t s, bool use_pdl = false);
+
 // On-GPU conversion from resident QUANT_Q8_0 [N, K] (row_bytes = (K/32)*34) to planar QUANT_NVFP4 slab.
 // Requires K % 64 == 0 and slab_out allocated with at least nvfp4::expert_bytes(N, K) bytes.
 void launch_quantize_q8_0_to_nvfp4(const uint8_t* q8_src, size_t q8_row_bytes,
