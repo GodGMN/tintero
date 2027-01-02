@@ -1954,6 +1954,27 @@ int main(int argc, char** argv) {
         if (*p == ',') ++p;
     }
     const double t_start = now();
+#ifdef TINTERO_QWEN4_CUDA
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path mp(model);
+        const std::string fn = mp.filename().string();
+        const bool is_st =
+            (fs::is_directory(mp, ec) && fs::is_regular_file(mp / "config.json", ec) &&
+             (fs::is_regular_file(mp / "model.safetensors.index.json", ec) ||
+              fs::is_regular_file(mp / "model.safetensors", ec))) ||
+            fn == "config.json" || fn == "model.safetensors.index.json" ||
+            (fn.size() > 12 && fn.compare(fn.size() - 12, 12, ".safetensors") == 0);
+        if (is_st) {
+            if (!serve_maya || cache_slots != 1 || batch_width != 1 || !dump.empty())
+                die("native Qwen4 safetensors does not support IK2 serving options or layer dumps");
+            if (n_gpu != 1)
+                die("native Qwen4 safetensors currently requires --gpus 1");
+            return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args, n_gpu);
+        }
+    }
+#endif
     Shards S(model);
     const auto* arch = S.get("general.architecture");
     if (decision && (!arch || (arch->s != "qwen4exp" && arch->s != "qwen35")))

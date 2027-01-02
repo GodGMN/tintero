@@ -2,6 +2,7 @@
 
 // Scalar GGUF decoding shared by the reference engine and device projections.
 #include "iq_lowbit.cuh"
+#include "nvfp4.cuh"
 #ifndef TINTERO_SYCL
 #include "ternary.cuh"
 #endif
@@ -65,6 +66,8 @@ Q4_UNPACK float unpack(const uint8_t* row, int i) {
         float value;
         memcpy(&value, &bits, sizeof(value));
         return value;
+    } else if constexpr (type == QUANT_F8_E4M3) {
+        return nvfp4::f8_e4m3_to_f32(row[i]);
     } else if constexpr (type == QUANT_Q8_0) {
         const auto* block = row + size_t(i / 32) * 34;
         return half_at(block) * static_cast<int8_t>(block[2 + i % 32]);
@@ -182,6 +185,7 @@ template <typename F> void dispatch(uint32_t type, F&& f) {
         case QUANT_F32: return f(Format<QUANT_F32>{});
         case QUANT_F16: return f(Format<QUANT_F16>{});
         case QUANT_BF16: return f(Format<QUANT_BF16>{});
+        case QUANT_F8_E4M3: return f(Format<QUANT_F8_E4M3>{});
         case QUANT_Q5_0: return f(Format<QUANT_Q5_0>{});
         case QUANT_Q8_0: return f(Format<QUANT_Q8_0>{});
         case QUANT_Q2_K: return f(Format<QUANT_Q2_K>{});

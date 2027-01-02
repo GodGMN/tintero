@@ -5,6 +5,7 @@
 // (inspired by Basalt's dense_i8 / hc8 load-time quantization) cuts VRAM and decode memory
 // bandwidth by ~47% and unlocks Tintero's fused Q8_0 x Q8_1 __dp4a decode kernels on all GPUs.
 
+#include "nvfp4.cuh"
 #include "weights.hpp"
 
 #include <algorithm>
@@ -248,6 +249,132 @@ inline void quantize_bf16_f16_to_q8_0_parallel(const uint8_t* src, uint32_t src_
     }
     run_range(0, static_cast<int>(size_t(rows) / workers));
     for (auto& th : pool) th.join();
+}
+
+// Directly quantize BF16 or F16 raw host rows [rows, width] into a 128-byte-aligned planar
+// NVFP4 slab (ModelOpt format: packed E2M1 + UE4M3 block-16 scales + FP32 tensor scale_2)
+// in parallel, avoiding any full-tensor float32 temporary allocation.
+inline void quantize_bf16_f16_to_nvfp4_parallel(const uint8_t* src, uint32_t src_type,
+                                                int rows, int width, std::vector<uint8_t>& out,
+                                                unsigned max_threads = 0) {
+    const size_t eb = nvfp4::expert_bytes(rows, width);
+    out.assign(eb, 0);
+    if (rows <= 0 || width <= 0) return;
+
+    const bool is_bf16 = (src_type == QUANT_BF16);
+    const size_t src_rb = size_t(width) * 2;
+    const size_t fp4_rb = nvfp4::fp4_row_bytes(width);
+    const size_t sf_off = nvfp4::sf_offset(rows, width);
+    const size_t sf_rb = nvfp4::sf_row_bytes(width);
+    const size_t meta_off = nvfp4::meta_offset(rows, width);
+    const int nb = width / nvfp4::kBlockSize;
+
+    const size_t elems = size_t(rows) * size_t(width);
+    unsigned hw = max_threads ? max_threads : std::thread::hardware_concurrency();
+    if (hw == 0) hw = 1;
+    const unsigned workers = (elems >= 65536 && rows >= 8)
+        ? std::min<unsigned>({hw, 8u, static_cast<unsigned>(rows)})
+        : 1u;
+
+    // Pass 1: find tensor-wide absmax across all rows.
+    std::vector<float> worker_amax(workers, 0.0f);
+    auto find_amax = [&](unsigned wid, int r0, int r1) {
+        float amax = 0.0f;
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* srow = src + size_t(r) * src_rb;
+            if (is_bf16) {
+                for (int c = 0; c < width; ++c) {
+                    uint16_t bits = 0;
+                    std::memcpy(&bits, srow + size_t(c) * 2, 2);
+                    amax = std::max(amax, std::fabs(bf16_bits_to_f32(bits)));
+                }
+            } else {
+                for (int c = 0; c < width; ++c) {
+                    uint16_t bits = 0;
+                    std::memcpy(&bits, srow + size_t(c) * 2, 2);
+                    amax = std::max(amax, std::fabs(fp16_bits_to_f32(bits)));
+                }
+            }
+        }
+        worker_amax[wid] = amax;
+    };
+
+    if (workers <= 1) {
+        find_amax(0, 0, rows);
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(workers - 1);
+        for (unsigned w = 1; w < workers; ++w) {
+            const int r0 = static_cast<int>((size_t(rows) * w) / workers);
+            const int r1 = static_cast<int>((size_t(rows) * (w + 1)) / workers);
+            pool.emplace_back(find_amax, w, r0, r1);
+        }
+        find_amax(0, 0, static_cast<int>(size_t(rows) / workers));
+        for (auto& th : pool) th.join();
+    }
+
+    float global_amax = 0.0f;
+    for (float v : worker_amax) global_amax = std::max(global_amax, v);
+    const float s2 = (global_amax > 0.0f) ? (global_amax / (nvfp4::kE2M1Max * nvfp4::kE4M3Max)) : 1.0f;
+    const float inv_s2_e2m1 = (global_amax > 0.0f) ? (1.0f / (s2 * nvfp4::kE2M1Max)) : 0.0f;
+
+    // Pass 2: quantize every 16-element block to UE4M3 scale + packed E2M1 nibbles.
+    auto quant_range = [&](int r0, int r1) {
+        float xb[nvfp4::kBlockSize];
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* srow = src + size_t(r) * src_rb;
+            uint8_t* w_row = out.data() + size_t(r) * fp4_rb;
+            uint8_t* sf_row = out.data() + sf_off + size_t(r) * sf_rb;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* sb = srow + size_t(b) * (nvfp4::kBlockSize * 2);
+                float bmax = 0.0f;
+                if (is_bf16) {
+                    for (int j = 0; j < nvfp4::kBlockSize; ++j) {
+                        uint16_t bits = 0;
+                        std::memcpy(&bits, sb + size_t(j) * 2, 2);
+                        const float v = bf16_bits_to_f32(bits);
+                        xb[j] = v;
+                        bmax = std::max(bmax, std::fabs(v));
+                    }
+                } else {
+                    for (int j = 0; j < nvfp4::kBlockSize; ++j) {
+                        uint16_t bits = 0;
+                        std::memcpy(&bits, sb + size_t(j) * 2, 2);
+                        const float v = fp16_bits_to_f32(bits);
+                        xb[j] = v;
+                        bmax = std::max(bmax, std::fabs(v));
+                    }
+                }
+                const uint8_t sf_byte = nvfp4::f32_to_f8_e4m3_rn(bmax * inv_s2_e2m1);
+                sf_row[b] = sf_byte;
+                const float denom = nvfp4::f8_e4m3_to_f32(sf_byte) * s2;
+                const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+                uint8_t* wp = w_row + size_t(b) * 8;
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t lo = nvfp4::encode_e2m1_rn(xb[2 * j] * inv);
+                    const uint8_t hi = nvfp4::encode_e2m1_rn(xb[2 * j + 1] * inv);
+                    wp[j] = static_cast<uint8_t>(lo | (hi << 4));
+                }
+            }
+        }
+    };
+
+    if (workers <= 1) {
+        quant_range(0, rows);
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(workers - 1);
+        for (unsigned w = 1; w < workers; ++w) {
+            const int r0 = static_cast<int>((size_t(rows) * w) / workers);
+            const int r1 = static_cast<int>((size_t(rows) * (w + 1)) / workers);
+            pool.emplace_back(quant_range, r0, r1);
+        }
+        quant_range(0, static_cast<int>(size_t(rows) / workers));
+        for (auto& th : pool) th.join();
+    }
+
+    nvfp4::Nvfp4Meta meta{s2, 1.0f, 0};
+    std::memcpy(out.data() + meta_off, &meta, sizeof(meta));
 }
 
 } // namespace qwen4
