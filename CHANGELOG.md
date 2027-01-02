@@ -5,6 +5,8 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+- Qwen4 prefill on Ampere reads prompts about 15-17% faster on an RTX 3060 with the IQ3_XXS checkpoint and Q8 KV, with the same tokens, by using sparse attention, residual and pooling paths that were limited to SM89. `TINTERO_QWEN4_AMPERE_PREFILL=0` restores the previous ones. [Details](docs/qwen4/README.md#sm89-windowed-prefill).
+
 ## v0.5.0 - 2027-01-02
 
 - Qwen4 on the RX 7900 XTX gets a [360K coding preset](docs/qwen4/native-iq3-xxs-code-gfx1100.json), faster prompt processing and improved expert and PLE caching. The nine-case IQ3_XXS coding suite took 33.73 s against 73.16 s in [the baseline run](https://github.com/GodGMN/tintero/pull/361).
