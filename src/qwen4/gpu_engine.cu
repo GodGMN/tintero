@@ -29956,11 +29956,18 @@ struct GpuModel::Impl {
                     const size_t need_other = need_act + size_t(prefill_chunk) * (size_t(520) << 10)
                         + (size_t(256) << 20) + min_free;
                     const size_t budget = free_b + d_win_res.bytes + shrinkable_pool_bytes();
-                    while (w > prefill_chunk) {
+                    // The estimate below is conservative: an 8 GB card reads 120K tokens at the full window
+                    // although it does not fit on paper. TINTERO_QWEN4_PREFILL_WINDOW_MIN sets a floor.
+                    static const int window_min = [] {
+                        const char* v = std::getenv("TINTERO_QWEN4_PREFILL_WINDOW_MIN");
+                        return (v && *v) ? std::max(0, std::atoi(v)) : 0;
+                    }();
+                    const int w_floor = std::clamp(window_min / prefill_chunk * prefill_chunk, prefill_chunk, w);
+                    while (w > w_floor) {
                         const size_t need_win = size_t(w) * row_bytes_f + draft_window_bytes(w);
                         const size_t need_kv = kv_short_bytes(std::min(max_ctx, pos + w));
                         if (budget >= need_other + need_win + need_kv) break;
-                        w = std::max(prefill_chunk, w / 2);
+                        w = std::max(w_floor, w / 2);
                     }
                 }
             }
