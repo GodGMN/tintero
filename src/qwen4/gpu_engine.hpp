@@ -3,6 +3,9 @@
 #include "weights.hpp"
 #include "vision.hpp"
 #include "verify_policy.hpp"
+#ifdef TINTERO_HAVE_MONGRELKV
+#include "../mongrelkv.hpp"
+#endif
 
 #include <memory>
 #include <string_view>
@@ -236,6 +239,25 @@ public:
         int kv_mode = 0;  // 0=F16, 1=Q8, 2=Q4, 3=K8V4
     };
     MongrelKvLayout mongrel_kv_layout() const;
+#ifdef TINTERO_HAVE_MONGRELKV
+    // Non-mutating check whether a tenant-isolated GPU hydrated cache entry exists (for Phase-1 planning).
+    bool has_mongrel_kv_cache(const tintero::mongrelkv::HydratedCacheKey& key) const;
+    // Look up tenant-isolated GPU hydrated cache and restore directly via async D2D copy.
+    bool try_restore_mongrel_kv_cache(const tintero::mongrelkv::HydratedCacheKey& key,
+                                      int& out_n_pos,
+                                      std::vector<int32_t>& out_tok_hist);
+    // Stream compact MHSP raw plan directly into live GPU buffers via bounded pinned ring,
+    // fuse GDN INT8_G32/BF16/FP32 dequant + GGUF head-tiling on device, and populate bounded
+    // tenant-isolated GPU hydrated cache when VRAM headroom permits.
+    int hydrate_mongrel_kv_direct(const uint8_t* wire,
+                                  size_t wire_len,
+                                  const tintero::mongrelkv::Qwen4MhspRawPlan& plan,
+                                  const tintero::mongrelkv::HydratedCacheKey& cache_key);
+    void clear_mongrel_kv_cache();
+    // Noexcept Phase-2 CUDA/HIP error recovery: clears sticky error state, drains pinned ring,
+    // clears GPU hydrated cache, forgets prefix, and scrubs live device buffers.
+    void rollback_mongrel_kv_phase2() noexcept;
+#endif
 
 private:
     struct Impl;

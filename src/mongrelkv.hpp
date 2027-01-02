@@ -6,9 +6,14 @@
 // Pure C++20, zero GPU dependency in this library; GPU engines (tintero Qwen4 + tintero-glimmer) consume
 // verified hydrated planes and snapshots directly.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <list>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace glimmer {
@@ -59,6 +64,14 @@ struct Policy {
     std::string expected_model_fingerprint;      // 64-hex (or string for MKKV manifest)
     std::string expected_tokenizer_fingerprint;  // 64-hex
     std::string expected_adapter_fingerprint;    // 64-hex
+
+    // Opt-in immutable disk page cache (disabled by default for TOCTOU safety).
+    // When enabled, verified disk bundles are cached by (allowed_dirs, page_path) up to
+    // max_path_cache_entries / max_path_cache_bytes and invalidated via
+    // invalidate_immutable_path_cache().
+    bool immutable_page_cache = false;
+    size_t max_path_cache_entries = 64u;
+    size_t max_path_cache_bytes = 512u * 1024u * 1024u;
 
     bool enabled() const noexcept {
         return !allowed_dirs.empty() || allow_inline_pages;
@@ -146,8 +159,62 @@ Status load_and_verify(const Policy& policy,
                        LoadedPage& out,
                        std::string& err);
 
-// Validate CHSP v1/v2 structurally + envelope fingerprints first, then fail closed with UnsupportedArchitecture
-// (Tintero does not implement Mamba-2 / Nemotron-H / Cascade 3 SSM).
+struct PageCacheStats {
+    uint64_t digest_cache_hits = 0;
+    uint64_t digest_cache_misses = 0;
+    uint64_t path_cache_hits = 0;
+    uint64_t path_cache_misses = 0;
+    uint64_t path_cache_invalidations = 0;
+    size_t path_cache_entries = 0;
+    size_t path_cache_bytes = 0;
+};
+
+PageCacheStats get_page_cache_stats() noexcept;
+void invalidate_immutable_path_cache(const std::string& page_path = {});
+void clear_validation_caches();
+
+// Zero-dequant metadata summary for MHSP/CHSP v1/v2 pages (no FP32 tensor unpacking).
+struct HybridHeaderSummary {
+    Format format = Format::Unknown;
+    uint32_t version = 0;
+    uint32_t recurrent_quant = 0;
+    uint32_t n_pos = 0;
+    uint32_t tmax = 0;
+    uint32_t n_layers = 0;
+    uint32_t n_recurrent = 0;  // n_gdn (MHSP) or n_mamba (CHSP)
+    uint32_t n_attn = 0;       // n_qsa (MHSP) or n_attn (CHSP)
+    uint32_t n_kv_heads = 0;
+    uint32_t head_dim = 0;
+    uint8_t kv_type = 0;
+    bool enable_thinking = false;
+    std::array<uint8_t, 32> model_fingerprint{};
+    std::array<uint8_t, 32> tokenizer_fingerprint{};
+    std::array<uint8_t, 32> adapter_fingerprint{};
+    std::array<uint8_t, 32> prefix_token_sha256{};
+};
+
+// Zero-dequant MHSP v1/v2 metadata validator (envelope + header + row table + exact wire/expanded bounds
+// + tok_hist vocab & prefix_token_sha256 without decoding GDN/PLE/KV to FP32).
+// When `validate_numeric` is true, also performs in-place zero-alloc wire finiteness checks across
+// KV, indexer, GDN conv/SSM, PLE, and last_h_nextn without allocating or expanding tensors to FP32.
+Status validate_mhsp_headers(const uint8_t* wire,
+                             size_t wire_len,
+                             HybridHeaderSummary& out,
+                             std::string& err,
+                             bool validate_numeric = false);
+
+// Zero-dequant CHSP v1/v2 metadata validator (envelope + header + layer pattern + exact wire/expanded bounds
+// without decoding Mamba-2 SSM/conv/attention tensors to FP32).
+// When `validate_numeric` is true, also performs in-place zero-alloc wire finiteness checks across
+// Mamba conv/SSM, attention KV, and last_hidden without allocating or expanding tensors to FP32.
+Status validate_chsp_headers(const uint8_t* wire,
+                             size_t wire_len,
+                             HybridHeaderSummary& out,
+                             std::string& err,
+                             bool validate_numeric = false);
+
+// Validate CHSP v1/v2 structurally + envelope fingerprints first (zero-dequant), then fail closed with
+// UnsupportedArchitecture (Tintero does not implement Mamba-2 / Nemotron-H / Cascade 3 SSM).
 Status validate_chsp_fail_closed(const uint8_t* wire,
                                  size_t wire_len,
                                  const Policy& policy,
@@ -388,5 +455,281 @@ Status export_qwen4_mhsp(const Qwen4MhspState& state,
                          const uint8_t adapter_fp[32],
                          std::vector<uint8_t>& out_mhsp,
                          std::string& err);
+
+// ---- Zero-CPU-GDN-dequant MHSP raw-wire plan for direct GPU hydration ----
+// Validates all wire bytes in-place (zero FP32 GDN expansion on CPU), packs the small conv/PLE rings,
+// and retains zero-copy byte offsets into the wire buffer for GDN recurrent states (FP32 / INT8_G32 / BF16)
+// and matching-format F16 QSA KV planes so the GPU streams compact bytes via a bounded pinned ring and
+// fuses GDN dequantization + GGUF head-tiling on device.
+struct Qwen4MhspRawGdnLayer {
+    uint16_t layer_id = 0;
+    std::vector<float> conv_ring;       // [gdn_dconv, channels] GGUF-reordered ring ready for H2D
+    size_t raw_ssm_offset = 0;          // Byte offset into caller's wire buffer
+    size_t raw_ssm_bytes = 0;           // Compact wire byte length (FP32 / INT8_G32 / BF16)
+    size_t ssm_elements = 0;            // gdn_nv * gdn_dk * gdn_dv
+};
+
+struct Qwen4MhspRawQsaLayer {
+    uint16_t layer_id = 0;
+    int kv_mode = 0;                    // 0 = F16, 1 = Q8
+    bool direct_wire_kv = false;        // True when wire F16 maps 1:1 to target F16 (zero CPU copy)
+    size_t raw_k_offset = 0;
+    size_t raw_v_offset = 0;
+    size_t raw_kv_bytes = 0;
+    std::vector<uint8_t> k_data;        // Used when format conversion / Q8 de-interleaving is needed
+    std::vector<uint8_t> v_data;
+    std::vector<uint16_t> k_scales;
+    std::vector<uint16_t> v_scales;
+    std::vector<uint16_t> pooled_keys_f16;
+    std::vector<float> pool_sum;
+};
+
+struct Qwen4MhspRawPlan {
+    uint32_t n_pos = 0;
+    uint32_t kv_type = 0;               // Wire kv_type (0 = F16, 1 = Q8_0)
+    uint32_t recurrent_quant = 0;       // 0 = FP32, 1 = Int8Group32, 2 = BF16
+    bool mongrel_kv_isolated = true;
+    std::string isolation_salt;
+    uint64_t isolation_tag = 0;
+    std::vector<int32_t> tok_hist;
+    std::vector<int64_t> ple_prev;
+    std::vector<float> ple_ring;        // [(ple_conv_k - 1) * ple_ngram + 1, hc * hidden]
+    std::vector<Qwen4MhspRawGdnLayer> gdn_layers;
+    std::vector<Qwen4MhspRawQsaLayer> qsa_layers;
+};
+
+Status parse_qwen4_mhsp_raw(const uint8_t* wire,
+                            size_t wire_len,
+                            const Qwen4Geometry& geom,
+                            const Qwen4MhspOptions& opts,
+                            int64_t pos_offset,
+                            const Policy& policy,
+                            const std::string& isolation_salt,
+                            Qwen4MhspRawPlan& out,
+                            std::string& err);
+
+// ---- Bounded reusable pinned staging ring chunk planner ----
+inline constexpr size_t kDefaultPinnedRingSlots = 2u;
+inline constexpr size_t kDefaultPinnedRingSlotBytes = 8u * 1024u * 1024u; // 8 MiB/slot -> 16 MiB fixed cap
+
+struct PinnedRingChunk {
+    size_t offset = 0;
+    size_t bytes = 0;
+    size_t slot = 0;
+};
+
+std::vector<PinnedRingChunk> plan_pinned_ring_chunks(size_t total_bytes,
+                                                     size_t slot_bytes = kDefaultPinnedRingSlotBytes,
+                                                     size_t num_slots = kDefaultPinnedRingSlots,
+                                                     size_t start_slot = 0);
+
+// ---- Bounded tenant-isolated GPU hydrated cache admission & LRU controller ----
+// Manages tenant-isolated keys, byte/entry limits, LRU eviction, and VRAM headroom gating.
+struct HydratedCacheKey {
+    std::string tenant_id;
+    std::string sha256_hex;
+    uint32_t crc32 = 0;
+    int64_t pos_offset = 0;
+    int64_t captured_token_origin = 0;
+    std::string isolation_salt;
+    std::string geometry_tag;
+
+    bool operator==(const HydratedCacheKey& o) const noexcept {
+        return crc32 == o.crc32 && pos_offset == o.pos_offset &&
+               captured_token_origin == o.captured_token_origin &&
+               tenant_id == o.tenant_id && sha256_hex == o.sha256_hex &&
+               isolation_salt == o.isolation_salt && geometry_tag == o.geometry_tag;
+    }
+};
+
+struct HydratedCacheKeyHash {
+    size_t operator()(const HydratedCacheKey& k) const noexcept {
+        size_t h = std::hash<std::string>{}(k.tenant_id);
+        auto mix = [&](size_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
+        mix(std::hash<std::string>{}(k.sha256_hex));
+        mix(static_cast<size_t>(k.crc32));
+        mix(static_cast<size_t>(k.pos_offset));
+        mix(static_cast<size_t>(k.captured_token_origin));
+        mix(std::hash<std::string>{}(k.isolation_salt));
+        mix(std::hash<std::string>{}(k.geometry_tag));
+        return h;
+    }
+};
+
+struct HydratedCacheConfig {
+    size_t max_entries = 8u;
+    size_t max_bytes = 256u * 1024u * 1024u;
+    size_t min_free_vram_bytes = 512u * 1024u * 1024u;
+};
+
+struct HydratedCacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t evictions = 0;
+    uint64_t skipped_vram_headroom = 0;
+    size_t entries = 0;
+    size_t bytes = 0;
+};
+
+template <typename Payload>
+class TenantHydratedCache {
+public:
+    explicit TenantHydratedCache(HydratedCacheConfig cfg = {}) : cfg_(cfg) {}
+
+    void configure(HydratedCacheConfig cfg) {
+        std::lock_guard<std::mutex> lk(mu_);
+        cfg_ = cfg;
+        evict_to_fit_locked(0u);
+    }
+
+    const HydratedCacheConfig& config() const noexcept { return cfg_; }
+
+    bool contains(const HydratedCacheKey& key) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (cfg_.max_entries == 0u || cfg_.max_bytes == 0u) return false;
+        return index_.find(key) != index_.end();
+    }
+
+    // Look up by strict tenant-isolated key; promotes hit to MRU.
+    Payload* get(const HydratedCacheKey& key) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (cfg_.max_entries == 0u || cfg_.max_bytes == 0u) {
+            ++stats_.misses;
+            return nullptr;
+        }
+        auto it = index_.find(key);
+        if (it == index_.end()) {
+            ++stats_.misses;
+            return nullptr;
+        }
+        lru_.splice(lru_.begin(), lru_, it->second);
+        ++stats_.hits;
+        return &it->second->payload;
+    }
+
+    // Reserve capacity against entry/byte budgets AND live VRAM headroom (`free_vram_fn()`).
+    // Evicts LRU entries (destroying their Payloads to free VRAM) before re-checking headroom.
+    // Returns false if entry_bytes exceeds budget or VRAM headroom cannot be satisfied.
+    template <typename FreeVramFn>
+    bool prepare_insert(size_t entry_bytes, FreeVramFn&& free_vram_fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (cfg_.max_entries == 0u || cfg_.max_bytes == 0u || entry_bytes == 0u ||
+            entry_bytes > cfg_.max_bytes) {
+            ++stats_.skipped_vram_headroom;
+            return false;
+        }
+        evict_to_fit_locked(entry_bytes);
+        while (true) {
+            const size_t free_vram = free_vram_fn();
+            if (free_vram >= cfg_.min_free_vram_bytes &&
+                free_vram - cfg_.min_free_vram_bytes >= entry_bytes) {
+                return true;
+            }
+            if (lru_.empty()) {
+                ++stats_.skipped_vram_headroom;
+                return false;
+            }
+            evict_one_locked();
+        }
+    }
+
+    void put(const HydratedCacheKey& key, size_t entry_bytes, Payload&& payload) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (cfg_.max_entries == 0u || cfg_.max_bytes == 0u || entry_bytes > cfg_.max_bytes) return;
+        auto existing = index_.find(key);
+        if (existing != index_.end()) {
+            stats_.bytes -= existing->second->bytes;
+            lru_.erase(existing->second);
+            index_.erase(existing);
+            stats_.entries = lru_.size();
+        }
+        evict_to_fit_locked(entry_bytes);
+        lru_.push_front(Entry{key, entry_bytes, std::move(payload)});
+        index_[key] = lru_.begin();
+        stats_.bytes += entry_bytes;
+        stats_.entries = lru_.size();
+    }
+
+    size_t invalidate_tenant(const std::string& tenant_id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t removed = 0;
+        for (auto it = lru_.begin(); it != lru_.end();) {
+            if (it->key.tenant_id == tenant_id) {
+                stats_.bytes -= it->bytes;
+                index_.erase(it->key);
+                it = lru_.erase(it);
+                ++removed;
+            } else {
+                ++it;
+            }
+        }
+        stats_.entries = lru_.size();
+        return removed;
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mu_);
+        index_.clear();
+        lru_.clear();
+        stats_.bytes = 0;
+        stats_.entries = 0;
+    }
+
+    HydratedCacheStats stats() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return stats_;
+    }
+
+private:
+    struct Entry {
+        HydratedCacheKey key;
+        size_t bytes = 0;
+        Payload payload;
+    };
+
+    void evict_one_locked() {
+        if (lru_.empty()) return;
+        const Entry& back = lru_.back();
+        stats_.bytes -= back.bytes;
+        index_.erase(back.key);
+        lru_.pop_back();
+        stats_.entries = lru_.size();
+        ++stats_.evictions;
+    }
+
+    void evict_to_fit_locked(size_t need_bytes) {
+        while (!lru_.empty() &&
+               (lru_.size() >= cfg_.max_entries || stats_.bytes + need_bytes > cfg_.max_bytes)) {
+            evict_one_locked();
+        }
+    }
+
+    mutable std::mutex mu_;
+    HydratedCacheConfig cfg_;
+    std::list<Entry> lru_;
+    std::unordered_map<HydratedCacheKey, typename std::list<Entry>::iterator, HydratedCacheKeyHash> index_;
+    HydratedCacheStats stats_;
+};
+
+// Reusable Phase-2 rollback guard executing a noexcept cleanup callback on scope exit unless disarmed.
+struct Phase2RollbackGuard {
+    std::function<void()> on_rollback;
+    bool armed = false;
+    explicit Phase2RollbackGuard(std::function<void()> fn) : on_rollback(std::move(fn)), armed(true) {}
+    void disarm() noexcept { armed = false; }
+    void trigger_now() noexcept {
+        if (!armed) return;
+        armed = false;
+        if (on_rollback) {
+            try {
+                on_rollback();
+            } catch (...) {
+            }
+        }
+    }
+    ~Phase2RollbackGuard() noexcept { trigger_now(); }
+    Phase2RollbackGuard(const Phase2RollbackGuard&) = delete;
+    Phase2RollbackGuard& operator=(const Phase2RollbackGuard&) = delete;
+};
 
 }  // namespace tintero::mongrelkv

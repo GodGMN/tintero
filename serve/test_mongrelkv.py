@@ -1548,5 +1548,332 @@ class TestTinteroMongrelKV(unittest.TestCase):
             self.assertEqual(cm.exception.code, "invalid_request")
 
 
+    def test_generic_global_scope8_gemma4_30l_60l_e2b_and_glimmer(self) -> None:
+        """scope_id=8 (generic_global) works end-to-end on the fast header-validation path for
+        Gemma 4 30L, Gemma 4 60L, Gemma 4 E2B, pure-GQA, and Glimmer 52L, and fails closed on
+        uncovered global layers and malformed scope_id=8 wire frames."""
+        import struct
+        import numpy as np
+        from mongrelkv import KvQuantKind, encode_mkkv_v1, encode_mkkv_v2
+
+        def _make_kv(layer_ids, n_tokens, n_kv_heads, head_dim):
+            rng = np.random.default_rng(12345 + len(layer_ids))
+            return {
+                lid: (
+                    rng.standard_normal((n_tokens, n_kv_heads, head_dim), dtype=np.float32) * 0.1,
+                    rng.standard_normal((n_tokens, n_kv_heads, head_dim), dtype=np.float32) * 0.1,
+                )
+                for lid in layer_ids
+            }
+
+        g30 = (5, 11, 17, 23, 29)
+        g60 = (5, 11, 17, 23, 29, 35, 41, 47, 53, 59)
+        ge2b = (4, 9, 14)
+        g_glim = tuple(range(3, 52, 4))
+        g_gqa32 = tuple(range(32))
+
+        b30_v1 = encode_mkkv_v1(
+            scope="generic_global",
+            quant=KvQuantKind.INT4_G32,
+            n_tokens=4,
+            layers_kv=_make_kv(g30, 4, 2, 512),
+            n_kv_heads=2,
+            strict_bolt_geometry=False,
+        )
+        b30_v2 = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=4,
+            layers_kv=_make_kv(g30, 4, 2, 512),
+            layer_quants={lid: (KvQuantKind.INT8_G32 if lid == 29 else KvQuantKind.INT4_G32) for lid in g30},
+            n_kv_heads=2,
+            strict_bolt_geometry=False,
+        )
+        b60_v2 = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=4,
+            layers_kv=_make_kv(g60, 4, 4, 512),
+            layer_quants={lid: (KvQuantKind.INT8_G32 if lid == 59 else KvQuantKind.INT4_G32) for lid in g60},
+            n_kv_heads=4,
+            strict_bolt_geometry=False,
+        )
+        be2b_v2 = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=4,
+            layers_kv=_make_kv(ge2b, 4, 1, 512),
+            layer_quants={4: KvQuantKind.BF16, 9: KvQuantKind.INT8_G32, 14: KvQuantKind.INT4_G32},
+            n_kv_heads=1,
+            strict_bolt_geometry=False,
+        )
+        bglim_v2 = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=4,
+            layers_kv=_make_kv(g_glim, 4, 2, 128),
+            layer_quants={lid: KvQuantKind.INT4_G32 for lid in g_glim},
+            n_kv_heads=2,
+            strict_bolt_geometry=False,
+        )
+        bgqa_v1 = encode_mkkv_v1(
+            scope="generic_global",
+            quant=KvQuantKind.INT4_G32,
+            n_tokens=2,
+            layers_kv=_make_kv(g_gqa32, 2, 8, 128),
+            n_kv_heads=8,
+            strict_bolt_geometry=False,
+        )
+        b24_legacy = (self.conf / "positive" / "mkkv_v2_mixed_l23q8_restq4.mkkv").read_bytes()
+
+        with tempfile.TemporaryDirectory() as td:
+            pages = Path(td) / "pages"
+            pages.mkdir()
+            for name, raw in (
+                ("g30_v1.mkkv", b30_v1),
+                ("g30_v2.mkkv", b30_v2),
+                ("g60_v2.mkkv", b60_v2),
+                ("ge2b_v2.mkkv", be2b_v2),
+                ("glim52.mkkv", bglim_v2),
+                ("gqa32.mkkv", bgqa_v1),
+                ("bolt24.mkkv", b24_legacy),
+            ):
+                (pages / name).write_bytes(raw)
+            pol = mk_srv.MongrelKVPolicy(allowed_dirs=[str(pages)])
+
+            # 1. All scope_id=8 pages pass fast-path validation WITHOUT eager FP32 decode,
+            #    and allow non-zero pos_offset (global-only: has_local == False)!
+            with (
+                patch.object(mk_srv, "parse_mkkv", side_effect=AssertionError("eager parse_mkkv called")),
+                patch("mongrelkv.mkkv.dequantize_mkkv_tensor", side_effect=AssertionError("eager FP32 dequant called")),
+            ):
+                for fname, arch, poff in (
+                    ("g30_v1.mkkv", "gemma-4-26b-a4b", 16),
+                    ("g30_v2.mkkv", "gemma4", 32),
+                    ("g60_v2.mkkv", "gemma-4-31b", 24),
+                    ("ge2b_v2.mkkv", "gemma-4-e2b", 12),
+                    ("gqa32.mkkv", "gemma4", 8),
+                    ("glim52.mkkv", "glimmer", 0),
+                ):
+                    prep = mk_srv.validate_and_prepare_request(
+                        {"mongrel_kv_page_path": fname, "mongrel_kv_pos_offset": poff},
+                        policy=pol,
+                        store=None,
+                        model_arch=arch,
+                        is_mock=False,
+                    )
+                    self.assertIsNotNone(prep, f"{fname} on {arch}")
+                    assert prep is not None
+                    self.assertEqual(prep.fmt, "mkkv")
+                    self.assertEqual(prep.pos_offset, poff)
+
+            # 2. Fail-closed 100% global-layer coverage: 24L fa_5_11_17_23 rejected on 30L, 60L, E2B;
+            #    30L rejected on 60L!
+            for fname, arch in (
+                ("bolt24.mkkv", "gemma-4-26b-a4b"),
+                ("bolt24.mkkv", "gemma-4-31b"),
+                ("bolt24.mkkv", "gemma-4-e2b"),
+                ("g30_v2.mkkv", "gemma-4-31b"),
+                ("g30_v2.mkkv", "gemma-4-e4b"),
+            ):
+                with self.assertRaises(mk_srv.MongrelKVRequestError, msg=f"{fname} on {arch}") as cm:
+                    mk_srv.validate_and_prepare_request(
+                        {"mongrel_kv_page_path": fname}, policy=pol, store=None, model_arch=arch, is_mock=False
+                    )
+                self.assertEqual(cm.exception.code, "unsupported_architecture")
+
+            # 3. strict_bolt_geometry=True rejects scope_id=8; malformed wire fields fail closed.
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_mkkv_headers(b30_v2, strict_bolt_geometry=True)
+            self.assertEqual(cm.exception.code, "invalid_request")
+
+            # n_layers = 0 and n_layers = 65
+            for bad_nl in (0, 65):
+                bad = bytearray(b30_v1)
+                struct.pack_into("<H", bad, 16, bad_nl)
+                with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                    mk_srv.validate_mkkv_headers(bytes(bad))
+                self.assertEqual(cm.exception.code, "invalid_request")
+
+            # v1 is_global = 0 on scope_id=8
+            bad_g0 = bytearray(b30_v1)
+            bad_g0[20 + 4] = 0
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_mkkv_headers(bytes(bad_g0))
+            self.assertEqual(cm.exception.code, "invalid_request")
+
+            # v2 layer_quant_id = 0 and reserved0/reserved1 != 0 on scope_id=8
+            for off, val in ((20 + 4, 0), (20 + 6, 1), (20 + 7, 1)):
+                bad_v2 = bytearray(b30_v2)
+                bad_v2[off] = val
+                with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                    mk_srv.validate_mkkv_headers(bytes(bad_v2))
+                self.assertEqual(cm.exception.code, "invalid_request")
+
+            # duplicate and unsorted layer_id on scope_id=8
+            n_el = 4 * 2 * 512
+            v1_layer_stride = 22 + 2 * (n_el // 2) + 2 * ((n_el // 32) * 2)
+            for bad_lid in (5, 3):  # layer[0] is 5; setting layer[1] to 5 (dup) or 3 (unsorted)
+                bad_ord = bytearray(b30_v1)
+                struct.pack_into("<H", bad_ord, 20 + v1_layer_stride, bad_lid)
+                with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                    mk_srv.validate_mkkv_headers(bytes(bad_ord))
+                self.assertEqual(cm.exception.code, "invalid_request")
+
+    def test_zero_dequant_chsp_digest_cache_and_opt_in_immutable_path_cache(self) -> None:
+        """Zero-dequant CHSP metadata validation, TOCTOU-safe digest cache, and opt-in immutable
+        path cache (disabled by default, invalidated on write/delete, pins enforced on hits)."""
+        conf = _resolve_conformance_dir()
+        assert conf is not None
+        chsp_path = conf / "positive" / "chsp_v2_int8_g32.chsp"
+        chsp_nan_path = conf / "negative" / "chsp_nan_last_hidden.chsp"
+        mhsp_path = conf / "positive" / "mhsp_v2_int8_g32.mhsp"
+        self.assertTrue(chsp_path.is_file() and chsp_nan_path.is_file() and mhsp_path.is_file())
+
+        mk_srv.clear_mongrelkv_caches()
+
+        # 1. Zero-dequant CHSP validation succeeds on valid CHSP without expanding SSM tensors,
+        #    and still rejects NaN last_hidden fail-closed.
+        chsp_bytes = chsp_path.read_bytes()
+        chsp_sum = mk_srv.validate_chsp_headers(chsp_bytes, validate_numeric=True)
+        self.assertGreater(chsp_sum.n_tokens, 0)
+        self.assertEqual(chsp_sum.envelope.magic, b"CHSP")
+
+        with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+            mk_srv.validate_chsp_headers(chsp_nan_path.read_bytes(), validate_numeric=True)
+        self.assertEqual(cm.exception.code, "invalid_request")
+
+        # 2. Policy defaults: immutable_page_cache MUST be False by default (TOCTOU-safe).
+        import argparse
+        ap = argparse.ArgumentParser()
+        mk_srv.add_cli_arguments(ap)
+        pol_default = mk_srv.policy_from_args(ap.parse_args(["--enable-mongrel-kv-dir", "/tmp"]))
+        self.assertFalse(pol_default.immutable_page_cache)
+        self.assertNotIn("--mongrel-kv-immutable-page-cache", pol_default.to_engine_args())
+        pol_optin = mk_srv.policy_from_args(
+            ap.parse_args(["--enable-mongrel-kv-dir", "/tmp", "--mongrel-kv-immutable-page-cache"])
+        )
+        self.assertTrue(pol_optin.immutable_page_cache)
+        self.assertIn("--mongrel-kv-immutable-page-cache", pol_optin.to_engine_args())
+
+        # 3. TOCTOU-safe default (immutable_page_cache=False): digest cache accelerates repeat reads
+        #    of identical bytes while immediately detecting any on-disk file replacement.
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            p_mhsp = td_p / "page.mhsp"
+            mhsp_bytes_a = mhsp_path.read_bytes()
+            p_mhsp.write_bytes(mhsp_bytes_a)
+
+            pol_toctou = mk_srv.MongrelKVPolicy(allowed_dirs=[td], immutable_page_cache=False)
+            r1 = mk_srv.validate_and_prepare_request(
+                {"mongrel_kv_page_path": "page.mhsp"},
+                policy=pol_toctou,
+                store=None,
+                model_arch="qwen4",
+                is_mock=False,
+            )
+            r2 = mk_srv.validate_and_prepare_request(
+                {"mongrel_kv_page_path": "page.mhsp"},
+                policy=pol_toctou,
+                store=None,
+                model_arch="qwen4",
+                is_mock=False,
+            )
+            assert r1 is not None and r2 is not None
+            self.assertEqual(r1.sha256_hex, r2.sha256_hex)
+            st1 = mk_srv.get_mongrelkv_cache_stats()
+            self.assertGreaterEqual(st1["digest_summary_hits"], 1)
+            self.assertEqual(st1["path_cache_hits"], 0)
+
+            # Mutate the file on disk: default mode MUST immediately observe the mutation (fail-closed)!
+            p_mhsp.write_bytes(b"CORRUPT_MUTATED_BYTES")
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "page.mhsp"},
+                    policy=pol_toctou,
+                    store=None,
+                    model_arch="qwen4",
+                    is_mock=False,
+                )
+            self.assertEqual(cm.exception.code, "invalid_request")
+
+            # 4. Opt-in immutable_page_cache=True: serves repeat requests from RAM cache, enforces
+            #    request CRC32/SHA-256 pins fail-closed on cache hits, and invalidates on write/delete.
+            mk_srv.clear_mongrelkv_caches()
+            p_mhsp.write_bytes(mhsp_bytes_a)
+            pol_cached = mk_srv.MongrelKVPolicy(
+                allowed_dirs=[td], allow_inline=True, immutable_page_cache=True
+            )
+            store = mk_srv.MongrelKVPageStore(pol_cached)
+            c1 = mk_srv.validate_and_prepare_request(
+                {"mongrel_kv_page_path": "page.mhsp"},
+                policy=pol_cached,
+                store=store,
+                model_arch="qwen4",
+                is_mock=False,
+            )
+            assert c1 is not None
+            # Remove underlying file to prove hit serves from immutable path cache with zero disk read.
+            p_mhsp.unlink()
+            c2 = mk_srv.validate_and_prepare_request(
+                {
+                    "mongrel_kv_page_path": "page.mhsp",
+                    "mongrel_kv_crc32": f"{c1.crc32:08x}",
+                    "mongrel_kv_sha256": c1.sha256_hex,
+                },
+                policy=pol_cached,
+                store=store,
+                model_arch="qwen4",
+                is_mock=False,
+            )
+            assert c2 is not None
+            self.assertEqual(c2.sha256_hex, c1.sha256_hex)
+            self.assertGreaterEqual(mk_srv.get_mongrelkv_cache_stats()["path_cache_hits"], 1)
+
+            # Wrong CRC32 / SHA-256 pin MUST fail closed even on an immutable path cache hit!
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "page.mhsp", "mongrel_kv_crc32": c1.crc32 ^ 1},
+                    policy=pol_cached,
+                    store=store,
+                    model_arch="qwen4",
+                    is_mock=False,
+                )
+            self.assertEqual(cm.exception.code, "security_violation")
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "page.mhsp", "mongrel_kv_sha256": "0" * 64},
+                    policy=pol_cached,
+                    store=store,
+                    model_arch="qwen4",
+                    is_mock=False,
+                )
+            self.assertEqual(cm.exception.code, "security_violation")
+
+            # Store PUT / DELETE automatically invalidates the immutable path cache.
+            store.put("tenantA", "inline_p1", mhsp_bytes_a)
+            self.assertEqual(mk_srv.get_mongrelkv_cache_stats()["path_cache_entries"], 0)
+            with self.assertRaises(mk_srv.MongrelKVRequestError) as cm:
+                mk_srv.validate_and_prepare_request(
+                    {"mongrel_kv_page_path": "page.mhsp"},
+                    policy=pol_cached,
+                    store=store,
+                    model_arch="qwen4",
+                    is_mock=False,
+                )
+            self.assertEqual(cm.exception.code, "io_error")
+
+            # Re-populate path cache and verify explicit invalidate_immutable_page_cache(page_path) works.
+            p_mhsp.write_bytes(mhsp_bytes_a)
+            mk_srv.validate_and_prepare_request(
+                {"mongrel_kv_page_path": "page.mhsp"},
+                policy=pol_cached,
+                store=store,
+                model_arch="qwen4",
+                is_mock=False,
+            )
+            self.assertEqual(mk_srv.get_mongrelkv_cache_stats()["path_cache_entries"], 1)
+            removed = mk_srv.invalidate_immutable_page_cache("page.mhsp")
+            self.assertEqual(removed, 1)
+            self.assertEqual(mk_srv.get_mongrelkv_cache_stats()["path_cache_entries"], 0)
+            store.delete("tenantA", "inline_p1")
+
+
 if __name__ == "__main__":
     unittest.main()

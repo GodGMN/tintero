@@ -346,6 +346,70 @@ void test_window() {
         if (output.p[j] != 0.5f) throw std::runtime_error("local attention saw stale speculative tokens");
 }
 
+void test_device_swa_min_pos_and_graph_replay() {
+    constexpr int capacity = window + batch, kv = 256;
+    Managed<half> cache(2 * capacity * kv);
+    Managed<float> query(queries), output(queries);
+    Managed<int> d_pos(1);
+    Managed<int> d_swa_min_pos(layers);
+    std::fill_n(query.p, queries, 0.f);
+    std::fill_n(cache.p, capacity * kv, half(0.f)); // zero keys => uniform softmax over visible positions
+    for (int p = 0; p < capacity; ++p) {
+        const float val = (p < 64) ? 100.f : (p < 128 ? 2.f : 10.f);
+        std::fill_n(cache.p + (capacity + p) * kv, kv, half(val));
+    }
+    std::fill_n(d_swa_min_pos.p, layers, 0);
+
+    // Capture a single CUDA Graph reading persistent d_pos and d_swa_min_pos[2] on device.
+    cudaStream_t cap_stream = nullptr, run_stream = nullptr;
+    check(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking));
+    check(cudaStreamCreateWithFlags(&run_stream, cudaStreamNonBlocking));
+    check(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal));
+    attend<<<dim3(queries / head, 1), dim3(32, 8), 0, cap_stream>>>(
+        query.p, cache.p, nullptr, output.p, 0, capacity, kv, true, false,
+        nullptr, d_pos.p, 0, d_swa_min_pos.p + 2);
+    cudaGraph_t graph = nullptr;
+    check(cudaStreamEndCapture(cap_stream, &graph));
+    cudaGraphExec_t exec = nullptr;
+    check(cudaGraphInstantiate(&exec, graph, 0));
+    check(cudaGraphDestroy(graph));
+
+    auto replay_and_check = [&](int pos_val, int smin_val, float expected) {
+        check(cudaMemcpyAsync(d_pos.p, &pos_val, sizeof(int), cudaMemcpyHostToDevice, run_stream));
+        check(cudaMemcpyAsync(d_swa_min_pos.p + 2, &smin_val, sizeof(int), cudaMemcpyHostToDevice, run_stream));
+        check(cudaGraphLaunch(exec, run_stream));
+        check(cudaStreamSynchronize(run_stream));
+        for (int j = 0; j < queries; ++j) {
+            if (std::abs(output.p[j] - expected) > 1e-3f)
+                throw std::runtime_error("device d_swa_min_pos graph replay mismatch: got " +
+                                         std::to_string(output.p[j]) + " expected " + std::to_string(expected));
+        }
+    };
+
+    // Replay 1: smin=64 masks out poisoned [0..63] (value 100), leaving only [64..127] (value 2).
+    replay_and_check(127, 64, 2.f);
+    // Replay 2 (ZERO graph recapture): smin=128 masks out [0..127], leaving only [128..131] (value 10).
+    replay_and_check(131, 128, 10.f);
+    // Replay 3 (ZERO graph recapture): smin=0 restores full local window over [0..63] (value 100).
+    replay_and_check(63, 0, 100.f);
+
+    check(cudaGraphExecDestroy(exec));
+    check(cudaStreamDestroy(cap_stream));
+    check(cudaStreamDestroy(run_stream));
+
+    // Global layers (local=false) ignore d_swa_min_pos and attend across [0..127]: (64*100 + 64*2)/128 = 51.
+    *d_pos.p = 127;
+    d_swa_min_pos.p[3] = 64;
+    attend<<<dim3(queries / head, 1), dim3(32, 8)>>>(
+        query.p, cache.p, nullptr, output.p, 0, capacity, kv, false, false,
+        nullptr, d_pos.p, 0, d_swa_min_pos.p + 3);
+    check(cudaDeviceSynchronize());
+    for (int j = 0; j < queries; ++j) {
+        if (std::abs(output.p[j] - 51.f) > 1e-2f)
+            throw std::runtime_error("global attention must ignore d_swa_min_pos");
+    }
+}
+
 #ifdef STRATA_USE_HIP
 void test_rms_residual() {
     int device;
@@ -1120,6 +1184,7 @@ int main(int argc, char** argv) try {
     }
     for (int cols : {256, 4096, width, ffn, taps * width}) test_projection(cols);
     test_window();
+    test_device_swa_min_pos_and_graph_replay();
     test_draft_convolution();
 #ifdef STRATA_USE_HIP
     test_rms_residual();
