@@ -3,6 +3,7 @@
 #include "mtp_depth.hpp"
 #include "draft_vocab.hpp"
 #include "gpu_engine.hpp"
+#include "vision_encoder.hpp"
 #include "model.hpp"
 #include "suffix_draft.hpp"
 #include "system_prefix.hpp"
@@ -470,6 +471,28 @@ struct Session {
         }
     }
 
+    void encode_image(const std::string& line) const {
+        try {
+            if (!vision_encoder) throw std::invalid_argument("internal vision encoder is not loaded");
+            std::string cmd, img, out;
+            const size_t sp0 = line.find(' ');
+            const std::string rest = sp0 == std::string::npos ? std::string() : line.substr(sp0 + 1);
+            const size_t sp = rest.rfind(' ');
+            if (sp == std::string::npos || sp == 0) throw std::invalid_argument("expected ENC <image> <output>");
+            img = rest.substr(0, sp);
+            out = rest.substr(sp + 1);
+            const auto result = vision_encoder->encode_file(img);
+            vision_encoder->write_sve1(out, result);
+            std::printf("OK %d %d %d %.0f\n", result.tokens, result.nx, result.ny, result.ms);
+            std::fflush(stdout);
+        } catch (const std::exception& e) {
+            std::string message(e.what());
+            std::replace(message.begin(), message.end(), '\n', ' ');
+            std::printf("ERR %s\n", message.c_str());
+            std::fflush(stdout);
+        }
+    }
+
     void lora_control(const std::string& line) {
         try {
             if (!live_lora) throw std::invalid_argument("live LoRA is disabled");
@@ -545,6 +568,7 @@ struct Session {
         return shared;
     }
 
+    std::shared_ptr<VisionEncoder> vision_encoder;
     bool image_input_enabled() const { return gpu_model && gpu_model->supports_images(); }
 
     void ready(int active = 1, int cached = 1, int park_mib = 0, bool multi = false, int disk_mib = 0) const {
@@ -558,6 +582,7 @@ struct Session {
         if (is_mtp) std::printf(" mtp_verify=%s", gpu_model->strict_draft_verify() ? "exact" : "fast");
         if (prefill_limit) std::printf(" max_prefill=%d", prefill_limit);
         if (disk_mib) std::printf(" slot_disk_mib=%d", disk_mib);
+        if (vision_encoder) std::printf(" vision_encoder=internal vision_width=%d", vision_encoder->projection_dim());
         if (gpu_model) {
             if (gpu_model->adaptive_rdna4()) std::printf(" adaptive_rdna4=1");
             // Where the routed experts are at startup (GpuModel::expert_residency).
@@ -2175,6 +2200,10 @@ struct Session {
             lora_control(line);
             return;
         }
+        if (line.starts_with("ENC ")) {
+            encode_image(line);
+            return;
+        }
         if (line == "SCORE" || line.starts_with("SCORE ") || line.starts_with("SCORE\t") || line.starts_with("SCORE\r")) {
             if (!decision) {
                 emit_score_disabled(line);
@@ -2322,6 +2351,10 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
         }
     };
     auto handle_lora_control = [&](const std::string& line) {
+        if (line.starts_with("ENC ")) {
+            prototype.encode_image(line);
+            return;
+        }
         try {
             if (!prototype.live_lora) throw std::invalid_argument("live LoRA is disabled");
             std::istringstream in(line);
@@ -2408,6 +2441,9 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                         score_pending.push_back(std::move(line));
                         changed.notify_one();
                     }
+                } else if (op == "ENC") {
+                    control_pending.push_back(std::move(line));
+                    changed.notify_one();
                 } else if (op == "GEN" || op == "GENI") {
                     words >> word;  // generation limit
                     while (words >> word && word.find('=') != std::string::npos && word.find_first_of("/\\") > word.find('=')) {
@@ -2659,7 +2695,7 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
 
 int run(const std::string& path, const std::string& draft_path, const std::string& tokens, int generate,
         int context, bool serve, const std::vector<int>& eos, const std::vector<std::string>& lora_args, int gpus,
-        bool decision
+        bool decision, const std::string& mmproj, int vision_max_tokens
 #ifdef TINTERO_HAVE_MONGRELKV
         , const tintero::mongrelkv::Policy* mk_policy
 #endif
@@ -2705,6 +2741,14 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         tintero::PrefixArchive persistent;
         Session session{weights, gpu_model.get(), cpu_model.get(), context, eos, gpus};
         session.decision = decision;
+        if (!mmproj.empty()) {
+            if (gpus != 1) throw std::invalid_argument("internal vision encoder requires --gpus 1");
+            session.vision_encoder = std::make_shared<VisionEncoder>(mmproj, vision_max_tokens);
+            session.vision_encoder->warmup();
+            std::fprintf(stderr, "tintero: internal Qwen4 vision encoder, width=%d max_tokens=%d weights=%.1f MiB\n",
+                         session.vision_encoder->projection_dim(), session.vision_encoder->max_tokens(),
+                         session.vision_encoder->weight_bytes() / double(1 << 20));
+        }
         // Test/benchmark-only knob read once at startup: force the recompute path on HIP.
         session.score_snapshot = !env_flag("TINTERO_SCORE_NO_SNAPSHOT");
 #ifdef TINTERO_HAVE_MONGRELKV

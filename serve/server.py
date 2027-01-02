@@ -1281,6 +1281,11 @@ class StrataEngine:
             if lora_replies is not None:
                 lora_replies.put(line)
             return True
+        if line.startswith(("OK ", "ERR ")):
+            replies = getattr(self, "_lora_replies", None)
+            if replies is not None:
+                replies.put(line)
+                return True
         if line.startswith("NOTE "):
             print("[tintero] " + line[5:].strip(), flush=True)
             return True
@@ -1716,6 +1721,27 @@ class StrataEngine:
             self._end("invalid LoRA reply from the engine")
             raise EngineDied("invalid LoRA reply from the engine")
 
+    def encode_image(self, command, source, out, cancel=None):
+        """Ask the internal CUDA encoder to write an SVE1 file. Paths may contain spaces only if quoted by the engine parser, so the server writes them without spaces."""
+        line_out = f"{command} {source} {out}"
+        try:
+            if self.multi:
+                self._multi_command(line_out)
+                line = self._lora_replies.get(timeout=request_timeout())
+            else:
+                self.proc.stdin.write(line_out + "\n")
+                self.proc.stdin.flush()
+                line = self.lines.get(timeout=request_timeout())
+        except (OSError, queue.Empty):
+            self._end("the engine did not answer an image encode")
+            raise EngineDied("the engine did not answer an image encode") from None
+        if cancel is not None and cancel.is_set():
+            raise MediaCancelled("image preparation was cancelled")
+        if not line or not str(line).startswith("OK "):
+            raise ValueError("the image could not be read: " +
+                             (str(line)[4:] if line and str(line).startswith("ERR ") else "invalid reply from the vision encoder"))
+        return str(line)
+
     def ensure_lora(self, adapter):
         with self._lora_lock:
             if adapter.generation not in self._loaded_loras:
@@ -2134,7 +2160,10 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, engine_model: Path | None = None,
                  start: bool = True):
         """start=False (start_unloaded): the encoder process starts with the model (load), or with the first image."""
-        args = [self.local_path(cfg["exe"], program=True), "--mmproj", self.local_path(cfg["mmproj"]),
+        self.internal = cfg.get("encoder") == "internal"
+        self.engine = None
+        exe = cfg.get("exe") or ""
+        args = [self.local_path(exe, program=True) if exe else "", "--mmproj", self.local_path(cfg["mmproj"]),
                 "--model", self.local_path(cfg["model"])]
         if cfg.get("gpu"):
             args.append("--gpu")
@@ -2161,6 +2190,10 @@ class Vision:
         self.cache: dict[str, tuple[Path, int | list[int]]] = {}
         self.ready_line = ""
         self.projection_id, self.projection_width = None, 0
+        if self.internal:
+            self.ready_line = "READY 2048"
+            self.projection_width = 2048
+            return
         if not start:
             return
         try:
@@ -2182,10 +2215,26 @@ class Vision:
 
     @property
     def loaded(self) -> bool:
-        return self.proc is not None
+        return self.engine is not None if self.internal else self.proc is not None
+
+    def bind_engine(self, engine):
+        """Use the CUDA engine's internal encoder instead of a tintero-vision process."""
+        self.engine = engine
+        self.ready_line = "READY 2048"
+        self.projection_width = 2048
+        if self.projections is not None:
+            try:
+                identity, self.projection_assets = projection_identity(
+                    [engine.spawn[0], "--mmproj", self.args[2], "--model", self.args[4]],
+                    self.env, self.engine_model, lambda: None)
+                self.projection_id = identity
+            except OSError as e:
+                print(f"[tintero] persistent vision cache unavailable: {e}", flush=True)
 
     def start_encoder(self):
         """Start the encoder now (the model loads), unless it runs.  The embeddings already made stay cached."""
+        if self.internal:
+            return
         with self.lock:
             if self.proc is None:
                 self._start()
@@ -2295,6 +2344,10 @@ class Vision:
                 raise EngineDied("the vision encoder could not restart") from e
 
     def _encode(self, command, source, out, kind, cancel):
+        if self.internal:
+            if self.engine is None:
+                raise ValueError("the internal vision encoder needs a started engine")
+            return self.engine.encode_image(command, source.resolve(), out.resolve(), cancel)
         self._ensure_encoder(cancel)
         try:
             # Bare names in the encoder's work directory: a Windows %TEMP% can hold spaces or non-ASCII letters,
@@ -2502,6 +2555,8 @@ class Vision:
 
     def close(self):
         self.shutdown.set()
+        if self.internal:
+            return
         with self.lock:
             self._stop(graceful=True)
 
@@ -2652,6 +2707,11 @@ def engine_args(cfg: dict) -> list[str]:
     gpu_count = len(gpu_list(cfg))
     if gpu_count > 1 and "--gpus" not in args:
         args += ["--gpus", str(gpu_count)]
+    vision = cfg.get("vision") or {}
+    if vision.get("encoder") == "internal" and vision.get("mmproj") and "--mmproj" not in args:
+        args += ["--mmproj", vision["mmproj"]]
+        if vision.get("max_tokens"):
+            args += ["--vision-max-tokens", str(vision["max_tokens"])]
     return args
 
 
@@ -3954,6 +4014,8 @@ class Service:
                 if isinstance(self.vision, Vision):
                     self.vision.start_encoder()
                 self.engine.restart()
+                if isinstance(self.vision, Vision) and self.vision.internal:
+                    self.vision.bind_engine(self.engine)
                 for check in self.load_checks:
                     why = check(self.engine)
                     if why:
@@ -8232,7 +8294,14 @@ def main(argv=None) -> int:
             if warn:
                 print(f"[tintero] warning: {warn}", flush=True)
             vcfg = {**vcfg, "model": str(model_path.resolve())}
-        if vcfg:
+            encoder = vcfg.get("encoder") or "tintero-vision"
+            if encoder not in ("internal", "tintero-vision"):
+                ap.error("vision.encoder must be 'internal' or 'tintero-vision'")
+            if encoder == "internal" and cfg.get("backend") not in (None, "cuda"):
+                ap.error("the internal vision encoder is available on the CUDA backend")
+            vcfg = {**vcfg, "encoder": encoder}
+            cfg = {**cfg, "vision": vcfg}
+        if vcfg and vcfg.get("encoder") != "internal":
             print("loading the vision encoder ...", flush=True)
             text_args = cfg["args"]
             text_model = (Path(cfg.get("cwd") or ".") / text_args[text_args.index("--model") + 1]
@@ -8274,6 +8343,18 @@ def main(argv=None) -> int:
                 launch_args = launch_args + mk_args
         engine = StrataEngine(exe, launch_args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env,
                               start=not start_unloaded, **launch_options)
+        if vcfg and vcfg.get("encoder") == "internal":
+            print("loading the internal vision encoder ...", flush=True)
+            text_args = cfg["args"]
+            text_model = (Path(cfg.get("cwd") or ".") / text_args[text_args.index("--model") + 1]
+                          if "--model" in text_args else None)
+            try:
+                vision = Vision({**vcfg, "exe": exe, "model": str(model_path.resolve())},
+                                log=vlog, env=venv, engine_model=text_model, start=False)
+            except ValueError as exc:
+                ap.error(str(exc))
+            if not start_unloaded:
+                vision.bind_engine(engine)
         load_checks = engine_load_checks(vision, template, lora_directory)
         if not start_unloaded:
             why = next((w for w in (check(engine) for check in load_checks) if w), None)
