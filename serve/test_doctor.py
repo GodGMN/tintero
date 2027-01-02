@@ -110,7 +110,9 @@ class _FakeTinteroState:
                  overflow_first_call: bool = False,
                  model_path_prop: str | None = None,
                  secret_reply: str = "TOP_SECRET_MODEL_REPLY_XYZ",
-                 secret_template: str = "SECRET_CHAT_TEMPLATE_CONTENT"):
+                 secret_template: str = "SECRET_CHAT_TEMPLATE_CONTENT",
+                 decode_tok_s_override=None,
+                 prefill_tok_s_override=None):
         self.max_context = max_context
         self.model = model
         self.api_key = api_key
@@ -120,6 +122,8 @@ class _FakeTinteroState:
         self.model_path_prop = model_path_prop
         self.secret_reply = secret_reply
         self.secret_template = secret_template
+        self.decode_tok_s_override = decode_tok_s_override
+        self.prefill_tok_s_override = prefill_tok_s_override
         self.last_prompt_text = ""
         self.requests: list[dict] = [
             # Pre-existing user session history (must NOT be leaked or merged into benchmark)
@@ -331,8 +335,21 @@ def start_fake_server(state: _FakeTinteroState):
             reused = max(0, reused)
             state.last_prompt_text = content
             new_tokens = max(1, prompt_tokens - reused)
-            prompt_ms = round(new_tokens / 1200.0 * 1000.0, 2)
-            decode_tok_s = 82.5 if reused == 0 else 94.0
+            prefill_rate = (
+                state.prefill_tok_s_override(content, reused)
+                if callable(state.prefill_tok_s_override)
+                else None
+            )
+            if prefill_rate is None:
+                prefill_rate = 1200.0
+            prompt_ms = round(new_tokens / float(prefill_rate) * 1000.0, 2)
+            decode_tok_s = (
+                state.decode_tok_s_override(content, reused)
+                if callable(state.decode_tok_s_override)
+                else None
+            )
+            if decode_tok_s is None:
+                decode_tok_s = 82.5 if reused == 0 else 94.0
             decode_ms = round(max_tokens / decode_tok_s * 1000.0, 2)
 
             if state.drafts_mode == "measured":
@@ -1711,6 +1728,298 @@ class DoctorCliAndPackagingTests(unittest.TestCase):
         self.assertEqual(diag_fail["wmma_probe"]["status"], "fail")
         self.assertEqual(diag_fail["wmma_probe"]["reason"], "layout_mismatch")
         self.assertNotIn("basis[2]", json.dumps(diag_fail))
+
+
+class DoctorDriftDispersionAndCodingTests(unittest.TestCase):
+    def test_compute_drift_check_threshold_and_direction(self):
+        base = {"cold_prefill_tok_s_median": 1000.0, "cold_decode_tok_s_median": 100.0}
+        # Exact 0% drift
+        dc_zero = D.compute_drift_check(1024, base, {"status": "ok", "prefill_tok_s": 1000.0, "decode_tok_s": 100.0})
+        self.assertEqual(dc_zero["status"], "ok")
+        self.assertEqual(dc_zero["drift_pct"], 0.0)
+        self.assertEqual(dc_zero["decode_drift_pct"], 0.0)
+        self.assertEqual(dc_zero["prefill_drift_pct"], 0.0)
+        self.assertFalse(dc_zero["warning"])
+        self.assertIsNone(dc_zero["warning_message"])
+
+        # Exact 10.0% boundary must NOT warn (warning triggers strictly above 10%)
+        dc_edge = D.compute_drift_check(1024, base, {"status": "ok", "prefill_tok_s": 950.0, "decode_tok_s": 90.0})
+        self.assertEqual(dc_edge["decode_drift_pct"], -10.0)
+        self.assertEqual(dc_edge["drift_pct"], 10.0)
+        self.assertFalse(dc_edge["warning"])
+
+        # Slowdown exceeding 10% (-11%) warns
+        dc_slow = D.compute_drift_check(1024, base, {"status": "ok", "prefill_tok_s": 990.0, "decode_tok_s": 89.0})
+        self.assertEqual(dc_slow["decode_drift_pct"], -11.0)
+        self.assertEqual(dc_slow["drift_pct"], 11.0)
+        self.assertTrue(dc_slow["warning"])
+        self.assertIn("thermal throttling or external contention", dc_slow["warning_message"])
+
+        # Speedup exceeding 10% (+15%) also warns (variation > 10%)
+        dc_fast = D.compute_drift_check(1024, base, {"status": "ok", "prefill_tok_s": 1000.0, "decode_tok_s": 115.0})
+        self.assertEqual(dc_fast["decode_drift_pct"], 15.0)
+        self.assertEqual(dc_fast["drift_pct"], 15.0)
+        self.assertTrue(dc_fast["warning"])
+
+        # Prefill-only drift > 10% triggers warning even when decode is steady
+        dc_pp = D.compute_drift_check(1024, base, {"status": "ok", "prefill_tok_s": 850.0, "decode_tok_s": 99.0})
+        self.assertEqual(dc_pp["prefill_drift_pct"], -15.0)
+        self.assertEqual(dc_pp["drift_pct"], 15.0)
+        self.assertTrue(dc_pp["warning"])
+        self.assertIn("prefill -15.0%", dc_pp["warning_message"])
+
+        # Error run yields error status without crashing or fabricating drift_pct
+        dc_err = D.compute_drift_check(1024, base, D._error_request_result("drift_check", 1, 1024, "engine_error"))
+        self.assertEqual(dc_err["status"], "error")
+        self.assertIsNone(dc_err["drift_pct"])
+        self.assertFalse(dc_err["warning"])
+
+    def test_check_dispersion_same_mode_threshold(self):
+        def _depth(nominal, cold_vals, reuse_vals=()):
+            return {
+                "nominal_depth": nominal,
+                "status": "ok",
+                "cold_runs": [
+                    {"status": "ok", "prefill_tok_s": pp, "decode_tok_s": tg}
+                    for pp, tg in cold_vals
+                ],
+                "reuse_runs": [
+                    {"status": "ok", "decode_tok_s": tg}
+                    for tg in reuse_vals
+                ],
+            }
+
+        # Single run per mode -> no dispersion alert
+        self.assertEqual(D.check_dispersion([_depth(1024, [(1000.0, 80.0)], [90.0])]), [])
+
+        # Exact 60% boundary (including IEEE-754 sensitive 1.74/2.9 == 0.6) -> no alert
+        self.assertEqual(
+            D.check_dispersion([_depth(1024, [(1000.0, 100.0), (600.0, 60.0)], [2.9, 1.74])]),
+            [],
+        )
+
+        # Different depths or cold vs reuse modes must NOT be mixed
+        self.assertEqual(
+            D.check_dispersion([
+                _depth(1024, [(1200.0, 100.0)], [40.0]),
+                _depth(32768, [(400.0, 35.0)], [35.0]),
+            ]),
+            [],
+        )
+
+        # Below 60% within the same depth & phase -> alerts emitted per affected metric
+        alerts = D.check_dispersion([
+            _depth(8192, [(1000.0, 100.0), (550.0, 59.9)], [90.0, 50.0]),
+        ])
+        self.assertEqual(len(alerts), 3)
+        by_key = {(a["phase"], a["metric"]): a for a in alerts}
+        self.assertIn(("prefill_cold", "prefill_tok_s"), by_key)
+        self.assertIn(("prefill_cold", "decode_tok_s"), by_key)
+        self.assertIn(("prefix_reuse", "decode_tok_s"), by_key)
+        a_tg = by_key[("prefill_cold", "decode_tok_s")]
+        self.assertEqual(a_tg["nominal_depth"], 8192)
+        self.assertAlmostEqual(a_tg["min_to_max_ratio"], 0.599, places=4)
+        self.assertIn("PLE or tier-3", a_tg["message"])
+        self.assertIn("CPU/GPU contention", a_tg["message"])
+
+    def test_end_to_end_drift_recheck_repeats_first_measured_depth_and_warns(self):
+        def _decode_override(content: str, reused: int):
+            if "tag=drift-d1024" in content:
+                return 65.0  # -21.21% drop vs 82.5 baseline
+            return None
+
+        state = _FakeTinteroState(max_context=4096, decode_tok_s_override=_decode_override)
+        httpd, url = start_fake_server(state)
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+
+        with mock.patch.object(T, "amd_card", return_value=_AbsentAmdCard()):
+            report = D.run_doctor(
+                url=url, depths=[1024, 2048], gen_tokens=32, repeats=1, warmup_runs=1,
+                run_prefix_reuse=False, nvml_reader=_AbsentNvmlReader(), allow_nvidia_smi=False,
+                sample_interval_s=0.05,
+            )
+        D.validate_report_schema(report)
+        dc = report["benchmark"]["drift_check"]
+        self.assertEqual(dc["nominal_depth"], 1024)
+        self.assertEqual(dc["status"], "ok")
+        self.assertAlmostEqual(dc["baseline_decode_tok_s"], 82.5, places=1)
+        self.assertAlmostEqual(dc["recheck_decode_tok_s"], 65.0, places=1)
+        self.assertAlmostEqual(dc["decode_drift_pct"], -21.21, places=1)
+        self.assertAlmostEqual(dc["drift_pct"], 21.21, places=1)
+        self.assertTrue(dc["warning"])
+        self.assertEqual(dc["run"]["phase"], "drift_check")
+        self.assertEqual(dc["run"]["reused_tokens"], 0)
+        self.assertTrue(any("Drift check at 1K varied by" in n for n in report["comparability_notes"]))
+
+        md = D.render_markdown(report)
+        self.assertIn("### Reliability Checks (Drift & Dispersion)", md)
+        self.assertIn("End-of-sweep drift (1K cold re-check): **WARNING**", md)
+
+        # Schema validator rejects disallowed keys in drift_check
+        bad_dc = json.loads(json.dumps(report))
+        bad_dc["benchmark"]["drift_check"]["raw_prompt"] = "leak"
+        with self.assertRaisesRegex(ValueError, "drift_check"):
+            D.validate_report_schema(bad_dc)
+
+    def test_end_to_end_dispersion_alert_on_repeated_requests(self):
+        def _decode_override(content: str, reused: int):
+            if "tag=cold-d1024-r2" in content:
+                return 40.0  # 40.0 / 82.5 = 48.5% < 60%
+            return None
+
+        state = _FakeTinteroState(max_context=4096, decode_tok_s_override=_decode_override)
+        httpd, url = start_fake_server(state)
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+
+        with mock.patch.object(T, "amd_card", return_value=_AbsentAmdCard()):
+            report = D.run_doctor(
+                url=url, depths=[1024], gen_tokens=32, repeats=2, warmup_runs=0,
+                run_prefix_reuse=False, nvml_reader=_AbsentNvmlReader(), allow_nvidia_smi=False,
+                sample_interval_s=0.05,
+            )
+        D.validate_report_schema(report)
+        alerts = report["benchmark"]["dispersion_alerts"]
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["nominal_depth"], 1024)
+        self.assertEqual(alerts[0]["phase"], "prefill_cold")
+        self.assertEqual(alerts[0]["metric"], "decode_tok_s")
+        self.assertLess(alerts[0]["min_to_max_ratio"], 0.60)
+        self.assertTrue(any("High dispersion at 1K" in n for n in report["comparability_notes"]))
+        md = D.render_markdown(report)
+        self.assertIn("**WARNING** (dispersion): High dispersion at 1K", md)
+
+        # Schema validator rejects disallowed keys in dispersion_alerts
+        bad_disp = json.loads(json.dumps(report))
+        bad_disp["benchmark"]["dispersion_alerts"][0]["raw_log"] = "leak"
+        with self.assertRaisesRegex(ValueError, "dispersion_alerts"):
+            D.validate_report_schema(bad_disp)
+
+    def test_coding_prompt_generator_deterministic_prefix_and_context_planning(self):
+        g1 = D.DoctorPromptGenerator(seed=D.CODING_CORPUS_SEED, profile="coding")
+        g2 = D.DoctorPromptGenerator(seed=D.CODING_CORPUS_SEED, profile="coding")
+        p1 = g1.build_prompt(1024, tag="cold-d1024-r1", block_offset=100)
+        p2 = g2.build_prompt(1024, tag="cold-d1024-r1", block_offset=100)
+        self.assertEqual(p1, p2)
+        self.assertIn("# File: src/", p1)
+        self.assertIn("class ", p1)
+        self.assertIn("def ", p1)
+
+        edit1 = g1.build_prefix_followup(p1, suffix_tokens=64, tag="reuse-d1024-r1-e1", edit_turn=1)
+        edit2 = g1.build_prefix_followup(edit1, suffix_tokens=64, tag="reuse-d1024-r1-e2", edit_turn=2)
+        self.assertTrue(edit1.startswith(p1))
+        self.assertTrue(edit2.startswith(edit1))
+        self.assertGreater(len(edit2), len(edit1))
+
+        # Exact tokenizer cap holds for coding profile
+        with tempfile.TemporaryDirectory() as tmp:
+            gguf_path = Path(tmp) / "tiny.gguf"
+            write_synthetic_qwen4_gguf(gguf_path)
+            tok, tmpl = S.gguf_frontend(gguf_path)
+            g_exact = D.DoctorPromptGenerator(seed=D.CODING_CORPUS_SEED, tokenizer=tok, template=tmpl, profile="coding")
+            p_exact = g_exact.build_prompt(512, tag="cold-code", max_tokens_cap=512)
+            actual = len(tok.encode(tmpl.render([{"role": "user", "content": p_exact}]), parse_special=True))
+            self.assertLessEqual(actual, 512)
+            self.assertGreater(actual, 300)
+
+        # plan_depths reserves room for all coding repeated-edit turns inside max_context
+        plans = D.plan_depths([4096], max_context=4096, gen_tokens=128,
+                              run_prefix_reuse=True, exact_tokenizer=True,
+                              reuse_turns=D.CODING_EDIT_TURNS)
+        self.assertEqual(plans[0]["status"], "planned")
+        self.assertTrue(plans[0]["clamped_for_output_reserve"])
+        self.assertLessEqual(
+            plans[0]["target_cold_prompt_tokens"] + D.CODING_EDIT_TURNS * D.DEFAULT_PREFIX_SUFFIX_TOKENS + 128,
+            4096,
+        )
+
+    def test_coding_mode_simulated_engine_and_privacy_allowlist(self):
+        # 1. Real serve.server.Service + MockEngine (simulated engine)
+        tok = S.ByteTokenizer()
+        tmpl = ChatTemplate(ROOT / "serve" / "chat_template.jinja")
+        engine = S.MockEngine(tok, ["--- a/src/mod.py\n+++ b/src/mod.py\n@@ -1 +1 @@\n+SECRET_CODING_REPLY_TOKEN\n"])
+        svc = S.Service(engine, tok, tmpl, model_name="mock")
+        svc.runtime_config = {
+            "backend": "mock", "preset_name": None, "reasoning_effort": None,
+            "thinking_budget": 0, "fit_max_tokens": False, "loop_guard": True, "env": {},
+        }
+        httpd_mock = S.serve(svc, host="127.0.0.1", port=0)
+        self.addCleanup(httpd_mock.shutdown)
+        self.addCleanup(httpd_mock.server_close)
+        mock_url = f"http://127.0.0.1:{httpd_mock.server_port}"
+
+        report_mock = D.run_doctor(
+            url=mock_url, depths=[256, 512], gen_tokens=16, repeats=1, warmup_runs=1,
+            run_prefix_reuse=True, coding=True, nvml_reader=_AbsentNvmlReader(), allow_nvidia_smi=False,
+            sample_interval_s=0.05,
+        )
+        D.validate_report_schema(report_mock)
+        self.assertTrue(report_mock["benchmark"]["simulated_engine"])
+        self.assertEqual(report_mock["benchmark"]["workload_profile"], "coding")
+        self.assertEqual(report_mock["benchmark"]["corpus_id"], D.CODING_CORPUS_ID)
+        self.assertEqual(report_mock["benchmark"]["drift_check"]["nominal_depth"], 256)
+        self.assertEqual(report_mock["benchmark"]["drift_check"]["status"], "ok")
+        d0 = report_mock["benchmark"]["depths"][0]
+        self.assertEqual(d0["status"], "ok")
+        self.assertEqual(len(d0["reuse_runs"]), D.CODING_EDIT_TURNS)
+
+        # 2. Fake server with prefix reuse + draft acceptance counters + privacy audit
+        state = _FakeTinteroState(
+            max_context=4096, drafts_mode="measured",
+            secret_reply="SECRET_CODING_REPLY_TOKEN",
+        )
+        httpd, url = start_fake_server(state)
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+
+        with mock.patch.object(T, "amd_card", return_value=_AbsentAmdCard()):
+            report = D.run_doctor(
+                url=url, depths=[1024], gen_tokens=32, repeats=1, warmup_runs=1,
+                run_prefix_reuse=True, coding=True, nvml_reader=_AbsentNvmlReader(), allow_nvidia_smi=False,
+                sample_interval_s=0.05,
+            )
+        D.validate_report_schema(report)
+        md = D.render_markdown(report)
+        depth = report["benchmark"]["depths"][0]
+        self.assertEqual(depth["status"], "ok")
+        self.assertEqual(len(depth["reuse_runs"]), D.CODING_EDIT_TURNS)
+        # Edit pass 2 builds on edit pass 1, increasing prompt tokens and reusing prefix
+        self.assertGreater(depth["reuse_runs"][0]["reused_tokens"], 0)
+        self.assertGreater(depth["reuse_runs"][1]["reused_tokens"], depth["reuse_runs"][0]["reused_tokens"])
+        self.assertAlmostEqual(depth["summary"]["draft_acceptance_rate"], 0.7, places=3)
+        self.assertIn("`profile=coding`", md)
+
+        # Strict privacy: no coding prompts, code snippets, edit instructions, or model replies in JSON/MD
+        blob = json.dumps(report) + md
+        for sentinel in (
+            "SECRET_CODING_REPLY_TOKEN",
+            "# File: src/",
+            "Synthetic repository snapshot follows",
+            "Apply the next incremental edit",
+            "Edit Pass 1",
+            "Edit Pass 2",
+            "Edit constraint",
+        ):
+            self.assertNotIn(sentinel, blob, f"Coding sentinel {sentinel!r} leaked into report")
+
+    def test_cli_coding_flag_parsed_and_preserves_default(self):
+        ap = D.build_parser()
+        self.assertFalse(ap.parse_args(["--no-bench"]).coding)
+        self.assertTrue(ap.parse_args(["--no-bench", "--coding"]).coding)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_stem = Path(tmp) / "coding-probe"
+            res = subprocess.run(
+                [sys.executable, str(ROOT / "tintero.py"), "doctor", "--no-bench", "--coding",
+                 "--out", str(out_stem), "--quiet"],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(out_stem.with_suffix(".json").read_text(encoding="utf-8"))
+            D.validate_report_schema(data)
+            self.assertEqual(data["benchmark"]["workload_profile"], "coding")
+            self.assertEqual(data["benchmark"]["corpus_id"], D.CODING_CORPUS_ID)
 
 
 class DoctorWddmSpillTests(unittest.TestCase):
