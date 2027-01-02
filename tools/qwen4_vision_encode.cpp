@@ -39,6 +39,8 @@ int main(int argc, char** argv) {
         encoder.warmup();
         if (measure) {
             std::printf("MEM %zu %zu\n", encoder.weight_bytes(), encoder.work_bytes());
+            std::fflush(stdout);
+            std::this_thread::sleep_for(std::chrono::seconds(5));
             return 0;
         }
         const auto result = encoder.encode_file(image);
