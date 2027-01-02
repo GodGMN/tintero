@@ -934,8 +934,12 @@ struct Weights::Impl {
         return it->second;
     }
 
+    const strata::MetaValue* meta_get(const std::string& key) const {
+        return files.empty() ? nullptr : files[0]->get(key);
+    }
+
     const strata::MetaValue& metadata(const std::string& key) const {
-        const auto* value = files[0]->get(key);
+        const auto* value = meta_get(key);
         if (!value) throw std::runtime_error("Missing metadata: " + key);
         return *value;
     }
