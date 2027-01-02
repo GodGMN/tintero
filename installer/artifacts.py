@@ -11,14 +11,14 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-RELEASE = "0.4.1"
+RELEASE = "0.5.0"
 # Size, mtime and digest of files already checked, so a re-run skips hashing tens of GB.
 VERIFIED = Path(__file__).resolve().parents[1] / ".tintero" / "verified.json"
 ENGINES = {
-    "linux-aarch64-cuda.tar.gz": "5a114aa0df0544e91b49c098cd38730769f54b7d1ea774dcf37f8df06019ec9d",
-    "linux-x86_64-cuda.tar.gz": "738543a1a94a6c7b7c975fdcefeaf77739472fdb8af864d2dcd337d8ce0728ea",
-    "linux-x86_64-hip-gfx1100.tar.gz": "ae73c0c172828140a9689a51d5741cb76e19aac49a207d531533b053a1175966",
-    "windows-x86_64-cuda.zip": "237f4f47c2486e2d7ac0a0d49e4a0cdbf496bd37401eb6d20839e3a7e649b893",
+    "linux-aarch64-cuda.tar.gz": "60eaddf99e74cc13fe6f28843049f256fcee8b3a22769edd2e97080c4720cff0",
+    "linux-x86_64-cuda.tar.gz": "2fe8ff4e8a3bf1a2dcfc84ca995ac781173a49704cf5a8f1696dc47017d51113",
+    "linux-x86_64-hip-gfx1100.tar.gz": "c29c46677218688228f079c9b4c5be171617302fbed80d09cba6f9fac4d71b43",
+    "windows-x86_64-cuda.zip": "bbef756d9e319a26f66725e8e4e530d6206e521f738a4588c40ea59e8193eb4b",
 }
 
 # Remote path, exact size, LFS SHA-256. The engine discovers adjacent numbered shards.
