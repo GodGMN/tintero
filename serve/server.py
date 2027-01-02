@@ -5961,7 +5961,8 @@ class Service:
         self._say_malformed(parser)
         yield "done", {"finish": finish, "completion_tokens": n, "reasoning_tokens": reasoning_tokens,
                        "reused": (timings or {}).get("cache_n", 0),
-                       "timings": timings, "stop_sequence": matched if finish == "stop" else None}
+                       "timings": timings, "stop_sequence": matched if finish == "stop" else None,
+                       "token_ids": [int(t) for t in raw_ids]}
 
 
 CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups", "upload_mib", "disk_mib",
@@ -6234,6 +6235,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                              "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0}}
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
+            if req.get("return_token_ids") and x.get("token_ids") is not None:
+                last["choices"][0]["token_ids"] = x["token_ids"]
             yield last
 
 
@@ -6307,6 +6310,8 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
                                          **({"reasoning_content": lp_reasoning} if lp_reasoning else {})}
     if last.get("timings"):
         out["timings"] = last["timings"]
+    if last["choices"][0].get("token_ids") is not None:
+        out["choices"][0]["token_ids"] = last["choices"][0]["token_ids"]
     return out
 
 

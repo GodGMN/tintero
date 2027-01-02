@@ -446,8 +446,12 @@ python3 tools/prefix_disk_bench.py --restart --engine build/tintero --model /pat
 Use `"gpu": [0, 1]` in a single-sequence Qwen4 MoE configuration or pass `--gpus 2` to the native engine.
 The first visible GPU holds attention, KV and recurrent state, the router, shared experts and output.
 The second holds all routed experts of selected layers. At startup the loader measures free VRAM on
-GPU 1 after allocating scratch, leaves the configured VRAM reserve and places larger expert layers first.
-The remaining layers use the usual GPU 0 memory plan. Placement stays fixed for the life of the engine.
+GPU 1 after allocating scratch, leaves the configured VRAM reserve, and selects remote layers with a
+decode step-cost heuristic. The heuristic accounts for GPU 0 residency and expected cache hit rate,
+P2P versus pinned-host transfer cost, and GPU 0 vs GPU 1 memory bandwidth. If offloading would not
+improve estimated step cost over GPU 0 alone, the loader keeps all routed experts on GPU 0 and frees
+GPU 1 scratch. The remaining layers use the usual GPU 0 memory plan. Placement stays fixed for the
+life of the engine.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 ./build/tintero --model "$QWEN_GGUF" --gpus 2 --ctx 2048 --tokens 1,5,17,42,99,3 --gen 32
@@ -462,6 +466,8 @@ CUDA_VISIBLE_DEVICES=0,1 ./build/tintero --model "$QWEN_GGUF" --gpus 2 --ctx 204
   tensor-core MoE kernels on GPU 1 with double-buffered transfer/compute overlap.
 - `TINTERO_QWEN4_GPU1_PROFILE=1` measures copies, GPU 1 compute and GPU 0 stream waits with CUDA events.
   It defaults to off. See [Doctor](DOCTOR.md#qwen4-remote-experts-on-gpu-1) for the phase counters and timing limits.
+- `TINTERO_QWEN4_GPU1_COST=0` disables the step-cost heuristic and restores legacy size-only placement
+  (fills GPU 1 with the largest layers that fit). Defaults to `1`.
 - Use a single text sequence without a draft model, LoRA, slot parking or CPU reference mode.
   The two-GPU path disables embedded MTP, CUDA graphs and persistent prefix storage.
   Qwen3.5 dense and HIP still require a single GPU.

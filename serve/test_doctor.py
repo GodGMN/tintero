@@ -2022,5 +2022,317 @@ class DoctorDriftDispersionAndCodingTests(unittest.TestCase):
             self.assertEqual(data["benchmark"]["corpus_id"], D.CODING_CORPUS_ID)
 
 
+class DoctorWddmSpillTests(unittest.TestCase):
+    class _SequenceNvmlReader:
+        """Fake NVML reader returning scripted VRAM readings across probe and live sampling."""
+
+        quiet = True
+        off = False
+        skip: set[str] = set()
+
+        def __init__(self, vram_total_mib: int, used_mib_seq: list[int], *, name: str = "NVIDIA GeForce RTX 4070"):
+            self.vram_total_b = vram_total_mib * (1 << 20)
+            self.used_seq = list(used_mib_seq)
+            self.name = name
+            self.idx = 0
+
+        def _next_used_b(self) -> int:
+            val = self.used_seq[min(self.idx, len(self.used_seq) - 1)]
+            self.idx += 1
+            return val * (1 << 20)
+
+        def call(self, req):
+            op = req.get("op")
+            if op == "probe":
+                return {
+                    "ok": True,
+                    "driver_version": "576.28",
+                    "cuda_driver_version": "12.8",
+                    "gpus": [{
+                        "index": 0,
+                        "ok": True,
+                        "name": self.name,
+                        "pci": "0000:01:00",
+                        "arch": "8.9",
+                        "values": {
+                            "util": 5,
+                            "mem_used": self.used_seq[0] * (1 << 20),
+                            "mem_total": self.vram_total_b,
+                            "temp": 45,
+                            "power": 30.0,
+                            "power_limit": 200.0,
+                            "pcie_gen": 4,
+                            "pcie_gen_max": 4,
+                            "pcie_width": 16,
+                            "pcie_width_max": 16,
+                            "pcie_rx_mb": 100.0,
+                            "pcie_tx_mb": 50.0,
+                        },
+                    }],
+                }
+            if op == "info":
+                return {"ok": True, "gpus": [{"index": 0, "ok": True, "pci": "0000:01:00", "name": self.name}]}
+            if op == "read":
+                return {
+                    "ok": True,
+                    "gpus": [{
+                        "util": 88,
+                        "mem_used": self._next_used_b(),
+                        "mem_total": self.vram_total_b,
+                        "temp": 68,
+                        "power": 180.0,
+                        "pcie_gen": 4,
+                        "pcie_width": 16,
+                        "pcie_rx_mb": 4200.0,
+                        "pcie_tx_mb": 200.0,
+                    }],
+                }
+            return None
+
+        def _stop(self):
+            return None
+
+    class _SequenceWinShared:
+        """Fake Windows PDH shared-memory reader returning scripted MiB values."""
+
+        def __init__(self, shared_mib_seq: list[int]):
+            self.seq = list(shared_mib_seq)
+            self.pos = 0
+            self.luids = {0: "luid_0x00000000_0x0000dead"}
+
+        def ok(self):
+            return True
+
+        def read_all(self):
+            val = self.seq[min(self.pos, len(self.seq) - 1)]
+            self.pos += 1
+            return {0: val * (1 << 20)}
+
+        def close(self):
+            return None
+
+    def test_healthy_pinned_host_memory_above_1gib_free_vram_has_no_false_positive(self):
+        # 12 GB RTX 4070 with ~2.2 GiB VRAM free (> 1 GiB threshold) while CUDA HostExpertStore /
+        # zero-copy pins 4 GiB -> 9 GiB of Windows shared GPU memory: must NOT trigger wddm_spill.
+        state = _FakeTinteroState(max_context=4096)
+        httpd, url = start_fake_server(state)
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+
+        nvml = self._SequenceNvmlReader(12288, [9600, 9900, 10000, 10100, 10150])
+        shared = self._SequenceWinShared([4096, 5200, 6800, 8400, 9216])
+
+        with mock.patch.object(T, "amd_card", return_value=_AbsentAmdCard()):
+            report = D.run_doctor(
+                url=url,
+                depths=[1024],
+                gen_tokens=32,
+                repeats=1,
+                warmup_runs=0,
+                run_prefix_reuse=False,
+                nvml_reader=nvml,
+                win_shared_reader=shared,
+                allow_nvidia_smi=False,
+                sample_interval_s=0.01,
+            )
+        D.validate_report_schema(report)
+        md = D.render_markdown(report)
+
+        self.assertEqual(report["hardware"]["gpus"][0]["shared_used_mib"], 4096.0)
+        self.assertTrue(report["availability"]["wddm_shared_memory"]["available"])
+        ws = report["benchmark"]["wddm_spill"]
+        self.assertTrue(ws["available"])
+        self.assertFalse(ws["detected"])
+        self.assertEqual(ws["reason"], "vram_headroom_above_threshold")
+        self.assertEqual(ws["affected_depths"], [])
+        self.assertEqual(ws["warnings"], [])
+        self.assertGreaterEqual(ws["min_vram_free_mib"], D.WDDM_SPILL_FREE_VRAM_MIB)
+        self.assertGreaterEqual(ws["peak_shared_used_mib"], 5200.0)
+
+        d1k = report["benchmark"]["depths"][0]
+        self.assertFalse(d1k["summary"]["wddm_spill"])
+        self.assertIsNotNone(d1k["summary"]["peak_shared_used_mib"])
+        self.assertIsNotNone(d1k["cold_runs"][0]["telemetry_overall"]["shared_used_mib_max"])
+
+        self.assertNotIn("wddm_spill", md)
+        self.assertNotIn("luid_0x", json.dumps(report) + md)
+
+    def test_wddm_spill_under_1gib_free_vram_with_sustained_shared_growth_triggers_warning(self):
+        # 12 GB RTX 4070 with VRAM reserve forced to 0: free VRAM drops to ~380 MiB (< 1 GiB)
+        # while Windows shared GPU memory climbs steadily from 512 MiB to 2100 MiB.
+        state = _FakeTinteroState(max_context=4096)
+        httpd, url = start_fake_server(state)
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+
+        nvml = self._SequenceNvmlReader(12288, [11600, 11800, 11900, 11950, 11980])
+        shared = self._SequenceWinShared([512, 950, 1450, 1850, 2100])
+
+        with mock.patch.object(T, "amd_card", return_value=_AbsentAmdCard()):
+            report = D.run_doctor(
+                url=url,
+                depths=[1024],
+                gen_tokens=32,
+                repeats=1,
+                warmup_runs=0,
+                run_prefix_reuse=False,
+                nvml_reader=nvml,
+                win_shared_reader=shared,
+                allow_nvidia_smi=False,
+                sample_interval_s=0.01,
+            )
+        D.validate_report_schema(report)
+        md = D.render_markdown(report)
+
+        ws = report["benchmark"]["wddm_spill"]
+        self.assertTrue(ws["available"])
+        self.assertTrue(ws["detected"])
+        self.assertEqual(ws["reason"], "sustained_shared_growth_under_vram_pressure")
+        self.assertEqual(ws["affected_depths"], [1024])
+        self.assertLess(ws["min_vram_free_mib"], D.WDDM_SPILL_FREE_VRAM_MIB)
+        self.assertGreaterEqual(ws["max_shared_growth_mib"], D.WDDM_SPILL_GROWTH_MIB)
+        self.assertTrue(any("wddm_spill" in w for w in ws["warnings"]))
+        self.assertTrue(any("wddm_spill" in n for n in report["comparability_notes"]))
+
+        d1k = report["benchmark"]["depths"][0]
+        self.assertTrue(d1k["summary"]["wddm_spill"])
+        self.assertIn("WDDM shared memory spill (`wddm_spill`)", md)
+        self.assertIn("(wddm_spill)", md)
+        self.assertNotIn("luid_0x", json.dumps(report) + md)
+
+    def test_linux_without_pdh_keeps_shared_memory_null_and_na(self):
+        state = _FakeTinteroState(max_context=4096)
+        httpd, url = start_fake_server(state)
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+
+        nvml = self._SequenceNvmlReader(12288, [11900, 11950, 11980])
+        with mock.patch.object(T, "WINDOWS", False), mock.patch.object(T, "amd_card", return_value=_AbsentAmdCard()):
+            report = D.run_doctor(
+                url=url,
+                depths=[1024],
+                gen_tokens=32,
+                repeats=1,
+                warmup_runs=0,
+                run_prefix_reuse=False,
+                nvml_reader=nvml,
+                allow_nvidia_smi=False,
+                sample_interval_s=0.01,
+            )
+        D.validate_report_schema(report)
+        md = D.render_markdown(report)
+
+        self.assertIsNone(report["hardware"]["gpus"][0]["shared_used_mib"])
+        self.assertFalse(report["availability"]["wddm_shared_memory"]["available"])
+        self.assertEqual(report["availability"]["wddm_shared_memory"]["reason"], "windows_wddm_only")
+
+        ws = report["benchmark"]["wddm_spill"]
+        self.assertFalse(ws["available"])
+        self.assertFalse(ws["detected"])
+        self.assertEqual(ws["reason"], "shared_memory_telemetry_unavailable")
+        self.assertIsNone(ws["peak_shared_used_mib"])
+
+        d1k = report["benchmark"]["depths"][0]
+        self.assertIsNone(d1k["summary"]["peak_shared_used_mib"])
+        self.assertIsNone(d1k["summary"]["wddm_spill"])
+        ov = d1k["cold_runs"][0]["telemetry_overall"]
+        self.assertIsNone(ov["shared_used_mib_mean"])
+        self.assertIsNone(ov["shared_used_mib_max"])
+        self.assertIsNone(ov["shared_used_mib_delta"])
+        self.assertNotIn("wddm_spill", md)
+        self.assertIn("| Peak Shared (MiB) |", md)
+
+    def test_analyze_wddm_spill_edge_cases_and_schema_validation(self):
+        def _depth(nominal, *, decode_tok_s, vram_used, vram_free, shared_rows):
+            win = D.PhaseTelemetrySampler.summarize_window([
+                {"vram_used_mib": vram_used, "vram_free_mib": vram_free, "shared_used_mib": s}
+                for s in shared_rows
+            ])
+            run = {
+                "status": "ok",
+                "telemetry_prefill": win,
+                "telemetry_decode": win,
+                "telemetry_overall": win,
+            }
+            return {
+                "nominal_depth": nominal,
+                "status": "ok",
+                "cold_runs": [run],
+                "reuse_runs": [],
+                "summary": {
+                    "cold_decode_tok_s_median": decode_tok_s,
+                    "peak_vram_used_mib": win["vram_used_mib_max"],
+                    "min_vram_free_mib": win["vram_free_mib_min"],
+                    "peak_shared_used_mib": win["shared_used_mib_max"],
+                    "wddm_spill": None,
+                },
+            }
+
+        hw = {"gpus": [{"index": 0, "vram_total_mib": 12288.0, "vram_free_mib": 2400.0, "shared_used_mib": 500.0}]}
+
+        # 1. Pinned host memory grows at 1K while VRAM free > 1 GiB, then stays flat at 32K under tight VRAM:
+        #    must NOT false-positive at 32K because the growth happened while VRAM had > 1 GiB free.
+        bench_pinned_then_tight = {
+            "enabled": True,
+            "warmup": [],
+            "depths": [
+                _depth(1024, decode_tok_s=80.0, vram_used=9500.0, vram_free=2788.0, shared_rows=[500.0, 2000.0, 4000.0]),
+                _depth(32768, decode_tok_s=62.0, vram_used=11600.0, vram_free=688.0, shared_rows=[4000.0, 4020.0, 4010.0]),
+            ],
+        }
+        res1 = D.analyze_wddm_spill(hw, bench_pinned_then_tight)
+        self.assertFalse(res1["detected"])
+        self.assertEqual(res1["reason"], "no_sustained_spill_detected")
+        self.assertFalse(bench_pinned_then_tight["depths"][1]["summary"]["wddm_spill"])
+
+        # 2. Single-sample transient spike under tight VRAM that immediately reverts: must NOT trigger.
+        bench_transient = {
+            "enabled": True,
+            "warmup": [],
+            "depths": [
+                _depth(8192, decode_tok_s=75.0, vram_used=11700.0, vram_free=588.0,
+                       shared_rows=[500.0, 950.0, 505.0, 500.0]),
+            ],
+        }
+        res2 = D.analyze_wddm_spill(hw, bench_transient)
+        self.assertFalse(res2["detected"])
+
+        # 3. Cross-depth abrupt KV spill at 32K (shared jumps to flat 1800 MiB under < 1 GiB free VRAM).
+        bench_cross_depth = {
+            "enabled": True,
+            "warmup": [],
+            "depths": [
+                _depth(1024, decode_tok_s=80.0, vram_used=9800.0, vram_free=2488.0, shared_rows=[500.0, 510.0]),
+                _depth(32768, decode_tok_s=45.0, vram_used=12050.0, vram_free=238.0, shared_rows=[1800.0, 1810.0, 1820.0]),
+            ],
+        }
+        res3 = D.analyze_wddm_spill(hw, bench_cross_depth)
+        self.assertTrue(res3["detected"])
+        self.assertEqual(res3["affected_depths"], [32768])
+        self.assertFalse(bench_cross_depth["depths"][0]["summary"]["wddm_spill"])
+        self.assertTrue(bench_cross_depth["depths"][1]["summary"]["wddm_spill"])
+
+        # 4. Moderate shared growth (+180 MiB) + sharp decode collapse (80 -> 30 tok/s) under VRAM pressure.
+        bench_decode_drop = {
+            "enabled": True,
+            "warmup": [],
+            "depths": [
+                _depth(1024, decode_tok_s=80.0, vram_used=9800.0, vram_free=2488.0, shared_rows=[500.0, 500.0]),
+                _depth(32768, decode_tok_s=30.0, vram_used=11850.0, vram_free=438.0, shared_rows=[680.0, 685.0]),
+            ],
+        }
+        res4 = D.analyze_wddm_spill(hw, bench_decode_drop)
+        self.assertTrue(res4["detected"])
+        self.assertEqual(res4["reason"], "shared_growth_and_decode_drop_under_vram_pressure")
+        self.assertEqual(res4["affected_depths"], [32768])
+
+        # 5. Schema validator rejects unknown keys in benchmark.wddm_spill.
+        report = D.run_doctor(no_bench=True, nvml_reader=_AbsentNvmlReader(), allow_nvidia_smi=False)
+        D.validate_report_schema(report)
+        report["benchmark"]["wddm_spill"]["luid"] = "luid_0x00000000_0x00001234"
+        with self.assertRaisesRegex(ValueError, "wddm_spill"):
+            D.validate_report_schema(report)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

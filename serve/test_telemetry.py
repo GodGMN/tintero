@@ -553,5 +553,92 @@ class AmdWindows(unittest.TestCase):
                 self.assertFalse(T.amd_card(0).ok())
 
 
+class WinSharedMemoryTests(unittest.TestCase):
+    ADAPTERS = [
+        ("Intel(R) UHD Graphics", 0x8086, 128 << 20, 0, 0x1111),
+        ("NVIDIA GeForce RTX 4070", 0x10DE, 12 << 30, 0, 0x4070),
+        ("NVIDIA GeForce RTX 3060", 0x10DE, 12 << 30, 0, 0x3060),
+    ]
+    BUSES = {0x1111: 0, 0x4070: 1, 0x3060: 2}
+
+    class FakePdh:
+        def __init__(self, values):
+            self.v = values
+            self.closed = False
+
+        def ok(self):
+            return not self.closed
+
+        def values(self):
+            return self.v
+
+        def close(self):
+            self.closed = True
+
+    def test_inactive_on_non_windows(self):
+        with mock.patch.object(T, "WINDOWS", False):
+            w = T.WinSharedMemory([{"index": 0, "vendor": "nvidia", "pci": "0000:01:00", "name": "RTX 4070"}])
+        self.assertFalse(w.ok())
+        self.assertEqual(w.read_all(), {})
+
+    def test_matches_by_pci_bus_and_reads_shared_usage_bytes(self):
+        pdh = self.FakePdh({
+            "shared": [
+                ("luid_0x00000000_0x00004070_phys_0", float(1536 << 20)),
+                ("luid_0x00000000_0x00003060_phys_0", 0.0),
+                ("luid_0x00000000_0x00001111_phys_0", float(64 << 20)),
+            ]
+        })
+        cards = [
+            {"index": 0, "vendor": "nvidia", "pci": "0000:01:00", "name": "NVIDIA GeForce RTX 4070"},
+            {"index": 1, "vendor": "nvidia", "pci": "0000:02:00", "name": "NVIDIA GeForce RTX 3060"},
+        ]
+        w = T.WinSharedMemory(cards, adapters=self.ADAPTERS, pdh=pdh, bus_of=lambda hi, lo: self.BUSES.get(lo))
+        self.assertTrue(w.ok())
+        # Real zero (0 bytes) is distinct from missing (None).
+        self.assertEqual(w.read_all(), {0: 1536 << 20, 1: 0})
+        pdh.v = {"shared": [("luid_0x00000000_0x00004070_phys_0", float(2048 << 20))]}
+        self.assertEqual(w.read_all(), {0: 2048 << 20, 1: None})
+        w.close()
+        self.assertTrue(pdh.closed)
+        self.assertFalse(w.ok())
+
+    def test_falls_back_to_vendor_name_and_index_when_bus_unavailable(self):
+        pdh = self.FakePdh({"shared": [("luid_0x00000000_0x00004070_phys_0", float(512 << 20))]})
+        cards = [{"index": 0, "vendor": "nvidia", "pci": None, "name": "NVIDIA GeForce RTX 4070"}]
+        w = T.WinSharedMemory(cards, adapters=self.ADAPTERS, pdh=pdh, bus_of=lambda hi, lo: None)
+        self.assertTrue(w.ok())
+        self.assertEqual(w.read_all(), {0: 512 << 20})
+
+    def test_telemetry_injects_gpu_mem_shared_on_windows_nvml_only(self):
+        r = reader()
+        self.addCleanup(r._stop)
+
+        class FakeShared:
+            def __init__(self, cards):
+                self.cards = cards
+
+            def ok(self):
+                return True
+
+            def read_all(self):
+                return {0: 640 << 20, 1: 128 << 20}
+
+        with mock.patch.object(T, "WINDOWS", True), mock.patch.object(T, "WinSharedMemory", FakeShared):
+            t1 = T.Telemetry(gpu_index=0, reader=r, start=False)
+            s1 = t1.sample()
+            self.assertEqual(s1["gpu_mem_shared"], 640 << 20)
+
+            t2 = T.Telemetry(gpu_indices=[0, 1], reader=r, start=False)
+            s2 = t2.sample()
+            self.assertEqual(s2["gpu_mem_shared"], (640 + 128) << 20)
+            self.assertEqual([g["mem_shared"] for g in s2["gpus"]], [640 << 20, 128 << 20])
+
+        with mock.patch.object(T, "WINDOWS", False):
+            t_linux = T.Telemetry(gpu_index=0, reader=r, start=False)
+            s_linux = t_linux.sample()
+            self.assertNotIn("gpu_mem_shared", s_linux)
+
+
 if __name__ == "__main__":
     unittest.main()
