@@ -136,6 +136,12 @@ DEFAULT_WARMUP_GEN = 32
 DEFAULT_PREFIX_SUFFIX_TOKENS = 64
 MIN_PROMPT_TOKENS = 64
 
+# Windows WDDM silent shared-memory spill thresholds.
+WDDM_SPILL_FREE_VRAM_MIB = 1024.0
+WDDM_SPILL_GROWTH_MIB = 256.0
+WDDM_SPILL_DECODE_DROP_GROWTH_MIB = 128.0
+WDDM_SPILL_DECODE_DROP_RATIO = 0.40
+
 # ------------------------------------------------------------------------------------------------ allowlist schema
 ALLOWED_TOP_LEVEL_KEYS = frozenset({
     "schema_version",
@@ -179,7 +185,7 @@ ALLOWED_DRIVER_KEYS = frozenset({
 
 ALLOWED_GPU_KEYS = frozenset({
     "index", "name", "vendor", "arch",
-    "vram_total_mib", "vram_used_mib", "vram_free_mib",
+    "vram_total_mib", "vram_used_mib", "vram_free_mib", "shared_used_mib",
     "util_pct", "temp_c", "power_w", "power_limit_w",
     "pcie_gen_current", "pcie_gen_max", "pcie_own_gen",
     "pcie_width_current", "pcie_width_max", "pcie_path",
@@ -229,7 +235,9 @@ ALLOWED_ENGINE_CONFIG_KEYS = frozenset({
 ALLOWED_PER_GPU_TELEMETRY_WINDOW_KEYS = frozenset({
     "index",
     "gpu_util_pct_mean", "gpu_util_pct_max",
-    "vram_used_mib_max", "pcie_rx_mb_s_mean", "pcie_rx_mb_s_max",
+    "vram_used_mib_max", "vram_free_mib_min",
+    "shared_used_mib_mean", "shared_used_mib_max", "shared_used_mib_delta",
+    "pcie_rx_mb_s_mean", "pcie_rx_mb_s_max",
     "pcie_tx_mb_s_mean", "pcie_tx_mb_s_max",
     "pcie_gen_max_observed", "pcie_width_max_observed",
     "power_w_max", "temp_c_max",
@@ -237,7 +245,9 @@ ALLOWED_PER_GPU_TELEMETRY_WINDOW_KEYS = frozenset({
 
 ALLOWED_TELEMETRY_WINDOW_KEYS = frozenset({
     "sample_count", "gpu_util_pct_mean", "gpu_util_pct_max",
-    "vram_used_mib_max", "pcie_rx_mb_s_mean", "pcie_rx_mb_s_max",
+    "vram_used_mib_max", "vram_free_mib_min",
+    "shared_used_mib_mean", "shared_used_mib_max", "shared_used_mib_delta",
+    "pcie_rx_mb_s_mean", "pcie_rx_mb_s_max",
     "pcie_tx_mb_s_mean", "pcie_tx_mb_s_max",
     "pcie_gen_max_observed", "pcie_width_max_observed",
     "power_w_max", "temp_c_max", "ram_used_gib_max",
@@ -268,7 +278,7 @@ ALLOWED_PER_GPU_DEPTH_AGG_KEYS = frozenset({
     "prefill_gpu_util_pct_mean", "decode_gpu_util_pct_mean",
     "prefill_pcie_rx_mb_s_mean", "decode_pcie_rx_mb_s_mean",
     "prefill_pcie_tx_mb_s_mean", "decode_pcie_tx_mb_s_mean",
-    "peak_vram_used_mib",
+    "peak_vram_used_mib", "min_vram_free_mib", "peak_shared_used_mib",
     "pcie_gen_under_load", "pcie_width_under_load",
 })
 
@@ -284,9 +294,24 @@ ALLOWED_DEPTH_AGG_KEYS = frozenset({
     "prefill_gpu_util_pct_mean", "decode_gpu_util_pct_mean",
     "prefill_pcie_rx_mb_s_mean", "decode_pcie_rx_mb_s_mean",
     "prefill_pcie_tx_mb_s_mean", "decode_pcie_tx_mb_s_mean",
-    "peak_vram_used_mib", "peak_ram_used_gib",
+    "peak_vram_used_mib", "min_vram_free_mib", "peak_shared_used_mib", "wddm_spill",
+    "peak_ram_used_gib",
     "pcie_gen_under_load", "pcie_width_under_load",
     "per_gpu",
+})
+
+ALLOWED_WDDM_SPILL_KEYS = frozenset({
+    "available",
+    "detected",
+    "reason",
+    "vram_free_threshold_mib",
+    "shared_growth_threshold_mib",
+    "baseline_shared_used_mib",
+    "peak_shared_used_mib",
+    "max_shared_growth_mib",
+    "min_vram_free_mib",
+    "affected_depths",
+    "warnings",
 })
 
 ALLOWED_BENCHMARK_KEYS = frozenset({
@@ -295,7 +320,7 @@ ALLOWED_BENCHMARK_KEYS = frozenset({
     "calibrated_chars_per_token", "calibrated_template_overhead",
     "requested_depths", "gen_tokens", "repeats", "warmup_runs_requested",
     "prefix_reuse_enabled", "temperature", "reasoning_effort_sent",
-    "max_context", "warmup", "depths", "decode_summary",
+    "max_context", "warmup", "depths", "decode_summary", "wddm_spill",
 })
 
 ALLOWED_DIAGNOSTICS_KEYS = frozenset({
@@ -319,7 +344,7 @@ GPU1_PHASE_FIELDS = frozenset({"rows", "tiles", "bytes", "input_ms", "output_ms"
 ALLOWED_AVAILABILITY_KEYS = frozenset({
     "gpu_telemetry", "pcie_link", "pcie_transfers", "driver_info",
     "gguf_metadata", "expert_cache_per_request", "expert_cache_aggregate",
-    "speculative_decoding", "prefix_reuse",
+    "speculative_decoding", "prefix_reuse", "wddm_shared_memory",
 })
 
 
@@ -917,6 +942,7 @@ def _nvidia_smi_probe() -> tuple[str | None, list[dict[str, Any]]]:
             "vram_total_mib": clean_float(num(cols[3]), 1),
             "vram_used_mib": clean_float(num(cols[4]), 1),
             "vram_free_mib": clean_float(num(cols[5]), 1),
+            "shared_used_mib": None,
             "util_pct": clean_float(num(cols[6]), 1),
             "temp_c": clean_float(num(cols[7]), 1),
             "power_w": clean_float(num(cols[8]), 1),
@@ -966,9 +992,26 @@ def _pcie_warnings(gpus: list[dict[str, Any]]) -> list[str]:
     return notes
 
 
+def _read_win_shared_once(
+    cards: list[dict[str, Any]],
+    win_shared_reader: T.WinSharedMemory | None = None,
+) -> dict[int, int | None]:
+    """Read one snapshot of Windows WDDM shared GPU memory bytes per GPU index (empty on Linux/macOS)."""
+    if win_shared_reader is not None:
+        return win_shared_reader.read_all() if win_shared_reader.ok() else {}
+    if not T.WINDOWS or not cards:
+        return {}
+    reader = T.WinSharedMemory(cards)
+    try:
+        return reader.read_all() if reader.ok() else {}
+    finally:
+        reader.close()
+
+
 def probe_hardware(nvml_reader: T._Reader | None = None,
                    server_metrics: dict[str, Any] | None = None,
-                   allow_nvidia_smi: bool = True, *, memory_limits: bool = False) -> dict[str, Any]:
+                   allow_nvidia_smi: bool = True, *, memory_limits: bool = False,
+                   win_shared_reader: T.WinSharedMemory | None = None) -> dict[str, Any]:
     """Probe CPU, RAM/swap, drivers, and GPUs safely via serve/telemetry.py."""
     try:
         import psutil
@@ -1005,21 +1048,28 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
         probe_source = "nvml"
         nvidia_driver = rep.get("driver_version")
         cuda_driver = rep.get("cuda_driver_version")
-        for g in rep.get("gpus") or []:
-            if not isinstance(g, dict) or not g.get("ok"):
-                continue
+        ok_gpus = [g for g in (rep.get("gpus") or []) if isinstance(g, dict) and g.get("ok")]
+        shared_map = _read_win_shared_once(
+            [{"index": clean_int(g.get("index")), "vendor": "nvidia", "pci": g.get("pci"), "name": g.get("name")}
+             for g in ok_gpus],
+            win_shared_reader=win_shared_reader,
+        )
+        for g in ok_gpus:
             v = g.get("values") or {}
+            idx = clean_int(g.get("index"))
             total_b = v.get("mem_total")
             used_b = v.get("mem_used")
             free_b = (total_b - used_b) if (total_b is not None and used_b is not None) else None
+            shared_b = shared_map.get(idx) if idx is not None else None
             gpus.append(_allow_dict({
-                "index": clean_int(g.get("index")),
+                "index": idx,
                 "name": g.get("name"),
                 "vendor": "nvidia",
                 "arch": _clean_arch(g.get("arch")),
                 "vram_total_mib": clean_float(total_b / mib, 1) if total_b is not None else None,
                 "vram_used_mib": clean_float(used_b / mib, 1) if used_b is not None else None,
                 "vram_free_mib": clean_float(free_b / mib, 1) if free_b is not None else None,
+                "shared_used_mib": clean_float(shared_b / mib, 1) if shared_b is not None else None,
                 "util_pct": clean_float(v.get("util"), 1),
                 "temp_c": clean_float(v.get("temp"), 1),
                 "power_w": clean_float(v.get("power"), 1),
@@ -1048,6 +1098,14 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
         if smi_gpus:
             probe_source = "nvidia_smi"
             nvidia_driver = smi_drv
+            shared_map = _read_win_shared_once(
+                [{"index": g.get("index"), "vendor": "nvidia", "name": g.get("name")} for g in smi_gpus],
+                win_shared_reader=win_shared_reader,
+            )
+            for g in smi_gpus:
+                shared_b = shared_map.get(g.get("index"))
+                if shared_b is not None:
+                    g["shared_used_mib"] = clean_float(shared_b / mib, 1)
             gpus = smi_gpus
         else:
             # Try AMD cards (Linux amdgpu sysfs or Windows DXGI + PDH)
@@ -1060,6 +1118,7 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
                 total_b = v.get("mem_total")
                 used_b = v.get("mem_used")
                 free_b = (total_b - used_b) if (total_b is not None and used_b is not None) else None
+                shared_b = v.get("mem_shared")
                 gpus.append(_allow_dict({
                     "index": idx,
                     "name": card.name(),
@@ -1068,6 +1127,7 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
                     "vram_total_mib": clean_float(total_b / mib, 1) if total_b is not None else None,
                     "vram_used_mib": clean_float(used_b / mib, 1) if used_b is not None else None,
                     "vram_free_mib": clean_float(free_b / mib, 1) if free_b is not None else None,
+                    "shared_used_mib": clean_float(shared_b / mib, 1) if shared_b is not None else None,
                     "util_pct": clean_float(v.get("util"), 1),
                     "temp_c": clean_float(v.get("temp"), 1),
                     "power_w": clean_float(v.get("power"), 1),
@@ -1081,6 +1141,8 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
                     "pcie_rx_mb_s": None,
                     "pcie_tx_mb_s": None,
                 }, ALLOWED_GPU_KEYS))
+                if hasattr(card, "close"):
+                    card.close()
             if gpus:
                 amd_driver = _amdgpu_driver_version()
 
@@ -1093,6 +1155,9 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
             total_b = hw.get("gpu_mem_total")
             used_b = hw.get("gpu_mem_used")
             free_b = (total_b - used_b) if (total_b is not None and used_b is not None) else None
+            shared_b = hw.get("gpu_mem_shared")
+            if shared_b is None and win_shared_reader is not None and win_shared_reader.ok():
+                shared_b = win_shared_reader.read_all().get(0)
             name = st.get("gpu_name")
             vendor = "nvidia" if (name and "nvidia" in name.lower() or "rtx" in (name or "").lower()) else (
                 "amd" if (name and ("amd" in name.lower() or "radeon" in name.lower())) else "unknown"
@@ -1105,6 +1170,7 @@ def probe_hardware(nvml_reader: T._Reader | None = None,
                 "vram_total_mib": clean_float(total_b / mib, 1) if total_b is not None else None,
                 "vram_used_mib": clean_float(used_b / mib, 1) if used_b is not None else None,
                 "vram_free_mib": clean_float(free_b / mib, 1) if free_b is not None else None,
+                "shared_used_mib": clean_float(shared_b / mib, 1) if shared_b is not None else None,
                 "util_pct": clean_float(hw.get("gpu_util"), 1),
                 "temp_c": clean_float(hw.get("gpu_temp"), 1),
                 "power_w": clean_float(hw.get("gpu_power"), 1),
@@ -1860,9 +1926,11 @@ class PhaseTelemetrySampler:
     def __init__(self, *, client: TinteroClient | None = None,
                  nvml_reader: T._Reader | None = None, gpu_index: int = 0,
                  gpu_indices: list[int] | None = None,
+                 win_shared_reader: T.WinSharedMemory | None = None,
                  interval_s: float = 0.5):
         self.client = client
         self.nvml_reader = nvml_reader
+        self.win_shared_reader = win_shared_reader
         self.gpu_index = gpu_index
         seen: list[int] = []
         for idx in (gpu_indices if gpu_indices is not None else [gpu_index]):
@@ -1885,10 +1953,17 @@ class PhaseTelemetrySampler:
             self._amd = self._amd_cards.get(gpu_index)
 
     @staticmethod
-    def _extract_gpu_sample(g: dict[str, Any], mib: float, *, include_pcie_xfer: bool = True) -> dict[str, Any]:
+    def _extract_gpu_sample(g: dict[str, Any], mib: float, *, include_pcie_xfer: bool = True,
+                            shared_bytes: int | float | None = None) -> dict[str, Any]:
+        used_b = g.get("mem_used")
+        total_b = g.get("mem_total")
+        free_b = (total_b - used_b) if (total_b is not None and used_b is not None) else None
+        raw_shared = shared_bytes if shared_bytes is not None else g.get("mem_shared")
         out: dict[str, Any] = {
             "gpu_util": clean_float(g.get("util"), 1),
-            "vram_used_mib": clean_float(g["mem_used"] / mib, 1) if g.get("mem_used") is not None else None,
+            "vram_used_mib": clean_float(used_b / mib, 1) if used_b is not None else None,
+            "vram_free_mib": clean_float(max(0.0, free_b / mib), 1) if free_b is not None else None,
+            "shared_used_mib": clean_float(raw_shared / mib, 1) if raw_shared is not None else None,
             "pcie_gen": clean_int(g.get("pcie_gen")),
             "pcie_width": clean_int(g.get("pcie_width")),
             "power_w": clean_float(g.get("power"), 1),
@@ -1908,10 +1983,17 @@ class PhaseTelemetrySampler:
         if self.nvml_reader is not None and not self.nvml_reader.off:
             rep = self.nvml_reader.call({"op": "read", "idx": list(self.gpu_indices)})
             raw_gpus = (rep or {}).get("gpus") or []
+            shared_map = (
+                self.win_shared_reader.read_all()
+                if self.win_shared_reader is not None and self.win_shared_reader.ok()
+                else {}
+            )
             per_gpu: dict[int, dict[str, Any]] = {}
             for idx, g in zip(self.gpu_indices, raw_gpus):
                 if isinstance(g, dict):
-                    per_gpu[idx] = self._extract_gpu_sample(g, mib, include_pcie_xfer=True)
+                    per_gpu[idx] = self._extract_gpu_sample(
+                        g, mib, include_pcie_xfer=True, shared_bytes=shared_map.get(idx),
+                    )
             primary = per_gpu.get(self.gpu_index)
             if primary is None and per_gpu:
                 primary = next(iter(per_gpu.values()))
@@ -1939,8 +2021,16 @@ class PhaseTelemetrySampler:
             m = self.client.get_json("/metrics", timeout=3.0)
             hw = (m or {}).get("hardware") if isinstance(m, dict) else None
             if isinstance(hw, dict):
+                used_b = hw.get("gpu_mem_used")
+                total_b = hw.get("gpu_mem_total")
+                free_b = (total_b - used_b) if (total_b is not None and used_b is not None) else None
+                shared_b = hw.get("gpu_mem_shared")
+                if shared_b is None and self.win_shared_reader is not None and self.win_shared_reader.ok():
+                    shared_b = self.win_shared_reader.read_all().get(self.gpu_index)
                 sample["gpu_util"] = clean_float(hw.get("gpu_util"), 1)
-                sample["vram_used_mib"] = clean_float(hw["gpu_mem_used"] / mib, 1) if hw.get("gpu_mem_used") is not None else None
+                sample["vram_used_mib"] = clean_float(used_b / mib, 1) if used_b is not None else None
+                sample["vram_free_mib"] = clean_float(max(0.0, free_b / mib), 1) if free_b is not None else None
+                sample["shared_used_mib"] = clean_float(shared_b / mib, 1) if shared_b is not None else None
                 sample["pcie_rx_mb_s"] = clean_float(hw.get("gpu_pcie_rx_mb"), 2)
                 sample["pcie_tx_mb_s"] = clean_float(hw.get("gpu_pcie_tx_mb"), 2)
                 sample["pcie_gen"] = clean_int(hw.get("gpu_pcie_gen"))
@@ -1978,6 +2068,9 @@ class PhaseTelemetrySampler:
             self.samples.append(self._read_once())
         except Exception:  # noqa: BLE001
             pass
+        for card in self._amd_cards.values():
+            if hasattr(card, "close"):
+                card.close()
 
     @staticmethod
     def _summarize_gpu_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1989,6 +2082,8 @@ class PhaseTelemetrySampler:
 
         u = vals("gpu_util")
         vram = vals("vram_used_mib")
+        vfree = vals("vram_free_mib")
+        shared = vals("shared_used_mib")
         rx = vals("pcie_rx_mb_s")
         tx = vals("pcie_tx_mb_s")
         pg = ivals("pcie_gen")
@@ -1999,6 +2094,10 @@ class PhaseTelemetrySampler:
             "gpu_util_pct_mean": round(sum(u) / len(u), 1) if u else None,
             "gpu_util_pct_max": round(max(u), 1) if u else None,
             "vram_used_mib_max": round(max(vram), 1) if vram else None,
+            "vram_free_mib_min": round(min(vfree), 1) if vfree else None,
+            "shared_used_mib_mean": round(sum(shared) / len(shared), 1) if shared else None,
+            "shared_used_mib_max": round(max(shared), 1) if shared else None,
+            "shared_used_mib_delta": round(shared[-1] - shared[0], 1) if len(shared) >= 2 else None,
             "pcie_rx_mb_s_mean": round(sum(rx) / len(rx), 2) if rx else None,
             "pcie_rx_mb_s_max": round(max(rx), 2) if rx else None,
             "pcie_tx_mb_s_mean": round(sum(tx) / len(tx), 2) if tx else None,
@@ -2426,6 +2525,8 @@ def _aggregate_depth(cold_runs: list[dict[str, Any]], reuse_runs: list[dict[str,
     pp_tx = tel_nums(cold_runs, "telemetry_prefill", "pcie_tx_mb_s_mean")
     tg_tx = tel_nums(all_runs, "telemetry_decode", "pcie_tx_mb_s_mean")
     vram_peaks = tel_nums(all_runs, "telemetry_overall", "vram_used_mib_max")
+    vram_free_mins = tel_nums(all_runs, "telemetry_overall", "vram_free_mib_min")
+    shared_peaks = tel_nums(all_runs, "telemetry_overall", "shared_used_mib_max")
     ram_peaks = tel_nums(all_runs, "telemetry_overall", "ram_used_gib_max")
     pcie_gens = [int(v) for v in tel_nums(all_runs, "telemetry_overall", "pcie_gen_max_observed")]
     pcie_widths = [int(v) for v in tel_nums(all_runs, "telemetry_overall", "pcie_width_max_observed")]
@@ -2482,6 +2583,9 @@ def _aggregate_depth(cold_runs: list[dict[str, Any]], reuse_runs: list[dict[str,
         "prefill_pcie_tx_mb_s_mean": round(sum(pp_tx) / len(pp_tx), 2) if pp_tx else None,
         "decode_pcie_tx_mb_s_mean": round(sum(tg_tx) / len(tg_tx), 2) if tg_tx else None,
         "peak_vram_used_mib": round(max(vram_peaks), 1) if vram_peaks else None,
+        "min_vram_free_mib": round(min(vram_free_mins), 1) if vram_free_mins else None,
+        "peak_shared_used_mib": round(max(shared_peaks), 1) if shared_peaks else None,
+        "wddm_spill": None,
         "peak_ram_used_gib": round(max(ram_peaks), 2) if ram_peaks else None,
         "pcie_gen_under_load": max(pcie_gens) if pcie_gens else None,
         "pcie_width_under_load": max(pcie_widths) if pcie_widths else None,
@@ -2496,6 +2600,8 @@ def _aggregate_depth(cold_runs: list[dict[str, Any]], reuse_runs: list[dict[str,
             g_pp_tx = per_gpu_tel_nums(cold_runs, "telemetry_prefill", idx, "pcie_tx_mb_s_mean")
             g_tg_tx = per_gpu_tel_nums(all_runs, "telemetry_decode", idx, "pcie_tx_mb_s_mean")
             g_vram = per_gpu_tel_nums(all_runs, "telemetry_overall", idx, "vram_used_mib_max")
+            g_vfree = per_gpu_tel_nums(all_runs, "telemetry_overall", idx, "vram_free_mib_min")
+            g_shared = per_gpu_tel_nums(all_runs, "telemetry_overall", idx, "shared_used_mib_max")
             g_gen = [int(v) for v in per_gpu_tel_nums(all_runs, "telemetry_overall", idx, "pcie_gen_max_observed")]
             g_wid = [int(v) for v in per_gpu_tel_nums(all_runs, "telemetry_overall", idx, "pcie_width_max_observed")]
             per_gpu_agg.append(_allow_dict({
@@ -2507,6 +2613,8 @@ def _aggregate_depth(cold_runs: list[dict[str, Any]], reuse_runs: list[dict[str,
                 "prefill_pcie_tx_mb_s_mean": round(sum(g_pp_tx) / len(g_pp_tx), 2) if g_pp_tx else None,
                 "decode_pcie_tx_mb_s_mean": round(sum(g_tg_tx) / len(g_tg_tx), 2) if g_tg_tx else None,
                 "peak_vram_used_mib": round(max(g_vram), 1) if g_vram else None,
+                "min_vram_free_mib": round(min(g_vfree), 1) if g_vfree else None,
+                "peak_shared_used_mib": round(max(g_shared), 1) if g_shared else None,
                 "pcie_gen_under_load": max(g_gen) if g_gen else None,
                 "pcie_width_under_load": max(g_wid) if g_wid else None,
             }, ALLOWED_PER_GPU_DEPTH_AGG_KEYS))
@@ -2533,6 +2641,7 @@ def _execute_measured_request(
     gpu_index: int,
     sample_interval_s: float,
     gpu_indices: list[int] | None = None,
+    win_shared_reader: T.WinSharedMemory | None = None,
 ) -> tuple[dict[str, Any], int | None]:
     """Run one request with live telemetry and reconcile against GET /metrics?requests=all.
 
@@ -2543,7 +2652,8 @@ def _execute_measured_request(
 
     sampler = PhaseTelemetrySampler(
         client=client, nvml_reader=nvml_reader, gpu_index=gpu_index,
-        gpu_indices=gpu_indices, interval_s=sample_interval_s,
+        gpu_indices=gpu_indices, win_shared_reader=win_shared_reader,
+        interval_s=sample_interval_s,
     )
     sampler.start()
     try:
@@ -2596,6 +2706,7 @@ def run_benchmark(
     nvml_reader: T._Reader | None,
     gpu_index: int = 0,
     gpu_indices: list[int] | None = None,
+    win_shared_reader: T.WinSharedMemory | None = None,
     sample_interval_s: float = 0.5,
     simulated_engine: bool = False,
     log=lambda s: None,
@@ -2642,7 +2753,8 @@ def run_benchmark(
                 client, model_id, w_prompt, warmup_gen,
                 phase="warmup", repeat=w_idx + 1, target_prompt_tokens=warmup_target,
                 temperature=temperature, reasoning_effort=reasoning_effort, seed=100 + w_idx,
-                nvml_reader=nvml_reader, gpu_index=gpu_index, gpu_indices=gpu_indices, sample_interval_s=sample_interval_s,
+                nvml_reader=nvml_reader, gpu_index=gpu_index, gpu_indices=gpu_indices,
+                win_shared_reader=win_shared_reader, sample_interval_s=sample_interval_s,
             )
             if w_res["status"] == "ok" and not exact_tok and w_res.get("prompt_tokens"):
                 prompt_gen.update_calibration(w_prompt, w_res["prompt_tokens"])
@@ -2691,7 +2803,8 @@ def run_benchmark(
                 client, model_id, cold_prompt, gen_tokens,
                 phase="prefill_cold", repeat=rep, target_prompt_tokens=cold_target,
                 temperature=temperature, reasoning_effort=reasoning_effort, seed=42 + rep,
-                nvml_reader=nvml_reader, gpu_index=gpu_index, gpu_indices=gpu_indices, sample_interval_s=sample_interval_s,
+                nvml_reader=nvml_reader, gpu_index=gpu_index, gpu_indices=gpu_indices,
+                win_shared_reader=win_shared_reader, sample_interval_s=sample_interval_s,
             )
             # If character-calibrated prompt slightly overshot max_context, recalibrate once and retry.
             if cold_res["status"] == "error" and overflow_n and not exact_tok:
@@ -2706,7 +2819,8 @@ def run_benchmark(
                     client, model_id, cold_prompt, gen_tokens,
                     phase="prefill_cold", repeat=rep, target_prompt_tokens=retry_target,
                     temperature=temperature, reasoning_effort=reasoning_effort, seed=42 + rep,
-                    nvml_reader=nvml_reader, gpu_index=gpu_index, gpu_indices=gpu_indices, sample_interval_s=sample_interval_s,
+                    nvml_reader=nvml_reader, gpu_index=gpu_index, gpu_indices=gpu_indices,
+                    win_shared_reader=win_shared_reader, sample_interval_s=sample_interval_s,
                 )
             elif cold_res["status"] == "ok" and not exact_tok and cold_res.get("prompt_tokens"):
                 prompt_gen.update_calibration(cold_prompt, cold_res["prompt_tokens"])
@@ -2730,7 +2844,8 @@ def run_benchmark(
                         phase="prefix_reuse", repeat=rep,
                         target_prompt_tokens=reuse_target or (actual_cold_toks + suffix_budget),
                         temperature=temperature, reasoning_effort=reasoning_effort, seed=142 + rep,
-                        nvml_reader=nvml_reader, gpu_index=gpu_index, gpu_indices=gpu_indices, sample_interval_s=sample_interval_s,
+                        nvml_reader=nvml_reader, gpu_index=gpu_index, gpu_indices=gpu_indices,
+                        win_shared_reader=win_shared_reader, sample_interval_s=sample_interval_s,
                     )
                     reuse_runs.append(reuse_res)
 
@@ -2783,6 +2898,289 @@ def run_benchmark(
     }, ALLOWED_BENCHMARK_KEYS)
 
 
+def analyze_wddm_spill(
+    hardware: dict[str, Any],
+    benchmark: dict[str, Any],
+    *,
+    gpu_index: int = 0,
+) -> dict[str, Any]:
+    """Detect silent Windows WDDM shared-memory spill without false positives from CUDA pinned host memory.
+
+    Legitimate CUDA host pinned allocations (HostExpertStore, TINTERO_QWEN4_ZERO_COPY) appear in Windows
+    shared GPU memory while dedicated VRAM still has headroom. Spill is flagged only when free dedicated VRAM
+    drops below WDDM_SPILL_FREE_VRAM_MIB (1024 MiB) and shared GPU memory grows in a sustained way during a
+    measured phase or relative to the last healthy baseline (or grows moderately alongside a sharp decode drop).
+    """
+    gpus = (hardware or {}).get("gpus") or []
+    target_gpu = next((g for g in gpus if isinstance(g, dict) and g.get("index") == gpu_index), None)
+    if target_gpu is None and gpus and isinstance(gpus[0], dict):
+        target_gpu = gpus[0]
+
+    gpu_vram_total = (
+        float(target_gpu["vram_total_mib"])
+        if isinstance(target_gpu, dict)
+        and isinstance(target_gpu.get("vram_total_mib"), (int, float))
+        and not isinstance(target_gpu.get("vram_total_mib"), bool)
+        else None
+    )
+    baseline_shared = (
+        float(target_gpu["shared_used_mib"])
+        if isinstance(target_gpu, dict)
+        and isinstance(target_gpu.get("shared_used_mib"), (int, float))
+        and not isinstance(target_gpu.get("shared_used_mib"), bool)
+        else None
+    )
+    baseline_free = (
+        float(target_gpu["vram_free_mib"])
+        if isinstance(target_gpu, dict)
+        and isinstance(target_gpu.get("vram_free_mib"), (int, float))
+        and not isinstance(target_gpu.get("vram_free_mib"), bool)
+        else None
+    )
+
+    def _is_num(val: Any) -> bool:
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+    def _win_vram_free(w: Any) -> float | None:
+        if not isinstance(w, dict):
+            return None
+        if _is_num(w.get("vram_free_mib_min")):
+            return float(w["vram_free_mib_min"])
+        if gpu_vram_total is not None and _is_num(w.get("vram_used_mib_max")):
+            return max(0.0, gpu_vram_total - float(w["vram_used_mib_max"]))
+        return None
+
+    def _run_windows(run: dict[str, Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for k in ("telemetry_prefill", "telemetry_decode", "telemetry_overall"):
+            w = run.get(k)
+            if isinstance(w, dict):
+                out.append(w)
+        return out
+
+    warmup_runs = (benchmark or {}).get("warmup") or []
+    depths = (benchmark or {}).get("depths") or []
+
+    all_measured_runs: list[dict[str, Any]] = []
+    for d in depths:
+        if isinstance(d, dict):
+            all_measured_runs.extend(d.get("cold_runs") or [])
+            all_measured_runs.extend(d.get("reuse_runs") or [])
+
+    has_run_shared = any(
+        _is_num(w.get("shared_used_mib_max")) or _is_num(w.get("shared_used_mib_mean"))
+        for r in (list(warmup_runs) + all_measured_runs)
+        if isinstance(r, dict)
+        for w in _run_windows(r)
+    )
+    has_any_shared = baseline_shared is not None or has_run_shared
+
+    if not (benchmark or {}).get("enabled"):
+        return _allow_dict({
+            "available": has_any_shared,
+            "detected": False,
+            "reason": "benchmark_not_run" if has_any_shared else "shared_memory_telemetry_unavailable",
+            "vram_free_threshold_mib": WDDM_SPILL_FREE_VRAM_MIB,
+            "shared_growth_threshold_mib": WDDM_SPILL_GROWTH_MIB,
+            "baseline_shared_used_mib": clean_float(baseline_shared, 1),
+            "peak_shared_used_mib": clean_float(baseline_shared, 1),
+            "max_shared_growth_mib": None,
+            "min_vram_free_mib": clean_float(baseline_free, 1),
+            "affected_depths": [],
+            "warnings": [],
+        }, ALLOWED_WDDM_SPILL_KEYS)
+
+    if not has_any_shared:
+        for d in depths:
+            if isinstance(d, dict) and isinstance(d.get("summary"), dict):
+                d["summary"]["wddm_spill"] = None
+        return _allow_dict({
+            "available": False,
+            "detected": False,
+            "reason": "shared_memory_telemetry_unavailable",
+            "vram_free_threshold_mib": WDDM_SPILL_FREE_VRAM_MIB,
+            "shared_growth_threshold_mib": WDDM_SPILL_GROWTH_MIB,
+            "baseline_shared_used_mib": None,
+            "peak_shared_used_mib": None,
+            "max_shared_growth_mib": None,
+            "min_vram_free_mib": None,
+            "affected_depths": [],
+            "warnings": [],
+        }, ALLOWED_WDDM_SPILL_KEYS)
+
+    ref_shared: float | None = baseline_shared
+    peak_shared: float | None = baseline_shared
+    min_vram_free: float | None = baseline_free
+    max_growth_under_pressure: float | None = None
+    any_vram_pressure = False
+    affected_depths: list[int] = []
+    trigger_kinds: set[str] = set()
+
+    # Warmup runs with healthy VRAM headroom establish the pinned-host baseline before measured depths.
+    for w_run in warmup_runs:
+        if not isinstance(w_run, dict):
+            continue
+        ov = w_run.get("telemetry_overall")
+        if not isinstance(ov, dict):
+            continue
+        w_free = _win_vram_free(ov)
+        w_peak = float(ov["shared_used_mib_max"]) if _is_num(ov.get("shared_used_mib_max")) else None
+        if w_peak is not None:
+            peak_shared = w_peak if peak_shared is None else max(peak_shared, w_peak)
+            if w_free is None or w_free >= WDDM_SPILL_FREE_VRAM_MIB:
+                ref_shared = w_peak if ref_shared is None else max(ref_shared, w_peak)
+
+    shallow_decode_tok_s: float | None = None
+
+    for d in depths:
+        if not isinstance(d, dict) or d.get("status") == "skipped" or not isinstance(d.get("summary"), dict):
+            continue
+        summary = d["summary"]
+        runs = [r for r in ((d.get("cold_runs") or []) + (d.get("reuse_runs") or [])) if isinstance(r, dict)]
+
+        depth_shared_peaks: list[float] = []
+        depth_shared_means: list[float] = []
+        depth_vram_frees: list[float] = []
+
+        for r in runs:
+            ov = r.get("telemetry_overall")
+            if isinstance(ov, dict):
+                if _is_num(ov.get("shared_used_mib_mean")):
+                    depth_shared_means.append(float(ov["shared_used_mib_mean"]))
+            for w in _run_windows(r):
+                if _is_num(w.get("shared_used_mib_max")):
+                    depth_shared_peaks.append(float(w["shared_used_mib_max"]))
+                wf = _win_vram_free(w)
+                if wf is not None:
+                    depth_vram_frees.append(wf)
+
+        if not depth_shared_peaks and not depth_shared_means:
+            summary["wddm_spill"] = None
+            continue
+
+        depth_peak = max(depth_shared_peaks) if depth_shared_peaks else max(depth_shared_means)
+        peak_shared = depth_peak if peak_shared is None else max(peak_shared, depth_peak)
+        if summary.get("peak_shared_used_mib") is None:
+            summary["peak_shared_used_mib"] = round(depth_peak, 1)
+
+        depth_min_free = min(depth_vram_frees) if depth_vram_frees else None
+        if depth_min_free is not None:
+            if summary.get("min_vram_free_mib") is None:
+                summary["min_vram_free_mib"] = round(depth_min_free, 1)
+            min_vram_free = depth_min_free if min_vram_free is None else min(min_vram_free, depth_min_free)
+
+        cur_decode = (
+            float(summary["cold_decode_tok_s_median"])
+            if _is_num(summary.get("cold_decode_tok_s_median"))
+            else (float(summary["reuse_decode_tok_s_median"]) if _is_num(summary.get("reuse_decode_tok_s_median")) else None)
+        )
+
+        # Gate 1: >1 GiB free VRAM means shared GPU memory growth is legitimate host pinned memory, not WDDM spill.
+        if depth_min_free is None or depth_min_free >= WDDM_SPILL_FREE_VRAM_MIB:
+            summary["wddm_spill"] = False
+            ref_shared = depth_peak if ref_shared is None else max(ref_shared, depth_peak)
+            if shallow_decode_tok_s is None and cur_decode is not None:
+                shallow_decode_tok_s = cur_decode
+            continue
+
+        any_vram_pressure = True
+
+        # Within-window sustained growth while VRAM free is below threshold.
+        within_deltas: list[float] = []
+        for r in runs:
+            for w in _run_windows(r):
+                wf = _win_vram_free(w)
+                if (wf is None or wf < WDDM_SPILL_FREE_VRAM_MIB) and _is_num(w.get("shared_used_mib_delta")):
+                    within_deltas.append(float(w["shared_used_mib_delta"]))
+        within_growth = max(within_deltas) if within_deltas else None
+
+        # Cross-depth sustained growth relative to the last healthy shared-memory baseline.
+        sustained_level = max(depth_shared_means) if depth_shared_means else depth_peak
+        ref_growth = (sustained_level - ref_shared) if ref_shared is not None else None
+
+        candidates = [v for v in (within_growth, ref_growth) if v is not None]
+        depth_growth = max(candidates) if candidates else None
+        if depth_growth is not None:
+            max_growth_under_pressure = (
+                depth_growth if max_growth_under_pressure is None else max(max_growth_under_pressure, depth_growth)
+            )
+
+        decode_drop_ratio = (
+            (shallow_decode_tok_s - cur_decode) / shallow_decode_tok_s
+            if shallow_decode_tok_s is not None and shallow_decode_tok_s > 0 and cur_decode is not None
+            else None
+        )
+
+        sustained_spill = depth_growth is not None and depth_growth >= WDDM_SPILL_GROWTH_MIB
+        decode_drop_spill = (
+            depth_growth is not None
+            and depth_growth >= WDDM_SPILL_DECODE_DROP_GROWTH_MIB
+            and decode_drop_ratio is not None
+            and decode_drop_ratio >= WDDM_SPILL_DECODE_DROP_RATIO
+        )
+
+        if sustained_spill or decode_drop_spill:
+            summary["wddm_spill"] = True
+            nominal = clean_int(d.get("nominal_depth"))
+            if nominal is not None and nominal not in affected_depths:
+                affected_depths.append(nominal)
+            if sustained_spill:
+                trigger_kinds.add("sustained")
+            if decode_drop_spill:
+                trigger_kinds.add("decode_drop")
+        else:
+            summary["wddm_spill"] = False
+            if shallow_decode_tok_s is None and cur_decode is not None:
+                shallow_decode_tok_s = cur_decode
+            if ref_shared is None and depth_shared_means:
+                ref_shared = min(depth_shared_means)
+
+    detected = bool(affected_depths)
+    warnings: list[str] = []
+    if detected:
+        reason = (
+            "sustained_shared_growth_under_vram_pressure"
+            if "sustained" in trigger_kinds
+            else "shared_growth_and_decode_drop_under_vram_pressure"
+        )
+        depth_labels = ", ".join(format_depth_label(dep) for dep in affected_depths)
+        min_free_s = f"{min_vram_free:.0f}" if min_vram_free is not None else "N/A"
+        growth_s = f"+{max_growth_under_pressure:.0f}" if max_growth_under_pressure is not None else "N/A"
+        peak_s = f"{peak_shared:.0f}" if peak_shared is not None else "N/A"
+        if reason == "shared_growth_and_decode_drop_under_vram_pressure":
+            warnings.append(
+                f"WDDM spill detected (`wddm_spill`) at depth(s) {depth_labels}: "
+                f"free VRAM dropped to {min_free_s} MiB (< {WDDM_SPILL_FREE_VRAM_MIB:.0f} MiB), "
+                f"shared GPU memory grew by {growth_s} MiB (peak {peak_s} MiB), and decode throughput dropped sharply. "
+                "Reduce --max-context, increase VRAM reserve, or lower expert/KV cache budget."
+            )
+        else:
+            warnings.append(
+                f"WDDM spill detected (`wddm_spill`) at depth(s) {depth_labels}: "
+                f"free VRAM dropped to {min_free_s} MiB (< {WDDM_SPILL_FREE_VRAM_MIB:.0f} MiB) "
+                f"while shared GPU memory grew by {growth_s} MiB (peak {peak_s} MiB). "
+                "Reduce --max-context, increase VRAM reserve, or lower expert/KV cache budget."
+            )
+    elif not any_vram_pressure:
+        reason = "vram_headroom_above_threshold"
+    else:
+        reason = "no_sustained_spill_detected"
+
+    return _allow_dict({
+        "available": True,
+        "detected": detected,
+        "reason": reason,
+        "vram_free_threshold_mib": WDDM_SPILL_FREE_VRAM_MIB,
+        "shared_growth_threshold_mib": WDDM_SPILL_GROWTH_MIB,
+        "baseline_shared_used_mib": clean_float(baseline_shared, 1),
+        "peak_shared_used_mib": clean_float(peak_shared, 1),
+        "max_shared_growth_mib": clean_float(max_growth_under_pressure, 1),
+        "min_vram_free_mib": clean_float(min_vram_free, 1),
+        "affected_depths": affected_depths,
+        "warnings": warnings,
+    }, ALLOWED_WDDM_SPILL_KEYS)
+
+
 # ------------------------------------------------------------------------------------------------ availability & notes
 def build_availability_and_notes(
     hardware: dict[str, Any],
@@ -2819,6 +3217,15 @@ def build_availability_and_notes(
     reuse_runs = [r for d in (benchmark.get("depths") or []) for r in (d.get("reuse_runs") or []) if r.get("status") == "ok"]
     has_reused_field = any(r.get("reused_tokens") is not None for r in reuse_runs)
     any_prefix_reused = any((r.get("reused_tokens") or 0) > 0 for r in reuse_runs)
+    wddm_info = benchmark.get("wddm_spill") if isinstance(benchmark.get("wddm_spill"), dict) else {}
+    has_shared_mem = (
+        any(g.get("shared_used_mib") is not None for g in gpus)
+        or bool(wddm_info.get("available"))
+        or any(
+            isinstance(r.get("telemetry_overall"), dict) and r["telemetry_overall"].get("shared_used_mib_max") is not None
+            for r in all_runs
+        )
+    )
 
     availability = _allow_dict({
         "gpu_telemetry": {
@@ -2880,6 +3287,12 @@ def build_availability_and_notes(
                 else "prefix_reuse_not_run_or_not_reported"
             ),
         },
+        "wddm_shared_memory": {
+            "available": has_shared_mem,
+            "reason": None if has_shared_mem else (
+                "windows_wddm_only" if not T.WINDOWS else "windows_pdh_shared_memory_unavailable"
+            ),
+        },
     }, ALLOWED_AVAILABILITY_KEYS)
 
     notes: list[str] = [
@@ -2911,6 +3324,8 @@ def build_availability_and_notes(
             f"(reason: {wmma_diag.get('reason') or 'layout_mismatch'})."
         )
     notes.extend(hardware.get("pcie_warnings") or [])
+    if wddm_info.get("detected"):
+        notes.extend(wddm_info.get("warnings") or [])
     return availability, notes
 
 
@@ -3007,6 +3422,23 @@ def validate_report_schema(report: dict[str, Any]) -> None:
                 extra_pg = set(item.keys()) - ALLOWED_PER_GPU_DEPTH_AGG_KEYS
                 if extra_pg:
                     raise ValueError(f"Disallowed keys in depth summary.per_gpu: {sorted(extra_pg)}")
+    wddm_spill = (report.get("benchmark") or {}).get("wddm_spill")
+    if wddm_spill is not None:
+        if not isinstance(wddm_spill, dict):
+            raise ValueError("benchmark.wddm_spill must be a dict")
+        extra_ws = set(wddm_spill.keys()) - ALLOWED_WDDM_SPILL_KEYS
+        if extra_ws:
+            raise ValueError(f"Disallowed keys in benchmark.wddm_spill: {sorted(extra_ws)}")
+        if not isinstance(wddm_spill.get("available"), bool) or not isinstance(wddm_spill.get("detected"), bool):
+            raise ValueError("benchmark.wddm_spill available and detected must be bool")
+        if not isinstance(wddm_spill.get("affected_depths"), list) or any(
+            type(d) is not int for d in wddm_spill["affected_depths"]
+        ):
+            raise ValueError("benchmark.wddm_spill.affected_depths must be a list of ints")
+        if not isinstance(wddm_spill.get("warnings"), list) or any(
+            not isinstance(w, str) for w in wddm_spill["warnings"]
+        ):
+            raise ValueError("benchmark.wddm_spill.warnings must be a list of strings")
 
 
 # ------------------------------------------------------------------------------------------------ markdown renderer
@@ -3120,17 +3552,18 @@ def render_markdown(report: dict[str, Any]) -> str:
     if hw["gpus"]:
         lines += [
             "",
-            "| GPU | Vendor | Arch | VRAM used / total (MiB) | Util % | PCIe link (cur / max) | PCIe RX / TX (MB/s) | Temp / Power |",
-            "|---|---|---|---:|---:|---|---:|---|",
+            "| GPU | Vendor | Arch | VRAM used / total (MiB) | Shared (MiB) | Util % | PCIe link (cur / max) | PCIe RX / TX (MB/s) | Temp / Power |",
+            "|---|---|---|---:|---:|---:|---|---:|---|",
         ]
         for g in hw["gpus"]:
             vram = f"{_fmt(g.get('vram_used_mib'), '', 0)} / {_fmt(g.get('vram_total_mib'), '', 0)}"
+            shared_col = _fmt(g.get("shared_used_mib"), "", 0)
             cur_l = f"Gen{_fmt(g.get('pcie_gen_current'))} x{_fmt(g.get('pcie_width_current'))}"
             max_l = f"Gen{_fmt(g.get('pcie_gen_max'))} x{_fmt(g.get('pcie_width_max'))}"
             xfer = f"{_fmt(g.get('pcie_rx_mb_s'), '', 1)} / {_fmt(g.get('pcie_tx_mb_s'), '', 1)}"
             tp = f"{_fmt(g.get('temp_c'), ' C', 0)} / {_fmt(g.get('power_w'), ' W', 0)}"
             lines.append(
-                f"| #{g.get('index')} {_fmt(g.get('name'))} | {_fmt(g.get('vendor'))} | {_fmt(g.get('arch'))} | {vram} | "
+                f"| #{g.get('index')} {_fmt(g.get('name'))} | {_fmt(g.get('vendor'))} | {_fmt(g.get('arch'))} | {vram} | {shared_col} | "
                 f"{_fmt(g.get('util_pct'), '%', 1)} | {cur_l} / {max_l} | {xfer} | {tp} |"
             )
     else:
@@ -3225,6 +3658,11 @@ def render_markdown(report: dict[str, Any]) -> str:
         if bench.get("simulated_engine"):
             lines.append("> **WARNING: SIMULATED / MOCK ENGINE** — numbers below are synthetic test data, not real GPU measurements.")
             lines.append("")
+        wddm_spill = bench.get("wddm_spill")
+        if isinstance(wddm_spill, dict) and wddm_spill.get("detected"):
+            for warn in wddm_spill.get("warnings") or ["WDDM shared GPU memory spill detected (`wddm_spill`)."]:
+                lines.append(f"> **WARNING: WDDM shared memory spill (`wddm_spill`).** {warn}")
+            lines.append("")
         lines.append(
             f"- Corpus: `{bench['corpus_id']}` (seed `{bench['corpus_seed']}`, sizing `{bench['sizing_method']}`), "
             f"`gen={bench['gen_tokens']}`, `repeats={bench['repeats']}`, `temperature={bench['temperature']}`, "
@@ -3252,8 +3690,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             "",
             "### Prefill (Cold), Prefix Reuse & Decode by Depth",
             "",
-            "| Depth (actual tok) | Cold prefill (s / tok/s) | Cold decode (tok/s) | Prefix reuse (reused / prompt, s) | Warm decode (tok/s) | Draft acc | Expert hit | GPU util PP/TG | PCIe RX PP/TG (MB/s) | Peak VRAM (MiB) |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Depth (actual tok) | Cold prefill (s / tok/s) | Cold decode (tok/s) | Prefix reuse (reused / prompt, s) | Warm decode (tok/s) | Draft acc | Expert hit | GPU util PP/TG | PCIe RX PP/TG (MB/s) | Peak VRAM (MiB) | Peak Shared (MiB) |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         skipped_rows: list[str] = []
         for d in bench.get("depths") or []:
@@ -3264,6 +3702,9 @@ def render_markdown(report: dict[str, Any]) -> str:
             s = d.get("summary") or {}
             clamp_mark = "*" if d.get("clamped_for_output_reserve") else ""
             actual_str = _fmt(s.get("cold_prompt_tokens_median"), "", 0)
+            shared_col = _fmt(s.get("peak_shared_used_mib"), "", 0)
+            if s.get("wddm_spill") is True and shared_col != "N/A":
+                shared_col += " (wddm_spill)"
             if d["status"] == "partial":
                 counts = []
                 for phase, key in (("cold", "cold_runs"), ("reuse", "reuse_runs")):
@@ -3280,7 +3721,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                 rx_col = f"{_fmt(s.get('prefill_pcie_rx_mb_s_mean'), '', 0)} / {_fmt(s.get('decode_pcie_rx_mb_s_mean'), '', 0)}"
                 vram_col = _fmt(s.get("peak_vram_used_mib"), "", 0)
                 lines.append(
-                    f"| {lbl}{clamp_mark} ({actual_str}) | {err_lbl} | N/A | skipped | N/A | N/A | N/A | {util_col} | {rx_col} | {vram_col} |"
+                    f"| {lbl}{clamp_mark} ({actual_str}) | {err_lbl} | N/A | skipped | N/A | N/A | N/A | {util_col} | {rx_col} | {vram_col} | {shared_col} |"
                 )
                 continue
             pp_s = _fmt(s["cold_prompt_ms_median"] / 1000.0, "s", 2) if s.get("cold_prompt_ms_median") is not None else "N/A"
@@ -3304,7 +3745,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             vram_col = _fmt(s.get("peak_vram_used_mib"), "", 0)
             lines.append(
                 f"| {lbl}{clamp_mark} ({actual_str}) | {pp_s} / {pp_r} | {cold_tg} | {reuse_col} | "
-                f"{warm_tg} | {draft_col} | {ec_hit} | {util_col} | {rx_col} | {vram_col} |"
+                f"{warm_tg} | {draft_col} | {ec_hit} | {util_col} | {rx_col} | {vram_col} | {shared_col} |"
             )
 
         if any(d.get("clamped_for_output_reserve") for d in bench.get("depths") or []):
@@ -3319,8 +3760,8 @@ def render_markdown(report: dict[str, Any]) -> str:
                 "",
                 "### Per-GPU Telemetry by Depth",
                 "",
-                "| Depth | GPU | GPU util PP/TG | PCIe RX PP/TG (MB/s) | PCIe TX PP/TG (MB/s) | Peak VRAM (MiB) | Link under load |",
-                "|---|---|---:|---:|---:|---:|---|",
+                "| Depth | GPU | GPU util PP/TG | PCIe RX PP/TG (MB/s) | PCIe TX PP/TG (MB/s) | Peak VRAM (MiB) | Peak Shared (MiB) | Link under load |",
+                "|---|---|---:|---:|---:|---:|---:|---|",
             ]
             for d in per_gpu_depths:
                 lbl = format_depth_label(d["nominal_depth"])
@@ -3329,12 +3770,13 @@ def render_markdown(report: dict[str, Any]) -> str:
                     rx_col = f"{_fmt(g.get('prefill_pcie_rx_mb_s_mean'), '', 0)} / {_fmt(g.get('decode_pcie_rx_mb_s_mean'), '', 0)}"
                     tx_col = f"{_fmt(g.get('prefill_pcie_tx_mb_s_mean'), '', 0)} / {_fmt(g.get('decode_pcie_tx_mb_s_mean'), '', 0)}"
                     v_col = _fmt(g.get("peak_vram_used_mib"), "", 0)
+                    sh_col = _fmt(g.get("peak_shared_used_mib"), "", 0)
                     link_col = (
                         f"Gen{g['pcie_gen_under_load']} x{g['pcie_width_under_load']}"
                         if g.get("pcie_gen_under_load") is not None and g.get("pcie_width_under_load") is not None
                         else "N/A"
                     )
-                    lines.append(f"| {lbl} | #{g.get('index')} | {u_col} | {rx_col} | {tx_col} | {v_col} | {link_col} |")
+                    lines.append(f"| {lbl} | #{g.get('index')} | {u_col} | {rx_col} | {tx_col} | {v_col} | {sh_col} | {link_col} |")
         if skipped_rows:
             lines += ["", "### Skipped Depths", ""] + skipped_rows
 
@@ -3453,6 +3895,7 @@ def run_doctor(
     sample_interval_s: float = 0.5,
     root: Path = ROOT,
     nvml_reader: T._Reader | None = None,
+    win_shared_reader: T.WinSharedMemory | None = None,
     allow_nvidia_smi: bool = True,
     log=lambda s: None,
 ) -> dict[str, Any]:
@@ -3485,6 +3928,7 @@ def run_doctor(
     own_nvml = nvml_reader is None
     reader = nvml_reader or T._Reader(quiet=True)
     reader.quiet = True
+    owned_win_shared: T.WinSharedMemory | None = None
 
     try:
         # Start managed server when --config is given without --url and benchmarking is enabled.
@@ -3561,7 +4005,8 @@ def run_doctor(
                 resolved_model = cand
 
         hardware = probe_hardware(nvml_reader=reader, server_metrics=server_metrics,
-                                  allow_nvidia_smi=allow_nvidia_smi, memory_limits=memory_limits)
+                                  allow_nvidia_smi=allow_nvidia_smi, memory_limits=memory_limits,
+                                  win_shared_reader=win_shared_reader)
         build = probe_build(
             root=root, config=config_data, server_metrics=server_metrics,
             server_health=server_health, server_props=server_props,
@@ -3641,6 +4086,28 @@ def run_doctor(
                 if isinstance(g.get("index"), int) and not isinstance(g.get("index"), bool)
             ]
             bench_gpu_indices = probed_gpu_indices if len(probed_gpu_indices) > 1 else None
+            effective_win_shared = win_shared_reader
+            if effective_win_shared is None and T.WINDOWS and probed_gpu_indices:
+                probe_src = hardware["drivers"].get("probe_source")
+                if probe_src == "nvml":
+                    info_rep = reader.call({"op": "info", "idx": probed_gpu_indices}) or {}
+                    shared_cards = [
+                        {"index": clean_int(g.get("index")), "vendor": "nvidia", "pci": g.get("pci"), "name": g.get("name")}
+                        for g in (info_rep.get("gpus") or [])
+                        if isinstance(g, dict) and g.get("ok")
+                    ]
+                    if shared_cards:
+                        owned_win_shared = T.WinSharedMemory(shared_cards)
+                        effective_win_shared = owned_win_shared
+                elif probe_src == "nvidia_smi":
+                    shared_cards = [
+                        {"index": g.get("index"), "vendor": "nvidia", "name": g.get("name")}
+                        for g in (hardware.get("gpus") or [])
+                        if isinstance(g, dict)
+                    ]
+                    if shared_cards:
+                        owned_win_shared = T.WinSharedMemory(shared_cards)
+                        effective_win_shared = owned_win_shared
             benchmark = run_benchmark(
                 client,
                 model_id,
@@ -3656,10 +4123,13 @@ def run_doctor(
                 nvml_reader=reader if hardware["drivers"].get("probe_source") == "nvml" else None,
                 gpu_index=gpu_index,
                 gpu_indices=bench_gpu_indices,
+                win_shared_reader=effective_win_shared,
                 sample_interval_s=sample_interval_s,
                 simulated_engine=simulated_engine,
                 log=log,
             )
+
+        benchmark["wddm_spill"] = analyze_wddm_spill(hardware, benchmark, gpu_index=gpu_index)
 
         # Shut down managed server cleanly so engine flushes its expert-cache shutdown summary.
         if managed_proc is not None:
@@ -3719,6 +4189,8 @@ def run_doctor(
             _stop_managed_server(managed_proc)
         if temp_dir is not None:
             _cleanup_temp_dir(temp_dir, log=log)
+        if owned_win_shared is not None:
+            owned_win_shared.close()
         if own_nvml:
             reader._stop()
 
