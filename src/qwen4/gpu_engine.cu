@@ -14977,6 +14977,16 @@ struct GpuModel::Impl {
     }
     int qsa_gt_stride = 1;
     int qsa_eq_stride = 1;
+    // Prefill paths written for SM89 that also run faster on Ampere: warp-owned K/V tiles in sparse
+    // attention, residual updates fused into RMSNorm and one warp per completed key pool.
+    bool fast_prefill_paths() const {
+#ifdef STRATA_USE_HIP
+        return false;
+#else
+        static const bool ampere = env_flag_default_on("TINTERO_QWEN4_AMPERE_PREFILL");
+        return is_sm89_plus() || (ampere && cc_major == 8);
+#endif
+    }
     bool is_sm89_plus() const {
 #ifdef STRATA_USE_HIP
         return false;
@@ -17257,7 +17267,7 @@ struct GpuModel::Impl {
     }
 
     bool fuse_window_residual(int W) const {
-        return is_sm89_plus() && elastic_enabled && width == 2048 && W <= kDefaultPrefillWindow &&
+        return fast_prefill_paths() && elastic_enabled && width == 2048 && W <= kDefaultPrefillWindow &&
                W > prefill_chunk && window_supported() && cache.total_rows > 0;
     }
 
@@ -19952,7 +19962,7 @@ struct GpuModel::Impl {
     int update_prefill_pools(GpuLayer& L, int M, int start_pos_host, bool graph_mode) {
         const int pools = (start_pos_host + M) / L.pool_size;
         const int completed = pools - start_pos_host / L.pool_size;
-        if ((is_sm89_plus() || is_rdna2() || gfx1201 || gfx1100) && !graph_mode && !snap_verifying(M) &&
+        if ((fast_prefill_paths() || is_rdna2() || gfx1201 || gfx1100) && !graph_mode && !snap_verifying(M) &&
             L.index_dim == 128 && completed > 1) {
             qsa_pool_prefill_kernel<<<completed, 32, 0, stream>>>(
                 d_idx_k.as<float>(), L.d_pool_sum.as<float>(), L.d_idx_k_norm, d_rope_freq.as<float>(),
@@ -20221,7 +20231,7 @@ struct GpuModel::Impl {
                         d_attn_in.as<float>(), attn_heads, attn_kv_heads, attn_head_dim, selected_stride);
                 };
                 if constexpr (KV == KvMode::Q8 || KV == KvMode::K8V4) {
-                    if (is_sm89_plus() && attn_head_dim == 256) return launch_flash(std::true_type{});
+                    if (fast_prefill_paths() && attn_head_dim == 256) return launch_flash(std::true_type{});
                 }
                 return launch_flash(std::false_type{});
             }

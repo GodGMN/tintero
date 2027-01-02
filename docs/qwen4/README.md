@@ -305,6 +305,16 @@ On SM89, the 128-channel sparse attention indexer now assigns a warp to each com
 
 For sparse Q8 attention with 256 channels per head on SM89, each lane keeps its query fragment in registers while the warp loads keys and values in 16 × 64 tiles. Shared memory per block dropped from 25,952 to 12,512 bytes. On an L4 with 10,600 MiB free, the same eight-process test against 9d856a54 improved median 8K prefill from 3,118 to 3,248 tokens/s (+4.17%) across all 24 reads and from 3,138 to 3,268 (+4.13%) on the last two reads per process. The model files were warm and prefix reuse was disabled. Prompt logits and 32 generated IDs matched exactly for 5,283, 8,192 and 131,040 input tokens.
 
+Ampere (SM80 to SM88) now uses three of these paths too: the warp-owned K and V tiles for sparse Q8 attention, the pending residual update in RMSNorm and one warp per completed key pool. `TINTERO_QWEN4_AMPERE_PREFILL=0` restores the previous ones. On an RTX 3060 12 GB with IQ3_XXS, Q8 KV, 1,024-token chunks and 8,192-token windows, four rounds with alternating order and a new seed each gave these mean prefill times with prefix reuse disabled:
+
+| Input tokens | Before | After | Prefill speed |
+| ---: | ---: | ---: | ---: |
+| 8,000 | 5.08 s | 4.40 s | +15.3% |
+| 30,000 | 18.49 s | 15.75 s | +17.4% |
+| 130,000 | 84.34 s | 71.97 s | +17.2% |
+
+All 12 pairs produced the same 400 sampled token IDs. Prompt logits matched byte for byte at 5,283, 30,000 and 130,000 input tokens. The attention kernel gives most of the gain: its GPU time on the 30,000-token prompt fell from 3.67 to 1.39 s.
+
 ### Q5_K and Q6_K layers in the mixed IQ3_XXS checkpoint
 
 The dense projections use several weight types even when the file is labeled IQ3_XXS. The multi-token path now unpacks pairs of Q5_K scales together and decodes four signed Q6_K values with one packed subtraction. A second paired run isolated these changes and the switch to four rows per thread block. It used the same L4 setup, prompts and generation settings as the decode comparison above. The two runs have separate baselines.
@@ -769,6 +779,7 @@ On a card that cannot hold the routed experts (about 18 GiB in Q4_K_M), the engi
 | `TINTERO_QWEN4_NO_GRAPH=1` | Never run decode as a CUDA graph. |
 | `TINTERO_QWEN4_DUAL_GATE` | Set to 1 to share FP32 activation loads between separate Q4_K or Q5_K routed gate and up projections in the expert-cache decode path. Default 0. |
 | `TINTERO_QWEN4_VERIFY_DECODE_MATH` | Exact MTP verification is on by default, with single-token arithmetic for dense projections, routed experts and split-KV attention with up to seven draft tokens per block. In concurrent MTP, exact verification runs per slot. `0` opts in to fast MTP for up to two requested slots, which can emit different tokens than serial target decode. On gfx1201, [`TINTERO_QWEN4_RDNA4_BATCH_VERIFY=1`](FOUR_SESSIONS.md) also selects fast arithmetic for two to four slots unless this is `1`. `1` also enables the existing exact single-request DFlash2 path; DFlash2 otherwise keeps its existing default. Leaves prefill and the draft head unchanged. |
+| `TINTERO_QWEN4_AMPERE_PREFILL` | CUDA SM80 to SM88. Use the [prefill paths written for SM89](#sm89-windowed-prefill) (default 1). `0` restores the previous ones. |
 | `TINTERO_QWEN4_MTP_STEPS` | Maximum chained MTP draft tokens proposed per verify step, from 1 to 7 (default 3). The first proposal is always verified. Confidence is normalized over the rescored shortlist with the draft proxy, or over the full vocabulary without it. Chaining stops early when the top-1 draft probability drops below `TINTERO_QWEN4_MTP_MIN_P` (default 0.55; 0 disables gating). |
 | `TINTERO_QWEN4_MTP_COND_GRAPH` | Use a CUDA conditional WHILE graph to chain MTP drafts when eligible (CUDA 12.4+). Defaults to off on Windows WDDM because [decode can crash on the first request](https://github.com/GodGMN/tintero/issues/245), on elsewhere. Set `0` to run the loop on the host while keeping MTP and per-step CUDA graphs available. Set `1` to opt in on WDDM for testing. |
 | `TINTERO_QWEN4_SUFFIX_FIRST` | Search for a direct continuation before chaining MTP (default 0). Requires suffix drafting, a prompt of at least `TINTERO_QWEN4_SUFFIX_MIN_PROMPT` tokens (default 256) and a match of at least `TINTERO_QWEN4_SUFFIX_MIN_DIRECT` tokens (default 7, below 4 disables direct matches). The proposal budget is the larger of MTP steps and 1 + suffix max extra, capped at 7. |
