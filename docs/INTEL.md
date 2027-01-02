@@ -111,7 +111,7 @@ ctest --test-dir build-intel -V
 
 The SYCL executables select the first visible Intel GPU. If more than one
 is available, restrict visibility with `ONEAPI_DEVICE_SELECTOR` and check
-the printed device name. A missing Intel GPU is an error. CPU execution
+the printed device name and backend. A missing Intel GPU is an error. CPU execution
 requires an explicit option. Use a separate build directory from HIP or CUDA.
 
 CMake uses oneTBB 2021 or later when its package is visible. During
@@ -5547,3 +5547,206 @@ See `verify-b50Stop1.log`, `b50Stop1512.log`, `b50Stop1-long512.log`,
 `full32-b50Stop1.log` and `installed-f1e791ad*.log` under
 `benchmarks/b50-limit-72bf4c78/`. The previous binaries and files
 are in `before-f1e791ad.tar` with checksums in `before-f1e791ad.json`.
+
+## Dense qwen35 models
+
+The SYCL engine also accepts dense `qwen35` GGUFs: one residual stream through
+weighted RMSNorm, dense SwiGLU feed-forward blocks, GatedDeltaNet layers whose
+separate `attn_qkv` and `attn_gate` projections and `ssm_beta` / `ssm_alpha`
+projections run on the device, and full attention on the device for 256-channel
+heads. The GatedDeltaNet output gate uses SiLU(z) on `qwen35`, whereas
+`qwen4exp` keeps sigmoid(z) and its merged projections. Every new kernel path is
+gated on the architecture/feature flags, so `qwen4exp` keeps its original cache
+and kernel sequence. The dense device FFN and its host fallback report apply
+only when `arch().name == "qwen35"`; another dense arch keeps the base host
+SwiGLU path. A `block_count` that counts an absent MTP block is reduced by
+`nextn_predict_layers` in `qwen4::Model` as on the native engine; SYCL MTP
+itself remains restricted to `qwen4exp` MoE models and `--host-vocab` to
+`qwen4exp`. Dense `qwen35` MTP verification is refused, so its prompt and
+single-token paths are the only recurrent paths.
+
+Device selection keeps the base `36a19d58` behaviour: the first Intel GPU in
+`sycl::device::get_devices(gpu)` order, which is the OpenCL backend on this
+machine unless `ONEAPI_DEVICE_SELECTOR=level_zero:gpu` is set. The device line
+reports `backend=<opencl|level_zero>`. The parity tool sets
+`ONEAPI_DEVICE_SELECTOR=level_zero:gpu` for its device runs when the caller did
+not set one and asserts `backend=level_zero`; every device command below sets
+the selector explicitly.
+
+`main` terminates the prompt task arena and calls
+`oneapi::tbb::finalize(handle, std::nothrow)` before returning, logging
+`SYCL prompt TBB finalize failed` on stderr if it returns false. AUDITOR measured
+the exit crash as TBB RML worker threads unloading libraries concurrently with
+the GPU driver's `dlclose` at process exit; explicit finalize removes it without
+changing the base device selection.
+
+For a `qwen35` model, the engine classifies every block's device paths at load
+time, before READY: attention head width 256 and its tensors, GatedDeltaNet
+128-channel state / four taps / merged or separate tensor presence, dense FFN
+tensor presence (only when `arch().moe` is false; MoE checkpoints with
+`--preload-experts` run expert preload before classification so the remaining
+budget matches runtime fits), and whether each chain fits `--cache-mib` with
+the per-tensor chunk bound. The static list is reported in the startup stderr
+line, the `INFO` capability line and the exit line:
+`SYCL ... backend=<...> cache_mib=... arch=qwen35 host_layers=N host_layer_list=... host_calls=0 allow_host_layers=<0|1>`,
+`INFO engine=qwen4-sycl ... arch=qwen35 host_layers=N host_layer_list=... allow_host_layers=<0|1> ...`,
+and `SYCL qwen35 host_layers=N host_calls=M` at exit. `host_calls` counts runtime
+invocations only, is separate from the static `host_layers` count, and is not
+included in the INFO line (it is always zero there). Without
+`--allow-host-layers`, any nonempty static list refuses to start with
+`SYCL qwen35 layers without an Intel GPU path: <list>; refusing to start (use
+--allow-host-layers)` and prints no nonzero runtime host count. With the flag the
+engine starts, logs each device-less call as `SYCL qwen35 host call: <layer>`, and
+counts it in `host_calls`. `--scalar-reference` skips classification and reports
+`host_layers=n/a` in the startup and exit lines; `--cpu` remains an explicit
+mode and is not refused.
+
+Matrix projections run on the SYCL device whenever a device queue exists.
+Attention, recurrence, batched dense FFN and single-token dense FFN (`dense_ffn`)
+run on the device when their static chain exists; if a dense FFN chain does not
+fit, `blk.N.ffn` is itself listed as a host layer and `host_calls` accounts for
+its host elementwise SwiGLU fallback. Host-side weighted RMSNorm (mixer
+normalization) remains host elementwise glue as on `qwen4exp`. With
+`--cache-mib 0` or `1`, qwen35's attention/recurrent/FFN chains fail the
+per-tensor and chain fit, so every layer is listed and refused unless
+`--allow-host-layers` is given; `qwen4exp` instead streams matrices through its
+cache and can run without any host fallback. That asymmetry is intentional.
+
+Build and check the selected device as usual in the oneAPI shell; wrap B50 runs
+in `flock /tmp/tintero-b50.lock` when other agents may use the card.
+
+```sh
+source /opt/intel/oneapi/setvars.sh
+ONEAPI_DEVICE_SELECTOR=level_zero:gpu sycl-ls
+cmake -S . -B build-sycl -DCMAKE_CXX_COMPILER=icpx -DTINTERO_ENABLE_SYCL=ON \
+  -DPython3_EXECUTABLE="$(command -v python3)"
+cmake --build build-sycl -j2
+flock /tmp/tintero-b50.lock env ONEAPI_DEVICE_SELECTOR=level_zero:gpu \
+  ctest --test-dir build-sycl --output-on-failure
+```
+
+The parity tool builds synthetic dense `qwen35` GGUFs (four blocks, including
+`block_count = 5` with one absent prediction block) with uniform matrix
+formats, compares prompt logits and greedy tokens of the SYCL engine on the
+Intel GPU against the explicit scalar reference (`--scalar-reference`), checks
+the exit code, the `backend=level_zero` device line, `host_layers=0
+host_layer_list=none host_calls=0` and the final exit line. Prompt length 260
+crosses the 256-token prefill chunk. It also accepts `--model` and `--prompts`
+for an external `qwen35` GGUF, decodes the generated tokens with the model's own
+tokenizer, and has `--narrow-refusal-check` for the 64-channel-head refusal and
+allow path.
+
+```sh
+# Python has NumPy and gguf (docker/requirements.txt); here an existing Python 3.12 venv was used.
+flock /tmp/tintero-b50.lock env ONEAPI_DEVICE_SELECTOR=level_zero:gpu python3 \
+  tools/qwen35_sycl_parity.py build-sycl/tintero-qwen4-sycl \
+  --weight-types F32,BF16,Q8_0,Q4_K,Q6_K --prompt-lengths 6,40,260 --gen 6 --cache-mib 512
+flock /tmp/tintero-b50.lock env ONEAPI_DEVICE_SELECTOR=level_zero:gpu python3 \
+  tools/qwen35_sycl_parity.py build-sycl/tintero-qwen4-sycl \
+  --narrow-refusal-check --cache-mib 512
+```
+
+Measured on the Arc Pro B50 (`07:00.0`, Level Zero `Intel(R) Arc(TM) Pro B50
+Graphics backend=level_zero`, oneAPI 2026.2.1 with the 26.44.40734.11 compute
+runtime); three consecutive full runs were byte-identical in their report.
+Prompt columns use row 0 (the last prompt token); "all" pools the six dumped rows
+(prompt and five decoded steps). Every row matched `argmax_rows=6/6`,
+`greedy_tokens=6/6`, `host_layers=0 host_layer_list=none host_calls=0`.
+
+| Format | Prompt tokens | Prompt max \|Δ\| | Prompt mean \|Δ\| | All max \|Δ\| | All mean \|Δ\| |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| F32 | 6 | 3.999e-5 | 1.303e-5 | 7.397e-5 | 1.521e-5 |
+| F32 | 40 | 2.819e-5 | 9.053e-6 | 3.189e-5 | 7.325e-6 |
+| F32 | 260 | 2.407e-5 | 5.999e-6 | 2.407e-5 | 4.491e-6 |
+| BF16 | 6 | 2.301e-5 | 7.466e-6 | 3.561e-5 | 5.476e-6 |
+| BF16 | 40 | 2.086e-5 | 7.211e-6 | 2.861e-5 | 7.144e-6 |
+| BF16 | 260 | 1.617e-5 | 4.757e-6 | 1.617e-5 | 3.964e-6 |
+| Q8_0 | 6 | 1.788e-5 | 4.994e-6 | 1.575e-4 | 1.440e-5 |
+| Q8_0 | 40 | 3.910e-5 | 7.548e-6 | 3.910e-5 | 6.714e-6 |
+| Q8_0 | 260 | 1.305e-5 | 4.231e-6 | 2.027e-5 | 4.416e-6 |
+| Q4_K | 6 | 1.526e-5 | 3.129e-6 | 3.052e-5 | 3.564e-6 |
+| Q4_K | 40 | 3.052e-5 | 3.323e-6 | 3.052e-5 | 6.489e-6 |
+| Q4_K | 260 | 3.052e-5 | 4.515e-6 | 3.052e-5 | 4.043e-6 |
+| Q6_K | 6 | 7.051e-5 | 1.369e-5 | 1.178e-4 | 1.598e-5 |
+| Q6_K | 40 | 7.057e-5 | 1.090e-5 | 7.057e-5 | 1.245e-5 |
+| Q6_K | 260 | 2.146e-5 | 4.825e-6 | 4.411e-5 | 6.215e-6 |
+
+On the real Qwen3.5-2B Decider GGUFs (24 blocks, width 2048, 256-channel
+attention heads, 128-channel GDN heads, 16 key/value GDN heads, tied
+`token_embd` output head, 248,320 vocabulary entries, no MTP tensors), the same
+tool compared the full host reference for both files. `host_layers=0
+host_layer_list=none host_calls=0` in both runs; all greedily generated tokens
+and row argmax IDs agreed. Q8_0 preloaded 1,998,856,192 bytes and Q4_K_M
+1,261,240,320 bytes with `--cache-mib 4096 --preload-projections`.
+
+```sh
+flock /tmp/tintero-b50.lock env ONEAPI_DEVICE_SELECTOR=level_zero:gpu \
+  build-sycl/tintero-qwen4-sycl \
+  --model /mnt/pny/Modelos/decider-2b-v12/decider-2b-v12-Q8_0.gguf \
+  --tokens 8482,6511,401,54614,1477 --gen 10 --max-context 2048 \
+  --cache-mib 4096 --preload-projections
+flock /tmp/tintero-b50.lock env ONEAPI_DEVICE_SELECTOR=level_zero:gpu python3 \
+  tools/qwen35_sycl_parity.py build-sycl/tintero-qwen4-sycl \
+  --model /mnt/pny/Modelos/decider-2b-v12/decider-2b-v12-Q8_0.gguf \
+  --prompts "8482,6511,401,54614,1477;17,10,17,28" --gen 3 \
+  --max-context 2048 --cache-mib 4096
+flock /tmp/tintero-b50.lock env ONEAPI_DEVICE_SELECTOR=level_zero:gpu python3 \
+  tools/qwen35_sycl_parity.py build-sycl/tintero-qwen4-sycl \
+  --model /mnt/pny/Modelos/decider-2b-v12/decider-2b-v12-Q4_K_M.gguf \
+  --prompts "8482,6511,401,54614,1477;760,6511,314,9338,369" --gen 3 \
+  --max-context 2048 --cache-mib 4096
+```
+
+The Q8_0 regeneration from `"La capital de España es"` (token IDs
+`8482,6511,401,54614,1477`) is `" Madrid.\nTrue\nFalse\n\n<think>\nWe"`; the
+Q4_K_M regeneration from `"The capital of France is"` is
+`" Paris.\nA. True\nB. False"`.
+
+| Model | Prompt | Prompt max \|Δ\| | Prompt mean \|Δ\| | All max \|Δ\| | All mean \|Δ\| | Argmax rows | Greedy tokens | Continuation |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Q8_0 | La capital de España es | 3.939e-4 | 2.355e-5 | 3.939e-4 | 2.422e-5 | 3/3 | 3/3 | ` Madrid.\n` |
+| Q8_0 | 2+2= | 9.608e-5 | 1.600e-5 | 1.942e-4 | 2.167e-5 | 3/3 | 3/3 | `4\n\n<think>` |
+| Q4_K_M | La capital de España es | 3.415e-4 | 3.881e-5 | 3.415e-4 | 3.181e-5 | 3/3 | 3/3 | ` Madrid.\n` |
+| Q4_K_M | The capital of France is | 1.228e-4 | 1.840e-5 | 2.179e-4 | 2.480e-5 | 3/3 | 3/3 | ` Paris.\n` |
+
+The narrow refusal check (Q8_0 synthetic model with 64-channel attention heads,
+prompt length 6 with `--gen 6`, i.e. six prompt tokens and five decode steps)
+produced on the refused run `Qwen4 SYCL: SYCL qwen35 layers without an Intel GPU
+path: blk.3.attention; refusing to start (use --allow-host-layers)` with rc 1 and
+no READY/INFO and no nonzero runtime host count; on the `--allow-host-layers` run
+it started with `host_layers=1 host_layer_list=blk.3.attention host_calls=0
+allow_host_layers=1` and exited with `SYCL qwen35 host_layers=1 host_calls=11`.
+The exact tool command is in the parity command above. In `--serve` mode the
+refused run exits before READY with the same stderr message; the allowed run
+prints
+`INFO engine=qwen4-sycl ... arch=qwen35 host_layers=1 host_layer_list=blk.3.attention allow_host_layers=1 ...`
+followed by `READY 320 stop`. With `ONEAPI_DEVICE_SELECTOR` unset the engine
+picks OpenCL (`backend=opencl`), the same as the base binary; with
+`ONEAPI_DEVICE_SELECTOR=level_zero:gpu` it reports `backend=level_zero`. The
+fresh-GGUF crash runs with the reverted selection and selector unset (OpenCL
+picked) gave 0 crashes in 300 plain runs (F32/BF16/Q8_0/Q4_K/Q6_K, prompts
+6/40/260, half with `--preload-projections`) and 0 crashes in 100 runs under gdb;
+100 plain runs with `level_zero:gpu` also gave 0 crashes. `TBB finalize` failure
+logging was added and did not fire. The existing SYCL suite passed 3/3 tests on
+the B50 (`sycl_projection`, `sycl_gguf`, `sycl_qwen4`) and 3/3 on the OpenCL CPU
+build (`--cpu`). A miniature `qwen4exp` model produced byte-identical logit dumps
+to the base `36a19d58` binary with `ONEAPI_DEVICE_SELECTOR` unset and with
+`level_zero:gpu`, at `--cache-mib 512`, `512 --preload-experts` and `0`. The
+35B-A3B `qwen4exp` GGUF is not present on this machine; its full-model benchmark
+could not be rerun.
+
+### System One SCORE on dense qwen35
+
+The SYCL engine also implements the opt-in System One `SCORE` command for
+dense `qwen35` models (`--decision`; contract v2 in
+[docs/systemone/CONTRACT.md](systemone/CONTRACT.md) and details in
+[docs/systemone/SCORE.md](systemone/SCORE.md)). Phase 1 recomputes each row
+from a clean state (`supports_snapshot() == false`) using the full float32
+output head; `SCORE` runs exclusively between serve commands. Without
+`--decision` `INFO`/`READY` and `GEN` are unchanged and any `SCORE` line is
+answered with one `SERR <rid> decision_disabled ...` line. With `--decision`
+the engine serves `SL`/`SDONE`/`SERR` lines and keeps the SO-M05a load-time
+refusal (`host_layers=0`, `host_calls=0`, no `--allow-host-layers` on the
+B50). Check it with `tools/systemone/score_check.py --backend sycl` and the
+SYCL CTest `sycl_score`; the B50 commands use
+`flock /tmp/tintero-b50.lock env ONEAPI_DEVICE_SELECTOR=level_zero:gpu ...`.

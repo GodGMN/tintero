@@ -5,6 +5,8 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+- New `docs/qwen4/native-iq3-xxs-code-256k.json`: the IQ3_XXS coding preset with a 262,144-token context and inactive conversations parked in RAM. On an RTX 5060 Ti 16 GB, returning to a 233K-token conversation took 1.2 s of prompt reading instead of 95 s. [Prefix slots](docs/qwen4/README.md#concurrent-requests-and-prefix-slots).
+
 - Qwen tool calls no longer lose their arguments without a word. A parameter written as `<path>value</path>` instead of `<parameter=path>`, or a call that lost its `<function=`, is read as meant when the request's tools declare those names. Any other text in place of the parameters makes the call malformed, as it already does in GLM's form.
 
 - One multi-arch HIP image (`gfx1100`, `gfx1151`, `gfx1201`) for several containers per machine: `--build-arg TINTERO_VISION=yes` adds `tintero-vision` (CPU and HIP), `TINTERO_INSTANCE` gives each container its own prefix-cache, slot-spill and vision-cache directories, `TINTERO_VISION`, `TINTERO_START_UNLOADED`, `TINTERO_IDLE_UNLOAD_S` and `TINTERO_BACKEND` set the preset from the environment, and the Docker health check accepts a `start_unloaded` container waiting unloaded. [Multi-container service](docs/HIP-PORT.md#multi-container-service).

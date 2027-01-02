@@ -561,6 +561,49 @@ int test_memory_plan_scenarios() {
         }
     }
 
+    // 2e. 12 GB HIP Linux card (e.g. RX 7700 XT) with IK2_GPU_SERVED=1, fixed 32K FP4-global KV, 32 GB RAM -> passes.
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.is_hip = true;
+        in.is_windows = false;
+        in.kv_vmm_enabled = false;
+        in.served_overlap = false;  // HIP default: single-stream hipGraph capture
+        DeviceMemoryInfo dev{size_t(11500) << 20, size_t(12) << 30, false, false};
+        ik2::tier::HostRamInfo ram{size_t(32) << 30, size_t(20) << 30};
+        const auto res = check_memory_plan(in, dev, ram);
+        if (!res.ok) {
+            std::fprintf(stderr, "2e expected 12 GB HIP Linux GPU-served plan to pass, got error:\n%s\n",
+                         res.error.c_str());
+            return 16;
+        }
+        if (res.estimate.vram_expert_cache_avail < (size_t(5) << 30)) {
+            std::fprintf(stderr, "2e expected >= 5 GiB hot expert VRAM budget on 12 GB HIP Linux, got %.2f GiB\n",
+                         res.estimate.vram_expert_cache_avail / 1073741824.0);
+            return 17;
+        }
+    }
+
+    // 2f. 12 GB HIP Windows card (DXGI-clamped) with 16 GB RAM -> falls back to 3-tier HostExpertStore and passes.
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.is_hip = true;
+        in.is_windows = true;
+        in.kv_vmm_enabled = false;
+        in.gpu_served = false;
+        in.fast_want = false;
+        in.dense_q8 = false;
+        in.use_host_store = true;
+        in.host_ram_budget = size_t(6) << 30;
+        DeviceMemoryInfo dev{size_t(10800) << 20, size_t(12) << 30, false, true};
+        ik2::tier::HostRamInfo ram{size_t(16) << 30, size_t(10) << 30};
+        const auto res = check_memory_plan(in, dev, ram);
+        if (!res.ok || res.summary.find("(DXGI)") == std::string::npos) {
+            std::fprintf(stderr, "2f expected 12 GB HIP Windows 3-tier plan to pass with DXGI tag, got ok=%d summary=%s err=%s\n",
+                         (int)res.ok, res.summary.c_str(), res.error.c_str());
+            return 18;
+        }
+    }
+
     // 3a. Default dense Q8 policy in partial-cache / 16 GB / 3-tier fallback.
     {
         // Fallback (!fits && !gpu_served) with planar Q8 weights and no IK2_DENSE override -> Q8 stays on.
@@ -655,6 +698,46 @@ int test_memory_plan_scenarios() {
             std::fprintf(stderr, "3b expected combined dense Q8 + kv scratch savings of %zu bytes\n",
                          expected_total_saving);
             return 41;
+        }
+    }
+
+    // 4. 16 GiB RAM Linux host with auto-sized 3-tier HostExpertStore:
+    // default_host_ram_budget() leaves 2 GiB headroom (matching kDefaultHostPinnedMargin),
+    // which falls short by ram_pinned_work (~5.6 MiB) unless clamped before check_memory_plan.
+    {
+        auto in = make_inkling2_mini_inputs();
+        in.is_hip = true;
+        in.is_windows = false;
+        in.gpu_served = false;
+        in.use_host_store = true;
+        in.host_mmap = false;
+        in.ram_limit_set = false;
+        DeviceMemoryInfo dev12{size_t(12) << 30, size_t(12) << 30, false, false};
+        ik2::tier::HostRamInfo ram16{size_t(15913) << 20, size_t(14234) << 20};  // ~15.54 GiB total, 13.90 GiB avail
+        // Simulate Linux default_host_ram_budget (avail - 2 GiB) portably across host OSes.
+        const size_t raw_budget = ram16.avail - kDefaultHostPinnedMargin;
+        in.host_ram_budget = raw_budget;
+        const auto before = check_memory_plan(in, dev12, ram16);
+        if (before.ok || before.ram_shortfall == 0) {
+            std::fprintf(stderr, "4 expected un-clamped auto 3-tier budget on 16 GiB Linux to fail by work buffers\n");
+            return 42;
+        }
+        const size_t clamped = clamp_auto_host_ram_budget(in, dev12, ram16);
+        const auto after = check_memory_plan(in, dev12, ram16);
+        if (!after.ok || clamped >= raw_budget || clamped == 0) {
+            std::fprintf(stderr, "4 expected clamped auto 3-tier budget to pass pre-check: %s\n", after.error.c_str());
+            return 43;
+        }
+
+        // Explicit --ram-gb must NOT be silently clamped.
+        auto explicit_in = in;
+        explicit_in.ram_limit_set = true;
+        explicit_in.ram_limit = raw_budget;
+        explicit_in.host_ram_budget = raw_budget;
+        const size_t unchanged = clamp_auto_host_ram_budget(explicit_in, dev12, ram16);
+        if (unchanged != raw_budget || check_memory_plan(explicit_in, dev12, ram16).ok) {
+            std::fprintf(stderr, "4 explicit --ram-gb must not be auto-clamped\n");
+            return 44;
         }
     }
 

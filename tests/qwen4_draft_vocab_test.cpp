@@ -101,5 +101,12 @@ int main(int argc, char** argv) {
     const std::string path = "qwen4-draft-vocab-test-" + std::to_string(std::random_device{}()) + ".u32";
     test_file(path);
     test_fifo();
+    DraftFifo seeded(DraftVocab{{1}, 3});
+    seeded.seed_project({1, 7, 7, 7, 6, 6, 4, 5, -1, DraftVocab::tokens});
+    std::vector<int> live;
+    auto read = [&](size_t, const int* ids, size_t count) { live.assign(ids, ids + count); };
+    require(seeded.flush(true, read) && live == std::vector<int>({5, 6, 7}));
+    seeded.push(8);
+    require(seeded.flush(true, read) && live == std::vector<int>({8, 6, 7}));
     std::puts("Qwen4 draft vocabulary validation and interleaved FIFO passed");
 }

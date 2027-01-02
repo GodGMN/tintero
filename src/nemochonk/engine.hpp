@@ -12,10 +12,18 @@ namespace nemo {
 
 struct ImageRows;
 
+inline constexpr int hip_verify_rows = 16;
+#ifdef STRATA_USE_HIP
+inline constexpr int max_chunk = 2048;
+#else
+inline constexpr int max_chunk = 512;
+#endif
+
 struct Limits {
     size_t vram = SIZE_MAX, cache = SIZE_MAX, ram = SIZE_MAX;
     int batch = 128;
     int mtp_steps = 0;
+    int suffix_steps = 0;
 };
 
 struct Traffic {

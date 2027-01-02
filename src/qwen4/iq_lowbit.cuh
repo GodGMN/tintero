@@ -41,6 +41,13 @@ __device__ __forceinline__ int32_t pack_iq4nl_4(uint32_t q) {
     const uint32_t hi = __byte_perm(0x26190d01u, 0x71594535u, idx);
     const uint32_t mask = ((q >> 3) & 0x01010101u) * 255u;
     return static_cast<int32_t>((lo & ~mask) | (hi & mask));
+#elif defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+    // RDNA 3/4 v_perm_b32 takes 4 byte selectors directly (bytes 0..3 from src1, 4..7 from src0).
+    const uint32_t sel = q & 0x07070707u;
+    const uint32_t lo = __builtin_amdgcn_perm(0xf6eaddcfu, 0xbfad9881u, sel);
+    const uint32_t hi = __builtin_amdgcn_perm(0x71594535u, 0x26190d01u, sel);
+    const uint32_t mask = ((q >> 3) & 0x01010101u) * 255u;
+    return static_cast<int32_t>((lo & ~mask) | (hi & mask));
 #else
     uint32_t r = static_cast<uint32_t>(static_cast<uint8_t>(kIQ4NLValues[q & 15u]));
     r |= static_cast<uint32_t>(static_cast<uint8_t>(kIQ4NLValues[(q >> 8) & 15u])) << 8;
@@ -137,7 +144,7 @@ __device__ __forceinline__ float ld_half_aligned2(const uint8_t* p) {
 // Pack 4 non-zero unsigned grid bytes (in [1..127]) with 4 sign bits into 4 signed int8 bytes (for __dp4a).
 template <bool Permute = false>
 __device__ __forceinline__ int32_t sign_u8x4_i8(uint32_t g, uint32_t s4) {
-#if QWEN4_DEVICE_RDNA4_WMMA
+#if QWEN4_DEVICE_RDNA4_WMMA || defined(__gfx1100__) || defined(__gfx1151__)
     if constexpr (Permute) {
         // With nonzero grid bytes, subtracting from four packed copies
         // of 256 gives the bytewise negatives. Bit 2 selects the sign.
@@ -196,6 +203,16 @@ __device__ __forceinline__ void store_half2_4(float db, const float w[4], uint32
     const __half2 h1 = __floats2half2_rn(db * w[2], db * w[3]);
     memcpy(dst + 0, &h0, 4);
     memcpy(dst + 1, &h1, 4);
+}
+
+__device__ __forceinline__ void store_u8x4_signed_half2_4(uint32_t g, uint32_t s4, float db, uint32_t* dst) {
+    float w[4];
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1100__)
+    unpack_u8x4_signed_f32<true>(g, s4, w);
+#else
+    unpack_u8x4_signed_f32(g, s4, w);
+#endif
+    store_half2_4(db, w, dst);
 }
 
 // Decode one 8-weight group `g8` (0..31) of the 256-weight block at `blk` into scale `db`, two packed int8x4
@@ -306,14 +323,10 @@ __device__ __forceinline__ void unpack16(const uint8_t* __restrict__ row, int k,
         const uint32_t s1 = signs8((aux >> (7 * (l0 + 1))) & 127u);
         const uint64_t g0 = __ldg(d_iq2xxs_grid + q[l0]);
         const uint64_t g1 = __ldg(d_iq2xxs_grid + q[l0 + 1]);
-        unpack_u8x4_signed_f32(static_cast<uint32_t>(g0), s0, w);
-        store_half2_4(db, w, dst + 0);
-        unpack_u8x4_signed_f32(static_cast<uint32_t>(g0 >> 32), s0 >> 4, w);
-        store_half2_4(db, w, dst + 2);
-        unpack_u8x4_signed_f32(static_cast<uint32_t>(g1), s1, w);
-        store_half2_4(db, w, dst + 4);
-        unpack_u8x4_signed_f32(static_cast<uint32_t>(g1 >> 32), s1 >> 4, w);
-        store_half2_4(db, w, dst + 6);
+        store_u8x4_signed_half2_4(static_cast<uint32_t>(g0), s0, db, dst + 0);
+        store_u8x4_signed_half2_4(static_cast<uint32_t>(g0 >> 32), s0 >> 4, db, dst + 2);
+        store_u8x4_signed_half2_4(static_cast<uint32_t>(g1), s1, db, dst + 4);
+        store_u8x4_signed_half2_4(static_cast<uint32_t>(g1 >> 32), s1 >> 4, db, dst + 6);
     } else if constexpr (Q == QUANT_IQ2_XS) {
         const float d = ld_half_aligned2(blk);
         const uint32_t sc = (blk[66 + ib32] >> (4 * (l0 >> 1))) & 15u;
@@ -324,14 +337,10 @@ __device__ __forceinline__ void unpack16(const uint8_t* __restrict__ row, int k,
         const uint32_t s1 = signs8(q1 >> 9);
         const uint64_t g0 = __ldg(d_iq2xs_grid + (q0 & 511u));
         const uint64_t g1 = __ldg(d_iq2xs_grid + (q1 & 511u));
-        unpack_u8x4_signed_f32(static_cast<uint32_t>(g0), s0, w);
-        store_half2_4(db, w, dst + 0);
-        unpack_u8x4_signed_f32(static_cast<uint32_t>(g0 >> 32), s0 >> 4, w);
-        store_half2_4(db, w, dst + 2);
-        unpack_u8x4_signed_f32(static_cast<uint32_t>(g1), s1, w);
-        store_half2_4(db, w, dst + 4);
-        unpack_u8x4_signed_f32(static_cast<uint32_t>(g1 >> 32), s1 >> 4, w);
-        store_half2_4(db, w, dst + 6);
+        store_u8x4_signed_half2_4(static_cast<uint32_t>(g0), s0, db, dst + 0);
+        store_u8x4_signed_half2_4(static_cast<uint32_t>(g0 >> 32), s0 >> 4, db, dst + 2);
+        store_u8x4_signed_half2_4(static_cast<uint32_t>(g1), s1, db, dst + 4);
+        store_u8x4_signed_half2_4(static_cast<uint32_t>(g1 >> 32), s1 >> 4, db, dst + 6);
     } else if constexpr (Q == QUANT_IQ2_S) {
         const float d = ld_half_aligned2(blk);
         const uint32_t sc = (blk[74 + ib32] >> (4 * (l0 >> 1))) & 15u;
@@ -343,14 +352,10 @@ __device__ __forceinline__ void unpack16(const uint8_t* __restrict__ row, int k,
         const uint32_t idx1 = (qs >> 8) | ((qh << (6 - 2 * l0)) & 0x300u);
         const uint64_t g0 = __ldg(d_iq2s_grid + idx0);
         const uint64_t g1 = __ldg(d_iq2s_grid + idx1);
-        unpack_u8x4_signed_f32(static_cast<uint32_t>(g0), sg, w);
-        store_half2_4(db, w, dst + 0);
-        unpack_u8x4_signed_f32(static_cast<uint32_t>(g0 >> 32), sg >> 4, w);
-        store_half2_4(db, w, dst + 2);
-        unpack_u8x4_signed_f32(static_cast<uint32_t>(g1), sg >> 8, w);
-        store_half2_4(db, w, dst + 4);
-        unpack_u8x4_signed_f32(static_cast<uint32_t>(g1 >> 32), sg >> 12, w);
-        store_half2_4(db, w, dst + 6);
+        store_u8x4_signed_half2_4(static_cast<uint32_t>(g0), sg, db, dst + 0);
+        store_u8x4_signed_half2_4(static_cast<uint32_t>(g0 >> 32), sg >> 4, db, dst + 2);
+        store_u8x4_signed_half2_4(static_cast<uint32_t>(g1), sg >> 8, db, dst + 4);
+        store_u8x4_signed_half2_4(static_cast<uint32_t>(g1 >> 32), sg >> 12, db, dst + 6);
     } else if constexpr (Q == QUANT_IQ3_S) {
         const float d = ld_half_aligned2(blk);
         const uint32_t sc = (blk[106 + (ib32 >> 1)] >> (4 * (ib32 & 1))) & 15u;
@@ -363,14 +368,10 @@ __device__ __forceinline__ void unpack16(const uint8_t* __restrict__ row, int k,
         const uint32_t g01 = __ldg(d_iq3s_grid + ((qp0 >> 8) | ((qh << (7 - 2 * l0)) & 256u)));
         const uint32_t g10 = __ldg(d_iq3s_grid + ((qp1 & 0xFFu) | ((qh << (6 - 2 * l0)) & 256u)));
         const uint32_t g11 = __ldg(d_iq3s_grid + ((qp1 >> 8) | ((qh << (5 - 2 * l0)) & 256u)));
-        unpack_u8x4_signed_f32(g00, sg, w);
-        store_half2_4(db, w, dst + 0);
-        unpack_u8x4_signed_f32(g01, sg >> 4, w);
-        store_half2_4(db, w, dst + 2);
-        unpack_u8x4_signed_f32(g10, sg >> 8, w);
-        store_half2_4(db, w, dst + 4);
-        unpack_u8x4_signed_f32(g11, sg >> 12, w);
-        store_half2_4(db, w, dst + 6);
+        store_u8x4_signed_half2_4(g00, sg, db, dst + 0);
+        store_u8x4_signed_half2_4(g01, sg >> 4, db, dst + 2);
+        store_u8x4_signed_half2_4(g10, sg >> 8, db, dst + 4);
+        store_u8x4_signed_half2_4(g11, sg >> 12, db, dst + 6);
     } else {
         static_assert(Q == QUANT_IQ1_M);
         const uint8_t* sc = blk + 48;

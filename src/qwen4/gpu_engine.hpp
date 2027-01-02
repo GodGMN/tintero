@@ -109,7 +109,13 @@ public:
     void replace_prefix(int prompt_tokens, bool extension);
 
     void reset();
+    // Synchronize the score stream for TINTERO_SCORE_PROFILE only.
+    void profile_sync();
     bool supports_ablate() const;
+    // Actual per-sequence ablation flag (for callers that must preserve it).
+    bool ablate_enabled() const;
+    // Currently selected live LoRA generation (0 for base/startup weights).
+    uint64_t active_lora_generation() const;
     // Set before preparing a prompt. A change invalidates both saved checkpoints.
     void set_ablate(bool enabled);
     // Checkpoints of a prompt: after its last token, and at a chunk boundary before it.
@@ -168,6 +174,7 @@ public:
     int draft_vocab_limit() const;
     // state_only permits an empty result when the caller already has a direct suffix draft.
     // Optional emitted output ends in token and supplies the history for advisory PLE reads.
+    const std::vector<float>& mtp_confidences() const;
     std::vector<int> draft_multi(int token, int count, bool limit_vocab = false, bool state_only = false,
                                  const std::vector<int>* output = nullptr);
     DraftBatch draft_block(int token, int max_draft, double temperature = 0.0, const double* uniforms = nullptr);
@@ -201,6 +208,34 @@ public:
     int prefill_chunk_size() const;
     bool split_prompt_gemm() const;
     int prefill_window_size() const;
+
+    struct MongrelKvLayout {
+        int n_layers = 0;
+        int n_gdn = 0;
+        int n_qsa = 0;
+        int width = 0;
+        int streams = 0;
+        int vocab = 0;
+        int ssm_dim = 0;
+        int ssm_key_heads = 0;
+        int ssm_val_heads = 0;
+        int ssm_taps = 0;
+        int attn_kv_heads = 0;
+        int attn_head_dim = 0;
+        int idx_dim = 0;
+        int pool_size = 0;
+        bool has_any_ple = false;
+        int ple_layer_count = 0;
+        int ple_index = 0;
+        int ple_kernel = 0;
+        int ple_dilation = 0;
+        int64_t ple_eos = 0;
+        bool has_mtp = false;
+        bool has_dflash = false;
+        bool recent_kv = false;
+        int kv_mode = 0;  // 0=F16, 1=Q8, 2=Q4, 3=K8V4
+    };
+    MongrelKvLayout mongrel_kv_layout() const;
 
 private:
     struct Impl;

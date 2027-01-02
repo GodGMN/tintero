@@ -97,6 +97,8 @@ jobs:
           build-check/ik2_prefix_archive_test
           c++ -std=c++20 -O2 -pthread tests/glimmer_kv_store_test.cpp src/glimmer/kv_store.cpp -o build-check/glimmer_kv_store_test
           build-check/glimmer_kv_store_test
+          c++ -std=c++20 -O2 -pthread tests/glimmer_scheduler_test.cpp -o build-check/glimmer_scheduler_test
+          build-check/glimmer_scheduler_test
           c++ -std=c++20 -O2 tests/utf8_path_test.cpp -o build-check/utf8_path_test
           build-check/utf8_path_test
       - name: Q8_ROW loop-controller quantization and memory plan tests
@@ -109,6 +111,8 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" tests/qwen4_hadamard_test.py build-check/qwen4_hadamard_test
       - name: Qwen4 block projection direction fixture
         run: |
+          c++ -std=c++20 -O2 tests/qwen4_expert_placement_test.cpp -o build-check/qwen4_expert_placement_test
+          build-check/qwen4_expert_placement_test
           c++ -std=c++20 tests/qwen4_block_projection_test.cpp -o build-check/qwen4_block_projection_test
           build-check/qwen4_block_projection_test "$RUNNER_TEMP/qwen4-directions.f32"
       - name: NemoChonk MXFP4 and hybrid doorbell host tests
@@ -143,6 +147,40 @@ jobs:
       - name: Decode comparison
         run: '"$RUNNER_TEMP/venv/bin/python" tests/ik2_compare_decode_test.py'
 
+  mongrelkv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch pinned MongrelKV v1.0.2 SDK, C header and conformance vectors
+        run: |
+          mkdir -p "$RUNNER_TEMP/mongrelkv"
+          git -C "$RUNNER_TEMP/mongrelkv" init -q
+          git -C "$RUNNER_TEMP/mongrelkv" fetch -q --depth 1 https://github.com/visorcraft/MongrelKV.git bb0d396e6eab54580093d73088504206217fc30e
+          git -C "$RUNNER_TEMP/mongrelkv" checkout -q --detach FETCH_HEAD
+      - name: Python packages
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet -r docker/requirements.txt
+      - name: Build and run C++ MongrelKV conformance and adapter tests
+        run: |
+          cmake -S . -B build-mongrelkv \
+            -DTINTERO_ENABLE_CUDA=OFF -DTINTERO_ENABLE_HIP=OFF \
+            -DTINTERO_BUILD_MONGRELKV=ON -DTINTERO_BUILD_TESTS=ON \
+            -DMONGRELKV_INCLUDE_DIR="$RUNNER_TEMP/mongrelkv/c"
+          cmake --build build-mongrelkv --target mongrelkv_test --parallel 2
+          ./build-mongrelkv/mongrelkv_test --conformance "$RUNNER_TEMP/mongrelkv/conformance"
+      - name: Run Python MongrelKV and Glimmer server tests
+        env:
+          MONGRELKV_PYTHON_DIR: ${{ runner.temp }}/mongrelkv/python
+          MONGRELKV_CONFORMANCE_DIR: ${{ runner.temp }}/mongrelkv/conformance
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -c "from serve import mongrelkv; assert mongrelkv.MONGRELKV_SDK_AVAILABLE"
+          "$RUNNER_TEMP/venv/bin/python" -m unittest -v serve.test_mongrelkv serve.test_glimmer
+
   cuda-compile:
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -173,10 +211,11 @@ jobs:
             tintero ik2_kernels_test ik2_dflash2_test ik2_host_ref_test \
             ik2_served_policy_test ik2_host_store_test ik2_memory_plan_test ik2_coda_transcode_test ik2_loop_q8_test ik2_sampler_test \
             ik2_spec_policy_test spec_pace_test \
-            head_bitplane_test qwen4_lora_test qwen4_ple_file_rows_test qwen4_cpu_experts_test \
+            head_bitplane_test qwen4_expert_placement_test qwen4_lora_test qwen4_ple_file_rows_test qwen4_cpu_experts_test \
             qwen4_doorbell_guard_test qwen4_dense_quant_test qwen4_pk_moe_test \
             nemochonk_cache_test nemochonk_sparse_w2_test \
             nemochonk_mxfp4_test nemochonk_doorbell_test nemochonk_cuda_test
+          build-cuda/qwen4_expert_placement_test
           build-cuda/qwen4_doorbell_guard_test
           build-cuda/qwen4_dense_quant_test
           build-cuda/nemochonk_cache_test
@@ -245,6 +284,8 @@ jobs:
           ik2_spec_policy_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 /Isrc /Isrc\ik2 tests\spec_pace_test.cpp /Fe:spec_pace_test.exe || exit /b 1
           spec_pace_test.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /W3 tests\qwen4_expert_placement_test.cpp /Fe:qwen4_expert_placement_test.exe || exit /b 1
+          qwen4_expert_placement_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\qwen4_lora_test.cpp /Fe:qwen4_lora_test.exe || exit /b 1
           qwen4_lora_test.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc /O2 /W3 tests\qwen4_draft_test.cpp /Fe:qwen4_draft_test.exe || exit /b 1

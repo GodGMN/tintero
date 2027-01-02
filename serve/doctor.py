@@ -46,7 +46,14 @@ try:
 except OSError:
     MAYA_VERSION = None
 
+RUNTIME_ENV_PATH_KEYS = ("TINTERO_QWEN4_DRAFT_VOCAB_FILE", "NEMO_MTP_HIP")
+
 SAFE_RUNTIME_ENV_KEYS = frozenset({
+    "GPU_MAX_HW_QUEUES",
+    "NEMO_MTP_STEPS", "NEMO_MTP_HIP_ROWS", "NEMO_MTP_MIN_GAP", "NEMO_MTP_RECENT",
+    "NEMO_MTP_SHORTLIST", "NEMO_MTP_FUSED",
+    "TINTERO_QWEN4_HALO_VERIFY", "TINTERO_QWEN4_HALO_PREFILL",
+    "TINTERO_QWEN4_VRAM_CAP_MIB", "TINTERO_QWEN4_PLE_HOST_MIB", "TINTERO_QWEN4_PLE_VRAM_CACHE_MIB",
     "TINTERO_QWEN4_KV", "TINTERO_QWEN4_KV_Q8", "TINTERO_QWEN4_KV_Q4", "TINTERO_QWEN4_KV_K8V4",
     "TINTERO_QWEN4_ELASTIC", "TINTERO_QWEN4_ELASTIC_KV",
     "TINTERO_QWEN4_VRAM_RESERVE_MIB",
@@ -57,10 +64,11 @@ SAFE_RUNTIME_ENV_KEYS = frozenset({
     "TINTERO_QWEN4_PREFIX_WINDOWS", "TINTERO_QWEN4_PREFIX_SPREAD", "TINTERO_QWEN4_PREFIX_BRANCH",
     "TINTERO_QWEN4_SYSTEM_PREFIX_MIB",
     "TINTERO_QWEN4_GPU1_TILE", "TINTERO_QWEN4_GPU1_HOST", "TINTERO_QWEN4_GPU1_MIB", "TINTERO_QWEN4_GPU1_PROFILE",
+    "TINTERO_QWEN4_GPU1_COST",
     "TINTERO_QWEN4_PREFILL_CHUNK", "TINTERO_QWEN4_PREFILL_WINDOW",
     "TINTERO_QWEN4_WIN_MOE_BM", "TINTERO_QWEN4_WIN_MOE_SLICE",
     "TINTERO_QWEN4_LAZY_AFTER_PREFILL", "TINTERO_QWEN4_PLE_READ_AHEAD", "TINTERO_QWEN4_PLE_NEXT_WINDOW",
-    "TINTERO_QWEN4_MTP", "TINTERO_QWEN4_MTP_STEPS", "TINTERO_QWEN4_MTP_MIN_P",
+    "TINTERO_QWEN4_MTP", "TINTERO_QWEN4_MTP_STEPS", "TINTERO_QWEN4_MTP_MIN_P", "TINTERO_QWEN4_MTP_HYBRID",
     "TINTERO_QWEN4_SUFFIX_DRAFT", "TINTERO_QWEN4_SUFFIX_FIRST", "TINTERO_QWEN4_SUFFIX_STATE_ONLY",
     "TINTERO_QWEN4_SUFFIX_MAX_EXTRA", "TINTERO_QWEN4_SUFFIX_EDIT",
     "TINTERO_QWEN4_SAMPLE_VICTIMS", "TINTERO_QWEN4_RECENT_VICTIMS", "TINTERO_QWEN4_COMPACT_MTP",
@@ -112,9 +120,9 @@ def safe_runtime_env(env: dict[str, Any] | None) -> dict[str, str]:
             continue
         if v is not None and str(v) != "":
             out[k] = str(v)
-    vocab_file = env.get("TINTERO_QWEN4_DRAFT_VOCAB_FILE")
-    if vocab_file:
-        out["TINTERO_QWEN4_DRAFT_VOCAB_FILE_NAME"] = Path(str(vocab_file).replace("\\", "/")).name
+    for key in RUNTIME_ENV_PATH_KEYS:
+        if env.get(key):
+            out[key + "_NAME"] = safe_basename(env[key]) or ""
     return out
 
 SCHEMA_VERSION = 1
@@ -2094,10 +2102,10 @@ def collect_engine_config(
         env_knobs.update(safe_runtime_env(config_data["env"]))
     if isinstance(srv_rc, dict) and isinstance(srv_rc.get("env"), dict):
         env_knobs.update(safe_runtime_env(srv_rc["env"]))
-        if srv_rc["env"].get("TINTERO_QWEN4_DRAFT_VOCAB_FILE_NAME"):
-            env_knobs["TINTERO_QWEN4_DRAFT_VOCAB_FILE_NAME"] = safe_basename(
-                srv_rc["env"]["TINTERO_QWEN4_DRAFT_VOCAB_FILE_NAME"]
-            ) or ""
+        for key in RUNTIME_ENV_PATH_KEYS:
+            name = key + "_NAME"
+            if srv_rc["env"].get(name):
+                env_knobs[name] = safe_basename(srv_rc["env"][name]) or ""
 
     max_context = (
         clean_int(eng.get("max_context"))
@@ -3774,13 +3782,21 @@ def build_parser(prog: str = "tintero.py doctor") -> argparse.ArgumentParser:
     ap.add_argument("--out-md", help="explicit output path for the human-readable Markdown summary")
     ap.add_argument("--out-dir", default=".", help="directory for default timestamped report files (default: .)")
     ap.add_argument("--stdout", action="store_true", help="also print the full Markdown summary to stdout")
+    ap.add_argument("--tune", action="store_true",
+                    help="run bounded local knob autotuning with exact token parity (same as `tintero.py tune`)")
     ap.add_argument("--quiet", action="store_true", help="suppress progress messages on stderr")
     return ap
 
 
 def main(argv: list[str] | None = None, *, prog: str = "tintero.py doctor") -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if "--tune" in raw_args:
+        from serve.tune import main as tune_main
+        tune_args = [a for a in raw_args if a != "--tune"]
+        return tune_main(tune_args, prog=f"{prog} --tune")
+
     ap = build_parser(prog=prog)
-    args = ap.parse_args(argv)
+    args = ap.parse_args(raw_args)
 
     if args.gen < 1:
         ap.error("--gen must be at least 1")

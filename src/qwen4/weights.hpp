@@ -1,6 +1,7 @@
 #pragma once
 
 #include "arch.hpp"
+#include "expert_placement.hpp"
 
 #include <cstddef>
 #include <span>
@@ -92,6 +93,7 @@ public:
         int max_context = 0;
         bool preload_projections = false;
         bool host_vocab = false;
+        bool allow_host_layers = false;
     };
     Weights(const std::string& path, SyclOptions options);
     static constexpr size_t prompt_batch = 256;
@@ -102,6 +104,7 @@ public:
                n == 128 || n == prompt_batch;
     }
     bool can_batch() const;
+    void synchronize();
     bool mtp_enabled() const;
     void append_kv(const std::string& prefix, const Vec& x, AttentionState& state, size_t batch);
     void prefetch_ple_row(int64_t index) const;
@@ -162,6 +165,19 @@ public:
                      PendingMix* pending = nullptr);
     bool mul_batch(const std::string& name, PromptInput x, Vec& result);
     Vec moe_batch(int layer, PromptInput hidden, size_t n);
+    // Dense qwen35 feed-forward: one SwiGLU per block, all three
+    // projections and the activation run on the in-order queue.
+    Vec swiglu_ffn_batch(int layer, PromptInput hidden, size_t n);
+    // Single-token dense feed-forward on the queue. Empty when the chain
+    // does not fit; the caller then reports the host activation fallback.
+    Vec dense_ffn(int layer, const Vec& hidden);
+    // A qwen35 layer without a device path would run on the host. Refuse
+    // that unless the caller explicitly allowed it, and count it for INFO.
+    void note_host_layer(const std::string& description);
+    size_t host_layers() const;
+    std::vector<std::string> host_layer_list() const;
+    size_t host_calls() const;
+    bool allow_host_layers() const;
     Vec mix_moe(int layer, const std::string& down, const std::string& up,
                 std::span<const float> normalized, size_t width, Vec& inject);
     enum class ExpertBatch { none, routed, complete };
@@ -223,7 +239,8 @@ public:
     // cache is used, or the last one when none does. Returns its index. Throws GpuBudgetError when the experts
     // need the cache and not even one layer of them fits.
     int prepare_gpu(std::span<const size_t> reserve, std::span<const size_t> borrow, size_t resident_extra = 0,
-                    bool skip_mtp = false, size_t secondary_budget = 0);
+                    bool skip_mtp = false, size_t secondary_budget = 0,
+                    const RemotePlacementConfig* secondary_cost = nullptr);
     bool secondary_experts(int layer) const;
     // Returns descriptor for a tensor (data is a GPU pointer when on_gpu is true).
     TensorView view(const std::string& name) const;

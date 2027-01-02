@@ -14,3 +14,6 @@ data/glm-dsa/bench-corpus/** -text
 
 # Little-endian Qwen4 draft token IDs.
 data/qwen4-draft/*.u32 -text
+
+# System One JSONL fixtures are generated corpora.
+tests/fixtures/systemone/*.jsonl linguist-generated=true

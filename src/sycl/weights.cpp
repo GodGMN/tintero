@@ -6,6 +6,7 @@
 #include "qwen4/recurrent.hpp"
 #include "qwen4/weight_file.hpp"
 
+#include <array>
 #include <cmath>
 #ifdef __linux__
 #include <sys/mman.h>
@@ -56,6 +57,15 @@ struct Weights::Impl {
     std::optional<DeviceBuffer<tintero::intel::ExpertGroup>> expert_groups;
     std::optional<DeviceBuffer<float>> expert_scales;
     std::optional<DeviceBuffer<float>> input, output, gate, up, activated;
+    // qwen35's separate GatedDeltaNet output gate projection.
+    std::optional<DeviceBuffer<float>> gate_z;
+    bool qwen35 = false, cpu_mode = false, scalar_reference = false, allow_host = false;
+    bool started = false;
+    std::string backend;
+    // Static layers without an Intel GPU path, decided before READY.
+    std::vector<std::string> host_layer_list;
+    // Runtime invocations that actually took a host path (not a layer count).
+    size_t host_calls = 0;
     using Candidate = TargetTiles::Winner;
     std::optional<tintero::intel::HostVocabulary> host_vocab;
     std::optional<DeviceBuffer<Candidate>> maxima;
@@ -78,9 +88,14 @@ struct Weights::Impl {
 
     Impl(const std::string& path, SyclOptions options) {
         files.push_back(std::make_unique<strata::GgufFile>(path));
-        if (metadata("general.architecture").s != "qwen4exp")
-            throw std::runtime_error("Expected a qwen4exp GGUF");
-        arch.name = "qwen4exp";
+        const auto* architecture = files[0]->get("general.architecture");
+        if (!architecture || (architecture->s != "qwen4exp" && architecture->s != "qwen35"))
+            throw std::runtime_error("Expected a qwen4exp or qwen35 GGUF");
+        arch.name = architecture->s;
+        qwen35 = arch.name == "qwen35";
+        cpu_mode = options.cpu;
+        scalar_reference = options.scalar_reference;
+        allow_host = options.allow_host_layers;
         const auto listed = [&](const char* field) {
             const auto* value = files[0]->get(arch.key(field));
             return value && value->type == strata::MetaType::ARRAY && value->count > 0;
@@ -89,6 +104,13 @@ struct Weights::Impl {
         arch.moe = files[0]->get(arch.key("expert_count")) != nullptr;
         arch.ple = listed("ple.layers");
         arch.qsa = listed("attention.compress_ratios");
+        arch.silu_recurrent_gate = arch.name == "qwen35";
+        if (arch.hyper_connections != arch.moe)
+            throw std::runtime_error("Qwen4: " + arch.name + " with hyper-connections but no experts, or the reverse");
+        if (arch.dense() && (arch.ple || arch.qsa))
+            throw std::runtime_error("Qwen4: " + arch.name + " dense blocks with PLE or sparse attention");
+        if (qwen35 && files[0]->get("prism.hadamard.version"))
+            throw std::runtime_error("SYCL does not support prism.hadamard weights");
         if (files[0]->get("split.count")) {
             const auto count = as_integer(metadata("split.count"), "split.count");
             if (count < 1 || count > 99999) throw std::runtime_error("Invalid GGUF shard count");
@@ -120,12 +142,24 @@ struct Weights::Impl {
                     throw std::runtime_error("Duplicate tensor: " + t.name);
             }
         }
+        if (qwen35 && options.mtp)
+            throw std::invalid_argument("SYCL MTP requires a qwen4exp MoE model");
+        if (qwen35 && options.host_vocab)
+            throw std::invalid_argument("--host-vocab requires a qwen4exp model");
         if (options.preload_projections) options.preload_experts = true;
+        if (!arch.moe && options.preload_experts && !options.preload_projections)
+            throw std::invalid_argument("Dense SYCL models have no routed experts; use --preload-projections");
         if (options.mtp && (options.scalar_reference || options.cpu || !options.preload_experts))
             throw std::invalid_argument("SYCL MTP requires an Intel GPU and --preload-experts");
         if (options.host_vocab && (options.cpu || options.scalar_reference || !options.preload_experts))
             throw std::invalid_argument("--host-vocab requires an Intel GPU and --preload-experts");
-        if (options.scalar_reference) return;
+        if (options.scalar_reference) {
+            backend = "scalar";
+            started = true;
+            if (qwen35) std::cerr << "SYCL scalar-reference backend=scalar arch=qwen35 host_layers=n/a"
+                                  << " host_calls=0 allow_host_layers=" << int(allow_host) << '\n';
+            return;
+        }
 #ifdef __linux__
         // PLE probes unrelated rows of a large, file-backed hash table.
         // Avoid bringing unrelated pages into RAM on each cache miss.
@@ -171,12 +205,31 @@ struct Weights::Impl {
         const size_t cap = options.preload_experts ? memory / 8 * 7 : memory / 4 * 3;
         budget = std::min(options.cache_mib, cap / mib) * mib;
         chunk = std::min(64 * mib, max_alloc);
+        backend = backend_label(device.get_backend());
+        // For a qwen35 MoE checkpoint, --preload-experts reduces the remaining
+        // projection budget before static and runtime cache-fit decisions.
+        const bool preload_before_fit = qwen35 && arch.moe && options.preload_experts;
+        if (preload_before_fit) preload(max_alloc, options.max_context, options.preload_projections);
+        if (qwen35) {
+            classify_qwen35();
+            if (!cpu_mode && !allow_host && !host_layer_list.empty())
+                throw std::runtime_error("SYCL qwen35 layers without an Intel GPU path: " + host_layer_text() +
+                                         "; refusing to start (use --allow-host-layers)");
+        }
+        started = true;
         std::cerr << "SYCL " << (options.cpu ? "CPU " : "Intel GPU ")
-                  << device.get_info<sycl::info::device::name>() << " cache_mib=" << budget / mib << '\n';
+                  << device.get_info<sycl::info::device::name>() << " backend=" << backend
+                  << " cache_mib=" << budget / mib;
+        if (qwen35)
+            std::cerr << " arch=qwen35 host_layers=" << host_layer_list.size()
+                      << " host_layer_list=" << host_layer_text()
+                      << " host_calls=0 allow_host_layers=" << int(allow_host);
+        std::cerr << '\n';
         mtp = options.mtp;
         if (mtp && !(subgroup32 && half_attention))
             throw std::runtime_error("SYCL MTP requires 32-lane subgroups and device FP16 attention");
-        if (options.preload_experts) preload(max_alloc, options.max_context, options.preload_projections);
+        if (options.preload_experts && !preload_before_fit)
+            preload(max_alloc, options.max_context, options.preload_projections);
     }
 
     bool compact(const Tensor& t) const {
@@ -189,6 +242,182 @@ struct Weights::Impl {
 
     size_t device_size(const Tensor& t) const {
         return compact(t) ? t.total_bytes / 2 : t.total_bytes;
+    }
+
+    static const char* backend_label(sycl::backend backend) {
+        switch (backend) {
+            case sycl::backend::ext_oneapi_level_zero: return "level_zero";
+            case sycl::backend::opencl: return "opencl";
+            case sycl::backend::ext_oneapi_cuda: return "cuda";
+            case sycl::backend::ext_oneapi_hip: return "hip";
+            case sycl::backend::ext_oneapi_native_cpu: return "native_cpu";
+            default: return "unknown";
+        }
+    }
+
+    const Tensor* find_tensor(const std::string& name) const {
+        const auto it = tensors.find(name);
+        return it == tensors.end() ? nullptr : &it->second;
+    }
+
+    bool shape_ok(const std::string& name, size_t columns, size_t rows) const {
+        const auto* t = find_tensor(name);
+        return t && t->info->shape.size() == 2 && t->width > 0 &&
+               size_t(t->width) == columns && t->rows == rows;
+    }
+
+    bool tensor_elements(const std::string& name, size_t count) const {
+        const auto* t = find_tensor(name);
+        return t && t->width > 0 && t->rows > 0 && size_t(t->width) * t->rows == count;
+    }
+
+    std::string host_layer_text() const {
+        if (host_layer_list.empty()) return "none";
+        std::string text;
+        for (size_t i = 0; i < host_layer_list.size(); ++i) {
+            if (i) text += ',';
+            text += host_layer_list[i];
+        }
+        return text;
+    }
+
+    // Decide all qwen35 layer device paths from static metadata, tensors and
+    // cache fit before READY or the first request.
+    void classify_qwen35() {
+        host_layer_list.clear();
+        if (!qwen35) return;
+        const auto meta_int = [&](const char* field) {
+            return as_integer(metadata(arch.key(field)), arch.key(field));
+        };
+        const int64_t blocks = meta_int("block_count");
+        const auto* nextn = files[0]->get(arch.key("nextn_predict_layers"));
+        const int64_t drafts = nextn ? as_integer(*nextn, arch.key("nextn_predict_layers")) : 0;
+        if (blocks < 1 || blocks > INT32_MAX || drafts < 0 || drafts >= blocks)
+            throw std::runtime_error("Invalid Qwen4 block count");
+        const int layer_count = int(blocks - drafts);
+        std::vector<int64_t> recurrent_layers;
+        if (const auto* meta = files[0]->get(arch.key("attention.recurrent_layers"))) {
+            if (meta->type != strata::MetaType::ARRAY)
+                throw std::runtime_error("Invalid Qwen4 layer attention types");
+            strata::MetaValue full;
+            const auto* array = meta;
+            if (meta->items.size() != meta->count) {
+                files[0]->get_full(arch.key("attention.recurrent_layers"), full);
+                array = &full;
+            }
+            const bool flags = array->elem == strata::MetaType::BOOL;
+            for (const auto& item : array->items)
+                recurrent_layers.push_back(flags ? int64_t(item.u != 0)
+                                                 : as_integer(item, arch.key("attention.recurrent_layers")));
+            if (recurrent_layers.size() < size_t(layer_count))
+                throw std::runtime_error("missing Qwen4 layer attention types");
+        } else {
+            const int64_t interval = files[0]->get(arch.key("full_attention_interval"))
+                ? meta_int("full_attention_interval") : 4;
+            if (interval <= 0) throw std::runtime_error("Invalid Qwen4 attention interval");
+            for (int i = 0; i < layer_count; ++i) recurrent_layers.push_back((i + 1) % interval != 0);
+        }
+        const size_t width = size_t(meta_int("embedding_length"));
+        const size_t ff = size_t(meta_int("feed_forward_length"));
+        if (!width || width > INT32_MAX || !ff || ff > INT32_MAX)
+            throw std::runtime_error("Invalid Qwen4 dense dimensions");
+        const bool has_device = queue.has_value();
+        const int64_t attn_heads = meta_int("attention.head_count");
+        const int64_t attn_kv_heads = meta_int("attention.head_count_kv");
+        const int64_t attn_head_dim = meta_int("attention.key_length");
+        const bool attention_base = has_device && half_attention && !arch.qsa &&
+            attn_heads > 0 && attn_kv_heads > 0 && attn_heads % attn_kv_heads == 0 &&
+            attn_head_dim == int64_t(SyclAttentionState::dim);
+        const int64_t ssm_dim = meta_int("ssm.state_size");
+        const int64_t ssm_keys = meta_int("ssm.group_count");
+        const int64_t ssm_heads = meta_int("ssm.time_step_rank");
+        const int64_t ssm_inner = meta_int("ssm.inner_size");
+        const int64_t ssm_taps = meta_int("ssm.conv_kernel");
+        const bool recurrent_base = has_device && ssm_dim == int64_t(SyclDeltaState::dim) &&
+            ssm_taps == 4 && ssm_keys > 0 && ssm_heads > 0 && ssm_heads % ssm_keys == 0 &&
+            ssm_inner == ssm_heads * ssm_dim && ssm_heads * ssm_dim <= INT32_MAX;
+        for (int i = 0; i < layer_count; ++i) {
+            const std::string prefix = "blk." + std::to_string(i) + ".";
+            const bool recurrent = recurrent_layers[i] != 0;
+            bool layer_ok = false;
+            if (!recurrent) {
+                if (attention_base) {
+                    const size_t heads = size_t(attn_heads), kv = size_t(attn_kv_heads);
+                    const size_t dim = size_t(attn_head_dim);
+                    const size_t attn_width = heads * dim, kv_width = kv * dim;
+                    const Tensor* q = find_tensor(prefix + "attn_q.weight");
+                    const Tensor* k = find_tensor(prefix + "attn_k.weight");
+                    const Tensor* v = find_tensor(prefix + "attn_v.weight");
+                    const Tensor* out = find_tensor(prefix + "attn_output.weight");
+                    layer_ok = shape_ok(prefix + "attn_q.weight", width, 2 * attn_width) &&
+                        shape_ok(prefix + "attn_k.weight", width, kv_width) &&
+                        shape_ok(prefix + "attn_v.weight", width, kv_width) &&
+                        shape_ok(prefix + "attn_output.weight", attn_width, width) &&
+                        tensor_elements(prefix + "attn_q_norm.weight", dim) &&
+                        tensor_elements(prefix + "attn_k_norm.weight", dim) &&
+                        fits(std::array{q, k, v, out});
+                }
+                if (!layer_ok) host_layer_list.push_back(prefix + "attention");
+            } else {
+                if (recurrent_base) {
+                    const size_t keys = size_t(ssm_keys), heads = size_t(ssm_heads);
+                    const size_t dim = size_t(ssm_dim), value_width = heads * dim;
+                    const size_t channels = 2 * keys * dim + value_width;
+                    const Tensor* qkv = nullptr;
+                    const Tensor* qgate = nullptr;
+                    bool qkv_ok = false;
+                    if (const Tensor* merged = find_tensor(prefix + "attn_qkv_gate.weight")) {
+                        if (shape_ok(prefix + "attn_qkv_gate.weight", width, channels + value_width)) {
+                            qkv = merged;
+                            qkv_ok = true;
+                        }
+                    } else if (shape_ok(prefix + "attn_qkv.weight", width, channels) &&
+                               shape_ok(prefix + "attn_gate.weight", width, value_width)) {
+                        qkv = find_tensor(prefix + "attn_qkv.weight");
+                        qgate = find_tensor(prefix + "attn_gate.weight");
+                        qkv_ok = true;
+                    }
+                    const Tensor* ba = nullptr;
+                    const Tensor* alpha = nullptr;
+                    bool ba_ok = false;
+                    if (const Tensor* merged = find_tensor(prefix + "ssm_beta_alpha.weight")) {
+                        if (shape_ok(prefix + "ssm_beta_alpha.weight", width, 2 * heads)) {
+                            ba = merged;
+                            ba_ok = true;
+                        }
+                    } else if (shape_ok(prefix + "ssm_beta.weight", width, heads) &&
+                               shape_ok(prefix + "ssm_alpha.weight", width, heads)) {
+                        ba = find_tensor(prefix + "ssm_beta.weight");
+                        alpha = find_tensor(prefix + "ssm_alpha.weight");
+                        ba_ok = true;
+                    }
+                    const Tensor* out = find_tensor(prefix + "ssm_out.weight");
+                    const bool params = tensor_elements(prefix + "ssm_conv1d.weight", 4 * channels) &&
+                        tensor_elements(prefix + "ssm_dt.bias", heads) &&
+                        tensor_elements(prefix + "ssm_a", heads) &&
+                        tensor_elements(prefix + "ssm_norm.weight", dim);
+                    if (qkv_ok && ba_ok && shape_ok(prefix + "ssm_out.weight", value_width, width) && params) {
+                        std::vector<const Tensor*> chain{qkv, ba, out};
+                        if (qgate) chain.insert(chain.begin() + 1, qgate);
+                        if (alpha) chain.insert(chain.end() - 1, alpha);
+                        layer_ok = fits(chain);
+                    }
+                }
+                if (!layer_ok) host_layer_list.push_back(prefix + "recurrent");
+            }
+            if (!arch.moe) {
+                bool ffn_ok = false;
+                if (has_device && shape_ok(prefix + "ffn_gate.weight", width, ff) &&
+                    shape_ok(prefix + "ffn_up.weight", width, ff) &&
+                    shape_ok(prefix + "ffn_down.weight", ff, width)) {
+                    const Tensor* gate = find_tensor(prefix + "ffn_gate.weight");
+                    const Tensor* up = find_tensor(prefix + "ffn_up.weight");
+                    const Tensor* down = find_tensor(prefix + "ffn_down.weight");
+                    ffn_ok = fits(std::array{gate, up, down});
+                }
+                if (!ffn_ok) host_layer_list.push_back(prefix + "ffn");
+            }
+        }
     }
 
     // Scan each eligible router once. A nonzero low word anywhere in a
@@ -207,7 +436,7 @@ struct Weights::Impl {
     // Include every projection that can enter the cache. Counting
     // unused draft weights without MTP gives a conservative upper bound.
     size_t projection_bytes(int context, std::vector<const Tensor*>* plan) const {
-        const auto* top = files.front()->get("qwen4exp.attention.indexer.top_k");
+        const auto* top = files.front()->get(arch.key("attention.indexer.top_k"));
         const bool dense = context > 0 && top && context <= as_integer(*top, "attention.indexer.top_k");
         size_t required = 0;
         for (const auto& [name, t] : tensors) {
@@ -251,9 +480,9 @@ struct Weights::Impl {
     // Read expert tensors in physical file order. A single device allocation per
     // tensor avoids thousands of small allocations and unaligned disk accesses.
     void preload(size_t max_alloc, int context, bool eager) {
-        const auto blocks = as_integer(metadata("qwen4exp.block_count"), "qwen4exp.block_count");
-        const auto* auxiliary = files.front()->get("qwen4exp.nextn_predict_layers");
-        const auto drafts = auxiliary ? as_integer(*auxiliary, "qwen4exp.nextn_predict_layers") : 0;
+        const auto blocks = as_integer(metadata(arch.key("block_count")), arch.key("block_count"));
+        const auto* auxiliary = files.front()->get(arch.key("nextn_predict_layers"));
+        const auto drafts = auxiliary ? as_integer(*auxiliary, arch.key("nextn_predict_layers")) : 0;
         if (blocks < 1 || blocks > INT32_MAX || drafts < 0 || drafts >= blocks)
             throw std::runtime_error("Invalid Qwen4 block count");
         if (mtp && drafts != 1) throw std::runtime_error("SYCL MTP requires one embedded prediction layer");
@@ -279,7 +508,7 @@ struct Weights::Impl {
                 return a->info->offset < b->info->offset;
             });
         }
-        if (selected.empty()) throw std::runtime_error("No routed expert tensors found");
+        if (arch.moe && selected.empty()) throw std::runtime_error("No routed expert tensors found");
         budget -= required;
         plan_routers();
         std::vector<const Tensor*> projections;
@@ -353,9 +582,13 @@ struct Weights::Impl {
     bool packed_output(const Tensor& t) const {
         // Each 64 MiB slice packs independently. Avoid repacking on each
         // token when the projection cache has to stream the vocabulary.
+        // Dense qwen35 models often tie token_embd as the output head.
+        const auto& name = t.info->name;
+        const bool output = name == "output.weight" ||
+            (qwen35 && name == "token_embd.weight" && !tensors.contains("output.weight"));
         return resident_projections && bmg_tiles && subgroup32 && t.width == 2048 &&
                t.info->type == QUANT_Q6_K && t.info->shape.size() == 2 &&
-               t.info->name == "output.weight" && t.total_bytes > chunk;
+               output && t.total_bytes > chunk;
     }
 
     bool packed_block_output(const Tensor& t) const {
@@ -463,9 +696,10 @@ struct Weights::Impl {
 
     // A chain must fit even on a cold cache. Touch every matrix in order
     // before submitting any work, so that later misses cannot evict its inputs.
-    bool fits(std::initializer_list<const Tensor*> chain) const {
+    template<class Range>
+    bool fits(const Range& chain) const {
         size_t available = budget;
-        for (auto* t : chain) {
+        for (const auto* t : chain) {
             const size_t bytes = device_size(*t);
             if (bytes > std::min(available, chunk)) return false;
             available -= bytes;
@@ -666,9 +900,32 @@ struct Weights::Impl {
 
     ~Impl() {
         if (xmx) std::cerr << "SYCL xmx_attention_calls=" << xmx_calls << " xmx_attention_launches=" << xmx_launches << '\n';
+        if (qwen35 && started) {
+            if (scalar_reference)
+                std::cerr << "SYCL qwen35 scalar_reference=1 host_layers=n/a host_calls=" << host_calls << '\n';
+            else
+                std::cerr << "SYCL qwen35 host_layers=" << host_layer_list.size()
+                          << " host_calls=" << host_calls << '\n';
+        }
         if (queue)
             std::cerr << "SYCL weights cache_hits=" << hits << " misses=" << misses
                       << " cached_bytes=" << cached << " staged_bytes=" << staged_bytes << '\n';
+    }
+
+    // A qwen35 layer that has no Intel GPU path must not run silently on
+    // the host. The static list was checked at load; this is the runtime
+    // call counter for fallbacks that execute.
+    void note_host_layer(const std::string& description) {
+        if (!qwen35) return;
+        const bool explicit_mode = scalar_reference || cpu_mode;
+        if (!explicit_mode && !allow_host) {
+            std::cerr << "SYCL qwen35 runtime host call refused: " << description << '\n';
+            throw std::runtime_error("SYCL qwen35 layer " + description +
+                                     " has no Intel GPU path; refusing host execution (use --allow-host-layers)");
+        }
+        ++host_calls;
+        if (!explicit_mode)
+            std::cerr << "SYCL qwen35 host call: " << description << '\n';
     }
 
     const Tensor& get(const std::string& name) const {
@@ -701,8 +958,26 @@ Weights::~Weights() = default;
 #include "qwen4/weight_accessors.inc"
 
 bool Weights::can_batch() const {
-    return impl_->subgroup32 && impl_->half_attention && !impl_->resident.empty();
+    return impl_->subgroup32 && impl_->half_attention &&
+           (impl_->arch.moe ? !impl_->resident.empty() : true);
 }
+
+void Weights::synchronize() {
+    if (impl_->shared_queue) impl_->shared_queue->wait_and_throw();
+    if (impl_->queue) impl_->queue->wait_and_throw();
+}
+
+void Weights::note_host_layer(const std::string& description) {
+    impl_->note_host_layer(description);
+}
+
+size_t Weights::host_layers() const { return impl_->host_layer_list.size(); }
+
+std::vector<std::string> Weights::host_layer_list() const { return impl_->host_layer_list; }
+
+size_t Weights::host_calls() const { return impl_->host_calls; }
+
+bool Weights::allow_host_layers() const { return impl_->allow_host; }
 
 bool Weights::mtp_enabled() const { return impl_->mtp; }
 
@@ -728,7 +1003,7 @@ void Weights::append_kv(const std::string& prefix, const Vec& x, AttentionState&
     const size_t width = dim * state.kv_heads;
     Impl::check_projection(key, x.size() / batch, width);
     Impl::check_projection(value, x.size() / batch, width);
-    if (!impl_->fits({&key, &value})) throw std::runtime_error("SYCL MTP attention exceeds cache");
+    if (!impl_->fits(std::array{&key, &value})) throw std::runtime_error("SYCL MTP attention exceeds cache");
     auto& q = *impl_->queue;
     if (!state.device) state.device = std::make_shared<SyclAttentionState>(q, state);
     state.device->reserve(q, state, 0, batch);
@@ -759,7 +1034,7 @@ bool Weights::attention_block(const std::string& prefix, PromptInput x,
     const auto& key = impl_->get(prefix + "attn_k.weight");
     const auto& value = impl_->get(prefix + "attn_v.weight");
     const auto& out = impl_->get(prefix + "attn_output.weight");
-    if (!impl_->fits({&query, &key, &value, &out})) return false;
+    if (!impl_->fits(std::array{&query, &key, &value, &out})) return false;
     const size_t width = dim * state.heads, kv_width = dim * state.kv_heads;
     Impl::check_projection(query, x.size() / batch, 2 * width);
     Impl::check_projection(key, x.size() / batch, kv_width);
@@ -777,8 +1052,8 @@ bool Weights::attention_block(const std::string& prefix, PromptInput x,
     const size_t count = nkeys + nqueries;
     // A cold chain must fit before borrowing any cached buffers. Smaller
     // caches retain the two independent indexer projections.
-    const bool paired = ik && (iq ? impl_->fits({ik, iq, &query, &key, &value, &out})
-                                  : impl_->fits({ik, &query, &key, &value, &out}));
+    const bool paired = ik && (iq ? impl_->fits(std::array{ik, iq, &query, &key, &value, &out})
+                                  : impl_->fits(std::array{ik, &query, &key, &value, &out}));
     if (x.resident && ((!paired && ik && batch == 1) || !impl_->input || impl_->input->size() < x.size()))
         return false;
     Vec index, single_keys, single_queries;
@@ -933,17 +1208,38 @@ bool Weights::recurrent_block(const std::string& prefix, PromptInput x,
                               std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch, bool verify) {
     constexpr size_t dim = SyclDeltaState::dim;
     if (batch != 1 && (!is_prompt_batch(batch) || !can_batch() || x.size() % batch)) return false;
-    if (!impl_->queue || !has(prefix + "attn_qkv_gate.weight") ||
-        !has(prefix + "ssm_beta_alpha.weight")) return false;
-    const auto& qkv = impl_->get(prefix + "attn_qkv_gate.weight");
-    const auto& ba = impl_->get(prefix + "ssm_beta_alpha.weight");
+    if (!impl_->queue || !heads || !key_heads || heads % key_heads ||
+        !has(prefix + "ssm_out.weight")) return false;
+    // qwen4exp merges QKV with its output gate and beta with alpha.
+    // qwen35 stores separate attn_qkv/attn_gate and ssm_beta/ssm_alpha.
+    // Keep qwen4exp's exact requirement so its fallback behaviour is unchanged.
+    const bool qwen35_gate = impl_->arch.silu_recurrent_gate;
+    if (!qwen35_gate && (!has(prefix + "attn_qkv_gate.weight") ||
+                         !has(prefix + "ssm_beta_alpha.weight"))) return false;
+    const bool merged_qkv = has(prefix + "attn_qkv_gate.weight");
+    const bool merged_ba = has(prefix + "ssm_beta_alpha.weight");
+    if (!merged_qkv && (!has(prefix + "attn_qkv.weight") || !has(prefix + "attn_gate.weight"))) return false;
+    if (!merged_ba && (!has(prefix + "ssm_beta.weight") || !has(prefix + "ssm_alpha.weight"))) return false;
+    const auto& qkv = impl_->get(merged_qkv ? prefix + "attn_qkv_gate.weight" : prefix + "attn_qkv.weight");
+    const Tensor* qgate = merged_qkv ? nullptr : &impl_->get(prefix + "attn_gate.weight");
+    const auto& ba = impl_->get(merged_ba ? prefix + "ssm_beta_alpha.weight" : prefix + "ssm_beta.weight");
+    const Tensor* alpha_w = merged_ba ? nullptr : &impl_->get(prefix + "ssm_alpha.weight");
     const auto& out = impl_->get(prefix + "ssm_out.weight");
-    if (!impl_->fits({&qkv, &ba, &out})) return false;
     const size_t width = product(heads, dim, prefix);
-    if (!key_heads || heads % key_heads || width > INT32_MAX) return false;
+    if (width > INT32_MAX) return false;
     const size_t channels = 2 * key_heads * dim + width;
-    Impl::check_projection(qkv, x.size() / batch, channels + width);
-    Impl::check_projection(ba, x.size() / batch, 2 * heads);
+    if (!qwen35_gate) {
+        if (!impl_->fits(std::array{&qkv, &ba, &out})) return false;
+    } else {
+        std::vector<const Tensor*> chain{&qkv, &ba, &out};
+        if (qgate) chain.insert(chain.begin() + 1, qgate);
+        if (alpha_w) chain.insert(chain.end() - 1, alpha_w);
+        if (!impl_->fits(chain)) return false;
+    }
+    Impl::check_projection(qkv, x.size() / batch, merged_qkv ? channels + width : channels);
+    if (qgate) Impl::check_projection(*qgate, x.size() / batch, width);
+    Impl::check_projection(ba, x.size() / batch, merged_ba ? 2 * heads : heads);
+    if (alpha_w) Impl::check_projection(*alpha_w, x.size() / batch, heads);
     Impl::check_projection(out, width, x.size() / batch);
     auto& q = *impl_->queue;
     if (!state) {
@@ -963,26 +1259,54 @@ bool Weights::recurrent_block(const std::string& prefix, PromptInput x,
         throw std::runtime_error("Inconsistent SYCL recurrent state");
 
     const auto& wq = impl_->matrix(qkv);
+    const auto* wg = qgate ? &impl_->matrix(*qgate) : nullptr;
     const auto& wb = impl_->matrix(ba);
+    const auto* wa = alpha_w ? &impl_->matrix(*alpha_w) : nullptr;
     const auto& wo = impl_->matrix(out);
     impl_->prepare_input(x);
     impl_->reserve(impl_->gate, batch * qkv.rows);
-    impl_->reserve(impl_->up, batch * ba.rows);
+    if (wg) impl_->reserve(impl_->gate_z, batch * qgate->rows);
+    impl_->reserve(impl_->up, batch * (ba.rows + (alpha_w ? alpha_w->rows : 0)));
     impl_->reserve(impl_->activated, batch * width);
     impl_->reserve(impl_->output, batch > 1 ? std::max(x.size(), batch * channels) : x.size());
     output.resize(x.size());
     try {
         if (!x.resident) q.copy(x.host.data(), impl_->input->data(), x.size());
         impl_->project(qkv, wq, *impl_->input, *impl_->gate, batch);
-        impl_->project(ba, wb, *impl_->input, *impl_->up, batch);
-        if (verify) {
-            state->prefill<true>(q, key_heads, heads, eps, batch, impl_->gate->data(), impl_->up->data(),
-                                 impl_->output->data(), impl_->activated->data());
-        } else if (batch > 1) {
-            state->prefill(q, key_heads, heads, eps, batch, impl_->gate->data(), impl_->up->data(),
-                           impl_->output->data(), impl_->activated->data());
+        if (wg) impl_->project(*qgate, *wg, *impl_->input, *impl_->gate_z, batch);
+        if (merged_ba) {
+            impl_->project(ba, wb, *impl_->input, *impl_->up, batch);
         } else {
-            state->step(q, key_heads, heads, eps, impl_->gate->data(), impl_->up->data(), impl_->activated->data());
+            // Keep beta and alpha in two heads-wide token-major buffers.
+            const size_t count = batch * ba.rows;
+            impl_->project_to(ba, wb, *impl_->input, {impl_->up->data(), count}, batch);
+            impl_->project_to(*alpha_w, *wa, *impl_->input, {impl_->up->data() + count, count}, batch);
+        }
+        const float* z_gate = wg ? impl_->gate_z->data() : nullptr;
+        float* alpha_gate = alpha_w ? impl_->up->data() + batch * ba.rows : nullptr;
+        const size_t qkv_stride = wg ? channels : channels + width;
+        const bool silu_gate = impl_->arch.silu_recurrent_gate;
+        if (!silu_gate) {
+            // Keep the qwen4exp kernel sequence and expressions unchanged.
+            if (verify) {
+                state->prefill<true>(q, key_heads, heads, eps, batch, impl_->gate->data(), impl_->up->data(),
+                                     impl_->output->data(), impl_->activated->data());
+            } else if (batch > 1) {
+                state->prefill(q, key_heads, heads, eps, batch, impl_->gate->data(), impl_->up->data(),
+                               impl_->output->data(), impl_->activated->data());
+            } else {
+                state->step(q, key_heads, heads, eps, impl_->gate->data(), impl_->up->data(),
+                            impl_->activated->data());
+            }
+        } else if (verify) {
+            throw std::logic_error("SYCL MTP verification is unavailable for qwen35");
+        } else if (batch > 1) {
+            state->prefill_qwen35(q, key_heads, heads, eps, batch, impl_->gate->data(), impl_->up->data(),
+                                  impl_->output->data(), impl_->activated->data(),
+                                  z_gate, alpha_gate, qkv_stride);
+        } else {
+            state->step_qwen35(q, key_heads, heads, eps, impl_->gate->data(), impl_->up->data(),
+                               impl_->activated->data(), alpha_gate, z_gate);
         }
         impl_->project_result(out, wo, *impl_->activated, output, batch);
     } catch (...) {
@@ -1240,7 +1564,7 @@ bool Weights::mul_batch(const std::string& name, PromptInput x, Vec& result) {
 bool Weights::mul_batch(const std::string& name, PromptInput x, Vec& result, Router* router) {
     const auto& matrix = impl_->get(name);
     const size_t batch = x.size() / matrix.width;
-    if (!is_prompt_batch(batch) || x.size() % matrix.width || !can_batch() || !impl_->fits({&matrix}))
+    if (!is_prompt_batch(batch) || x.size() % matrix.width || !can_batch() || !impl_->fits(std::array{&matrix}))
         return false;
     // The indexer query is first needed at the dense-to-sparse boundary.
     // Stage it before submission so a cold miss does not serialize the chunk.
@@ -1279,6 +1603,84 @@ bool Weights::mul_batch(const std::string& name, PromptInput x, Vec& result, Rou
         throw;
     }
     return true;
+}
+
+Vec Weights::swiglu_ffn_batch(int layer, PromptInput hidden, size_t n) {
+    const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
+    if (!impl_->qwen35 || !is_prompt_batch(n) || !can_batch() || !hidden.size() || hidden.size() % n) return {};
+    const auto& gate = impl_->get(prefix + "gate.weight");
+    const auto& up = impl_->get(prefix + "up.weight");
+    const auto& down = impl_->get(prefix + "down.weight");
+    const size_t width = hidden.size() / n;
+    if (gate.info->shape.size() != 2 || up.info->shape.size() != 2 || down.info->shape.size() != 2 ||
+        size_t(gate.width) != width || size_t(up.width) != width || gate.rows != up.rows ||
+        size_t(down.width) != size_t(gate.rows) || down.rows != width) return {};
+    if (!impl_->fits(std::array{&gate, &up, &down})) return {};
+    const size_t ff = gate.rows;
+    auto& q = *impl_->queue;
+    impl_->prepare_input(hidden);
+    impl_->reserve(impl_->gate, n * ff);
+    impl_->reserve(impl_->up, n * ff);
+    impl_->reserve(impl_->activated, n * ff);
+    impl_->reserve(impl_->output, n * width);
+    Vec result(n * width);
+    try {
+        if (!hidden.resident) q.copy(hidden.host.data(), impl_->input->data(), hidden.size());
+        impl_->project(gate, impl_->matrix(gate), *impl_->input, *impl_->gate, n);
+        impl_->project(up, impl_->matrix(up), *impl_->input, *impl_->up, n);
+        const auto* g = impl_->gate->data();
+        const auto* u = impl_->up->data();
+        auto* a = impl_->activated->data();
+        q.parallel_for(sycl::range<1>(n * ff), [=](sycl::id<1> id) {
+            const float v = g[id[0]];
+            a[id[0]] = (v / (1.0f + sycl::exp(-v))) * u[id[0]];
+        });
+        impl_->project(down, impl_->matrix(down), *impl_->activated, *impl_->output, n);
+        impl_->read_result(result, impl_->output->data(), false);
+    } catch (...) {
+        q.wait();
+        throw;
+    }
+    return result;
+}
+
+Vec Weights::dense_ffn(int layer, const Vec& hidden) {
+    const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
+    if (!impl_->qwen35 || !impl_->queue || hidden.empty()) return {};
+    const auto& gate = impl_->get(prefix + "gate.weight");
+    const auto& up = impl_->get(prefix + "up.weight");
+    const auto& down = impl_->get(prefix + "down.weight");
+    const size_t width = hidden.size();
+    if (gate.info->shape.size() != 2 || up.info->shape.size() != 2 || down.info->shape.size() != 2 ||
+        size_t(gate.width) != width || size_t(up.width) != width || gate.rows != up.rows ||
+        size_t(down.width) != size_t(gate.rows) || down.rows != width) return {};
+    if (!impl_->fits(std::array{&gate, &up, &down})) return {};
+    const size_t ff = gate.rows;
+    auto& q = *impl_->queue;
+    impl_->reserve(impl_->input, width);
+    impl_->reserve(impl_->gate, ff);
+    impl_->reserve(impl_->up, ff);
+    impl_->reserve(impl_->activated, ff);
+    impl_->reserve(impl_->output, width);
+    Vec result(width);
+    try {
+        q.copy(hidden.data(), impl_->input->data(), width);
+        impl_->project(gate, impl_->matrix(gate), *impl_->input, *impl_->gate, 1);
+        impl_->project(up, impl_->matrix(up), *impl_->input, *impl_->up, 1);
+        const auto* g = impl_->gate->data();
+        const auto* u = impl_->up->data();
+        auto* a = impl_->activated->data();
+        q.parallel_for(sycl::range<1>(ff), [=](sycl::id<1> id) {
+            const float v = g[id[0]];
+            a[id[0]] = (v / (1.0f + sycl::exp(-v))) * u[id[0]];
+        });
+        impl_->project(down, impl_->matrix(down), *impl_->activated, *impl_->output, 1);
+        impl_->read_result(result, impl_->output->data(), false);
+    } catch (...) {
+        q.wait();
+        throw;
+    }
+    return result;
 }
 
 Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInput x,

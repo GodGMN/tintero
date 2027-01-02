@@ -1,5 +1,6 @@
 #include "protocol.hpp"
 #include "deep_spec.hpp"
+#include "mtp_depth.hpp"
 #include "draft_vocab.hpp"
 #include "gpu_engine.hpp"
 #include "model.hpp"
@@ -13,6 +14,8 @@
 #include "../prefix_store.hpp"
 #include "../prefix_archive.hpp"
 #include "../prefix_identity.hpp"
+#include "../systemone/score_profile.hpp"
+#include "../systemone/score_session.hpp"
 #include "../utf8_path.hpp"
 
 #include <algorithm>
@@ -27,6 +30,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -139,6 +143,7 @@ struct Request {
     uint64_t lora_generation = 0;
     std::string image_file;
     std::string system_hint;
+    std::string cache_salt;
     std::string json_schema_hex;
     std::optional<tintero::json_grammar::CompiledSchema> compiled_schema;
     bool grammar_in_think = false;
@@ -150,6 +155,11 @@ struct Request {
     int64_t seed = -1;
     VisionPrompt vision;
     std::vector<ImageKey> images;
+#ifdef TINTERO_HAVE_MONGRELKV
+    bool has_mongrel_kv = false;
+    tintero::mongrelkv::LoadRequest mk_req;
+    std::string mk_inline_b64;
+#endif
 };
 
 constexpr int kMaxVerifyTokens = 16;
@@ -213,14 +223,168 @@ struct Generation {
     Handle task;
 };
 
+// System One SCORE engine adapter over the GPU model.  The prefix snapshot
+// uses the per-sequence window state (recurrent/PLE state in host RAM) while
+// keeping KV rows in the active sequence, so it never touches the two GEN
+// prefix checkpoint slots (save_prefix/restore_prefix).  Full float32 logits
+// come from the full output head: prefill_chunk(..., logits=true, compact=null)
+// and download_last_logits_row() as a fallback.
+class GpuScoreEngine final : public systemone::ScoreEngine {
+public:
+    GpuScoreEngine(GpuModel& gpu, int vocab, bool allow_snapshot = true)
+        : gpu_(gpu), vocab_(vocab), allow_snapshot_(allow_snapshot) {}
+    bool supports_snapshot() const override { return allow_snapshot_; }
+    void reset() override {
+        gpu_.reset();
+        last_.clear();
+    }
+    void prefill(const int* tokens, int count, bool want_logits) override {
+        if (count <= 0) return;
+        const bool prof = systemone::profile::enabled();
+        const double t0 = prof ? systemone::profile::now_us() : 0.0;
+        Vec out = gpu_.prefill_chunk(tokens, count, want_logits, -1, nullptr, -1, 0);
+        if (prof) {
+            systemone::profile::log_line(
+                "engine_phase req=%llu name=prefill_chunk tokens=%d want_logits=%d host_us=%.1f out=%zu vocab=%d",
+                static_cast<unsigned long long>(systemone::profile::current_request_id()), count,
+                want_logits ? 1 : 0, systemone::profile::now_us() - t0, out.size(), vocab_);
+        }
+        if (want_logits) {
+            if (out.size() == static_cast<size_t>(vocab_)) {
+                last_ = std::move(out);
+            } else {
+                const double d0 = prof ? systemone::profile::now_us() : 0.0;
+                last_ = gpu_.download_last_logits_row(0);
+                if (prof) {
+                    systemone::profile::log_line(
+                        "engine_phase req=%llu name=logits_download_fallback bytes=%zu us=%.1f",
+                        static_cast<unsigned long long>(systemone::profile::current_request_id()),
+                        last_.size() * sizeof(float), systemone::profile::now_us() - d0);
+                }
+            }
+            if (last_.size() < static_cast<size_t>(vocab_))
+                throw std::runtime_error("Qwen4 SCORE: full logits row is shorter than vocabulary");
+        }
+    }
+    const std::vector<float>& read_logits() const override { return last_; }
+    void save_state() override {
+        const bool prof = systemone::profile::enabled();
+        const double t0 = prof ? systemone::profile::now_us() : 0.0;
+        saved_pos_ = gpu_.position();
+        if (saved_pos_ > 0) saved_ = gpu_.save_window_state(saved_pos_);
+        else saved_.clear();
+        has_saved_ = true;
+        if (prof) {
+            systemone::profile::log_line(
+                "engine_phase req=%llu name=save_state pos=%d bytes=%zu host_us=%.1f",
+                static_cast<unsigned long long>(systemone::profile::current_request_id()), saved_pos_,
+                saved_.size(), systemone::profile::now_us() - t0);
+        }
+    }
+    void restore_state() override {
+        if (!has_saved_) throw std::logic_error("Qwen4 SCORE: restore_state before save_state");
+        const bool prof = systemone::profile::enabled();
+        const double t0 = prof ? systemone::profile::now_us() : 0.0;
+        if (saved_pos_ > 0) {
+            gpu_.restore_window_state(saved_pos_, saved_);
+        } else {
+            gpu_.reset();
+        }
+        if (prof) {
+            systemone::profile::log_line(
+                "engine_phase req=%llu name=restore_state pos=%d bytes=%zu host_us=%.1f",
+                static_cast<unsigned long long>(systemone::profile::current_request_id()), saved_pos_,
+                saved_.size(), systemone::profile::now_us() - t0);
+        }
+    }
+    void profile_sync() override { gpu_.profile_sync(); }
+
+private:
+    GpuModel& gpu_;
+    int vocab_;
+    bool allow_snapshot_ = true;
+    std::vector<uint8_t> saved_;
+    int saved_pos_ = 0;
+    bool has_saved_ = false;
+    std::vector<float> last_;
+};
+
+// System One SCORE engine adapter over the CPU reference model (no snapshots;
+// ScoreSession recomputes each row from reset()).
+class CpuScoreEngine final : public systemone::ScoreEngine {
+public:
+    CpuScoreEngine(Model& model, int vocab) : model_(model), vocab_(vocab) {}
+    bool supports_snapshot() const override { return false; }
+    void reset() override {
+        model_.reset();
+        last_.clear();
+    }
+    void prefill(const int* tokens, int count, bool want_logits) override {
+        for (int i = 0; i < count; ++i) {
+            const bool need = want_logits && i + 1 == count;
+            Vec out = model_.step(tokens[i], need);
+            if (need) {
+                if (out.size() < static_cast<size_t>(vocab_))
+                    throw std::runtime_error("Qwen4 SCORE: CPU reference logits row is shorter than vocabulary");
+                last_ = std::move(out);
+            }
+        }
+    }
+    const std::vector<float>& read_logits() const override { return last_; }
+    void save_state() override { throw std::logic_error("Qwen4 SCORE: CPU reference has no snapshots"); }
+    void restore_state() override { throw std::logic_error("Qwen4 SCORE: CPU reference has no snapshots"); }
+
+private:
+    Model& model_;
+    int vocab_;
+    std::vector<float> last_;
+};
+
+std::mutex output_mutex;
+
+void emit_output_line(const std::string& text) {
+    std::lock_guard lock(output_mutex);
+    std::printf("%s\n", text.c_str());
+    std::fflush(stdout);
+}
+
 template<class... Args>
 void write_line(const char* type, const std::string& rid, const char* format, Args... args) {
+    std::lock_guard lock(output_mutex);
     std::printf("%s ", type);
     if (!rid.empty()) std::printf("%s ", rid.c_str());
     std::printf(format, args...);
     std::putchar('\n');
     std::fflush(stdout);
 }
+
+// Contract v2 §3: without --decision a SCORE line gets exactly this one line
+// (rid 0 if the rid cannot be parsed), never ERR/DONE.
+void emit_score_disabled(const std::string& line) {
+    const std::string rid = systemone::score_error_rid(line);
+    emit_output_line("SERR " + rid + " decision_disabled SCORE requires --decision");
+}
+
+void emit_score_engine_error(const std::string& line, const std::string& message) {
+    emit_output_line(systemone::format_serr_line(systemone::score_error_rid(line), "engine_error", message));
+}
+
+// Saved GEN state around a SCORE request.  SCORE temporarily uses the active
+// sequence's compute buffers but restores the live position, recurrent/PLE
+// buffers, KV rows and (when toggled) LoRA/ablation selection and both device
+// checkpoints before returning, so GEN conversations and their checkpoints
+// are unaffected.  The prefix checkpoint store / archive is never touched.
+struct GenGpuState {
+    int live_pos = 0;
+    std::vector<uint8_t> live_state;
+    std::vector<uint8_t> live_kv;
+    bool has_checkpoints = false;
+    GpuModel::PrefixSnapshot checkpoints;
+    bool toggled_ablate = false;
+    bool toggled_lora = false;
+    bool had_ablate = false;
+    uint64_t saved_lora = 0;
+};
 
 struct Session {
     Weights& weights;
@@ -259,7 +423,10 @@ struct Session {
     Prefix prefix;
     tintero::PrefixArchive* persistent = nullptr;
     SystemPrefixCache systems;
+    bool decision = false;
+    bool score_snapshot = true;
     bool live_lora = false;
+    bool current_ablate = false;
     size_t lora_cache_budget = 0;
     struct Variant {
         uint64_t generation;
@@ -270,8 +437,13 @@ struct Session {
     uint64_t prefix_lora_generation = 0;
     std::list<std::pair<Variant, Prefix>> saved_prefixes;
     std::optional<Variant> resident_prefix;
+    std::string active_cache_salt;
     uint64_t cpu_lora_generation = 0;
     mutable std::shared_ptr<const tintero::json_grammar::Vocab> grammar_vocab;
+#ifdef TINTERO_HAVE_MONGRELKV
+    tintero::mongrelkv::Policy mk_policy;
+    bool live_mongrel_kv_isolated = false;
+#endif
 
     const tintero::json_grammar::Vocab& ensure_grammar_vocab() const {
         if (!grammar_vocab) {
@@ -323,14 +495,19 @@ struct Session {
                 systems.unload(generation);
                 saved_prefixes.remove_if([&](const auto& entry) { return entry.first.generation == generation; });
             }
-            std::printf("LORA_OK %zu\n", saved_prefix_bytes());
+            {
+                std::lock_guard lock(output_mutex);
+                std::printf("LORA_OK %zu\n", saved_prefix_bytes());
+                std::fflush(stdout);
+            }
         } catch (const std::exception& e) {
             std::string message(e.what());
             std::replace(message.begin(), message.end(), '\n', ' ');
             std::replace(message.begin(), message.end(), '\r', ' ');
+            std::lock_guard lock(output_mutex);
             std::printf("LORA_ERR %s\n", message.c_str());
+            std::fflush(stdout);
         }
-        std::fflush(stdout);
     }
 
     // How many leading tokens of `prompt`, read with `plan`, give the model the same state as
@@ -391,9 +568,25 @@ struct Session {
                 if (r.host_pool_bytes) std::printf(" host_pool_mib=%zu", r.host_pool_bytes >> 20);
             }
         }
+        if (decision) {
+            constexpr systemone::ScoreLimits limits{};
+            std::printf(" decision=1 score_v=2 score_max_rows=%d score_max_slots=%d score_max_candidates=%d",
+                        limits.max_rows, limits.max_slots, limits.max_candidates);
+        }
+        if (decision && !score_snapshot) std::printf(" score_snapshot=0");
         std::putchar('\n');
         std::printf("READY %d stop", context);
         if (multi) std::printf(" multi=%d", active);
+#ifdef TINTERO_HAVE_MONGRELKV
+        if (mk_policy.enabled() && !multi && gpu_model && gpu_count == 1 && !live_lora &&
+            weights.arch().name == "qwen4exp" && !gpu_model->has_dflash() && !gpu_model->has_draft()) {
+            const auto layout = gpu_model->mongrel_kv_layout();
+            if (!layout.has_mtp && !layout.has_dflash && !layout.recent_kv &&
+                (layout.kv_mode == 0 || layout.kv_mode == 1) && layout.ple_layer_count <= 1) {
+                std::printf(" mongrel_kv");
+            }
+        }
+#endif
         std::putchar('\n');
         std::fflush(stdout);
     }
@@ -401,6 +594,251 @@ struct Session {
     void reset_model() {
         if (gpu_model) gpu_model->reset();
         else cpu_model->reset();
+    }
+
+    bool gen_has_device_checkpoints(size_t& boundary) const {
+        if (!prefix.tokens.empty()) {
+            boundary = prefix.boundary;
+            return true;
+        }
+        if (resident_prefix) {
+            for (const auto& entry : saved_prefixes) {
+                if (entry.first == *resident_prefix) {
+                    if (!entry.second.tokens.empty()) {
+                        boundary = entry.second.boundary;
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+        return false;
+    }
+
+    void invalidate_gen_reuse_after_failure(const std::string& why) {
+        prefix = {};
+        resident_prefix.reset();
+        saved_prefixes.clear();
+        prefix_ablate = false;
+        prefix_lora_generation = 0;
+        if (gpu_model) {
+            try { gpu_model->set_ablate(false); } catch (...) {}
+            try { gpu_model->forget_prefix(); } catch (...) {}
+        }
+        try { reset_model(); } catch (...) {}
+        std::fprintf(stderr, "qwen4: SCORE restore failed: %s; invalidated GEN prompt reuse state\n",
+                     why.c_str());
+        std::fflush(stderr);
+    }
+
+    bool capture_gen_state(GenGpuState& st, std::string& err) {
+        if (!gpu_model) {
+            // CPU reference path: no device state or checkpoints, but a live
+            // runtime adapter may still be bound in Weights.
+            st.saved_lora = cpu_lora_generation;
+            try {
+                if (st.saved_lora != 0) {
+                    select_lora(0);
+                    st.toggled_lora = true;
+                }
+            } catch (const std::exception& e) {
+                try {
+                    if (st.toggled_lora) select_lora(st.saved_lora);
+                } catch (...) {}
+                err = std::string("SCORE cannot select base weights: ") + e.what();
+                return false;
+            }
+            return true;
+        }
+        st.live_pos = gpu_model->position();
+        size_t boundary = 0;
+        st.has_checkpoints = gen_has_device_checkpoints(boundary);
+        try {
+            if (st.live_pos > 0) {
+                try {
+                    st.live_state = gpu_model->save_window_state(st.live_pos);
+                } catch (const std::exception&) {
+                    gpu_model->prepare_live_turn();
+                    st.live_pos = gpu_model->position();
+                    st.live_state = gpu_model->save_window_state(st.live_pos);
+                }
+                st.live_kv = gpu_model->download_rows(0, st.live_pos);
+            }
+            if (st.has_checkpoints)
+                st.checkpoints = gpu_model->snapshot_prefix(static_cast<int>(boundary));
+        } catch (const std::exception& e) {
+            err = std::string("SCORE cannot preserve GEN state/checkpoints: ") + e.what();
+            return false;
+        }
+        if (env_flag("TINTERO_QWEN4_SCORE_TRACE")) {
+            const size_t cap = st.live_state.size() + st.live_kv.size() +
+                               (st.has_checkpoints ? st.checkpoints.data.size() : 0);
+            std::fprintf(stderr,
+                         "qwen4 SCORE capture: live_pos=%d state=%zu kv=%zu checkpoints=%zu bytes=%zu\n",
+                         st.live_pos, st.live_state.size(), st.live_kv.size(),
+                         st.has_checkpoints ? st.checkpoints.data.size() : size_t(0), cap);
+            std::fflush(stderr);
+        }
+        // Query the actual GPU state rather than trusting session bookkeeping:
+        // a forgotten or parked batched slot may still have ablate=true.
+        st.had_ablate = gpu_model->ablate_enabled();
+        st.saved_lora = gpu_model->active_lora_generation();
+        try {
+            gpu_model->set_ablate(false);
+            st.toggled_ablate = st.had_ablate;
+            if (st.saved_lora != 0) {
+                select_lora(0);
+                st.toggled_lora = true;
+            }
+        } catch (const std::exception& e) {
+            try {
+                if (st.toggled_lora) select_lora(st.saved_lora);
+                if (st.toggled_ablate) gpu_model->set_ablate(st.had_ablate);
+                if (st.has_checkpoints) gpu_model->import_prefix(st.checkpoints);
+            } catch (...) {
+                invalidate_gen_reuse_after_failure(e.what());
+            }
+            err = std::string("SCORE cannot select base weights: ") + e.what();
+            return false;
+        }
+        return true;
+    }
+
+    void restore_gen_state(const GenGpuState& st) {
+        if (env_flag("TINTERO_QWEN4_SCORE_FAIL_RESTORE"))
+            throw std::runtime_error("injected SCORE restore failure");
+        if (!gpu_model) {
+            if (st.toggled_lora) select_lora(st.saved_lora);
+            return;
+        }
+        if (st.toggled_lora) select_lora(st.saved_lora);
+        if (st.toggled_ablate) gpu_model->set_ablate(st.had_ablate);
+        if (st.live_pos > 0) {
+            GpuModel::PrefixSnapshot live;
+            live.position = st.live_pos;
+            live.boundary = 0;
+            live.data.reserve(st.live_state.size() + st.live_kv.size());
+            live.data.insert(live.data.end(), st.live_state.begin(), st.live_state.end());
+            live.data.insert(live.data.end(), st.live_kv.begin(), st.live_kv.end());
+            gpu_model->import_prefix(live);
+            // Direct seek to the live position (no zero-token prefill padding),
+            // restoring the live recurrent/PLE buffers at the same time.
+            gpu_model->restore_prefix(GpuModel::PrefixPoint::PromptEnd);
+            if (st.has_checkpoints) gpu_model->import_prefix(st.checkpoints);
+            else gpu_model->forget_prefix();
+        } else {
+            if (st.has_checkpoints) gpu_model->import_prefix(st.checkpoints);
+            else gpu_model->forget_prefix();
+            gpu_model->reset();
+        }
+    }
+
+    // Returns true when GEN state was restored.  On failure the GEN reuse
+    // state is invalidated and logged; the caller still emits one SERR.
+    bool finish_gen_state(const GenGpuState& gen, std::string& error) {
+        try {
+            restore_gen_state(gen);
+            return true;
+        } catch (const std::exception& e) {
+            error = e.what();
+            invalidate_gen_reuse_after_failure(error);
+            return false;
+        } catch (...) {
+            error = "unknown SCORE restore failure";
+            invalidate_gen_reuse_after_failure(error);
+            return false;
+        }
+    }
+
+    void score_command(const std::string& line) {
+        constexpr systemone::ScoreLimits limits{};
+        auto emit = [](const std::string& text) { emit_output_line(text); };
+        std::string rid = systemone::score_error_rid(line);
+        systemone::ScoreRequest request;
+        int vocab = 0;
+        try {
+            vocab = static_cast<int>(weights.dims("token_embd.weight").at(1));
+            request = systemone::parse_score_line(line, vocab, context, limits, &rid);
+        } catch (const systemone::ScoreError& e) {
+            emit(systemone::format_serr_line(rid, e.code, e.message));
+            return;
+        } catch (const std::exception& e) {
+            emit(systemone::format_serr_line(rid, "engine_error", e.what()));
+            return;
+        }
+        GenGpuState gen;
+        std::string guard_error;
+        const bool score_prof = systemone::profile::enabled();
+        if (score_prof) {
+            systemone::profile::Range range("capture_gen_state");
+            const double t0 = systemone::profile::now_us();
+            const bool ok = capture_gen_state(gen, guard_error);
+            systemone::profile::log_line("cmd_phase name=capture_gen_state ok=%d us=%.1f",
+                                         ok ? 1 : 0, systemone::profile::now_us() - t0);
+            if (!ok) {
+                emit(systemone::format_serr_line(request.rid, "engine_error", guard_error));
+                return;
+            }
+        } else if (!capture_gen_state(gen, guard_error)) {
+            emit(systemone::format_serr_line(request.rid, "engine_error", guard_error));
+            return;
+        }
+        systemone::ScoreResult result;
+        std::string restore_error;
+        const double score_start_us = score_prof ? systemone::profile::now_us() : 0.0;
+        try {
+            if (gpu_model) {
+                GpuScoreEngine engine(*gpu_model, vocab, score_snapshot);
+                result = systemone::run_score(request, engine, vocab, context);
+            } else if (cpu_model) {
+                CpuScoreEngine engine(*cpu_model, vocab);
+                result = systemone::run_score(request, engine, vocab, context);
+            } else {
+                throw std::runtime_error("Qwen4 SCORE: no model loaded");
+            }
+        } catch (const systemone::ScoreError& e) {
+            finish_gen_state(gen, restore_error);
+            emit(systemone::format_serr_line(request.rid, e.code, e.message));
+            return;
+        } catch (const std::exception& e) {
+            finish_gen_state(gen, restore_error);
+            emit(systemone::format_serr_line(request.rid, "engine_error", e.what()));
+            return;
+        } catch (...) {
+            finish_gen_state(gen, restore_error);
+            emit(systemone::format_serr_line(request.rid, "engine_error", "unknown SCORE failure"));
+            return;
+        }
+        const double score_done_us = score_prof ? systemone::profile::now_us() : 0.0;
+        if (score_prof) {
+            systemone::profile::log_line("cmd_phase name=run_score us=%.1f",
+                                         score_done_us - score_start_us);
+        }
+        const double restore_start_us = score_prof ? systemone::profile::now_us() : 0.0;
+        const bool restored = finish_gen_state(gen, restore_error);
+        if (score_prof) {
+            systemone::profile::log_line("cmd_phase name=restore_gen_state ok=%d us=%.1f",
+                                         restored ? 1 : 0,
+                                         systemone::profile::now_us() - restore_start_us);
+        }
+        if (!restored) {
+            emit(systemone::format_serr_line(request.rid, "engine_error",
+                                             "SCORE restore failed: " + restore_error));
+            return;
+        }
+        // All logits are complete and GEN state is restored before the first SL line.
+        const double emit_start_us = score_prof ? systemone::profile::now_us() : 0.0;
+        for (size_t r = 0; r < result.logits.size(); ++r) {
+            for (size_t s = 0; s < result.logits[r].size(); ++s) {
+                emit(systemone::format_sl_line(request.rid, static_cast<int>(r), static_cast<int>(s),
+                                               result.logits[r][s]));
+            }
+        }
+        emit(systemone::format_sdone_line(request.rid, result));
+        if (score_prof) {
+            systemone::profile::log_line("cmd_phase name=emit_lines us=%.1f",
+                                         systemone::profile::now_us() - emit_start_us);
+        }
     }
 
     Vec step_model(int token, bool need_logits, CandidateRows* compact = nullptr, bool greedy = false) {
@@ -437,14 +875,170 @@ struct Session {
         const auto vocab = weights.dims("token_embd.weight").at(1);
         const auto start = Clock::now();
         const GpuModel::ExpertCounters experts0 = gpu_model ? gpu_model->expert_counters() : GpuModel::ExpertCounters{};
-        const size_t total = req.prompt.size();
+        size_t total = req.prompt.size();
         const size_t compute_chunk = gpu_model ? static_cast<size_t>(gpu_model->prefill_chunk_size()) : 1;
-        const bool archive = rid.empty() && live_lora && lora_cache_budget > 0;
-        const bool cache = stream && gpu_model &&
+#ifdef TINTERO_HAVE_MONGRELKV
+        const bool mk_active = req.has_mongrel_kv;
+        if (!mk_active && live_mongrel_kv_isolated) {
+            if (gpu_model) gpu_model->forget_prefix();
+            reset_model();
+            prefix = {};
+            resident_prefix.reset();
+            saved_prefixes.clear();
+            active_cache_salt.clear();
+            live_mongrel_kv_isolated = false;
+        }
+        bool mk_hydrated = false;
+        size_t mk_reused = 0;
+        if (mk_active) {
+            namespace mk = tintero::mongrelkv;
+            auto mk_throw = [](mk::Status st, const std::string& msg) -> void {
+                throw std::invalid_argument(std::string("mongrel_kv:") + mk::status_name(st) + ": " + msg);
+            };
+            if (!mk_policy.enabled())
+                mk_throw(mk::Status::Disabled, "MongrelKV is disabled (start with --enable-mongrel-kv-dir)");
+            if (!gpu_model || gpu_count != 1 || live_lora || !rid.empty())
+                mk_throw(mk::Status::UnsupportedArchitecture, "MongrelKV requires single-GPU single-slot Qwen4 CUDA");
+            if (weights.arch().name != "qwen4exp")
+                mk_throw(mk::Status::UnsupportedArchitecture,
+                         "MongrelKV MHSP requires Qwen4 (qwen4exp), not " + weights.arch().name);
+            if (req.ablate || !req.image_file.empty() || req.compiled_schema)
+                mk_throw(mk::Status::InvalidRequest, "MongrelKV cannot be combined with images, ablation, or grammar");
+            mk::LoadedPage loaded;
+            std::string err;
+            if (req.mk_req.is_inline) {
+                if (!req.mk_req.page_path.empty())
+                    mk_throw(mk::Status::InvalidRequest, "specify only one of mongrel_kv_path or mongrel_kv_b64");
+                if (!mk::base64_decode(req.mk_inline_b64, mk_policy.max_inline_bytes, req.mk_req.inline_bytes, err))
+                    mk_throw(mk::Status::InvalidRequest, err);
+            }
+            const mk::Status lst = mk::load_and_verify(mk_policy, req.mk_req, loaded, err);
+            if (lst != mk::Status::Ok) mk_throw(lst, err);
+            if (loaded.format == mk::Format::Mkkv) {
+                const mk::Status mst = mk::validate_mkkv_fail_closed(loaded.wire_bytes.data(), loaded.wire_bytes.size(), err);
+                mk_throw(mst, err);
+            }
+            if (loaded.format == mk::Format::Chsp) {
+                const mk::Status cst = mk::validate_chsp_fail_closed(
+                    loaded.wire_bytes.data(), loaded.wire_bytes.size(), mk_policy, err);
+                mk_throw(cst, err);
+            }
+            const auto layout = gpu_model->mongrel_kv_layout();
+            if (layout.has_mtp || layout.has_dflash || layout.recent_kv || (layout.kv_mode != 0 && layout.kv_mode != 1)) {
+                mk_throw(mk::Status::UnsupportedArchitecture,
+                         "MongrelKV MHSP requires Qwen4 F16/Q8 KV without MTP/DFlash2/recent-KV (set TINTERO_QWEN4_MTP=0)");
+            }
+            if (layout.ple_layer_count > 1) {
+                mk_throw(mk::Status::UnsupportedArchitecture,
+                         "MongrelKV MHSP supports at most one PLE layer (model has " +
+                             std::to_string(layout.ple_layer_count) + ")");
+            }
+            mk::Qwen4Geometry geom;
+            geom.n_layers = static_cast<uint32_t>(layout.n_layers);
+            geom.n_gdn = static_cast<uint32_t>(layout.n_gdn);
+            geom.n_qsa = static_cast<uint32_t>(layout.n_qsa);
+            geom.qsa_interval = layout.n_qsa > 0 ? static_cast<uint32_t>(layout.n_layers / layout.n_qsa) : 4u;
+            geom.hidden = static_cast<uint32_t>(layout.width);
+            geom.hc = static_cast<uint32_t>(layout.streams);
+            geom.gdn_nk = static_cast<uint32_t>(layout.ssm_key_heads);
+            geom.gdn_nv = static_cast<uint32_t>(layout.ssm_val_heads);
+            geom.gdn_dk = static_cast<uint32_t>(layout.ssm_dim);
+            geom.gdn_dv = static_cast<uint32_t>(layout.ssm_dim);
+            geom.gdn_dconv = static_cast<uint32_t>(layout.ssm_taps);
+            geom.n_kv_heads = static_cast<uint32_t>(layout.attn_kv_heads);
+            geom.head_dim = static_cast<uint32_t>(layout.attn_head_dim);
+            geom.idx_hd = static_cast<uint32_t>(layout.idx_dim);
+            geom.idx_kpool = static_cast<uint32_t>(layout.pool_size);
+            geom.ple_index = static_cast<uint32_t>(layout.ple_index);
+            geom.ple_conv_k = static_cast<uint32_t>(layout.ple_kernel);
+            geom.ple_ngram = static_cast<uint32_t>(layout.ple_dilation);
+            geom.vocab = static_cast<uint32_t>(layout.vocab);
+            geom.ple_eos = layout.ple_eos;
+
+            mk::Qwen4MhspOptions opts;
+            opts.has_ple = layout.has_any_ple;
+            opts.has_mtp = layout.has_mtp;
+            opts.has_dflash = layout.has_dflash;
+            opts.verify_prefix_token_sha256 = true;
+            opts.target_kv_mode = layout.kv_mode;
+            opts.has_recent_kv_ring = layout.recent_kv;
+
+            mk::Qwen4MhspState mk_state;
+            const mk::Status hst = mk::hydrate_qwen4_mhsp(
+                loaded.wire_bytes.data(), loaded.wire_bytes.size(), geom, opts,
+                req.mk_req.pos_offset, mk_policy, loaded.isolation_salt, mk_state, err);
+            if (hst != mk::Status::Ok) mk_throw(hst, err);
+            // Serving contract (matching tintero-glimmer): `req.prompt` carries the suffix tokens
+            // appended directly at `mk_state.n_pos` on top of the hydrated MHSP prefix snapshot.
+            if (req.prompt.empty())
+                mk_throw(mk::Status::InvalidRequest, "MHSP request requires at least 1 suffix token");
+            if (static_cast<size_t>(mk_state.n_pos) > static_cast<size_t>(context) ||
+                req.prompt.size() > static_cast<size_t>(context) - static_cast<size_t>(mk_state.n_pos) ||
+                static_cast<size_t>(req.limit) >
+                    static_cast<size_t>(context) - static_cast<size_t>(mk_state.n_pos) - req.prompt.size()) {
+                mk_throw(mk::Status::CapacityExceeded,
+                         "MHSP prefix + suffix prompt + generation limit exceeds Qwen4 context");
+            }
+            if (prefill_limit && req.prompt.size() > static_cast<size_t>(prefill_limit)) {
+                mk_throw(mk::Status::CapacityExceeded,
+                         "Qwen4 MHSP suffix prompt exceeds TINTERO_QWEN4_MAX_PREFILL");
+            }
+            std::vector<uint8_t> snap;
+            const mk::Status pst = mk::pack_qwen4_gpu_snapshot(mk_state, geom, opts, snap, err);
+            if (pst != mk::Status::Ok) mk_throw(pst, err);
+            if (snap.size() != gpu_model->checkpoint_bytes(static_cast<int>(mk_state.n_pos))) {
+                mk_throw(mk::Status::UnsupportedArchitecture,
+                         "packed MHSP snapshot size does not match Qwen4 GPU checkpoint layout");
+            }
+            // Phase 2: atomic GPU commit with strict prefix-cache isolation.
+            prefix = {};
+            resident_prefix.reset();
+            saved_prefixes.clear();
+            active_cache_salt.clear();
+            gpu_model->forget_prefix();
+            reset_model();
+            live_mongrel_kv_isolated = true;
+            gpu_model->import_prefix({std::move(snap), static_cast<int>(mk_state.n_pos), 0});
+            mk_reused = static_cast<size_t>(gpu_model->restore_prefix(GpuModel::PrefixPoint::PromptEnd));
+            if (mk_reused != mk_state.n_pos) {
+                gpu_model->forget_prefix();
+                reset_model();
+                mk_throw(mk::Status::InvalidRequest, "restored MHSP position mismatch");
+            }
+            std::vector<int> full_prompt;
+            full_prompt.reserve(static_cast<size_t>(mk_state.n_pos) + req.prompt.size());
+            for (int32_t tid : mk_state.tok_hist) full_prompt.push_back(static_cast<int>(tid));
+            full_prompt.insert(full_prompt.end(), req.prompt.begin(), req.prompt.end());
+            req.prompt = std::move(full_prompt);
+            total = req.prompt.size();
+            mk_hydrated = true;
+        }
+#else
+        constexpr bool mk_active = false;
+        constexpr bool mk_hydrated = false;
+        constexpr size_t mk_reused = 0;
+#endif
+        if (!mk_active) {
+            if (!req.cache_salt.empty() && !rid.empty())
+                throw std::invalid_argument("cache_salt requires single-slot Qwen4 mode");
+            if (req.cache_salt != active_cache_salt) {
+                if (gpu_model) gpu_model->forget_prefix();
+                reset_model();
+                prefix = {};
+                resident_prefix.reset();
+                saved_prefixes.clear();
+                active_cache_salt = req.cache_salt;
+            }
+        }
+        const bool archive = !mk_active && rid.empty() && live_lora && lora_cache_budget > 0;
+        const bool cache = !mk_active && stream && gpu_model &&
             (live_lora ? (lora_cache_budget > 0 || env_flag("TINTERO_QWEN4_PREFIX")) : env_flag("TINTERO_QWEN4_PREFIX"));
         auto& plan = req.vision;
         auto& images = req.images;
-        if (gpu_model) gpu_model->set_ablate(req.ablate);
+        if (gpu_model) {
+            gpu_model->set_ablate(req.ablate);
+            current_ablate = req.ablate;
+        }
         if (live_lora) select_lora(req.lora_generation);
         const Variant variant{req.lora_generation, req.ablate};
         if (cache && archive) {
@@ -489,7 +1083,7 @@ struct Session {
         size_t prior_boundary = 0;
         // Cold and cached prefill must use identical row counts. Only subdivide
         // the final incomplete chunk. Replay it in full once it becomes complete.
-        const bool tiled = gpu_model && stream && rid.empty() && !live_lora && images.empty() &&
+        const bool tiled = !mk_active && gpu_model && stream && rid.empty() && !live_lora && images.empty() &&
             !systems.budget && !gpu_model->has_dflash() && env_flag("TINTERO_QWEN4_APPEND_END") &&
             !fork_enabled && compute_chunk >= 64 && compute_chunk % 4 == 0;
         const bool turn_resume = cache && gpu_model && rid.empty() && !live_lora && !archive &&
@@ -508,7 +1102,7 @@ struct Session {
         const size_t tail_at = tail_start + (total - tail_start) / tile * tile;
         std::vector<uint8_t> tail;
         Vec logits;
-        const auto system_key = cache && systems.budget && rid.empty() && images.empty()
+        const auto system_key = cache && req.cache_salt.empty() && systems.budget && rid.empty() && images.empty()
             ? SystemPrefixKey::parse(req.system_hint, req.prompt, chunk_sz, req.lora_generation, req.ablate)
             : SystemPrefixKey{};
         size_t shared = cache &&
@@ -518,7 +1112,7 @@ struct Session {
         // as a parked checkpoint, even when two templates emit identical IDs.
         if (shared && (prefix.system_key.position || system_key.position) &&
             (prefix.system_key != system_key || shared < system_key.tokens)) shared = 0;
-        const bool persist_text = persistent && cache && !req.ablate && req.image_file.empty() && req.system_hint.empty();
+        const bool persist_text = persistent && cache && req.cache_salt.empty() && !req.ablate && req.image_file.empty() && req.system_hint.empty();
         const auto kv_pieces = [&](size_t n) { return gpu_model->kv_pieces(int(n)); };
         // A saved start of this conversation, shorter than the prompt (the reading goes on from its
         // chunk boundary, so no logits are needed). It ends where a chunk ended.
@@ -545,7 +1139,9 @@ struct Session {
         std::vector<std::array<int, 3>> positions;
         if (cache && !images.empty()) positions.assign(plan.positions.begin(), plan.positions.begin() + total);
         size_t saved_boundary = 0;
-        if (cache && shared == total && prefix.tokens.size() == total) {
+        if (mk_hydrated) {
+            reused = mk_reused;
+        } else if (cache && shared == total && prefix.tokens.size() == total) {
             if (archive && resident_prefix != variant) gpu_model->import_prefix(prefix.snapshot);
             reused = gpu_model->restore_prefix(Point::PromptEnd);
             logits = prefix.logits;
@@ -818,7 +1414,8 @@ struct Session {
         if (draft_steps && gpu_model->draft_vocab().fifo) {
             const auto t0 = Clock::now();
             fifo.emplace(gpu_model->draft_vocab());
-            for (int tok : req.prompt) fifo->push(tok);
+            if (env_flag("TINTERO_QWEN4_MTP_PROJECT")) fifo->seed_project(req.prompt);
+            else for (int tok : req.prompt) fifo->push(tok);
             fifo_setup_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         }
         // Use the full draft vocabulary while any of the last 32 input or emitted IDs
@@ -875,6 +1472,16 @@ struct Session {
                 suffix.enable_edit_tracking();
         }
         int drafted = 0, accepted = 0, proposed_total = 0;
+        const bool adaptive_mtp = draft_steps > 1 && rid.empty() && env_flag("TINTERO_QWEN4_MTP_ADAPTIVE");
+        const bool mtp_trace = draft_steps && rid.empty() && env_flag("TINTERO_QWEN4_MTP_TRACE");
+        const bool depth_stats = draft_steps && env_flag("TINTERO_QWEN4_MTP_DEPTH_STATS");
+        MtpDepth depth(draft_steps);
+        int depth_changes = 0;
+        int tried_at[kMaxVerifyTokens] = {}, matched_at[kMaxVerifyTokens] = {};
+        struct DepthStats {
+            int rounds = 0, offered = 0, accepted = 0;
+            double draft_ms = 0, verify_ms = 0;
+        } by_depth[kMaxVerifyTokens] = {};
         int mtp_chains = 0, mtp_short = 0;
         int spec_rounds = 0;
         const bool draft_trace = env_flag("TINTERO_QWEN4_DRAFT_TRACE");
@@ -1276,7 +1883,7 @@ struct Session {
                 (static_cast<size_t>(context) > read + 1) ? (static_cast<size_t>(context) - read - 1) : 0));
             const int max_lim_drafts = std::max(0, limit - static_cast<int>(out.size()) - 1);
             const int want_total = std::min(max_ctx_drafts, max_lim_drafts);
-            const int want_mtp = std::min(draft_steps, want_total);
+            const int want_mtp = std::min(adaptive_mtp ? depth.depth() : draft_steps, want_total);
             const auto t_d0 = Clock::now();
             if (fifo) {
                 const int uploaded = gpu_model->sync_draft_fifo(*fifo);
@@ -1319,6 +1926,7 @@ struct Session {
                 if (d < 0 || d >= vocab) break;
                 batch[1 + usable_drafts++] = d;
             }
+            int mtp_offered = direct || suffix_only ? 0 : usable_drafts;
             int suffix_extra = direct ? direct - 1 : 0;
             if (!suffix_only && use_suffix && usable_drafts == 1 && want_total > 1) {
                 const int room = std::min(suffix_max_extra, want_total - 1);
@@ -1341,6 +1949,7 @@ struct Session {
                             batch[1 + usable_drafts++] = ext[j];
                         }
                         if (usable_drafts > 1) {
+                            mtp_offered = 0;
                             suffix_extra = usable_drafts - 1;
                             ++suffix_direct_wins;
                         }
@@ -1381,9 +1990,35 @@ struct Session {
             if (acc < kMaxVerifyTokens) ++acc_hist[acc];
             const double draft_ms = std::chrono::duration<double, std::milli>(t_d1 - t_d0).count();
             const double verify_ms = std::chrono::duration<double, std::milli>(t_v1 - t_d1).count();
+            const double keep_ms = std::chrono::duration<double, std::milli>(t_k1 - t_k0).count();
+            if (mtp_trace && !stopped && mtp_offered && !suffix_extra && mtp_offered == draft_steps) {
+                const auto& probs = gpu_model->mtp_confidences();
+                if (int(probs.size()) == mtp_offered) {
+                    std::fprintf(stderr, "MTP_TRACE %zu %d %.6f %.6f %.6f", read, acc, draft_ms, verify_ms, keep_ms);
+                    for (float prob : probs) std::fprintf(stderr, " %.9g", prob);
+                    std::fprintf(stderr, "\n");
+                }
+            }
+            if (mtp_offered && depth_stats) {
+                auto& row = by_depth[want_mtp];
+                ++row.rounds;
+                row.offered += mtp_offered;
+                for (int j = 1; j <= mtp_offered && j <= acc + 1; ++j) {
+                    if (stopped && j > acc) break;
+                    ++tried_at[j];
+                    if (j <= acc) ++matched_at[j];
+                }
+                row.accepted += std::min(acc, mtp_offered);
+                row.draft_ms += draft_ms;
+                row.verify_ms += verify_ms;
+            }
+            if (adaptive_mtp && mtp_offered && !stopped && want_mtp == depth.depth()) {
+                depth.observe(acc, draft_ms + verify_ms + keep_ms);
+                if (depth.depth() != want_mtp) ++depth_changes;
+            }
             spec_draft_ms += draft_ms;
             spec_verify_ms += verify_ms;
-            spec_keep_ms += std::chrono::duration<double, std::milli>(t_k1 - t_k0).count();
+            spec_keep_ms += keep_ms;
             if (spec_metrics_on)
                 record_window({usable_drafts, acc, !stopped && acc < usable_drafts, draft_ms, verify_ms}, stopped);
             if (stopped) break;
@@ -1410,6 +2045,17 @@ struct Session {
                          "qwen4 suffix: confirm_win=%d direct_win=%d extra_proposed=%d extra_accepted=%d\n",
                          suffix_confirm_wins, suffix_direct_wins, suffix_extra_proposed, suffix_extra_accepted);
             std::fflush(stderr);
+        }
+        if (depth_stats) {
+            std::fprintf(stderr, "qwen4 MTP depth_changes=%d\n", depth_changes);
+            for (int i = 1; i < kMaxVerifyTokens; ++i) {
+                if (tried_at[i]) std::fprintf(stderr, "qwen4 MTP position: index=%d tried=%d matched=%d\n",
+                                              i, tried_at[i], matched_at[i]);
+                const auto& row = by_depth[i];
+                if (row.rounds) std::fprintf(stderr,
+                    "qwen4 MTP depth: requested=%d rounds=%d offered=%d accepted=%d draft_ms=%.6f verify_ms=%.6f\n",
+                    i, row.rounds, row.offered, row.accepted, row.draft_ms, row.verify_ms);
+            }
         }
         if (spec_rounds > 0 && (env_flag("TINTERO_QWEN4_SPEC_STATS") || env_flag("TINTERO_QWEN4_PROFILE"))) {
             if (fifo) {
@@ -1514,9 +2160,49 @@ struct Session {
                 if (value != "0" && value != "1")
                     throw std::invalid_argument("Qwen4 ablate: expected 0 or 1");
                 req.ablate = value == "1";
+            } else if (key == "cache_salt") {
+                req.cache_salt = value;
+            } else if (key.starts_with("mongrel_kv_")) {
+#ifdef TINTERO_HAVE_MONGRELKV
+                req.has_mongrel_kv = true;
+                if (key == "mongrel_kv_path") req.mk_req.page_path = value;
+                else if (key == "mongrel_kv_b64") {
+                    req.mk_req.is_inline = true;
+                    req.mk_inline_b64 = value;
+                }
+                else if (key == "mongrel_kv_tenant") req.mk_req.tenant_id = value;
+                else if (key == "mongrel_kv_sha256") req.mk_req.expected_sha256 = value;
+                else if (key == "mongrel_kv_pos_offset") {
+                    int64_t po = 0;
+                    const auto res = std::from_chars(value.data(), value.data() + value.size(), po);
+                    if (res.ec != std::errc{} || res.ptr != value.data() + value.size() || po < 0)
+                        throw std::invalid_argument("mongrel_kv:invalid_request: invalid mongrel_kv_pos_offset");
+                    req.mk_req.pos_offset = po;
+                } else if (key == "mongrel_kv_crc32") {
+                    uint32_t crc = 0;
+                    const auto res = std::from_chars(value.data(), value.data() + value.size(), crc, 16);
+                    if (res.ec != std::errc{} || res.ptr != value.data() + value.size())
+                        throw std::invalid_argument("mongrel_kv:invalid_request: invalid mongrel_kv_crc32");
+                    req.mk_req.check_crc32 = true;
+                    req.mk_req.expected_crc32 = crc;
+                } else {
+                    throw std::invalid_argument("mongrel_kv:invalid_request: unknown key " + key);
+                }
+#else
+                throw std::invalid_argument("mongrel_kv:disabled: built without MongrelKV support");
+#endif
             } else req.sampling.read_key(key, value.c_str());
         }
         if (image && req.image_file.empty()) throw std::invalid_argument("GENI requires an SVE1 file");
+#ifdef TINTERO_HAVE_MONGRELKV
+        if (req.has_mongrel_kv && image)
+            throw std::invalid_argument("mongrel_kv:invalid_request: multimodal GENI cannot be combined with MongrelKV");
+        if (!req.has_mongrel_kv && !req.cache_salt.empty())
+            req.cache_salt = tintero::mongrelkv::escape_standard_salt(req.cache_salt);
+#else
+        if (req.cache_salt.starts_with("mongrelkv:"))
+            req.cache_salt = "standard:" + req.cache_salt;
+#endif
         req.prompt = token_ids(std::string_view(line).substr(last + 1, end - last));
         return req;
     }
@@ -1524,6 +2210,20 @@ struct Session {
     void respond(const std::string& line, const std::atomic_bool& stop) {
         if (line.starts_with("LORA_LOAD ") || line.starts_with("LORA_UNLOAD ")) {
             lora_control(line);
+            return;
+        }
+        if (line == "SCORE" || line.starts_with("SCORE ") || line.starts_with("SCORE\t") || line.starts_with("SCORE\r")) {
+            if (!decision) {
+                emit_score_disabled(line);
+                return;
+            }
+            try {
+                score_command(line);
+            } catch (const std::exception& e) {
+                emit_score_engine_error(line, e.what());
+            } catch (...) {
+                emit_score_engine_error(line, "unknown SCORE failure");
+            }
             return;
         }
         try {
@@ -1534,6 +2234,8 @@ struct Session {
         } catch (const std::exception& e) {
             prefix = {};
             resident_prefix.reset();
+            saved_prefixes.clear();
+            active_cache_salt.clear();
             write_line("ERR", {}, "%s", e.what());
             write_line("DONE", {}, "0 0 0 0 cancel 0 0 0");
         }
@@ -1561,6 +2263,7 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
     std::condition_variable changed;
     std::deque<Command> pending;
     std::deque<std::string> control_pending;
+    std::deque<std::string> score_pending;
     std::map<std::string, Stop> stops;
     bool closed = false;
     std::vector<Slot> resident(active);
@@ -1645,6 +2348,8 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                 resident[target].session->live_lora = prototype.live_lora;
                 resident[target].session->lora_cache_budget = prototype.lora_cache_budget;
                 resident[target].session->grammar_vocab = prototype.grammar_vocab;
+                resident[target].session->decision = prototype.decision;
+                resident[target].session->score_snapshot = prototype.score_snapshot;
             }
             resident[target].used = ++clock;
             return target;
@@ -1688,14 +2393,19 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                 }
                 gpu.unload_lora(generation);
             }
-            std::printf("LORA_OK %zu\n", store.ram_bytes());
+            {
+                std::lock_guard lock(output_mutex);
+                std::printf("LORA_OK %zu\n", store.ram_bytes());
+                std::fflush(stdout);
+            }
         } catch (const std::exception& e) {
             std::string message(e.what());
             std::replace(message.begin(), message.end(), '\n', ' ');
             std::replace(message.begin(), message.end(), '\r', ' ');
+            std::lock_guard lock(output_mutex);
             std::printf("LORA_ERR %s\n", message.c_str());
+            std::fflush(stdout);
         }
-        std::fflush(stdout);
     };
     std::vector<GpuModel::DecodeRow> decode_rows;
     std::vector<GpuModel::VerifyRow> verify_rows;
@@ -1705,6 +2415,7 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
     verify_rows.reserve(active);
     prototype.ready(active, cached, park_mib, true, disk_mib);
     std::thread reader([&] {
+        bool cancel = false;
         try {
             std::string line;
             while (std::getline(input, line)) {
@@ -1712,7 +2423,10 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                 std::string op, rid, word;
                 words >> op;
                 std::lock_guard lock(mutex);
-                if (op == "QUIT") break;
+                if (op == "QUIT") {
+                    cancel = true;
+                    break;
+                }
                 if (op == "STOP") {
                     if (words >> rid) {
                         auto found = stops.find(rid);
@@ -1723,6 +2437,14 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
                 } else if (op == "LORA_LOAD" || op == "LORA_UNLOAD") {
                     control_pending.push_back(std::move(line));
                     changed.notify_one();
+                } else if (op == "SCORE") {
+                    if (!prototype.decision) {
+                        // Answered immediately even while GEN jobs are active.
+                        emit_score_disabled(line);
+                    } else {
+                        score_pending.push_back(std::move(line));
+                        changed.notify_one();
+                    }
                 } else if (op == "GEN" || op == "GENI") {
                     words >> word;  // generation limit
                     while (words >> word && word.find('=') != std::string::npos && word.find_first_of("/\\") > word.find('=')) {
@@ -1745,10 +2467,19 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             }
         } catch (...) {
             std::fprintf(stderr, "qwen4: batch input failed\n");
+            cancel = true;
+        }
+        // getline also stops on a read error reported only through the stream
+        // state (badbit); that is not EOF and must cancel like QUIT.
+        if (!cancel && input.bad()) {
+            std::fprintf(stderr, "qwen4: batch input failed\n");
+            cancel = true;
         }
         std::lock_guard lock(mutex);
         closed = true;
-        for (auto& [id, stop] : stops) stop->store(true);
+        // EOF drains queued and in-flight requests; only QUIT/read errors cancel them.
+        if (cancel)
+            for (auto& [id, stop] : stops) stop->store(true);
         changed.notify_one();
     });
 
@@ -1756,27 +2487,79 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
         std::lock_guard lock(mutex);
         stops.erase(rid);
     };
+    auto handle_score = [&](const std::string& line) {
+        try {
+            if (!prototype.decision) {
+                emit_score_disabled(line);
+                return;
+            }
+            // Exclusive between scheduler turns: no GEN job is running, so SCORE
+            // uses slot 0's sequence scratch and restores that slot's GEN state
+            // (position, recurrent buffers, KV rows, checkpoints, LoRA/ablation)
+            // before returning; other parked or resident slots are untouched.
+            gpu.select_slot(0);
+            if (resident[0].session) {
+                resident[0].session->score_command(line);
+            } else {
+                Session temp(prototype.weights, prototype.gpu_model, nullptr, prototype.context, prototype.eos);
+                temp.live_lora = prototype.live_lora;
+                temp.lora_cache_budget = prototype.lora_cache_budget;
+                temp.grammar_vocab = prototype.grammar_vocab;
+                temp.decision = prototype.decision;
+                temp.score_snapshot = prototype.score_snapshot;
+                temp.score_command(line);
+            }
+        } catch (const std::exception& e) {
+            emit_score_engine_error(line, e.what());
+        } catch (...) {
+            emit_score_engine_error(line, "unknown SCORE failure");
+        }
+    };
     int jobs = 0;
     int prefill_cursor = 0;
     for (;;) {
+        bool score_ran = false;
         for (;;) {
-            std::string ctrl;
+            std::string ctrl, score_line;
+            bool have_ctrl = false, have_score = false;
             {
                 std::unique_lock lock(mutex);
-                if (!jobs && pending.empty() && control_pending.empty()) {
-                    changed.wait(lock, [&] { return closed || !pending.empty() || !control_pending.empty(); });
+                if (!jobs && pending.empty() && control_pending.empty() && score_pending.empty()) {
+                    changed.wait(lock, [&] {
+                        return closed || !pending.empty() || !control_pending.empty() || !score_pending.empty();
+                    });
                 }
-                if (control_pending.empty()) break;
-                ctrl = std::move(control_pending.front());
-                control_pending.pop_front();
+                if (!control_pending.empty()) {
+                    ctrl = std::move(control_pending.front());
+                    control_pending.pop_front();
+                    have_ctrl = true;
+                } else if (!jobs && !score_ran && !score_pending.empty()) {
+                    score_line = std::move(score_pending.front());
+                    score_pending.pop_front();
+                    have_score = true;
+                }
             }
-            handle_lora_control(ctrl);
+            if (have_ctrl) {
+                handle_lora_control(ctrl);
+                continue;
+            }
+            if (have_score) {
+                score_ran = true;
+                handle_score(score_line);
+                break;  // at most one SCORE per outer iteration; admit GENs next
+            }
+            break;
         }
         while (jobs < active) {
             Command cmd;
             {
                 std::unique_lock lock(mutex);
-                if (closed || pending.empty()) break;
+                // EOF closes input after setting closed, but queued GENs must
+                // still be admitted and drained; only QUIT/read errors cancel.
+                if (pending.empty()) break;
+                // Do not admit new GENs ahead of a due SCORE; only after this
+                // outer iteration already ran one SCORE do queued GENs get in.
+                if (!score_pending.empty() && !score_ran) break;
                 cmd = std::move(pending.front());
                 pending.pop_front();
             }
@@ -1787,6 +2570,12 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             }
             try {
                 auto req = prototype.parse(cmd.line);
+#ifdef TINTERO_HAVE_MONGRELKV
+                if (req.has_mongrel_kv)
+                    throw std::invalid_argument("mongrel_kv:unsupported_architecture: MongrelKV requires single-slot Qwen4 CUDA");
+#endif
+                if (!req.cache_salt.empty())
+                    throw std::invalid_argument("cache_salt requires single-slot Qwen4 mode");
                 prototype.prepare(req);
                 const uint64_t lora_gen = req.lora_generation;
                 const int slot = bind(req);
@@ -1800,7 +2589,7 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
         }
         if (!jobs) {
             std::lock_guard lock(mutex);
-            if (closed && pending.empty() && control_pending.empty()) break;
+            if (closed && pending.empty() && control_pending.empty() && score_pending.empty()) break;
             continue;
         }
         gpu.set_batch_load(jobs);
@@ -1815,7 +2604,9 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
             if (before.kind == BatchYield::Kind::Prefill && prefilled && !*job->command.stop) return;
             try {
                 gpu.select_slot(slot);
-                if (prototype.live_lora) gpu.select_lora(job->lora_generation);
+                if (prototype.live_lora) {
+                    gpu.select_lora(job->lora_generation);
+                }
                 job->generation.advance();
                 if (job->generation.task.done()) {
                     release(job->command.rid);
@@ -1904,11 +2695,21 @@ void serve_batch(const Session& prototype, std::istream& input, int active, int 
 } // namespace
 
 int run(const std::string& path, const std::string& draft_path, const std::string& tokens, int generate,
-        int context, bool serve, const std::vector<int>& eos, const std::vector<std::string>& lora_args, int gpus) {
+        int context, bool serve, const std::vector<int>& eos, const std::vector<std::string>& lora_args, int gpus,
+        bool decision
+#ifdef TINTERO_HAVE_MONGRELKV
+        , const tintero::mongrelkv::Policy* mk_policy
+#endif
+) {
     try {
         const bool live_lora = serve && env_flag("TINTERO_QWEN4_LIVE_LORA");
         if (live_lora && !lora_args.empty())
             throw std::invalid_argument("live LoRA requires a base model without startup --lora");
+        // Contract §5.9: SCORE must use base weights.  A startup adapter is
+        // loaded as Weights::startup_lora and selected by generation 0, so
+        // there is no unadapted binding to select around scoring.
+        if (decision && !lora_args.empty())
+            throw std::invalid_argument("--decision requires a base model without startup --lora (use live LoRA instead)");
         size_t lora_cache_budget = size_t(256) << 20;
         if (live_lora) {
             if (const char* value = std::getenv("TINTERO_QWEN4_LORA_CACHE_MIB")) {
@@ -1940,6 +2741,12 @@ int run(const std::string& path, const std::string& draft_path, const std::strin
         }
         tintero::PrefixArchive persistent;
         Session session{weights, gpu_model.get(), cpu_model.get(), context, eos, gpus};
+        session.decision = decision;
+        // Test/benchmark-only knob read once at startup: force the recompute path on HIP.
+        session.score_snapshot = !env_flag("TINTERO_SCORE_NO_SNAPSHOT");
+#ifdef TINTERO_HAVE_MONGRELKV
+        if (mk_policy) session.mk_policy = *mk_policy;
+#endif
         if (serve && gpu_model && gpus == 1) {
             std::string layout = "qwen4/" + std::to_string(gpu_model->prefill_chunk_size()) + "/" +
                                  std::to_string(gpu_model->has_draft());

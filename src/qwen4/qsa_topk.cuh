@@ -22,7 +22,7 @@ __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
     return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
 }
 
-#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+#if defined(STRATA_USE_HIP) && (defined(__gfx1201__) || defined(__gfx1100__))
 // The selected pool IDs are distinct. A bit per pool and an exclusive
 // scan of word populations recover ascending order without a sorting network.
 // A block has eight Wave32s. Each thread owns two consecutive words.
@@ -764,7 +764,7 @@ __global__ void qsa_topk_finalize_multi_kernel(const uint32_t* __restrict__ d_pi
         }
     }
 
-#if defined(STRATA_USE_HIP) && defined(__gfx1201__)
+#if defined(STRATA_USE_HIP) && (defined(__gfx1201__) || defined(__gfx1100__))
     if (pools <= 16384) {
         qsa_detail::order_pools_gfx1201(s_out, top_pools);
     } else
@@ -850,7 +850,7 @@ __global__ void qsa_topk_finalize_multi_kernel(const uint32_t* __restrict__ d_pi
     }
 }
 
-#if defined(STRATA_USE_HIP) && (defined(__gfx1201__) || defined(__gfx1151__))
+#if defined(STRATA_USE_HIP) && (defined(__gfx1201__) || defined(__gfx1151__) || defined(__gfx1100__))
 namespace qsa_detail {
 
 // One block of eight Wave32s per query. Stripe each bin across four LDS
@@ -977,7 +977,7 @@ __global__ void qsa_topk_select_kernel(const float* __restrict__ scores,
 
     scores += size_t(blockIdx.x) * score_stride;
     selected_pos += size_t(blockIdx.x) * selected_stride;
-#if defined(STRATA_USE_HIP) && (defined(__gfx1201__) || defined(__gfx1151__))
+#if defined(STRATA_USE_HIP) && (defined(__gfx1201__) || defined(__gfx1151__) || defined(__gfx1100__))
     if (top_pools > 0) qsa_detail::select_pools_wave32(scores, pools, pool_size, top_pools, selected_pos);
 #else
     const int lane = tid & 31;

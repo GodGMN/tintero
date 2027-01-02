@@ -218,6 +218,45 @@ __device__ __forceinline__ void mma16816_f16(float* c, const uint32_t* a, uint32
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #endif
 }
+
+__device__ __forceinline__ void mma16832_s8(int32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
+
+__device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(addr));
+#endif
+}
+
+__device__ __forceinline__ void cp_async16_cg(void* dst, const void* src, bool valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    const int n = valid ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(addr), "l"(src), "r"(n));
+#endif
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
 #else
 __device__ __forceinline__ void mma16816_f16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
     qwen4::mma_emu::mma16816(c, a, b0, b1);
@@ -1456,6 +1495,290 @@ inline void launch_prefill_f32(const uint8_t* w, size_t rb, const float* x_f32, 
         x_f32, x_f16_ws, n4);
     launch_prefill(w, rb, x_f16_ws, y, K, N, M, split_ws, split_ws_elems, stream);
 }
+
+// ---------------------------------------------------------------------------
+// INT8 Tensor Core (sm_80+) TQ1_0 x Q8_256 prefill GEMM & fused Gate+Up+SwiGLU
+// ---------------------------------------------------------------------------
+//
+// Each TQ1_0 block shares a single FP16 scale `d_w` across 256 weights. Quantizing activations
+// per 256-element block (`Q8_256`: `xq[M, K]` int8 + `xd[M, K/256]` float) lets all 8
+// `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` instructions across a 256-element block
+// accumulate directly in int32, with a single FP32 scale-and-accumulate per 256 K-elements.
+// The TQ1_0 byte layout maps 1-to-1 onto the m16n8k32 A-fragment lanes with zero weight shuffles.
+
+namespace detail {
+
+__device__ __forceinline__ int32_t pack_i8x4(int a, int b, int c, int d) {
+    return static_cast<int32_t>((static_cast<uint32_t>(a) & 0xFFu) |
+                                ((static_cast<uint32_t>(b) & 0xFFu) << 8) |
+                                ((static_cast<uint32_t>(c) & 0xFFu) << 16) |
+                                ((static_cast<uint32_t>(d) & 0xFFu) << 24));
+}
+
+// 1 warp (32 lanes) per 256-element block; 4 warps (128 threads) per CTA.
+static __global__ void quantize_q8_256_f32_kernel(const float* __restrict__ src, int8_t* __restrict__ q_out,
+                                                  float* __restrict__ d_out, int n_blocks) {
+    const int b = blockIdx.x * blockDim.y + threadIdx.y;
+    if (b >= n_blocks) return;
+    const int lane = threadIdx.x;
+    const size_t base = size_t(b) << 8;
+    const float4 v0 = *reinterpret_cast<const float4*>(src + base + lane * 4);
+    const float4 v1 = *reinterpret_cast<const float4*>(src + base + 128 + lane * 4);
+
+    float amax = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const float d = amax * (1.0f / 127.0f);
+    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (lane == 0) d_out[b] = d;
+
+    const int32_t q0 = pack_i8x4(__float2int_rn(v0.x * id), __float2int_rn(v0.y * id),
+                                 __float2int_rn(v0.z * id), __float2int_rn(v0.w * id));
+    const int32_t q1 = pack_i8x4(__float2int_rn(v1.x * id), __float2int_rn(v1.y * id),
+                                 __float2int_rn(v1.z * id), __float2int_rn(v1.w * id));
+    *reinterpret_cast<int32_t*>(q_out + base + lane * 4) = q0;
+    *reinterpret_cast<int32_t*>(q_out + base + 128 + lane * 4) = q1;
+}
+
+#ifndef STRATA_USE_HIP
+
+constexpr int kQ8PrefillRows = 128;
+constexpr int kQ8PrefillTokens = 64;
+constexpr int kQ8PrefillStride = 256 + 16;  // 272 bytes: 16B aligned, bank-conflict free for ldmatrix.x4
+
+__device__ __forceinline__ void stage_q8_x_async(const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                                                 int K, int nb, int t0, int tokens, int b, int tid,
+                                                 int8_t (*s_x)[kQ8PrefillStride], float* s_dx) {
+    const int r0 = tid >> 4;         // 0..15
+    const int seg = (tid & 15) << 4; // 0, 16, ..., 240
+    const int k_base = b << 8;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = r0 + i * 16;
+        const bool valid = (r < tokens);
+        const int8_t* src = valid ? (xq + size_t(t0 + r) * K + k_base + seg) : xq;
+        cp_async16_cg(&s_x[r][seg], src, valid);
+    }
+    if (tid < kQ8PrefillTokens) {
+        s_dx[tid] = (tid < tokens) ? __ldg(xd + size_t(t0 + tid) * nb + b) : 0.0f;
+    }
+    cp_async_commit();
+}
+
+__device__ __forceinline__ void mma_k32_s8_8groups(int32_t id[8][4], const uint32_t a[4],
+                                                   const int8_t (*s_x)[kQ8PrefillStride],
+                                                   int sub, int m_idx, int r_in_m) {
+    const int col = (sub << 5) + ((m_idx & 1) << 4);
+    const int r_off = ((m_idx >> 1) << 3) + r_in_m;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        uint32_t b0a, b1a, b0b, b1b;
+        ldmatrix_x4(b0a, b1a, b0b, b1b, &s_x[(p << 4) + r_off][col]);
+        mma16832_s8(id[2 * p + 0], a, b0a, b1a);
+        mma16832_s8(id[2 * p + 1], a, b0b, b1b);
+    }
+}
+
+// Evaluate one 256-weight TQ1_0 block for a warp's 16 rows x 64 tokens using 64 int8 MMAs (8 K=32 x 8 tok-groups).
+__device__ __forceinline__ void eval_tq1_0_block_mma_s8(const uint8_t* blk0, const uint8_t* blk1,
+                                                        bool live0, bool live1,
+                                                        const int8_t (*s_x)[kQ8PrefillStride],
+                                                        const float* s_dx, int lane, float acc[8][4]) {
+    const int tig = lane & 3;
+    const int m_idx = lane >> 3;
+    const int r_in_m = lane & 7;
+
+    const float dw0 = live0 ? ld_half_align2(blk0 + 52) : 0.0f;
+    const float dw1 = live1 ? ld_half_align2(blk1 + 52) : 0.0f;
+
+    int32_t id[8][4] = {};
+
+    // Sub-steps 0..4: qs[0..31] -> 5 trits per byte
+    {
+        const uint32_t qa0 = live0 ? ld_u32_align2(blk0 + 4 * tig) : 0u;
+        const uint32_t qa1 = live1 ? ld_u32_align2(blk1 + 4 * tig) : 0u;
+        const uint32_t qb0 = live0 ? ld_u32_align2(blk0 + 16 + 4 * tig) : 0u;
+        const uint32_t qb1 = live1 ? ld_u32_align2(blk1 + 16 + 4 * tig) : 0u;
+
+        uint32_t lo_a0 = qa0 & 0x00FF00FFu, hi_a0 = (qa0 >> 8) & 0x00FF00FFu;
+        uint32_t lo_a1 = qa1 & 0x00FF00FFu, hi_a1 = (qa1 >> 8) & 0x00FF00FFu;
+        uint32_t lo_b0 = qb0 & 0x00FF00FFu, hi_b0 = (qb0 >> 8) & 0x00FF00FFu;
+        uint32_t lo_b1 = qb1 & 0x00FF00FFu, hi_b1 = (qb1 >> 8) & 0x00FF00FFu;
+
+        #pragma unroll
+        for (int sub = 0; sub < 5; ++sub) {
+            const uint32_t a[4] = {
+                static_cast<uint32_t>(trits_u4_to_i8x4(swar_step_trits(lo_a0, hi_a0))),
+                static_cast<uint32_t>(trits_u4_to_i8x4(swar_step_trits(lo_a1, hi_a1))),
+                static_cast<uint32_t>(trits_u4_to_i8x4(swar_step_trits(lo_b0, hi_b0))),
+                static_cast<uint32_t>(trits_u4_to_i8x4(swar_step_trits(lo_b1, hi_b1))),
+            };
+            mma_k32_s8_8groups(id, a, s_x, sub, m_idx, r_in_m);
+        }
+    }
+
+    // Sub-steps 5..7: qs[32..47] + qh[0..3]
+    {
+        const uint32_t qm0 = live0 ? ld_u32_align2(blk0 + 32 + 4 * tig) : 0u;
+        const uint32_t qm1 = live1 ? ld_u32_align2(blk1 + 32 + 4 * tig) : 0u;
+        uint32_t lo_m0 = qm0 & 0x00FF00FFu, hi_m0 = (qm0 >> 8) & 0x00FF00FFu;
+        uint32_t lo_m1 = qm1 & 0x00FF00FFu, hi_m1 = (qm1 >> 8) & 0x00FF00FFu;
+
+        // sub = 5 (trits 0 and 1 of qs[32..47])
+        {
+            const uint32_t a0 = static_cast<uint32_t>(trits_u4_to_i8x4(swar_step_trits(lo_m0, hi_m0)));
+            const uint32_t a1 = static_cast<uint32_t>(trits_u4_to_i8x4(swar_step_trits(lo_m1, hi_m1)));
+            const uint32_t a2 = static_cast<uint32_t>(trits_u4_to_i8x4(swar_step_trits(lo_m0, hi_m0)));
+            const uint32_t a3 = static_cast<uint32_t>(trits_u4_to_i8x4(swar_step_trits(lo_m1, hi_m1)));
+            const uint32_t a[4] = {a0, a1, a2, a3};
+            mma_k32_s8_8groups(id, a, s_x, 5, m_idx, r_in_m);
+        }
+        // sub = 6 (trits 2 and 3 of qs[32..47])
+        {
+            const uint32_t a0 = static_cast<uint32_t>(trits_u4_to_i8x4(swar_step_trits(lo_m0, hi_m0)));
+            const uint32_t a1 = static_cast<uint32_t>(trits_u4_to_i8x4(swar_step_trits(lo_m1, hi_m1)));
+            const uint32_t a2 = static_cast<uint32_t>(trits_u4_to_i8x4(swar_step_trits(lo_m0, hi_m0)));
+            const uint32_t a3 = static_cast<uint32_t>(trits_u4_to_i8x4(swar_step_trits(lo_m1, hi_m1)));
+            const uint32_t a[4] = {a0, a1, a2, a3};
+            mma_k32_s8_8groups(id, a, s_x, 6, m_idx, r_in_m);
+        }
+        // sub = 7 (trit 4 of qs[32..47] + trit `tig` of qh[0..3])
+        {
+            const uint32_t a0 = static_cast<uint32_t>(trits_u4_to_i8x4(swar_step_trits(lo_m0, hi_m0)));
+            const uint32_t a1 = static_cast<uint32_t>(trits_u4_to_i8x4(swar_step_trits(lo_m1, hi_m1)));
+            const uint32_t qh0 = live0 ? ld_u32_align2(blk0 + 48) : 0u;
+            const uint32_t qh1 = live1 ? ld_u32_align2(blk1 + 48) : 0u;
+            const uint32_t p3 = (tig == 0) ? 1u : (tig == 1) ? 3u : (tig == 2) ? 9u : 27u;
+            uint32_t loh0 = ((qh0 & 0x00FF00FFu) * p3) & 0x00FF00FFu;
+            uint32_t hih0 = (((qh0 >> 8) & 0x00FF00FFu) * p3) & 0x00FF00FFu;
+            uint32_t loh1 = ((qh1 & 0x00FF00FFu) * p3) & 0x00FF00FFu;
+            uint32_t hih1 = (((qh1 >> 8) & 0x00FF00FFu) * p3) & 0x00FF00FFu;
+            const uint32_t a2 = static_cast<uint32_t>(trits_u4_to_i8x4(swar_step_trits(loh0, hih0)));
+            const uint32_t a3 = static_cast<uint32_t>(trits_u4_to_i8x4(swar_step_trits(loh1, hih1)));
+            const uint32_t a[4] = {a0, a1, a2, a3};
+            mma_k32_s8_8groups(id, a, s_x, 7, m_idx, r_in_m);
+        }
+    }
+
+    // Scale int32 block accumulators into FP32 ONCE per 256 K-elements.
+    #pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        const float dx0 = s_dx[g * 8 + 2 * tig];
+        const float dx1 = s_dx[g * 8 + 2 * tig + 1];
+        acc[g][0] = fmaf(dw0 * dx0, static_cast<float>(id[g][0]), acc[g][0]);
+        acc[g][1] = fmaf(dw0 * dx1, static_cast<float>(id[g][1]), acc[g][1]);
+        acc[g][2] = fmaf(dw1 * dx0, static_cast<float>(id[g][2]), acc[g][2]);
+        acc[g][3] = fmaf(dw1 * dx1, static_cast<float>(id[g][3]), acc[g][3]);
+    }
+}
+
+// 256-thread (8 warps) register-direct TQ1_0 x Q8_256 INT8 Tensor-Core prefill GEMM (sm_80+):
+// 128 output rows x 64 tokens per CTA, double-buffered cp.async activation staging (35 KB SMEM,
+// 128 regs/thread, 2 CTAs/SM on sm_89).
+static __global__ void __launch_bounds__(256, 2) prefill_tq1_0_q8_256_kernel(
+    const uint8_t* __restrict__ w, size_t row_bytes,
+    const int8_t* __restrict__ xq, const float* __restrict__ xd,
+    float* __restrict__ out, int K, int N, int M) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int nb = K >> 8;
+    const int b_begin = (nb * int(blockIdx.z)) / int(gridDim.z);
+    const int b_end = (nb * (int(blockIdx.z) + 1)) / int(gridDim.z);
+    if (b_begin >= b_end) return;
+
+    const int row0 = int(blockIdx.x) * kQ8PrefillRows;
+    const int t0 = int(blockIdx.y) * kQ8PrefillTokens;
+    const int tokens = min(kQ8PrefillTokens, M - t0);
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;
+    const int tig = lane & 3;
+
+    const int r0 = row0 + warp * 16 + group;
+    const int r1 = r0 + 8;
+    const bool live0 = (r0 < N);
+    const bool live1 = (r1 < N);
+    const uint8_t* w_row0 = live0 ? (w + size_t(r0) * row_bytes) : nullptr;
+    const uint8_t* w_row1 = live1 ? (w + size_t(r1) * row_bytes) : nullptr;
+
+    __shared__ __align__(16) int8_t s_x[2][kQ8PrefillTokens][kQ8PrefillStride];
+    __shared__ float s_dx[2][kQ8PrefillTokens];
+
+    float acc[8][4] = {};
+
+    int stage = 0;
+    stage_q8_x_async(xq, xd, K, nb, t0, tokens, b_begin, tid, s_x[0], s_dx[0]);
+
+    for (int b = b_begin; b < b_end; ++b) {
+        cp_async_wait<0>();
+        __syncthreads();
+
+        const int next_stage = stage ^ 1;
+        if (b + 1 < b_end) {
+            stage_q8_x_async(xq, xd, K, nb, t0, tokens, b + 1, tid, s_x[next_stage], s_dx[next_stage]);
+        }
+
+        const uint8_t* blk0 = live0 ? (w_row0 + size_t(b) * kBlockBytes) : nullptr;
+        const uint8_t* blk1 = live1 ? (w_row1 + size_t(b) * kBlockBytes) : nullptr;
+
+        eval_tq1_0_block_mma_s8(blk0, blk1, live0, live1, s_x[stage], s_dx[stage], lane, acc);
+        stage = next_stage;
+    }
+
+    float* y_dst = out + size_t(blockIdx.z) * size_t(M) * size_t(N);
+    #pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int m = t0 + g * 8 + 2 * tig + (i & 1);
+            const int row = r0 + (i >> 1) * 8;
+            if (m < M && row < N) y_dst[size_t(m) * N + row] = acc[g][i];
+        }
+    }
+#endif
+}
+
+#endif  // !STRATA_USE_HIP
+
+}  // namespace detail
+
+inline void launch_quantize_q8_256(const float* x, int8_t* xq, float* xd, int K, int M,
+                                   cudaStream_t stream = nullptr) {
+    if (K <= 0 || M <= 0) return;
+    const int n_blocks = M * (K >> 8);
+    detail::quantize_q8_256_f32_kernel<<<(n_blocks + 3) / 4, dim3(32, 4), 0, stream>>>(x, xq, xd, n_blocks);
+}
+
+#ifndef STRATA_USE_HIP
+inline void launch_prefill_q8_256(const uint8_t* w, size_t rb, const int8_t* xq, const float* xd,
+                                  float* y, int K, int N, int M, float* split_ws = nullptr,
+                                  size_t split_ws_elems = 0, cudaStream_t stream = nullptr) {
+    if (K <= 0 || N <= 0 || M <= 0) return;
+    const int row_tiles = (N + detail::kQ8PrefillRows - 1) / detail::kQ8PrefillRows;
+    const int tok_tiles = (M + detail::kQ8PrefillTokens - 1) / detail::kQ8PrefillTokens;
+    const int nb = K >> 8;
+    const size_t out_elems = size_t(M) * size_t(N);
+
+    int splits = 1;
+    if (split_ws && out_elems > 0) {
+        const int max_by_ws = static_cast<int>(split_ws_elems / out_elems);
+        while (splits * 2 <= max_by_ws && splits * 2 <= nb && row_tiles * tok_tiles * splits < 256) {
+            splits *= 2;
+        }
+    }
+
+    detail::prefill_tq1_0_q8_256_kernel<<<dim3(row_tiles, tok_tiles, splits), 256, 0, stream>>>(
+        w, rb, xq, xd, (splits > 1) ? split_ws : y, K, N, M);
+    if (splits > 1) {
+        detail::prefill_splitk_reduce_kernel<<<static_cast<unsigned>((out_elems + 255) / 256), 256, 0, stream>>>(
+            split_ws, y, out_elems, splits);
+    }
+}
+#endif
 
 #endif  // defined(__CUDACC__) || defined(__HIPCC__)
 

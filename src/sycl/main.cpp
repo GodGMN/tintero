@@ -1,5 +1,8 @@
 #include "qwen4/model.hpp"
 #include "sycl/prompt_lookup.hpp"
+#include "sycl/prompt_parallel.hpp"
+#include "sycl/score_engine.hpp"
+#include "systemone/score_session.hpp"
 #include "ik2/ik2_metal_dispatch.h"
 #include "ik2/ik2_sampler.hpp"
 
@@ -44,14 +47,43 @@ struct Request {
 struct Session {
     qwen4::Model model;
     int context, eos;
+    int vocab;
     bool gpu, mtp;
+    bool decision;
     std::optional<size_t> draft_vocab;
 
+    Session(qwen4::Weights& weights, int ctx, int eos_limit, bool gpu_enabled,
+            bool mtp_enabled, bool decision_enabled, std::optional<size_t> draft)
+        : model(weights), context(ctx), eos(eos_limit),
+          vocab(static_cast<int>(weights.dims("token_embd.weight").at(1))),
+          gpu(gpu_enabled), mtp(mtp_enabled), decision(decision_enabled),
+          draft_vocab(draft) {}
+
     void ready() const {
-        std::cout << "INFO engine=qwen4-sycl engine_kind=qwen4 model=Qwen4 gpus=" << int(gpu)
+        std::cout << "INFO engine=qwen4-sycl engine_kind=qwen4 model=Qwen4";
+        if (model.arch().name == "qwen35") {
+            std::string layers;
+            for (const auto& name : model.host_layer_list()) {
+                if (!layers.empty()) layers += ',';
+                layers += name;
+            }
+            if (layers.empty()) layers = "none";
+            std::cout << " arch=" << model.arch().name
+                      << " host_layers=" << model.host_layers()
+                      << " host_layer_list=" << layers
+                      << " allow_host_layers=" << int(model.allow_host_layers());
+        }
+        std::cout << " gpus=" << int(gpu)
                   << " cache_slots=1 active_slots=1 image_input=off dflash=0 mtp=" << int(mtp)
                   << " ablate=0 live_lora=0 ctx="
-                  << context << "\nREADY " << context << " stop" << std::endl;
+                  << context;
+        if (decision) {
+            constexpr systemone::ScoreLimits limits{};
+            std::cout << " decision=1 score_v=2 score_max_rows=" << limits.max_rows
+                      << " score_max_slots=" << limits.max_slots
+                      << " score_max_candidates=" << limits.max_candidates;
+        }
+        std::cout << "\nREADY " << context << " stop" << std::endl;
     }
 
     void generate(Request& req, const std::atomic_bool& stop, bool stream) {
@@ -165,6 +197,31 @@ struct Session {
     }
 
     void respond(const std::string& line, const std::atomic_bool& stop) try {
+        if (line == "SCORE" || line.rfind("SCORE ", 0) == 0 ||
+            line.rfind("SCORE\t", 0) == 0 || line.rfind("SCORE\r", 0) == 0) {
+            if (!decision) {
+                std::cout << systemone::format_serr_line(systemone::score_error_rid(line), "decision_disabled",
+                                                         "SCORE requires --decision")
+                          << std::endl;
+                return;
+            }
+            try {
+                constexpr systemone::ScoreLimits limits{};
+                qwen4::SyclScoreEngine engine(model, vocab);
+                systemone::handle_score_line(
+                    line, vocab, context, limits, engine,
+                    [](const std::string& text) { std::cout << text << std::endl; });
+            } catch (const std::exception& e) {
+                std::cout << systemone::format_serr_line(systemone::score_error_rid(line), "engine_error",
+                                                         e.what())
+                          << std::endl;
+            } catch (...) {
+                std::cout << systemone::format_serr_line(systemone::score_error_rid(line), "engine_error",
+                                                         "unknown SCORE failure")
+                          << std::endl;
+            }
+            return;
+        }
         Request req;
         req.stops.push_back(eos);
         std::istringstream input(line);
@@ -196,6 +253,7 @@ int main(int argc, char** argv) try {
     Request req;
     qwen4::Weights::SyclOptions options;
     bool serve = false;
+    bool decision = false;
     int context = 0;
     std::optional<size_t> draft_vocab;
     for (int i = 1; i < argc; ++i) {
@@ -221,11 +279,13 @@ int main(int argc, char** argv) try {
             options.mtp = true;
         } else if (arg == "--mtp") options.mtp = true;
         else if (arg == "--host-vocab") options.host_vocab = true;
+        else if (arg == "--allow-host-layers") options.allow_host_layers = true;
         else if (arg == "--cpu") options.cpu = true;
         else if (arg == "--preload-experts") options.preload_experts = true;
         else if (arg == "--preload-projections") options.preload_projections = true;
         else if (arg == "--xmx") options.xmx = true;
         else if (arg == "--scalar-reference") options.scalar_reference = true;
+        else if (arg == "--decision") decision = true;
         else if (arg == "--serve") serve = true;
         else throw std::invalid_argument("Unknown argument: " + std::string(arg));
     }
@@ -234,19 +294,29 @@ int main(int argc, char** argv) try {
         (options.xmx && options.cpu))
         throw std::invalid_argument("Usage: tintero-qwen4-sycl --model FILE (--tokens IDS [--gen N] | --serve) "
                                     "[--cpu | --scalar-reference | --xmx] [--max-context N] [--cache-mib N] "
-                                    "[--preload-experts] [--preload-projections] [--host-vocab] [--mtp] [--mtp-vocab N]");
+                                    "[--preload-experts] [--preload-projections] [--host-vocab] [--mtp] [--mtp-vocab N] "
+                                    "[--allow-host-layers] [--decision]");
     options.max_context = context;
     qwen4::Weights weights(path, options);
-    const auto maximum = weights.integer("qwen4exp.context_length");
+    if (decision && weights.arch().name != "qwen35")
+        throw std::invalid_argument("--decision is only supported for dense qwen35 models");
+    const int64_t maximum = weights.integer(weights.key("context_length"));
     if (maximum < 1 || maximum > INT32_MAX || context > maximum)
         throw std::invalid_argument("Invalid Qwen4 context limit");
-    Session session{qwen4::Model(weights), context ? context : int(maximum),
+    Session session(weights, context ? context : int(maximum),
                     serve ? int(weights.integer("tokenizer.ggml.eos_token_id")) : -1,
-                    !options.cpu && !options.scalar_reference, options.mtp, draft_vocab};
+                    !options.cpu && !options.scalar_reference, options.mtp, decision,
+                    draft_vocab);
     if (serve) ik2_metal::serve(session, std::cin);
     else session.generate(req, std::atomic_bool{false}, false);
+#ifdef TINTERO_SYCL_TBB
+    tintero::intel::shutdown_prompt_parallel();
+#endif
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "Qwen4 SYCL: " << e.what() << '\n';
+#ifdef TINTERO_SYCL_TBB
+    tintero::intel::shutdown_prompt_parallel();
+#endif
     return 1;
 }

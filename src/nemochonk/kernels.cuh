@@ -2,6 +2,7 @@
 
 #include "projections.cuh"
 #include "vision.hpp"
+#include <algorithm>
 #include <cmath>
 #ifndef STRATA_USE_HIP
 #include "sparse_w2.cuh"
@@ -28,6 +29,14 @@ __global__ void embed(const uint8_t* rows, float3* streams) {
         const auto* p = rows + ((t * width + j) / 32) * 34;
         float x = iq::ld_half_aligned2(p) * int8_t(p[2 + j % 32]);
         streams[t * width + j] = make_float3(x, x, x);
+    }
+}
+
+__global__ void embed_bf16(const uint16_t* rows, float3* streams) {
+    for (int j = threadIdx.x; j < width; j += blockDim.x) {
+        const int i = blockIdx.x * width + j;
+        const float x = __uint_as_float(uint32_t(rows[i]) << 16);
+        streams[i] = make_float3(x, x, x);
     }
 }
 
@@ -137,11 +146,19 @@ __device__ __forceinline__ float3 mix_streams(float3 v, const half* mix, const f
     return make_float3(y[0], y[1], y[2]);
 }
 
-#ifndef STRATA_USE_HIP
 __device__ __forceinline__ float load_mix(const uint8_t* p, int type, int idx) {
     if (type == 0) return reinterpret_cast<const float*>(p)[idx];
     if (type == 30) return __uint_as_float(static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(p)[idx]) << 16);
     return __half2float(reinterpret_cast<const half*>(p)[idx]);
+}
+
+__device__ __forceinline__ float3 mix_streams(float3 v, const uint8_t* mix, int mix_type, const float* write, float u) {
+    float y[3];
+    #pragma unroll
+    for (int k = 0; k < 3; ++k)
+        y[k] = v.x * load_mix(mix, mix_type, 3*k) + v.y * load_mix(mix, mix_type, 3*k+1) +
+               v.z * load_mix(mix, mix_type, 3*k+2) + u * write[k];
+    return make_float3(y[0], y[1], y[2]);
 }
 
 __global__ void write_streams(float3* streams, const uint8_t* mix, int mix_type, const float* write,
@@ -149,14 +166,8 @@ __global__ void write_streams(float3* streams, const uint8_t* mix, int mix_type,
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     const float u = x[j] + (add ? add[j] : 0.0f);
     const float3 v = streams[j];
-    float y[3];
-    #pragma unroll
-    for (int k = 0; k < 3; ++k)
-        y[k] = v.x * load_mix(mix, mix_type, 3*k) + v.y * load_mix(mix, mix_type, 3*k+1) +
-               v.z * load_mix(mix, mix_type, 3*k+2) + u * write[k];
-    streams[j] = make_float3(y[0], y[1], y[2]);
+    streams[j] = mix_streams(v, mix, mix_type, write, u);
 }
-#endif
 
 __global__ void write_streams(float3* streams, const half* mix, const float* write, const float* x,
                               const float* add) {
@@ -167,27 +178,22 @@ __global__ void write_streams(float3* streams, const half* mix, const float* wri
 #ifdef STRATA_USE_HIP
 // Each output row owns one stream triplet. Only the latent expansion
 // adds the shared FFN output, in the same order as write_streams.
-template<int Cols, int N = 1>
-__global__ void project_q6_residual(const uint8_t* w, const int8_t* x, const half* scales,
-                                    float3* streams, const half* mix, const float* write, const float* shared) {
+template<int Cols, int N, int Type>
+__global__ void project_dense_residual(const uint8_t* w, const int8_t* x, const half* scales,
+                                    float3* streams, const uint8_t* mix, int mix_type, const float* write, const float* shared) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     float values[N] = {};
-    q6_rows(w + row*(Cols/256*210), Cols, x, scales, values);
+    dense_rows<N,Type>(w, row, Cols, x, scales, values);
     #pragma unroll
     for (int t = 0; t < N; ++t) {
         if (!threadIdx.x) {
             const int j = t*width + row;
             const float u = Cols == latent ? shared[j] + values[t] : values[t] + 0.0f;
-            streams[j] = mix_streams(streams[j], mix, write, u);
+            streams[j] = mix_streams(streams[j], mix, mix_type, write, u);
         }
     }
 }
 #endif
-
-__device__ __forceinline__ float activation(float value) {
-    const float f = 16.0f * tanhf(fmaxf(value, 0.0f) / 16.0f);
-    return f * f;
-}
 
 #ifdef STRATA_USE_HIP
 __global__ void relu_quantize(const float* values, int8_t* q, half* scales) {
@@ -263,7 +269,12 @@ struct DecodeRoutes {
 // Four consecutive experts per lane. Resolve ties in increasing wave,
 // lane and slot order without a serial search over all 512 experts.
 template<int N>
-__device__ void choose_decode(DecodeRoutes routes) {
+__device__ void choose_decode(DecodeRoutes routes, const uint8_t* down = nullptr) {
+    // Up pointers for all tokens precede all down pointers.
+    routes.logits += blockIdx.x*experts;
+    routes.ids += blockIdx.x*selected;
+    routes.weights += blockIdx.x*selected;
+    routes.pointers += blockIdx.x*selected;
     static_assert(experts == 4*32*4);
     const int wave = threadIdx.y, lane = threadIdx.x, tid = wave*32+lane;
     __shared__ float peaks[4], wg[selected];
@@ -305,26 +316,39 @@ __device__ void choose_decode(DecodeRoutes routes) {
         const int id = ids[tid];
         routes.ids[tid] = id;
         routes.pointers[tid] = routes.base + id*routes.up;
-        routes.pointers[N*selected+tid] = routes.base + experts*routes.up + id*routes.down;
+        routes.pointers[N*selected+tid] = (down ? down : routes.base + experts*routes.up) + id*routes.down;
     }
+}
+
+// Once the shared FFN is done, its input scratch can hold the compressed
+// routed activations. Schedule the longer router dots in the same grid.
+template<int N, class T>
+__global__ void router_compress(const T* router, const float* routed, float* scores,
+                                const uint8_t* w, const int8_t* q, const half* scales, float* compressed) {
+    const int row = blockIdx.x*4 + threadIdx.y;
+    if (row >= experts) {
+        dense_store<N,8>(w, width, q, scales, compressed, latent, row-experts);
+        return;
+    }
+    router_rows<N>(row, routed, router, scores);
+}
+
+template<int N>
+__global__ void select_routes(DecodeRoutes routes) {
+    choose_decode<N>(routes);
 }
 
 // The shared FFN is independent of the router. Its down projection can
 // run alongside selection, before the next dispatch reads expert pointers.
-template<int N = 1>
+template<int N = 1, int Type = 14>
 __global__ void project_router_down(const uint8_t* w, const int8_t* x, const half* scales,
                                     float* output, DecodeRoutes routes) {
     if (blockIdx.x < N) {
-        // Up pointers for all tokens precede all down pointers.
-        routes.logits += blockIdx.x*experts;
-        routes.ids += blockIdx.x*selected;
-        routes.weights += blockIdx.x*selected;
-        routes.pointers += blockIdx.x*selected;
         choose_decode<N>(routes);
         return;
     }
     const int row = (blockIdx.x-N)*4 + threadIdx.y;
-    q6_store<N>(w, hidden, x, scales, output, width, row);
+    dense_store<N,Type>(w, hidden, x, scales, output, width, row);
 }
 #endif
 
@@ -372,13 +396,44 @@ __global__ void combine_decode(const float* x, const float* weights, const float
 }
 #endif
 
+struct RecurrentGates {
+    const uint16_t *alpha, *beta;
+    const float* input;
+    float *a, *b;
+};
+
 // Three previous unfiltered samples per channel persist between chunks.
 template<bool Normalize = false>
 __global__ void convolution(float* history, const float* filter, const float* q, const float* k,
-                            const float* v, float* mixed, int tokens) {
+                            const float* v, float* mixed, int tokens, float* snapshots = nullptr, int stride = 0,
+                            RecurrentGates gates = {}) {
+    // BF16 decay and update projections consume the same input as Q/K/V.
+    // Schedule them alongside the history update, one wave per scalar.
+    if constexpr (Normalize) {
+        if (blockIdx.x >= channels/128) {
+            const int wave = (blockIdx.x - channels/128)*4 + threadIdx.x/32;
+            const int t = wave/(4*heads), row = wave%(4*heads);
+            const int lane = threadIdx.x%32;
+            const auto* w = row < heads ? gates.alpha + row*width : gates.beta + (row-heads)*width;
+            float dot = 0;
+            #pragma unroll 16
+            for (int i = lane; i < width; i += 32)
+                dot = fmaf(__uint_as_float(uint32_t(w[i]) << 16), gates.input[t*width+i], dot);
+            dot = sum_warp(dot);
+            if (!lane) {
+                if (row < heads) gates.a[t*heads+row] = dot;
+                else gates.b[t*3*heads+row-heads] = dot;
+            }
+            return;
+        }
+    }
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     float a = history[c], b = history[channels+c], d = history[2*channels+c];
     const float4 w = reinterpret_cast<const float4*>(filter)[c];
+#ifdef STRATA_USE_HIP
+    // Keep the contraction order identical at every rollback point.
+    #pragma unroll 1
+#endif
     for (int t = 0; t < tokens; ++t) {
         float f = c < width ? q[t*width+c] :
                   c < 4*width ? k[t*9216+c-width] : v[t*4608+c-4*width];
@@ -390,6 +445,14 @@ __global__ void convolution(float* history, const float* filter, const float* q,
         }
         mixed[t*channels+c] = value;
         a = b; b = d; d = f;
+        if constexpr (Normalize) {
+            if (snapshots && t+1 < tokens) {
+                auto* saved = snapshots + t*stride;
+                saved[c] = a;
+                saved[channels+c] = b;
+                saved[2*channels+c] = d;
+            }
+        }
     }
     history[c] = a; history[channels+c] = b; history[2*channels+c] = d;
 }
@@ -400,6 +463,71 @@ __global__ void l2_queries_keys(float* mixed) {
     mixed[start + threadIdx.x] = f * rsqrtf(sum_block(f*f) + 1e-6f);
 }
 
+#ifdef STRATA_USE_HIP
+// Neighbouring tiles overlap by the three raw samples to the left.
+// Only tile zero touches persistent history, so no workgroup waits for
+// another tile to finish. The extra blocks prepare each scalar gate once
+// for all 64 state columns, reusing the projection buffers in place.
+constexpr int conv_tile = 8;
+__global__ void prefill_conv(float* history, const float* filter, const float* q, const float* k,
+                             const float* v, float* mixed, int tokens, float* alpha, float* beta,
+                             const float* bias, const float* decay) {
+    const int first = blockIdx.y * conv_tile;
+    if (blockIdx.x >= channels/128) {
+        const int t = first + blockIdx.x - channels/128;
+        const int j = threadIdx.x;
+        if (t >= tokens) return;
+        if (j < heads) {
+            const float a = alpha[t*heads + j] + bias[j];
+            alpha[t*heads + j] = expf(decay[j] * (fmaxf(a, 0.0f) + log1pf(expf(-fabsf(a)))));
+        }
+        if (j < 3*heads) {
+            const int i = t*3*heads + j;
+            beta[i] = sigmoid(beta[i]);
+        }
+        return;
+    }
+    const int c = blockIdx.x * 128 + threadIdx.x;
+    const int stride = c < width ? width : c < 4*width ? 9216 : 4608;
+    const float* x = c < width ? q+c : c < 4*width ? k+(c-width) : v+(c-4*width);
+    float a = first ? x[(first-3)*stride] : history[c];
+    float b = first ? x[(first-2)*stride] : history[channels+c];
+    float d = first ? x[(first-1)*stride] : history[2*channels+c];
+    const float4 w = reinterpret_cast<const float4*>(filter)[c];
+    #pragma unroll 1
+    for (int t = first; t < min(first+conv_tile, tokens); ++t) {
+        const float f = x[t*stride];
+        const float s = w.x * a + w.y * b + w.z * d + w.w * f;
+        float value = s * sigmoid(s);
+        if (c < 4*width) value *= rsqrtf(sum_block(value*value) + 1e-6f);
+        mixed[t*channels+c] = value;
+        a = b; b = d; d = f;
+    }
+    if (!first) {
+        history[c] = x[(tokens-3)*stride];
+        history[channels+c] = x[(tokens-2)*stride];
+        history[2*channels+c] = x[(tokens-1)*stride];
+    }
+}
+#endif
+
+template<bool Prepared>
+__device__ __forceinline__ float recurrent_sum(float x) {
+#if defined(__gfx1151__)
+    if constexpr (Prepared) {
+        // Preserve sum_warp's XOR order with immediate lane offsets.
+        x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 31 | (16 << 10)));
+        x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 31 | (8 << 10)));
+        x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 31 | (4 << 10)));
+        x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4e, 15, 15, false));
+        x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xb1, 15, 15, false));
+        return x;
+    }
+#endif
+    return sum_warp(x);
+}
+
+template<bool Prepared = false>
 __global__ void recurrent(float* state, const float* mixed, const float* alpha, const float* beta,
                           const float* bias, const float* decay, const float* gate, float* out, int tokens,
                           float* anchor = nullptr, int snapshot_stride = 0) {
@@ -410,8 +538,11 @@ __global__ void recurrent(float* state, const float* mixed, const float* alpha, 
     for (int i = 0; i < 4; ++i) s[i] = state[idx * 128 + i * 32 + lane];
     for (int t = 0; t < tokens; ++t) {
         const float* q = mixed + t * channels + h * 128;
-        const float a = alpha[t * heads + h] + bias[h];
-        const float g = expf(decay[h] * (fmaxf(a, 0.0f) + log1pf(expf(-fabsf(a)))));
+        float g = alpha[t * heads + h];
+        if constexpr (!Prepared) {
+            const float a = g + bias[h];
+            g = expf(decay[h] * (fmaxf(a, 0.0f) + log1pf(expf(-fabsf(a)))));
+        }
         // GDP uses three ordered updates, applying decay once and reading only the last state.
         #pragma unroll
         for (int step = 0; step < 3; ++step) {
@@ -421,7 +552,8 @@ __global__ void recurrent(float* state, const float* mixed, const float* alpha, 
             for (int i = 0; i < 4; ++i) dot += s[i] * k[i * 32 + lane];
             const float v = mixed[t * channels + 4 * width + step * 1536 + idx];
             const float factor = step == 0 ? g : 1.0f;
-            float delta = (v - factor * sum_warp(dot)) * sigmoid(beta[(3*t + step) * heads + h]);
+            const float rate = beta[(3*t + step) * heads + h];
+            const float delta = (v - factor * recurrent_sum<Prepared>(dot)) * (Prepared ? rate : sigmoid(rate));
             #pragma unroll
             for (int i = 0; i < 4; ++i) s[i] = factor * s[i] + delta * k[i * 32 + lane];
         }
@@ -432,7 +564,7 @@ __global__ void recurrent(float* state, const float* mixed, const float* alpha, 
         float dot = 0;
         #pragma unroll
         for (int i = 0; i < 4; ++i) dot += s[i] * q[i * 32 + lane];
-        const float value = sum_warp(dot) * 0.08838834764831845f;
+        const float value = recurrent_sum<Prepared>(dot) * 0.08838834764831845f;
         if (!lane) {
             const float z = gate[t * 1536 + idx];
             out[t * 1536 + idx] = value * z * sigmoid(z);
@@ -441,6 +573,85 @@ __global__ void recurrent(float* state, const float* mixed, const float* alpha, 
     #pragma unroll
     for (int i = 0; i < 4; ++i) state[idx * 128 + i * 32 + lane] = s[i];
 }
+
+#ifdef STRATA_USE_HIP
+// One workgroup owns a full GDP head. Each wave updates two columns and
+// saves every rollback point before reusing its state for the next row.
+// Only gated values cross waves, so the RMS and Q8 epilogue need no global
+// intermediate. The two 32-lane partial sums match norm_heads below.
+__global__ void recurrent_quant(float* state, const float* mixed, const float* alpha, const float* beta,
+                                const float* bias, const float* decay, const float* gate, const float* weight,
+                                int8_t* out, half* scales, int tokens, float* anchor, int stride) {
+    constexpr int Waves = 32, Rows = 2;
+    const int tid = threadIdx.x, h = blockIdx.x, lane = tid % 32, wave = tid / 32;
+    const int base = h * 64;
+    __shared__ float raw[8][64], partial[8][2];
+    float s[Rows][4];
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        const int idx = base + wave + r * Waves;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) s[r][i] = state[idx * 128 + i * 32 + lane];
+    }
+    for (int t = 0; t < tokens; ++t) {
+        const float* q = mixed + t * channels + h * 128;
+        const float a = alpha[t * heads + h] + bias[h];
+        const float g = expf(decay[h] * (fmaxf(a, 0.0f) + log1pf(expf(-fabsf(a)))));
+        #pragma unroll
+        for (int step = 0; step < 3; ++step) {
+            const float* k = q + (step + 1) * width;
+            const float factor = step == 0 ? g : 1.0f;
+            const float rate = sigmoid(beta[(3 * t + step) * heads + h]);
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                const int idx = base + wave + r * Waves;
+                float dot = 0;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) dot += s[r][i] * k[i * 32 + lane];
+                const float v = mixed[t * channels + 4 * width + step * 1536 + idx];
+                const float delta = (v - factor * sum_warp(dot)) * rate;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) s[r][i] = factor * s[r][i] + delta * k[i * 32 + lane];
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const int j = wave + r * Waves, idx = base + j;
+            if (anchor && t + 1 < tokens) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) anchor[t * stride + idx * 128 + i * 32 + lane] = s[r][i];
+            }
+            float dot = 0;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) dot += s[r][i] * q[i * 32 + lane];
+            const float value = sum_warp(dot) * 0.08838834764831845f;
+            if (!lane) {
+                const float z = gate[t * 1536 + idx];
+                raw[t][j] = value * z * sigmoid(z);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        const int idx = base + wave + r * Waves;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) state[idx * 128 + i * 32 + lane] = s[r][i];
+    }
+    __syncthreads();
+    const int t = tid / 64, c = tid % 64;
+    if (t < tokens) {
+        const float f = raw[t][c];
+        const float sum = sum_warp(f * f);
+        if (!lane) partial[t][c / 32] = sum;
+    }
+    __syncthreads();
+    if (t < tokens) {
+        const float sum = partial[t][0] + partial[t][1];
+        const float value = raw[t][c] * rsqrtf(sum / 64 + 1e-5f) * weight[base + c];
+        quantize_value(value, out, scales, t * 1536 + base + c);
+    }
+}
+#endif
 
 template<bool Quantize = false>
 __global__ void norm_heads(float* x, const float* weight, int8_t* q = nullptr, half* scales = nullptr) {
@@ -537,11 +748,13 @@ __device__ __forceinline__ GreedyKey greedy_key(float score, unsigned row) {
     return (GreedyKey(rank) << 32) | ~row;
 }
 
-__global__ void project_q6_greedy(const uint8_t* weights, const int8_t* x, const half* scales,
+template<int Type>
+__global__ void project_dense_greedy(const uint8_t* weights, const int8_t* x, const half* scales,
                                   GreedyKey* winner) {
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
-    const float score = q6_gemv(weights + row*(width/256*210), width, x, scales);
-    if (!threadIdx.x) atomicMax(winner, greedy_key(score, row));
+    float score[1] = {};
+    dense_rows<1,Type>(weights, row, width, x, scales, score);
+    if (!threadIdx.x) atomicMax(winner, greedy_key(score[0], row));
 }
 #endif
 
@@ -613,8 +826,18 @@ __device__ int exclusive_count(int count) {
 // Bin the original (token, top-k rank) slots into single-expert tiles.
 // The atomic order only assigns work to lanes. Projection results go back
 // to the original slots, preserving combine's summation order.
-template<int Tile>
-__global__ void group_routes(const int* ids, int count, int* groups) {
+template<int Tile, bool Quantize = false>
+__global__ void group_routes(const int* ids, int count, int* groups, const float* input = nullptr,
+                             int8_t* q = nullptr, half* scales = nullptr) {
+    if constexpr (Quantize) {
+        // Only block zero accesses the group schedule. Other blocks prepare
+        // independent 32-value groups of the compressed expert input.
+        if (blockIdx.x) {
+            const int i = (blockIdx.x - 1) * experts + threadIdx.x;
+            if (i < (count / selected) * latent) quantize_value(input[i], q, scales, i);
+            return;
+        }
+    }
     __shared__ int counts[experts], starts[experts];
     const int e = threadIdx.x;
     counts[e] = 0;
@@ -764,13 +987,13 @@ __global__ void index_scores_decode(const float* __restrict__ q, const float* __
 // One histogram per 4096 positions. Reuse the idle vocabulary buffer
 // until split-KV starts, including when a graph replays a shorter prefix.
 struct IndexScratch {
-    static constexpr int threshold = 32768, limit = 256000;
+    static constexpr int threshold = 32768, limit = 1048576;
     int bins[(limit+4095)/4096][2048];
     unsigned prefix;
     int rank;
     int greater[(limit+1023)/1024], equal[(limit+1023)/1024];
 };
-static_assert(sizeof(IndexScratch) <= vocab*sizeof(float));
+static_assert(sizeof(IndexScratch) % sizeof(float) == 0);
 
 template<int Shift>
 __global__ void index_histogram(const float* scores, IndexScratch* scratch, int n, const int* position) {
@@ -994,19 +1217,21 @@ __global__ void attention(const float* q, const half* kv, const int* indices, in
 }
 
 #ifdef STRATA_USE_HIP
-// Sparse prefill shares a selected KV list across all 16 heads. Each
+// Share a causal prefix or selected KV list across all 16 heads. Each
 // eight-lane group loads a key once and computes four heads' dot products.
+template<bool Sparse>
 __global__ void attention_prefill_scores(const float* __restrict__ q, const half* __restrict__ kv,
                                          const int* __restrict__ indices, float* __restrict__ weights,
-                                         float* __restrict__ totals) {
+                                         float* __restrict__ totals, int pos) {
     constexpr int tile = 4;
     __shared__ float scores[tile][index_limit], peaks[tile][8];
     const int t = blockIdx.y, h = t*16 + blockIdx.x*tile;
     const int j = threadIdx.x, lane = j&7;
+    const int limit = Sparse ? index_limit : pos+t+1;
     float peak[tile];
     for (int a = 0; a < tile; ++a) peak[a] = -INFINITY;
-    for (int k = j/8; k < index_limit; k += 32) {
-        const half* row = kv + indices[t*index_limit+k]*640;
+    for (int k = j/8; k < limit; k += 32) {
+        const half* row = kv + (Sparse ? indices[t*index_limit+k] : k)*640;
         float key[32];
         #pragma unroll
         for (int i = 0; i < 32; ++i) key[i] = __half2float(row[i*8+lane]);
@@ -1042,7 +1267,7 @@ __global__ void attention_prefill_scores(const float* __restrict__ q, const half
     for (int a = 0; a < tile; ++a) {
         float m = max_warp((j&31) < 8 ? peaks[a][j&31] : -INFINITY);
         float total = 0;
-        for (int k = j; k < index_limit; k += 256) {
+        for (int k = j; k < limit; k += 256) {
             float e = expf(scores[a][k]-m);
             weights[(h+a)*index_limit+k] = e;
             total += e;
@@ -1054,27 +1279,40 @@ __global__ void attention_prefill_scores(const float* __restrict__ q, const half
 
 // Read each value once for all heads. Keep the 2,048 FMAs per output
 // channel in position order and divide only after the last accumulation.
+template<bool Sparse>
 __global__ void attention_prefill_values(const half* __restrict__ kv, const int* __restrict__ indices,
                                          const float* __restrict__ weights, const float* __restrict__ totals,
-                                         float* __restrict__ out) {
+                                         float* __restrict__ out, int pos) {
     const int t = blockIdx.x, j = threadIdx.x;
+    const int limit = Sparse ? index_limit : pos+t+1;
     float sum[16] = {};
     #pragma unroll 8
-    for (int k = 0; k < index_limit; ++k) {
-        float v = __half2float(kv[indices[t*index_limit+k]*640+256+j]);
+    for (int k = 0; k < limit; ++k) {
+        float v = __half2float(kv[(Sparse ? indices[t*index_limit+k] : k)*640+256+j]);
         #pragma unroll
         for (int h = 0; h < 16; ++h) sum[h] = fmaf(weights[(t*16+h)*index_limit+k], v, sum[h]);
     }
     for (int h = 0; h < 16; ++h) out[(t*16+h)*256+j] = sum[h] / totals[t*16+h];
 }
 
-inline void sparse_prefill(const float* q, const half* kv, const int* indices, int n,
-                           float* scratch, float* out, cudaStream_t stream) {
-    // Reuse the index scores after selection, before expert expansion.
+inline void attention_prefill(const float* q, const half* kv, const int* indices, int pos, int n,
+                              float* scratch, float* out, cudaStream_t stream) {
+    // Split once at the dense boundary. An index list exists only for
+    // queries beyond it. Both launches reuse the same score workspace.
     static_assert(16*(index_limit+1) <= hidden*selected);
     float* totals = scratch + n*16*index_limit;
-    attention_prefill_scores<<<dim3(4,n),256,0,stream>>>(q, kv, indices, scratch, totals);
-    attention_prefill_values<<<n,256,0,stream>>>(kv, indices, scratch, totals, out);
+    const int dense = std::clamp(index_limit-pos, 0, n);
+    if (dense) {
+        attention_prefill_scores<false><<<dim3(4,dense),256,0,stream>>>(q, kv, nullptr, scratch, totals, pos);
+        attention_prefill_values<false><<<dense,256,0,stream>>>(kv, nullptr, scratch, totals, out, pos);
+    }
+    if (dense < n) {
+        indices += dense*index_limit;
+        constexpr int channels = 16*256;
+        attention_prefill_scores<true><<<dim3(4,n-dense),256,0,stream>>>(
+            q+dense*channels, kv, indices, scratch, totals, 0);
+        attention_prefill_values<true><<<n-dense,256,0,stream>>>(kv, indices, scratch, totals, out+dense*channels, 0);
+    }
 }
 
 // Decode only. Each block handles eight KV positions for one query head.

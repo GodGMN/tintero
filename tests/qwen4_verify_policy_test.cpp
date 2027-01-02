@@ -1,11 +1,22 @@
 #include "../src/qwen4/verify_policy.hpp"
 
+#include "../src/qwen4/mtp_depth.hpp"
 #include <cstdio>
 #include <cstring>
 
 using qwen4::grouped_verification_blocker;
+using qwen4::resident_mtp_graph_requested;
 using qwen4::split_fast_group;
 using qwen4::strict_draft_verification;
+
+static_assert(resident_mtp_graph_requested("gfx1151", 1, 1));
+static_assert(resident_mtp_graph_requested("gfx1151:xnack-", 1, 1));
+static_assert(!resident_mtp_graph_requested("gfx1151", 1, -1));
+static_assert(!resident_mtp_graph_requested("gfx1151", 1, 0));
+static_assert(!resident_mtp_graph_requested("gfx1151", 2, 1));
+static_assert(!resident_mtp_graph_requested("gfx11510", 1, 1));
+static_assert(!resident_mtp_graph_requested("gfx1201", 1, 1));
+
 static_assert(strict_draft_verification(true, 1, nullptr));
 static_assert(strict_draft_verification(true, 2, ""));
 static_assert(!strict_draft_verification(true, 1, "0"));
@@ -38,6 +49,21 @@ void check(const char* name, const char* reason, const char* expected) {
 }  // namespace
 
 int main() {
+    qwen4::MtpDepth depth(3), single(1);
+    auto window = [&](int accepted, double ms, int expected) {
+        for (int i = 0; i < 8; ++i) {
+            depth.observe(accepted, ms);
+            single.observe(0, ms);
+        }
+        if (depth.depth() != expected || single.depth() != 1) ++failures;
+    };
+    window(0, 10, 2);
+    window(0, 7, 2);
+    window(0, 7, 1);
+    window(0, 6.9, 2);  // Too small a gain to switch.
+    window(0, 7, 3);
+    window(2, 12, 3);  // More expensive round, cheaper tokens.
+
     const char* const other_gpu = "needs gfx1201";
     for (int slots = 2; slots <= 4; ++slots) {
         check("unset", grouped_verification_blocker(true, slots, nullptr, nullptr), nullptr);

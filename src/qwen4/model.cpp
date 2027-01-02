@@ -583,6 +583,30 @@ size_t Model::prefill(std::span<const int> tokens) {
     return advance_batch(tokens, nullptr);
 }
 
+void Model::profile_sync() {
+    impl_->weights.synchronize();
+}
+
+const Arch& Model::arch() const {
+    return impl_->weights.arch();
+}
+
+size_t Model::host_layers() const {
+    return impl_->weights.host_layers();
+}
+
+std::vector<std::string> Model::host_layer_list() const {
+    return impl_->weights.host_layer_list();
+}
+
+size_t Model::host_calls() const {
+    return impl_->weights.host_calls();
+}
+
+bool Model::allow_host_layers() const {
+    return impl_->weights.allow_host_layers();
+}
+
 size_t Model::advance_batch(std::span<const int> tokens, std::vector<Vec>* verified) {
     if (tokens.empty()) return 0;
     // Use smaller kernels at the tail without padding KV or recurrent state.
@@ -667,8 +691,14 @@ size_t Model::advance_batch(std::span<const int> tokens, std::vector<Vec>* verif
         const Mixer* next = following < m.layers.size() && !m.layers[following].has_ple
             ? &m.layers[following].attention_mixer : nullptr;
         apply(layer.ffn_mixer, next,
-              [&](Weights::PromptInput x) { return m.weights.moe_batch(i, x, n); },
-              [&](const Vec& x, size_t) { return moe(m.weights, i, x); });
+              [&](Weights::PromptInput x) {
+                  return m.weights.arch().moe ? m.weights.moe_batch(i, x, n)
+                                              : m.weights.swiglu_ffn_batch(i, x, n);
+              },
+              [&](const Vec& x, size_t) {
+                  return m.weights.arch().moe ? moe(m.weights, i, x)
+                                              : swiglu_ffn(m.weights, i, x);
+              });
     }
     if (pending) pending->prepared = next_inputs.get();
     if (verified) {

@@ -1,0 +1,32 @@
+{
+  "backend": "hip",
+  "exe": "build-hip/tintero",
+  "args": [
+    "--model",
+    "models/NemoChonk-Nano-95B-A7B-Preview-30.7G-DMix-Q2_K.gguf",
+    "--max-context",
+    "131072",
+    "--chunk",
+    "2048"
+  ],
+  "tokenizer_from_model": true,
+  "model_name": "nemochonk-nano",
+  "reasoning_effort": "low",
+  "sampling": {
+    "temperature": 0.0
+  },
+  "thinking_budget": 0,
+  "env": {
+    "GPU_MAX_HW_QUEUES": "1",
+    "NEMO_MTP_HIP": "models/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+    "NEMO_MTP_HIP_ROWS": "32768",
+    "NEMO_MTP_RECENT": "2048",
+    "NEMO_MTP_MIN_GAP": "3.5",
+    "NEMO_MTP_STEPS": "5",
+    "NEMO_MTP_SHORTLIST": "1",
+    "NEMO_MTP_FUSED": "1",
+    "TINTERO_NEMOCHONK_SPEC": "1",
+    "TINTERO_NEMOCHONK_SUFFIX_MAX_DRAFT": "7",
+    "TINTERO_NEMOCHONK_SUFFIX_MIN_MATCH": "8"
+  }
+}

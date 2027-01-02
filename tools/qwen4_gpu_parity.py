@@ -824,11 +824,14 @@ def test_two_gpu(engine: Path, tmp: Path):
                          TINTERO_QWEN4_KEEP_BF16_KV_PROJ="1", TINTERO_QWEN4_KV="f16")
     # 3 MiB holds the one Q5_K gate/up layer. 4 MiB on the primary forces cache misses.
     # Tile 64 forces the 137-token prompt across three pipelined double-buffered tiles.
+    # Use TINTERO_QWEN4_GPU1_COST=0 on the fixed-layer kernel parity cases so they always exercise
+    # the remote path regardless of card speed or P2P, then check default cost-based no-regression.
     cases = (
-        ("partial", 3, 0, 1, "1", "64"),
-        ("all", 16, 0, 4, "1", "64"),
-        ("host", 16, 1, 4, "1", "64"),
-        ("mma-host", 16, 1, 4, "0", "64"),
+        ("partial", 3, 0, 1, "1", "64", "0", "4"),
+        ("all", 16, 0, 4, "1", "64", "0", "4"),
+        ("host", 16, 1, 4, "1", "64", "0", "4"),
+        ("mma-host", 16, 1, 4, "0", "64", "0", "4"),
+        ("cost-resident", 16, 0, 0, "1", "64", "1", None),
     )
     references = {}
     for fp32 in ("1", "0"):
@@ -837,27 +840,32 @@ def test_two_gpu(engine: Path, tmp: Path):
         if " gpus=1 " not in control:
             raise RuntimeError(f"expected a one-GPU control (FP32={fp32}), got {control}")
         references[fp32] = ref_rows
-    for label, budget, host, layers, fp32, tile in cases:
+    for label, budget, host, layers, fp32, tile, cost_mode, cache_mib in cases:
         reference = references[fp32]
         profile = label in ("all", "mma-host")
         env = dict(base_settings, TINTERO_QWEN4_FP32=fp32, TINTERO_QWEN4_GPU1_MIB=str(budget),
                    TINTERO_QWEN4_GPU1_HOST=str(host), TINTERO_QWEN4_GPU1_TILE=tile,
                    TINTERO_QWEN4_GPU1_PROFILE=str(int(profile)),
-                   TINTERO_QWEN4_EXPERT_CACHE_MIB="4")
+                   TINTERO_QWEN4_GPU1_COST=cost_mode)
+        if cache_mib is not None:
+            env["TINTERO_QWEN4_EXPERT_CACHE_MIB"] = cache_mib
         info, rows = serve_requests(engine, model, lines, tmp, env, gpus=2)
         log = (tmp / "serve.err").read_text()
         ok = " gpus=2 " in info and log.count("Qwen4 GPU 1: layer ") == layers
-        ok &= bool(re.search(r"GPU 1: [1-9]\d* prompt and [1-9]\d* decode expert-layer rows", log))
-        ok &= not host or "pinned host copies" in log
-        for phase in ("prefill", "decode"):
-            counts = re.search(rf"GPU 1: {phase} rows=(\d+) tiles=(\d+) bytes=(\d+)", log)
-            # Each row transfers the hidden state twice plus four route IDs and weights.
-            ok &= bool(counts and int(counts[2]) > 0 and int(counts[3]) == int(counts[1]) * 2 * (256 + 4) * 4)
-            timing = re.search(rf"GPU 1: {phase} input_ms=([\d.]+) output_ms=([\d.]+) "
-                               r"compute_ms=([\d.]+) wait_ms=([\d.]+)", log)
-            ok &= bool(timing) == profile
-            if timing:
-                ok &= float(timing[3]) > 0 and all(np.isfinite(float(x)) for x in timing.groups())
+        if layers > 0:
+            ok &= bool(re.search(r"GPU 1: [1-9]\d* prompt and [1-9]\d* decode expert-layer rows", log))
+            ok &= not host or "pinned host copies" in log
+            for phase in ("prefill", "decode"):
+                counts = re.search(rf"GPU 1: {phase} rows=(\d+) tiles=(\d+) bytes=(\d+)", log)
+                # Each row transfers the hidden state twice plus four route IDs and weights.
+                ok &= bool(counts and int(counts[2]) > 0 and int(counts[3]) == int(counts[1]) * 2 * (256 + 4) * 4)
+                timing = re.search(rf"GPU 1: {phase} input_ms=([\d.]+) output_ms=([\d.]+) "
+                                   r"compute_ms=([\d.]+) wait_ms=([\d.]+)", log)
+                ok &= bool(timing) == profile
+                if timing:
+                    ok &= float(timing[3]) > 0 and all(np.isfinite(float(x)) for x in timing.groups())
+        else:
+            ok &= "keeping all routed expert layers on GPU 0" in log
         for i, (expected, actual) in enumerate(zip(reference, rows, strict=True), 1):
             a, b = (np.frombuffer(row["logits"], dtype=np.float32) for row in (expected, actual))
             valid = (a.size == b.size == 128 and np.isfinite(a).all() and np.isfinite(b).all())
@@ -1406,7 +1414,7 @@ def test_verify_decode_math(engine, model, tmp, draft, label):
     return ok
 
 
-def test_suffix_first(engine, tmp):
+def test_suffix_first(engine, tmp, *, halo=False):
     """Force an incorrect direct draft, then resume MTP with the verified prefix."""
     def low_target(tensors):
         for i, (name, shape, kind, data) in enumerate(tensors):
@@ -1423,14 +1431,23 @@ def test_suffix_first(engine, tmp):
     lines = [f"GEN {n} temperature=0 " + ",".join(map(str, prompt)) for n in lengths]
     env = {"TINTERO_QWEN4_MTP": "0", "TINTERO_QWEN4_PREFIX": "0",
            "TINTERO_QWEN4_EXPERT_CACHE_MIB": "3"}
-    _, reference = serve_requests(engine, model, lines, tmp, env)
+    if not halo:
+        _, reference = serve_requests(engine, model, lines, tmp, env)
     env.update(TINTERO_QWEN4_MTP="1", TINTERO_QWEN4_VERIFY_DECODE_MATH="1",
                TINTERO_QWEN4_MTP_STEPS="5", TINTERO_QWEN4_MTP_MIN_P="0",
                TINTERO_QWEN4_DRAFT_TRACE="1", TINTERO_QWEN4_SUFFIX_DRAFT="1",
                TINTERO_QWEN4_SUFFIX_FIRST="1", TINTERO_QWEN4_SUFFIX_MIN_DIRECT="4",
                TINTERO_QWEN4_SUFFIX_MAX_EXTRA="6", TINTERO_QWEN4_SUFFIX_MIN_PROMPT="256")
+    if halo:
+        env.pop("TINTERO_QWEN4_EXPERT_CACHE_MIB")
+        env.update(TINTERO_QWEN4_VERIFY_DECODE_MATH="0", TINTERO_QWEN4_SUFFIX_STATE_ONLY="1",
+                   TINTERO_QWEN4_SPEC_STATS="1", TINTERO_QWEN4_MTP_SUFFIX="0")
+        _, reference = serve_requests(engine, model, lines, tmp, env, draft)
+        env["TINTERO_QWEN4_MTP_SUFFIX"] = "1"
     _, verified = serve_requests(engine, model, lines, tmp, env, draft)
     ok = len(reference) == len(verified) == len(lines)
+    if halo:
+        ok &= reference == verified and bool(re.search(r"suffix_skips=[1-9]", (tmp / "serve.err").read_text()))
     for n, ref, got in zip(lengths, reference, verified):
         ok &= not (ref["error"] or got["error"])
         ok &= len(ref["ids"]) == n and ref["ids"] == got["ids"] and max(ref["ids"]) < 32
@@ -2517,6 +2534,110 @@ def test_resident_top20(engine: Path, tmp: Path):
     return ok
 
 
+def test_halo_verify(engine: Path, tmp: Path):
+    """Match strict MTP outputs and proposals through short and repeated verification rounds."""
+    def projections(tensors):
+        rng = np.random.default_rng(413)
+        result = []
+        for name, shape, typ, data in iq_experts(q5_attention(tensors), shift=1):
+            if name.endswith(("_shexp.weight", "_down_inject.weight", "hc_attn_up.weight", "hc_ffn_up.weight")):
+                if not name.endswith("gate_inp_shexp.weight"):
+                    typ = GGML_Q8_0
+                    data = make_quant_bytes(rng, shape, typ, 0.04)
+            result.append((name, shape, typ, data))
+        return result
+
+    model, _, draft = build_mini_qwen4(tmp, width=2048, rank=256, ff_dim=512, sh_ff_dim=512,
+                                       n_experts=12, k_used=8, attn_heads=16, ssm_val_heads=32,
+                                       merged_recurrent=True, transform_tensors=projections)
+    env = dict(TINTERO_QWEN4_MTP="1", TINTERO_QWEN4_VERIFY_DECODE_MATH="1", TINTERO_QWEN4_BATCH="1",
+               TINTERO_QWEN4_MTP_STEPS="7", TINTERO_QWEN4_MTP_MIN_P="0", TINTERO_QWEN4_PREFIX="0",
+               TINTERO_QWEN4_SUFFIX_DRAFT="0", TINTERO_QWEN4_DRAFT_TRACE="1", TINTERO_QWEN4_SPEC_STATS="1")
+    lengths = (3, 4, 5, 6, 7, 8, 9, 24)
+    lines = [f"GEN {n} temperature=0 1,5,17,42,99,3" for n in lengths]
+    env["TINTERO_QWEN4_HALO_VERIFY"] = "0"
+    _, ref = serve_requests(engine, model, lines, tmp, env, draft)
+    env["TINTERO_QWEN4_HALO_VERIFY"] = "1"
+    _, got = serve_requests(engine, model, lines, tmp, env, draft)
+    ok = "gfx1151 fused verification" in (tmp / "serve.err").read_text()
+    for n, a, b in zip(lengths, ref, got, strict=True):
+        first = re.search(r"proposed=([0-9,]+)", b["drafts"][0]) if b["drafts"] else None
+        passed = (a == b and not b["error"] and len(b["ids"]) == n and len(b["logits"]) == 128 * 4
+                  and first is not None and len(first.group(1).split(",")) == min(7, n - 2))
+        print(f"[{'PASS' if passed else 'FAIL'}] gfx1151 strict MTP, length={n}")
+        ok &= passed
+    return ok
+
+
+def test_halo_iq3(engine, tmp):
+    """Report greedy drift against the ordinary grouped projection, never silently accept it."""
+    model, _, draft = build_mini_qwen4(tmp, width=2048, ff_dim=512, n_experts=12, k_used=8,
+                                       transform_tensors=iq_experts)
+    lines = ["GEN 32 temperature=0 " + ",".join(str((j * 7 + 3) % 120) for j in range(n))
+             for n in (13, 64, 259)]
+    env = dict(TINTERO_QWEN4_MTP="1", TINTERO_QWEN4_VERIFY_DECODE_MATH="0",
+               TINTERO_QWEN4_MTP_STEPS="5", TINTERO_QWEN4_MTP_MIN_P="0",
+               TINTERO_QWEN4_SUFFIX_DRAFT="0", TINTERO_QWEN4_PREFIX="0",
+               TINTERO_QWEN4_SPEC_STATS="1", TINTERO_QWEN4_MTP_IQ3_DOWN="0")
+    _, control = serve_requests(engine, model, lines, tmp, env, draft)
+    env["TINTERO_QWEN4_MTP_IQ3_DOWN"] = "1"
+    _, candidate = serve_requests(engine, model, lines, tmp, env, draft)
+    log = (tmp / "serve.err").read_text()
+    ok = bool(re.search(r"iq3_dispatches=[1-9]", log)) and len(control) == len(candidate) == len(lines)
+    for i, (a, b) in enumerate(zip(control, candidate)):
+        ok &= not a["error"] and not b["error"] and bool(a["drafted"]) and bool(b["drafted"])
+        ok &= a["logits"] == b["logits"] and bool(a["logits"]) and a["ids"] == b["ids"]
+        if a["ids"] != b["ids"]:
+            first = next((j for j, pair in enumerate(zip(a["ids"], b["ids"])) if pair[0] != pair[1]),
+                         min(len(a["ids"]), len(b["ids"])))
+            print(f"IQ3 prompt {i} diverged at token {first + 1}")
+    print(f"[{'PASS' if ok else 'FAIL'}] gfx1151 IQ3_XXS grouped down")
+    return ok
+
+
+def test_resident_mtp_graph(engine: Path, tmp: Path):
+    """Compare every draft and committed token across resident gfx1151 graph replays."""
+    # Zeroing most rows creates thousands of ties at the proxy cutoff.
+    # Atomic collection then changes the draft even across two eager runs.
+    build_mini_qwen4(tmp, vocab=4096)
+    model = tmp / "mini-qwen4-emb-mtp.gguf"
+    lines = ["GEN 32 temperature=0 " + ",".join(str((i * 13 + n) % 4096) for i in range(n))
+             for n in (13, 128, 259, 13)]
+    env = {"TINTERO_QWEN4_MTP": "1", "TINTERO_QWEN4_MTP_STEPS": "3", "TINTERO_QWEN4_MTP_MIN_P": "0",
+           "TINTERO_QWEN4_DRAFT_PROXY": "1", "TINTERO_QWEN4_DRAFT_PROXY_K": "128",
+           "TINTERO_QWEN4_PREFIX": "0", "TINTERO_QWEN4_SUFFIX_DRAFT": "0",
+           "TINTERO_QWEN4_DRAFT_TRACE": "1", "TINTERO_QWEN4_SPEC_STATS": "1"}
+    env.update(TINTERO_QWEN4_MTP_HYBRID="0", TINTERO_QWEN4_MTP_ADAPTIVE="0", TINTERO_QWEN4_MTP_DIRECT="0",
+               TINTERO_QWEN4_MTP_FIXED_CHAIN="0", TINTERO_QWEN4_MTP_GRAPH="0",
+               TINTERO_QWEN4_PLE_MTP_HINTS="0", TINTERO_QWEN4_HOST_EMBD="0")
+    ok = True
+    for threshold in ("0", "0.75"):
+        env["TINTERO_QWEN4_MTP_MIN_P"] = threshold
+        _, eager = serve_requests(engine, model, lines, tmp, env)
+        for capture, fixed, direct, hybrid in ((0, 0, 0, 0), (1, 0, 0, 0), (0, 0, 1, 0), (1, 1, 0, 0),
+                                                (1, 1, 1, 0), (1, 0, 0, 1), (1, 0, 1, 1)):
+            settings = dict(env, TINTERO_QWEN4_MTP_GRAPH=str(capture), TINTERO_QWEN4_MTP_FIXED_CHAIN=str(fixed),
+                            TINTERO_QWEN4_MTP_DIRECT=str(direct), TINTERO_QWEN4_MTP_HYBRID=str(hybrid))
+            _, graph = serve_requests(engine, model, lines, tmp, settings)
+            log = (tmp / "serve.err").read_text()
+            stats = re.search(r"resident MTP graph: (\d+) launches, (\d+) first launches, (\d+) replays", log)
+            launches, first, replays = map(int, stats.groups()) if stats else (0, 0, 0)
+            work = re.search(r"MTP work: fixed_chains=(\d+) fixed_steps=(\d+) direct_picks=(\d+)", log)
+            chains, steps, picks = map(int, work.groups()) if work else (0, 0, 0)
+            passed = (not capture or (first > 0 and replays > 0 and launches == first + replays))
+            passed &= (not fixed or steps > chains > 0) and (not direct or picks > 0)
+            if hybrid:
+                key = "hybrid_tails" if threshold == "0" else "hybrid_stops"
+                passed &= bool(re.search(key + r"=[1-9]", log))
+            passed &= eager == graph and len(graph) == len(lines) and all(
+                not r["error"] and not r["reused"] and len(r["ids"]) == 32 and len(r["logits"]) == 4096 * 4
+                and r["drafts"] for r in graph)
+            print(f"[{'PASS' if passed else 'FAIL'}] MTP min_p={threshold} graph={capture} direct={direct} "
+                  f"fixed={fixed} hybrid={hybrid} chains={chains} replays={replays}")
+            ok &= passed
+    return ok
+
+
 def test_resident_graph_reuse(engine: Path, tmp: Path):
     """Grow sparse attention scratch across requests without replacing verification graphs."""
     model, _, draft = build_mini_qwen4(tmp)
@@ -2714,6 +2835,11 @@ def main():
                             help="compare FP32 router and shared gate with and without MTP on gfx1201")
     references.add_argument("--swiglu-q8", action="store_true",
                             help="compare shared-expert gate/up fusion and SwiGLU Q8 packing on gfx1201")
+    references.add_argument("--halo-suffix", action="store_true", help="check gfx1151 suffix rollback")
+    references.add_argument("--halo-verify", action="store_true", help="compare gfx1151 fused MTP verification")
+    references.add_argument("--halo-iq3", action="store_true", help="check gfx1151 IQ3_XXS down projection")
+    references.add_argument("--resident-mtp-graph", action="store_true",
+                            help="compare resident MTP graph replays with eager drafts on gfx1151")
     references.add_argument("--resident-graph-reuse", action="store_true",
                             help="check graph reuse across increasing QSA prompt lengths on gfx1201")
     references.add_argument("--flash-reference", type=Path,
@@ -2765,6 +2891,14 @@ def main():
             sys.exit(0 if test_router_aux(engine, tmp) else 1)
         if args.swiglu_q8:
             sys.exit(0 if test_swiglu_q8(engine, tmp) else 1)
+        if args.halo_suffix:
+            sys.exit(0 if test_suffix_first(engine, tmp, halo=True) else 1)
+        if args.halo_verify:
+            sys.exit(0 if test_halo_verify(engine, tmp) else 1)
+        if args.halo_iq3:
+            sys.exit(0 if test_halo_iq3(engine, tmp) else 1)
+        if args.resident_mtp_graph:
+            sys.exit(0 if test_resident_mtp_graph(engine, tmp) else 1)
         if args.resident_graph_reuse:
             sys.exit(0 if test_resident_graph_reuse(engine, tmp) else 1)
         if args.flash_reference:

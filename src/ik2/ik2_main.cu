@@ -33,7 +33,11 @@
 #include "../hip_wmma_probe.cuh"
 #include "../persistent_prefix.hpp"
 #include "../utf8_path.hpp"
+#ifdef TINTERO_HAVE_MONGRELKV
+#include "../mongrelkv.hpp"
+#endif
 #include <cerrno>
+#include <filesystem>
 #include <fstream>
 #include <list>
 #ifdef TINTERO_QWEN4_CUDA
@@ -1073,18 +1077,19 @@ struct ExpertMappingFailure {
     int layer = -1;
 
     std::string message() const {
+#ifdef STRATA_USE_HIP
+        const char* backend = "HIP";
+#else
+        const char* backend = "CUDA";
+#endif
         return std::string(operation) + " failed for expert layer " + std::to_string(layer) + ": " +
-               cudaGetErrorString(status) + " (CUDA status " + std::to_string(status) + ")";
+               cudaGetErrorString(status) + " (" + backend + " status " + std::to_string(status) + ")";
     }
 
     bool can_use_mmap() const {
-#ifdef STRATA_USE_HIP
-        return false;
-#else
         return status == cudaErrorMemoryAllocation || status == cudaErrorNotSupported ||
                status == cudaErrorOperatingSystem ||
                (status == cudaErrorInvalidValue && std::strcmp(operation, "cudaHostGetDevicePointer") == 0);
-#endif
     }
 };
 
@@ -1715,10 +1720,15 @@ int main(int argc, char** argv) {
 
     std::string model, toks, dump, draft_path;
     std::vector<std::string> lora_args;
+#ifdef TINTERO_HAVE_MONGRELKV
+    tintero::mongrelkv::Policy mk_policy;
+    std::string mk_hmac_key_file;
+#endif
     bool explicit_ctx = false, explicit_chunk = false, wmma_probe_only = false;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     int cache_slots = getenv("IK2_CACHE_SLOTS") ? std::atoi(getenv("IK2_CACHE_SLOTS")) : 1;
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
+    bool decision = false;                    // --decision: enable System One SCORE (else unknown command)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
     size_t cache_limit = SIZE_MAX, vram_limit = SIZE_MAX, ram_limit = SIZE_MAX;
     bool ram_limit_set = false;
@@ -1772,6 +1782,7 @@ int main(int argc, char** argv) {
         else if (a == "--lora") lora_args.push_back(next());
         else if (a == "--serve") serve = true;
         else if (a == "--serve-ik2") serve = true, serve_maya = false;
+        else if (a == "--decision") decision = true;
         else if (a == "--eos") {
             const std::string v = next();
             for (const char* p = v.c_str(); *p;) {
@@ -1783,9 +1794,50 @@ int main(int argc, char** argv) {
         else if (a == "--image-token") image_token = std::atoi(next().c_str());
         else if (a == "--dump") dump = next();
         else if (a == "--wmma-probe") wmma_probe_only = true;
+#ifdef TINTERO_HAVE_MONGRELKV
+        else if (a == "--enable-mongrel-kv-dir") mk_policy.allowed_dirs.push_back(next());
+        else if (a == "--mongrel-kv-allow-inline") mk_policy.allow_inline_pages = true;
+        else if (a == "--mongrel-kv-max-inline-bytes") mk_policy.max_inline_bytes = static_cast<size_t>(std::stoull(next()));
+        else if (a == "--mongrel-kv-max-page-bytes") mk_policy.max_page_bytes = static_cast<size_t>(std::stoull(next()));
+        else if (a == "--mongrel-kv-hmac-key-file") {
+            mk_hmac_key_file = next();
+            mk_policy.require_hmac = true;
+        }
+        else if (a == "--mongrel-kv-require-hmac") mk_policy.require_hmac = true;
+        else if (a == "--mongrel-kv-require-system-prompt-sha256") mk_policy.require_system_prompt_sha256 = true;
+        else if (a == "--mongrel-kv-system-prompt-sha256") mk_policy.expected_system_prompt_sha256 = next();
+        else if (a == "--mongrel-kv-require-base-fingerprint") mk_policy.require_base_fingerprint = true;
+        else if (a == "--mongrel-kv-base-fingerprint") mk_policy.expected_base_fingerprint = next();
+        else if (a == "--mongrel-kv-expect-oscar-rv-folded") {
+            const std::string v = next();
+            if (v != "0" && v != "1" && v != "false" && v != "true")
+                die("invalid --mongrel-kv-expect-oscar-rv-folded: " + v);
+            mk_policy.check_is_oscar_rv_folded = true;
+            mk_policy.expected_is_oscar_rv_folded = (v == "1" || v == "true");
+        }
+        else if (a == "--mongrel-kv-model-fingerprint") mk_policy.expected_model_fingerprint = next();
+        else if (a == "--mongrel-kv-tokenizer-fingerprint") mk_policy.expected_tokenizer_fingerprint = next();
+        else if (a == "--mongrel-kv-adapter-fingerprint") mk_policy.expected_adapter_fingerprint = next();
+#endif
         else die("unknown argument " + a);
     }
     if (wmma_probe_only) return tintero::hip_wmma::run_cli_probe(0);
+#ifdef TINTERO_HAVE_MONGRELKV
+    if (!mk_hmac_key_file.empty()) {
+        std::string err;
+        if (!tintero::mongrelkv::load_hmac_key_file(mk_hmac_key_file, mk_policy.hmac_key, err))
+            die("MongrelKV HMAC key load failed: " + err);
+    }
+    if (mk_policy.enabled() && !model.empty()) {
+        std::string err;
+        const std::filesystem::path model_parent = std::filesystem::path(model).parent_path();
+        if (!model_parent.empty() &&
+            tintero::mongrelkv::apply_model_dir_base_fingerprint(model_parent.string(), mk_policy, err) !=
+                tintero::mongrelkv::Status::Ok) {
+            die("MongrelKV model-dir base_fingerprint error: " + err);
+        }
+    }
+#endif
     if (vram_limit != SIZE_MAX && n_gpu != 1) die("--vram-gb requires one GPU");
     g_prof = getenv("IK2_PROF") && std::atoi(getenv("IK2_PROF"));
 #ifdef STRATA_USE_HIP
@@ -1925,13 +1977,17 @@ int main(int argc, char** argv) {
 #endif
     Shards S(model);
     const auto* arch = S.get("general.architecture");
+    if (decision && (!arch || (arch->s != "qwen4exp" && arch->s != "qwen35")))
+        die("--decision is only supported for native qwen4exp/qwen35 models");
+    if (decision && !lora_args.empty())
+        die("--decision requires a base model without startup --lora (use live LoRA instead)");
     if (arch && arch->s == "nemochonk") {
 #ifdef TINTERO_NEMOCHONK
         if (!serve_maya || n_gpu != 1 || cache_slots != 1 || batch_width != 1 || !dump.empty() ||
             !draft_path.empty() || !lora_args.empty())
             die("NemoChonk requires one GPU slot and a text model without draft or LoRA");
         return nemo::run(model, toks, gen, explicit_ctx ? ctx : 4096, serve, eos_ids,
-                         {vram_limit, cache_limit, ram_limit, explicit_chunk ? std::min(chunk, 512) : 128});
+                         {vram_limit, cache_limit, ram_limit, explicit_chunk ? std::min(chunk, nemo::max_chunk) : 128});
 #else
         die("native NemoChonk requires a CUDA or HIP build");
 #endif
@@ -1943,7 +1999,11 @@ int main(int argc, char** argv) {
             die("native Qwen4 does not support IK2 serving options or layer dumps");
         if (n_gpu != 1 && !(n_gpu == 2 && arch->s == "qwen4exp"))
             die("only Qwen4 MoE supports --gpus 2, other Qwen models require --gpus 1");
-        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args, n_gpu);
+        return qwen4::run(model, draft_path, toks, gen, ctx, serve, eos_ids, lora_args, n_gpu, decision
+#ifdef TINTERO_HAVE_MONGRELKV
+                          , &mk_policy
+#endif
+        );
 #else
         die("native Qwen4 requires a CUDA build");
 #endif
@@ -2207,9 +2267,6 @@ int main(int argc, char** argv) {
         die("IK2_GPU_SERVED requires one GPU, pinned experts and a partial cache");
     if (gpu_served && batch_width > 1)
         die("IK2_GPU_SERVED requires IK2_BATCH=1 (batched serving requires resident experts)");
-#ifdef STRATA_USE_HIP
-    if (gpu_served) die("IK2_GPU_SERVED requires CUDA");
-#endif
     if (resident_only && n_gpu != 1) die("IK2_RESIDENT_ONLY requires one GPU");
     g_graph = !(getenv("IK2_GRAPH") && !std::atoi(getenv("IK2_GRAPH")));
     g_block = !(getenv("IK2_BLOCK") && !std::atoi(getenv("IK2_BLOCK")));
@@ -2308,7 +2365,7 @@ int main(int argc, char** argv) {
         return info;
     };
     const auto host_ram_info = ik2::tier::query_host_ram();
-    const size_t host_ram_budget = ram_limit_set ? ram_limit : ik2::tier::default_host_ram_budget(host_ram_info);
+    size_t host_ram_budget = ram_limit_set ? ram_limit : ik2::tier::default_host_ram_budget(host_ram_info);
     const bool force_tier_store = getenv("IK2_TIER_STORE") && std::atoi(getenv("IK2_TIER_STORE"));
     std::vector<ik2::memplan::DeviceMemoryInfo> initial_dev_mem(n_gpu);
     for (int d = 0; d < n_gpu; ++d) initial_dev_mem[d] = query_device_vram(d, d == 0);
@@ -2532,7 +2589,7 @@ int main(int argc, char** argv) {
     const bool flash_only = g_flash && (!getenv("IK2_RELB") || atoi(getenv("IK2_RELB")));
     const bool use_relb = !getenv("IK2_RELB") || std::atoi(getenv("IK2_RELB"));
     const bool served_arena = !(getenv("IK2_SERVED_ARENA") && !std::atoi(getenv("IK2_SERVED_ARENA")));
-    const bool served_overlap = !(getenv("IK2_SERVED_OVERLAP") && !std::atoi(getenv("IK2_SERVED_OVERLAP")));
+    const bool served_overlap = ServedExperts::overlap_enabled();
     const bool served_core_want = c.n_pass > 1 && getenv("IK2_SERVED_CORE") && std::atoi(getenv("IK2_SERVED_CORE"));
     const char* fast_load_env = getenv("IK2_FAST_LOAD");
 #ifdef STRATA_USE_HIP
@@ -2998,6 +3055,9 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
+            if (d == 0) {
+                host_ram_budget = ik2::memplan::clamp_auto_host_ram_budget(pin_in, initial_dev_mem[d], host_ram_info);
+            }
             const auto chk = ik2::memplan::check_memory_plan(pin_in, initial_dev_mem[d], host_ram_info, d == 0);
             std::printf("%s\n", chk.summary.c_str());
             std::fflush(stdout);
@@ -5373,6 +5433,10 @@ int main(int argc, char** argv) {
                         } catch (const std::exception& e) {
                             lora_parse_err = e.what();
                         }
+                    } else if (k == "cache_salt") {
+                        if (!v.empty()) ablate_err = "cache_salt is not supported by Inkling 2";
+                    } else if (k.starts_with("mongrel_kv_")) {
+                        ablate_err = "mongrel_kv:unsupported_architecture: Inkling 2 does not support MongrelKV";
                     } else sc.read_key(k, v.c_str());
                 }
                 if (ablate_err.empty() && req_ablate && g_abl_r.empty())

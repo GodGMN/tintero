@@ -20,7 +20,12 @@ class PleRowCache {
 public:
     void init(size_t row_bytes, size_t byte_budget = 9u << 20) {
         width_ = row_bytes;
-        sets_ = row_bytes ? std::min<size_t>(131072, byte_budget / row_bytes) / ways : 0;
+        sets_ = row_bytes ? std::min<size_t>(33554432, byte_budget / row_bytes) / ways : 0;
+        if (sets_ >= 1024) {
+            size_t p2 = 1;
+            while ((p2 << 1) <= sets_) p2 <<= 1;
+            sets_ = p2;
+        }
         sets_mask_ = (sets_ > 0 && (sets_ & (sets_ - 1)) == 0) ? (sets_ - 1) : 0;
         keys_.assign(sets_ * ways, -1);
         bytes_.resize(keys_.size() * width_);
